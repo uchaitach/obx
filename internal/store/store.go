@@ -1,0 +1,1175 @@
+package store
+
+import (
+	"database/sql"
+	"errors"
+	"fmt"
+	"os"
+	"path/filepath"
+	"strings"
+	"time"
+
+	_ "modernc.org/sqlite"
+
+	"obtool/internal/protocol"
+	"obtool/internal/vault"
+)
+
+const MetaKeyRevealPassphraseHash = "vault_reveal_passphrase_hash"
+
+type Store struct {
+	db *sql.DB
+}
+
+func Open(dbPath string) (*Store, error) {
+	if err := os.MkdirAll(filepath.Dir(dbPath), 0o700); err != nil {
+		return nil, fmt.Errorf("mkdir for sqlite: %w", err)
+	}
+	db, err := sql.Open("sqlite", dbPath)
+	if err != nil {
+		return nil, fmt.Errorf("open sqlite %s: %w", dbPath, err)
+	}
+	db.SetMaxOpenConns(1)
+
+	for _, pragma := range []string{
+		"PRAGMA journal_mode = WAL;",
+		"PRAGMA foreign_keys = ON;",
+		"PRAGMA busy_timeout = 5000;",
+	} {
+		if _, err := db.Exec(pragma); err != nil {
+			_ = db.Close()
+			return nil, fmt.Errorf("exec %s: %w", pragma, err)
+		}
+	}
+	if _, err := db.Exec(schemaDDL); err != nil {
+		_ = db.Close()
+		return nil, fmt.Errorf("init schema: %w", err)
+	}
+	if err := migrateSchema(db); err != nil {
+		_ = db.Close()
+		return nil, fmt.Errorf("migrate schema: %w", err)
+	}
+	_ = os.Chmod(dbPath, 0o600)
+	return &Store{db: db}, nil
+}
+
+// migrateSchema performs idempotent in-place ALTER TABLE upgrades for existing SQLite databases.
+func migrateSchema(db *sql.DB) error {
+	cols, err := tableColumns(db, "clusters")
+	if err != nil {
+		return err
+	}
+	additions := []struct {
+		col string
+		ddl string
+	}{
+		{"sys_ro_user", `ALTER TABLE clusters ADD COLUMN sys_ro_user TEXT NOT NULL DEFAULT ''`},
+		{"sys_ro_pwd_ciphertext", `ALTER TABLE clusters ADD COLUMN sys_ro_pwd_ciphertext BLOB`},
+		{"sys_ro_pwd_nonce", `ALTER TABLE clusters ADD COLUMN sys_ro_pwd_nonce BLOB`},
+	}
+	for _, a := range additions {
+		if !cols[a.col] {
+			if _, err := db.Exec(a.ddl); err != nil {
+				return fmt.Errorf("add column clusters.%s: %w", a.col, err)
+			}
+		}
+	}
+	return nil
+}
+
+func tableColumns(db *sql.DB, table string) (map[string]bool, error) {
+	rows, err := db.Query(fmt.Sprintf("PRAGMA table_info(%s)", table))
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	cols := make(map[string]bool)
+	for rows.Next() {
+		var cid int
+		var name, ctype string
+		var notnull, pk int
+		var dflt sql.NullString
+		if err := rows.Scan(&cid, &name, &ctype, &notnull, &dflt, &pk); err != nil {
+			return nil, err
+		}
+		cols[name] = true
+	}
+	return cols, rows.Err()
+}
+
+func (s *Store) Close() error {
+	if s.db != nil {
+		return s.db.Close()
+	}
+	return nil
+}
+
+func (s *Store) GetMeta(key string) (string, bool, error) {
+	var val string
+	err := s.db.QueryRow(`SELECT v FROM meta_kv WHERE k = ?`, key).Scan(&val)
+	if errors.Is(err, sql.ErrNoRows) {
+		return "", false, nil
+	}
+	if err != nil {
+		return "", false, err
+	}
+	return val, true, nil
+}
+
+func (s *Store) SetMeta(key, val string) error {
+	_, err := s.db.Exec(`
+		INSERT INTO meta_kv (k, v, updated_at) VALUES (?, ?, CURRENT_TIMESTAMP)
+		ON CONFLICT(k) DO UPDATE SET v = excluded.v, updated_at = CURRENT_TIMESTAMP
+	`, key, val)
+	return err
+}
+
+type OCPSourceRecord struct {
+	ID           int64
+	Name         string
+	Endpoint     string
+	AuthType     string
+	AKOrUser     string
+	SKCiphertext []byte
+	SKNonce      []byte
+	InsecureTLS  bool
+	Enabled      bool
+	LastSyncAt   *time.Time
+}
+
+func (s *Store) UpsertOCPSource(o OCPSourceRecord) (int64, error) {
+	if o.AuthType == "" {
+		o.AuthType = "ak_sk"
+	}
+	insec := 0
+	if o.InsecureTLS {
+		insec = 1
+	}
+	en := 1
+	if !o.Enabled {
+		en = 0
+	}
+	_, err := s.db.Exec(`
+		INSERT INTO ocp_sources (name, endpoint, auth_type, ak_or_user, sk_ciphertext, sk_nonce, insecure_tls, enabled)
+		VALUES (?, ?, ?, ?, ?, ?, ?, ?)
+		ON CONFLICT(name) DO UPDATE SET
+			endpoint = excluded.endpoint,
+			auth_type = excluded.auth_type,
+			ak_or_user = excluded.ak_or_user,
+			sk_ciphertext = CASE WHEN length(excluded.sk_ciphertext) > 0 THEN excluded.sk_ciphertext ELSE ocp_sources.sk_ciphertext END,
+			sk_nonce = CASE WHEN length(excluded.sk_nonce) > 0 THEN excluded.sk_nonce ELSE ocp_sources.sk_nonce END,
+			insecure_tls = excluded.insecure_tls,
+			enabled = excluded.enabled
+	`, o.Name, o.Endpoint, o.AuthType, o.AKOrUser, o.SKCiphertext, o.SKNonce, insec, en)
+	if err != nil {
+		return 0, err
+	}
+	var id int64
+	err = s.db.QueryRow(`SELECT id FROM ocp_sources WHERE name = ?`, o.Name).Scan(&id)
+	return id, err
+}
+
+func (s *Store) GetOCPSourceByName(name string) (*OCPSourceRecord, error) {
+	return s.scanOCPSource(`SELECT id, name, endpoint, auth_type, ak_or_user, sk_ciphertext, sk_nonce, insecure_tls, enabled, last_sync_at FROM ocp_sources WHERE name = ?`, name)
+}
+
+func (s *Store) GetOCPSourceByID(id int64) (*OCPSourceRecord, error) {
+	return s.scanOCPSource(`SELECT id, name, endpoint, auth_type, ak_or_user, sk_ciphertext, sk_nonce, insecure_tls, enabled, last_sync_at FROM ocp_sources WHERE id = ?`, id)
+}
+
+func (s *Store) scanOCPSource(query string, arg any) (*OCPSourceRecord, error) {
+	var o OCPSourceRecord
+	var insec, en int
+	var lastSync sql.NullTime
+	err := s.db.QueryRow(query, arg).Scan(
+		&o.ID, &o.Name, &o.Endpoint, &o.AuthType, &o.AKOrUser, &o.SKCiphertext, &o.SKNonce, &insec, &en, &lastSync,
+	)
+	if errors.Is(err, sql.ErrNoRows) {
+		return nil, nil
+	}
+	if err != nil {
+		return nil, err
+	}
+	o.InsecureTLS = insec == 1
+	o.Enabled = en == 1
+	if lastSync.Valid {
+		t := lastSync.Time
+		o.LastSyncAt = &t
+	}
+	return &o, nil
+}
+
+func (s *Store) ListOCPSources() ([]protocol.OCPSourceInfo, error) {
+	rows, err := s.db.Query(`SELECT id, name, endpoint, auth_type, ak_or_user, insecure_tls, enabled, last_sync_at FROM ocp_sources ORDER BY name`)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	var out []protocol.OCPSourceInfo
+	for rows.Next() {
+		var item protocol.OCPSourceInfo
+		var insec, en int
+		var lastSync sql.NullTime
+		if err := rows.Scan(&item.ID, &item.Name, &item.Endpoint, &item.AuthType, &item.AKOrUser, &insec, &en, &lastSync); err != nil {
+			return nil, err
+		}
+		item.InsecureTLS = insec == 1
+		item.Enabled = en == 1
+		if lastSync.Valid {
+			t := lastSync.Time
+			item.LastSyncAt = &t
+		}
+		out = append(out, item)
+	}
+	return out, rows.Err()
+}
+
+func (s *Store) DeleteOCPSource(name string) error {
+	res, err := s.db.Exec(`DELETE FROM ocp_sources WHERE name = ?`, name)
+	if err != nil {
+		return err
+	}
+	n, _ := res.RowsAffected()
+	if n == 0 {
+		return fmt.Errorf("ocp source %q not found", name)
+	}
+	return nil
+}
+
+func (s *Store) UpdateOCPLastSync(id int64) error {
+	_, err := s.db.Exec(`UPDATE ocp_sources SET last_sync_at = CURRENT_TIMESTAMP WHERE id = ?`, id)
+	return err
+}
+
+type ClusterRecord struct {
+	ID                 int64
+	ClusterName        string
+	SourceType         string
+	OCPSourceID        int64
+	OCPClusterID       int64
+	OBVersion          string
+	OBProxyHost        string
+	OBProxyPort        int
+	SysUser            string
+	SysPwdCiphertext   []byte
+	SysPwdNonce        []byte
+	SysROUser          string
+	SysROPwdCiphertext []byte
+	SysROPwdNonce      []byte
+	BoundToolVersion   string
+}
+
+func (s *Store) UpsertCluster(c ClusterRecord) (int64, error) {
+	if c.SourceType == "" {
+		c.SourceType = "direct"
+	}
+	if c.OBProxyPort <= 0 {
+		c.OBProxyPort = 2883
+	}
+	if c.SysUser == "" {
+		c.SysUser = "root"
+	}
+	var ocpSrcID, ocpClID sql.NullInt64
+	if c.OCPSourceID > 0 {
+		ocpSrcID = sql.NullInt64{Int64: c.OCPSourceID, Valid: true}
+	}
+	if c.OCPClusterID > 0 {
+		ocpClID = sql.NullInt64{Int64: c.OCPClusterID, Valid: true}
+	}
+
+	_, err := s.db.Exec(`
+		INSERT INTO clusters (
+			cluster_name, source_type, ocp_source_id, ocp_cluster_id, ob_version, obproxy_host, obproxy_port,
+			sys_user, sys_pwd_ciphertext, sys_pwd_nonce, sys_ro_user, sys_ro_pwd_ciphertext, sys_ro_pwd_nonce,
+			bound_tool_version, updated_at
+		) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, CURRENT_TIMESTAMP)
+		ON CONFLICT(cluster_name) DO UPDATE SET
+			source_type = excluded.source_type,
+			ocp_source_id = COALESCE(excluded.ocp_source_id, clusters.ocp_source_id),
+			ocp_cluster_id = COALESCE(excluded.ocp_cluster_id, clusters.ocp_cluster_id),
+			ob_version = excluded.ob_version,
+			obproxy_host = CASE WHEN excluded.obproxy_host != '' THEN excluded.obproxy_host ELSE clusters.obproxy_host END,
+			obproxy_port = CASE WHEN excluded.obproxy_port > 0 THEN excluded.obproxy_port ELSE clusters.obproxy_port END,
+			sys_user = CASE WHEN excluded.sys_user != '' THEN excluded.sys_user ELSE clusters.sys_user END,
+			sys_pwd_ciphertext = COALESCE(excluded.sys_pwd_ciphertext, clusters.sys_pwd_ciphertext),
+			sys_pwd_nonce = COALESCE(excluded.sys_pwd_nonce, clusters.sys_pwd_nonce),
+			sys_ro_user = CASE WHEN excluded.sys_ro_user != '' THEN excluded.sys_ro_user ELSE clusters.sys_ro_user END,
+			sys_ro_pwd_ciphertext = COALESCE(excluded.sys_ro_pwd_ciphertext, clusters.sys_ro_pwd_ciphertext),
+			sys_ro_pwd_nonce = COALESCE(excluded.sys_ro_pwd_nonce, clusters.sys_ro_pwd_nonce),
+			bound_tool_version = CASE WHEN excluded.bound_tool_version != '' THEN excluded.bound_tool_version ELSE clusters.bound_tool_version END,
+			updated_at = CURRENT_TIMESTAMP
+	`, c.ClusterName, c.SourceType, ocpSrcID, ocpClID, c.OBVersion, c.OBProxyHost, c.OBProxyPort,
+		c.SysUser, c.SysPwdCiphertext, c.SysPwdNonce, c.SysROUser, c.SysROPwdCiphertext, c.SysROPwdNonce, c.BoundToolVersion)
+	if err != nil {
+		return 0, err
+	}
+	var id int64
+	err = s.db.QueryRow(`SELECT id FROM clusters WHERE cluster_name = ?`, c.ClusterName).Scan(&id)
+	return id, err
+}
+
+func (s *Store) UpdateClusterSysCred(clusterName, username string, ciphertext, nonce []byte, isReadOnly bool) error {
+	var res sql.Result
+	var err error
+	if isReadOnly {
+		res, err = s.db.Exec(`
+			UPDATE clusters
+			SET sys_ro_user = ?, sys_ro_pwd_ciphertext = ?, sys_ro_pwd_nonce = ?, updated_at = CURRENT_TIMESTAMP
+			WHERE cluster_name = ?
+		`, username, ciphertext, nonce, clusterName)
+	} else {
+		if username == "" {
+			username = "root"
+		}
+		res, err = s.db.Exec(`
+			UPDATE clusters
+			SET sys_user = ?, sys_pwd_ciphertext = ?, sys_pwd_nonce = ?, updated_at = CURRENT_TIMESTAMP
+			WHERE cluster_name = ?
+		`, username, ciphertext, nonce, clusterName)
+	}
+	if err != nil {
+		return err
+	}
+	n, _ := res.RowsAffected()
+	if n == 0 {
+		return fmt.Errorf("cluster %q not found", clusterName)
+	}
+	return nil
+}
+
+func (s *Store) UpdateClusterEndpoint(clusterName, host string, port int) error {
+	if port <= 0 {
+		port = 2883
+	}
+	res, err := s.db.Exec(`UPDATE clusters SET obproxy_host = ?, obproxy_port = ?, updated_at = CURRENT_TIMESTAMP WHERE cluster_name = ?`, host, port, clusterName)
+	if err != nil {
+		return err
+	}
+	n, _ := res.RowsAffected()
+	if n == 0 {
+		return fmt.Errorf("cluster %q not found", clusterName)
+	}
+	return nil
+}
+
+func (s *Store) GetClusterByName(name string) (*ClusterRecord, error) {
+	var c ClusterRecord
+	var ocpSrc, ocpCl sql.NullInt64
+	err := s.db.QueryRow(`
+		SELECT id, cluster_name, source_type, ocp_source_id, ocp_cluster_id, ob_version, obproxy_host, obproxy_port,
+		       sys_user, sys_pwd_ciphertext, sys_pwd_nonce, sys_ro_user, sys_ro_pwd_ciphertext, sys_ro_pwd_nonce, bound_tool_version
+		FROM clusters WHERE cluster_name = ?
+	`, name).Scan(
+		&c.ID, &c.ClusterName, &c.SourceType, &ocpSrc, &ocpCl, &c.OBVersion, &c.OBProxyHost, &c.OBProxyPort,
+		&c.SysUser, &c.SysPwdCiphertext, &c.SysPwdNonce, &c.SysROUser, &c.SysROPwdCiphertext, &c.SysROPwdNonce, &c.BoundToolVersion,
+	)
+	if errors.Is(err, sql.ErrNoRows) {
+		return nil, nil
+	}
+	if err != nil {
+		return nil, err
+	}
+	if ocpSrc.Valid {
+		c.OCPSourceID = ocpSrc.Int64
+	}
+	if ocpCl.Valid {
+		c.OCPClusterID = ocpCl.Int64
+	}
+	return &c, nil
+}
+
+func (s *Store) ListClusters() ([]protocol.ClusterInfo, error) {
+	rows, err := s.db.Query(`
+		SELECT c.id, c.cluster_name, c.source_type, c.ocp_source_id, c.ocp_cluster_id, c.ob_version, c.obproxy_host, c.obproxy_port,
+		       c.sys_user, c.sys_pwd_ciphertext, c.sys_ro_user, c.sys_ro_pwd_ciphertext, c.bound_tool_version,
+		       (SELECT COUNT(*) FROM tenants t WHERE t.cluster_id = c.id) AS tenant_count,
+		       (SELECT COUNT(*) FROM tenant_accounts a JOIN tenants t ON a.tenant_id = t.id WHERE t.cluster_id = c.id) AS account_count
+		FROM clusters c ORDER BY c.cluster_name
+	`)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+
+	var out []protocol.ClusterInfo
+	for rows.Next() {
+		var item protocol.ClusterInfo
+		var ct, roCT []byte
+		var ocpSrc, ocpCl sql.NullInt64
+		if err := rows.Scan(
+			&item.ID, &item.ClusterName, &item.SourceType, &ocpSrc, &ocpCl, &item.OBVersion,
+			&item.OBProxyHost, &item.OBProxyPort, &item.SysUser, &ct, &item.SysROUser, &roCT, &item.BoundToolVersion,
+			&item.TenantCount, &item.AccountCount,
+		); err != nil {
+			return nil, err
+		}
+		if ocpSrc.Valid {
+			item.OCPSourceID = ocpSrc.Int64
+		}
+		if ocpCl.Valid {
+			item.OCPClusterID = ocpCl.Int64
+		}
+		item.HasSysPwd = len(ct) > 0
+		item.HasSysROPwd = len(roCT) > 0
+		out = append(out, item)
+	}
+	return out, rows.Err()
+}
+
+var (
+	ErrNotFound            = errors.New("not found")
+	ErrClusterHasTenants   = errors.New("cluster has managed tenants")
+)
+
+// DeleteCluster removes a cluster from the local SQLite registry (never touches remote OB/OCP).
+// When force is false and the cluster still has managed tenants, ErrClusterHasTenants is returned.
+func (s *Store) DeleteCluster(clusterName string, force bool) (deletedTenants, deletedAccounts, deletedTasks int, err error) {
+	tx, err := s.db.Begin()
+	if err != nil {
+		return 0, 0, 0, err
+	}
+	defer tx.Rollback()
+
+	var clusterID int64
+	err = tx.QueryRow(`SELECT id FROM clusters WHERE cluster_name = ?`, clusterName).Scan(&clusterID)
+	if errors.Is(err, sql.ErrNoRows) {
+		return 0, 0, 0, fmt.Errorf("cluster %q %w", clusterName, ErrNotFound)
+	}
+	if err != nil {
+		return 0, 0, 0, err
+	}
+
+	if err := tx.QueryRow(`SELECT COUNT(*) FROM tenants WHERE cluster_id = ?`, clusterID).Scan(&deletedTenants); err != nil {
+		return 0, 0, 0, err
+	}
+	if err := tx.QueryRow(`SELECT COUNT(*) FROM tenant_accounts WHERE tenant_id IN (SELECT id FROM tenants WHERE cluster_id = ?)`, clusterID).Scan(&deletedAccounts); err != nil {
+		return 0, 0, 0, err
+	}
+	if deletedTenants > 0 && !force {
+		return deletedTenants, deletedAccounts, 0, fmt.Errorf("%w: cluster %q still has %d local tenant(s) and %d account(s); pass --force to cascade-delete local records", ErrClusterHasTenants, clusterName, deletedTenants, deletedAccounts)
+	}
+
+	// transfer_tasks references tenants(id) without ON DELETE CASCADE, so clear them first inside the tx.
+	resTasks, err := tx.Exec(`DELETE FROM transfer_tasks WHERE tenant_id IN (SELECT id FROM tenants WHERE cluster_id = ?)`, clusterID)
+	if err != nil {
+		return 0, 0, 0, err
+	}
+	if n, _ := resTasks.RowsAffected(); n > 0 {
+		deletedTasks = int(n)
+	}
+
+	if _, err := tx.Exec(`DELETE FROM clusters WHERE id = ?`, clusterID); err != nil {
+		return 0, 0, 0, err
+	}
+	if err := tx.Commit(); err != nil {
+		return 0, 0, 0, err
+	}
+	return deletedTenants, deletedAccounts, deletedTasks, nil
+}
+
+// DeleteTenant removes a single business tenant and its local credentials from SQLite (never touches remote OB).
+func (s *Store) DeleteTenant(clusterName, tenantName string) (deletedAccounts, deletedTasks int, err error) {
+	if strings.EqualFold(tenantName, "sys") {
+		return 0, 0, fmt.Errorf("sys tenant is bound to cluster %q; delete the cluster or update sys credentials instead", clusterName)
+	}
+	tx, err := s.db.Begin()
+	if err != nil {
+		return 0, 0, err
+	}
+	defer tx.Rollback()
+
+	var tenantID int64
+	err = tx.QueryRow(`
+		SELECT t.id FROM tenants t
+		JOIN clusters c ON t.cluster_id = c.id
+		WHERE c.cluster_name = ? AND t.tenant_name = ?
+	`, clusterName, tenantName).Scan(&tenantID)
+	if errors.Is(err, sql.ErrNoRows) {
+		return 0, 0, fmt.Errorf("tenant %s/%s %w", clusterName, tenantName, ErrNotFound)
+	}
+	if err != nil {
+		return 0, 0, err
+	}
+
+	if err := tx.QueryRow(`SELECT COUNT(*) FROM tenant_accounts WHERE tenant_id = ?`, tenantID).Scan(&deletedAccounts); err != nil {
+		return 0, 0, err
+	}
+	resTasks, err := tx.Exec(`DELETE FROM transfer_tasks WHERE tenant_id = ?`, tenantID)
+	if err != nil {
+		return 0, 0, err
+	}
+	if n, _ := resTasks.RowsAffected(); n > 0 {
+		deletedTasks = int(n)
+	}
+
+	if _, err := tx.Exec(`DELETE FROM tenants WHERE id = ?`, tenantID); err != nil {
+		return 0, 0, err
+	}
+	if err := tx.Commit(); err != nil {
+		return 0, 0, err
+	}
+	return deletedAccounts, deletedTasks, nil
+}
+
+type TenantRecord struct {
+	ID            int64
+	ClusterID     int64
+	ClusterName   string
+	TenantName    string
+	CompatMode    string
+	Alias         string
+	Tags          string
+	Status        string
+	OnboardSource string
+}
+
+func (s *Store) UpsertTenant(t TenantRecord) (int64, error) {
+	if t.Status == "" {
+		t.Status = "active"
+	}
+	if t.OnboardSource == "" {
+		t.OnboardSource = "onboarded"
+	}
+	_, err := s.db.Exec(`
+		INSERT INTO tenants (cluster_id, tenant_name, compat_mode, alias, tags, status, onboard_source, updated_at)
+		VALUES (?, ?, ?, ?, ?, ?, ?, CURRENT_TIMESTAMP)
+		ON CONFLICT(cluster_id, tenant_name) DO UPDATE SET
+			compat_mode = excluded.compat_mode,
+			alias = CASE WHEN excluded.alias != '' THEN excluded.alias ELSE tenants.alias END,
+			tags = CASE WHEN excluded.tags != '' THEN excluded.tags ELSE tenants.tags END,
+			status = excluded.status,
+			updated_at = CURRENT_TIMESTAMP
+	`, t.ClusterID, t.TenantName, strings.ToLower(t.CompatMode), t.Alias, t.Tags, t.Status, t.OnboardSource)
+	if err != nil {
+		return 0, err
+	}
+	var id int64
+	err = s.db.QueryRow(`SELECT id FROM tenants WHERE cluster_id = ? AND tenant_name = ?`, t.ClusterID, t.TenantName).Scan(&id)
+	return id, err
+}
+
+func (s *Store) GetTenantByKey(clusterName, tenantName string) (*TenantRecord, *ClusterRecord, error) {
+	var t TenantRecord
+	var c ClusterRecord
+	err := s.db.QueryRow(`
+		SELECT t.id, t.cluster_id, c.cluster_name, t.tenant_name, t.compat_mode, t.alias, t.tags, t.status, t.onboard_source,
+		       c.id, c.cluster_name, c.source_type, c.ob_version, c.obproxy_host, c.obproxy_port, c.sys_user, c.sys_pwd_ciphertext, c.sys_pwd_nonce, c.bound_tool_version
+		FROM tenants t
+		JOIN clusters c ON t.cluster_id = c.id
+		WHERE c.cluster_name = ? AND t.tenant_name = ?
+	`, clusterName, tenantName).Scan(
+		&t.ID, &t.ClusterID, &t.ClusterName, &t.TenantName, &t.CompatMode, &t.Alias, &t.Tags, &t.Status, &t.OnboardSource,
+		&c.ID, &c.ClusterName, &c.SourceType, &c.OBVersion, &c.OBProxyHost, &c.OBProxyPort, &c.SysUser, &c.SysPwdCiphertext, &c.SysPwdNonce, &c.BoundToolVersion,
+	)
+	if errors.Is(err, sql.ErrNoRows) {
+		return nil, nil, nil
+	}
+	if err != nil {
+		return nil, nil, err
+	}
+	return &t, &c, nil
+}
+
+type AccountRecord struct {
+	ID               int64
+	TenantID         int64
+	RoleType         string
+	Username         string
+	IsDefault        bool
+	CredentialStatus string
+	PwdCiphertext    []byte
+	PwdNonce         []byte
+	LastVerifiedAt   *time.Time
+}
+
+func (s *Store) UpsertTenantAccount(a AccountRecord) (int64, error) {
+	tx, err := s.db.Begin()
+	if err != nil {
+		return 0, err
+	}
+	defer tx.Rollback()
+
+	if a.CredentialStatus == "" {
+		if len(a.PwdCiphertext) > 0 {
+			a.CredentialStatus = "managed"
+		} else {
+			a.CredentialStatus = "unmanaged"
+		}
+	}
+	isDefInt := 0
+	if a.IsDefault {
+		isDefInt = 1
+		if _, err := tx.Exec(`UPDATE tenant_accounts SET is_default = 0 WHERE tenant_id = ? AND role_type = ?`, a.TenantID, a.RoleType); err != nil {
+			return 0, err
+		}
+	}
+
+	_, err = tx.Exec(`
+		INSERT INTO tenant_accounts (
+			tenant_id, role_type, username, is_default, credential_status,
+			pwd_ciphertext, pwd_nonce, last_verified_at, updated_at
+		) VALUES (?, ?, ?, ?, ?, ?, ?, ?, CURRENT_TIMESTAMP)
+		ON CONFLICT(tenant_id, username) DO UPDATE SET
+			role_type = excluded.role_type,
+			is_default = CASE WHEN excluded.is_default = 1 THEN 1 ELSE tenant_accounts.is_default END,
+			credential_status = excluded.credential_status,
+			pwd_ciphertext = COALESCE(excluded.pwd_ciphertext, tenant_accounts.pwd_ciphertext),
+			pwd_nonce = COALESCE(excluded.pwd_nonce, tenant_accounts.pwd_nonce),
+			last_verified_at = COALESCE(excluded.last_verified_at, tenant_accounts.last_verified_at),
+			updated_at = CURRENT_TIMESTAMP
+	`, a.TenantID, a.RoleType, a.Username, isDefInt, a.CredentialStatus, a.PwdCiphertext, a.PwdNonce, a.LastVerifiedAt)
+	if err != nil {
+		return 0, err
+	}
+
+	var id int64
+	if err := tx.QueryRow(`SELECT id FROM tenant_accounts WHERE tenant_id = ? AND username = ?`, a.TenantID, a.Username).Scan(&id); err != nil {
+		return 0, err
+	}
+	if err := tx.Commit(); err != nil {
+		return 0, err
+	}
+	return id, nil
+}
+
+func (s *Store) ListAccountsByTenant(tenantID int64) ([]AccountRecord, error) {
+	rows, err := s.db.Query(`
+		SELECT id, tenant_id, role_type, username, is_default, credential_status, pwd_ciphertext, pwd_nonce, last_verified_at
+		FROM tenant_accounts
+		WHERE tenant_id = ?
+		ORDER BY role_type, is_default DESC, username
+	`, tenantID)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+
+	var out []AccountRecord
+	for rows.Next() {
+		var r AccountRecord
+		var isDef int
+		var verified sql.NullTime
+		if err := rows.Scan(&r.ID, &r.TenantID, &r.RoleType, &r.Username, &isDef, &r.CredentialStatus, &r.PwdCiphertext, &r.PwdNonce, &verified); err != nil {
+			return nil, err
+		}
+		r.IsDefault = isDef == 1
+		if verified.Valid {
+			t := verified.Time
+			r.LastVerifiedAt = &t
+		}
+		out = append(out, r)
+	}
+	return out, rows.Err()
+}
+
+// GetAccount resolves by exact username first, or by role_type (preferring is_default=1 and managed credentials).
+func (s *Store) GetAccount(tenantID int64, usernameOrRole string) (*AccountRecord, error) {
+	accounts, err := s.ListAccountsByTenant(tenantID)
+	if err != nil {
+		return nil, err
+	}
+	for i := range accounts {
+		if accounts[i].Username == usernameOrRole {
+			return &accounts[i], nil
+		}
+	}
+	// Match by role_type (e.g. "ro" shortcut or "readonly", "biz", "admin")
+	targetRole := normalizeRoleShortcut(usernameOrRole)
+	var fallback *AccountRecord
+	for i := range accounts {
+		if accounts[i].RoleType != targetRole {
+			continue
+		}
+		if accounts[i].IsDefault && accounts[i].CredentialStatus == "managed" {
+			return &accounts[i], nil
+		}
+		if accounts[i].CredentialStatus == "managed" && fallback == nil {
+			fallback = &accounts[i]
+		} else if fallback == nil {
+			fallback = &accounts[i]
+		}
+	}
+	return fallback, nil
+}
+
+func normalizeRoleShortcut(in string) string {
+	switch strings.ToLower(strings.TrimSpace(in)) {
+	case "ro", "readonly", "view":
+		return "readonly"
+	case "rw", "biz":
+		return "biz"
+	case "dba", "admin":
+		return "admin"
+	case "mon", "monitor":
+		return "monitor"
+	case "arch", "archive":
+		return "archive"
+	default:
+		return strings.ToLower(strings.TrimSpace(in))
+	}
+}
+
+func (s *Store) ListTenantsWithAccounts(osUID uint32) ([]protocol.TenantSummary, error) {
+	rows, err := s.db.Query(`
+		SELECT t.id, t.cluster_id, c.cluster_name, t.tenant_name, c.ob_version, t.compat_mode,
+		       t.alias, t.tags, t.status, t.onboard_source,
+		       COALESCE(u.use_count, 0), u.last_used
+		FROM tenants t
+		JOIN clusters c ON t.cluster_id = c.id
+		LEFT JOIN usage_history u ON u.tenant_id = t.id AND u.os_uid = ?
+		ORDER BY c.cluster_name, t.tenant_name
+	`, osUID)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+
+	var list []protocol.TenantSummary
+	idxMap := make(map[int64]int)
+	for rows.Next() {
+		var ts protocol.TenantSummary
+		var lastUsed sql.NullTime
+		if err := rows.Scan(
+			&ts.ID, &ts.ClusterID, &ts.ClusterName, &ts.TenantName, &ts.OBVersion, &ts.CompatMode,
+			&ts.Alias, &ts.Tags, &ts.Status, &ts.OnboardSource, &ts.UseCount, &lastUsed,
+		); err != nil {
+			return nil, err
+		}
+		if lastUsed.Valid {
+			t := lastUsed.Time
+			ts.LastUsed = &t
+		}
+		idxMap[ts.ID] = len(list)
+		list = append(list, ts)
+	}
+	if err := rows.Err(); err != nil {
+		return nil, err
+	}
+
+	accRows, err := s.db.Query(`
+		SELECT id, tenant_id, role_type, username, is_default, credential_status, last_verified_at
+		FROM tenant_accounts
+		ORDER BY tenant_id, role_type, is_default DESC, username
+	`)
+	if err != nil {
+		return nil, err
+	}
+	defer accRows.Close()
+
+	for accRows.Next() {
+		var a protocol.AccountSummary
+		var tenantID int64
+		var isDef int
+		var verified sql.NullTime
+		if err := accRows.Scan(&a.ID, &tenantID, &a.RoleType, &a.Username, &isDef, &a.CredentialStatus, &verified); err != nil {
+			return nil, err
+		}
+		a.IsDefault = isDef == 1
+		if verified.Valid {
+			t := verified.Time
+			a.LastVerifiedAt = &t
+		}
+		if idx, ok := idxMap[tenantID]; ok {
+			list[idx].Accounts = append(list[idx].Accounts, a)
+		}
+	}
+	return list, accRows.Err()
+}
+
+func (s *Store) RecordUsage(osUID uint32, tenantID int64) error {
+	_, err := s.db.Exec(`
+		INSERT INTO usage_history (os_uid, tenant_id, use_count, last_used)
+		VALUES (?, ?, 1, CURRENT_TIMESTAMP)
+		ON CONFLICT(os_uid, tenant_id) DO UPDATE SET
+			use_count = usage_history.use_count + 1,
+			last_used = CURRENT_TIMESTAMP
+	`, osUID, tenantID)
+	return err
+}
+
+func (s *Store) UpsertSecretPreset(name, description string, ciphertext, nonce []byte) error {
+	_, err := s.db.Exec(`
+		INSERT INTO secret_presets (name, description, pwd_ciphertext, pwd_nonce, updated_at)
+		VALUES (?, ?, ?, ?, CURRENT_TIMESTAMP)
+		ON CONFLICT(name) DO UPDATE SET
+			description = excluded.description,
+			pwd_ciphertext = excluded.pwd_ciphertext,
+			pwd_nonce = excluded.pwd_nonce,
+			updated_at = CURRENT_TIMESTAMP
+	`, name, description, ciphertext, nonce)
+	return err
+}
+
+func (s *Store) GetSecretPreset(name string) (ciphertext, nonce []byte, found bool, err error) {
+	err = s.db.QueryRow(`SELECT pwd_ciphertext, pwd_nonce FROM secret_presets WHERE name = ?`, name).Scan(&ciphertext, &nonce)
+	if errors.Is(err, sql.ErrNoRows) {
+		return nil, nil, false, nil
+	}
+	if err != nil {
+		return nil, nil, false, err
+	}
+	return ciphertext, nonce, true, nil
+}
+
+func (s *Store) ListSecretPresets() ([]protocol.SecretPresetInfo, error) {
+	rows, err := s.db.Query(`SELECT name, description, updated_at FROM secret_presets ORDER BY name`)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	var out []protocol.SecretPresetInfo
+	for rows.Next() {
+		var p protocol.SecretPresetInfo
+		if err := rows.Scan(&p.Name, &p.Description, &p.UpdatedAt); err != nil {
+			return nil, err
+		}
+		out = append(out, p)
+	}
+	return out, rows.Err()
+}
+
+func (s *Store) DeleteSecretPreset(name string) error {
+	res, err := s.db.Exec(`DELETE FROM secret_presets WHERE name = ?`, name)
+	if err != nil {
+		return err
+	}
+	n, _ := res.RowsAffected()
+	if n == 0 {
+		return fmt.Errorf("preset %q not found", name)
+	}
+	return nil
+}
+
+// RotateMasterKey atomically re-encrypts every secret in SQLite from oldVault to newVault.
+func (s *Store) RotateMasterKey(oldVault, newVault *vault.Vault) (int, error) {
+	tx, err := s.db.Begin()
+	if err != nil {
+		return 0, err
+	}
+	defer tx.Rollback()
+
+	rotated := 0
+
+	// 1. clusters.sys_pwd_*
+	type sysRow struct {
+		id      int64
+		cluster string
+		user    string
+		ct      []byte
+		nonce   []byte
+	}
+	var sysRows []sysRow
+	r1, err := tx.Query(`SELECT id, cluster_name, sys_user, sys_pwd_ciphertext, sys_pwd_nonce FROM clusters WHERE sys_pwd_ciphertext IS NOT NULL AND length(sys_pwd_ciphertext) > 0`)
+	if err != nil {
+		return 0, err
+	}
+	for r1.Next() {
+		var sr sysRow
+		if err := r1.Scan(&sr.id, &sr.cluster, &sr.user, &sr.ct, &sr.nonce); err != nil {
+			_ = r1.Close()
+			return 0, err
+		}
+		sysRows = append(sysRows, sr)
+	}
+	_ = r1.Close()
+	for _, sr := range sysRows {
+		aad := vault.ClusterSysAAD(sr.cluster, sr.user)
+		pt, err := oldVault.Decrypt(sr.ct, sr.nonce, aad)
+		if err != nil {
+			return 0, fmt.Errorf("decrypt cluster %s sys: %w", sr.cluster, err)
+		}
+		newCT, newNonce, err := newVault.Encrypt(pt, aad)
+		vault.ZeroBytes(pt)
+		if err != nil {
+			return 0, err
+		}
+		if _, err := tx.Exec(`UPDATE clusters SET sys_pwd_ciphertext = ?, sys_pwd_nonce = ?, updated_at = CURRENT_TIMESTAMP WHERE id = ?`, newCT, newNonce, sr.id); err != nil {
+			return 0, err
+		}
+		rotated++
+	}
+
+	// 1b. clusters.sys_ro_pwd_*
+	var sysRORows []sysRow
+	r1b, err := tx.Query(`SELECT id, cluster_name, sys_ro_user, sys_ro_pwd_ciphertext, sys_ro_pwd_nonce FROM clusters WHERE sys_ro_pwd_ciphertext IS NOT NULL AND length(sys_ro_pwd_ciphertext) > 0`)
+	if err != nil {
+		return 0, err
+	}
+	for r1b.Next() {
+		var sr sysRow
+		if err := r1b.Scan(&sr.id, &sr.cluster, &sr.user, &sr.ct, &sr.nonce); err != nil {
+			_ = r1b.Close()
+			return 0, err
+		}
+		sysRORows = append(sysRORows, sr)
+	}
+	_ = r1b.Close()
+	for _, sr := range sysRORows {
+		aad := vault.ClusterSysAAD(sr.cluster, sr.user)
+		pt, err := oldVault.Decrypt(sr.ct, sr.nonce, aad)
+		if err != nil {
+			return 0, fmt.Errorf("decrypt cluster %s sys_ro %s: %w", sr.cluster, sr.user, err)
+		}
+		newCT, newNonce, err := newVault.Encrypt(pt, aad)
+		vault.ZeroBytes(pt)
+		if err != nil {
+			return 0, err
+		}
+		if _, err := tx.Exec(`UPDATE clusters SET sys_ro_pwd_ciphertext = ?, sys_ro_pwd_nonce = ?, updated_at = CURRENT_TIMESTAMP WHERE id = ?`, newCT, newNonce, sr.id); err != nil {
+			return 0, err
+		}
+		rotated++
+	}
+
+	// 2. ocp_sources.sk_*
+	type ocpRow struct {
+		id    int64
+		name  string
+		ct    []byte
+		nonce []byte
+	}
+	var ocpRows []ocpRow
+	r2, err := tx.Query(`SELECT id, name, sk_ciphertext, sk_nonce FROM ocp_sources`)
+	if err != nil {
+		return 0, err
+	}
+	for r2.Next() {
+		var or ocpRow
+		if err := r2.Scan(&or.id, &or.name, &or.ct, &or.nonce); err != nil {
+			_ = r2.Close()
+			return 0, err
+		}
+		ocpRows = append(ocpRows, or)
+	}
+	_ = r2.Close()
+	for _, or := range ocpRows {
+		aad := vault.OCPSourceAAD(or.name)
+		pt, err := oldVault.Decrypt(or.ct, or.nonce, aad)
+		if err != nil {
+			return 0, fmt.Errorf("decrypt ocp %s: %w", or.name, err)
+		}
+		newCT, newNonce, err := newVault.Encrypt(pt, aad)
+		vault.ZeroBytes(pt)
+		if err != nil {
+			return 0, err
+		}
+		if _, err := tx.Exec(`UPDATE ocp_sources SET sk_ciphertext = ?, sk_nonce = ? WHERE id = ?`, newCT, newNonce, or.id); err != nil {
+			return 0, err
+		}
+		rotated++
+	}
+
+	// 3. tenant_accounts.pwd_*
+	type accRow struct {
+		id      int64
+		cluster string
+		tenant  string
+		user    string
+		ct      []byte
+		nonce   []byte
+	}
+	var accRows []accRow
+	r3, err := tx.Query(`
+		SELECT a.id, c.cluster_name, t.tenant_name, a.username, a.pwd_ciphertext, a.pwd_nonce
+		FROM tenant_accounts a
+		JOIN tenants t ON a.tenant_id = t.id
+		JOIN clusters c ON t.cluster_id = c.id
+		WHERE a.pwd_ciphertext IS NOT NULL AND length(a.pwd_ciphertext) > 0
+	`)
+	if err != nil {
+		return 0, err
+	}
+	for r3.Next() {
+		var ar accRow
+		if err := r3.Scan(&ar.id, &ar.cluster, &ar.tenant, &ar.user, &ar.ct, &ar.nonce); err != nil {
+			_ = r3.Close()
+			return 0, err
+		}
+		accRows = append(accRows, ar)
+	}
+	_ = r3.Close()
+	for _, ar := range accRows {
+		aad := vault.AccountAAD(ar.cluster, ar.tenant, ar.user)
+		pt, err := oldVault.Decrypt(ar.ct, ar.nonce, aad)
+		if err != nil {
+			return 0, fmt.Errorf("decrypt account %s/%s/%s: %w", ar.cluster, ar.tenant, ar.user, err)
+		}
+		newCT, newNonce, err := newVault.Encrypt(pt, aad)
+		vault.ZeroBytes(pt)
+		if err != nil {
+			return 0, err
+		}
+		if _, err := tx.Exec(`UPDATE tenant_accounts SET pwd_ciphertext = ?, pwd_nonce = ?, updated_at = CURRENT_TIMESTAMP WHERE id = ?`, newCT, newNonce, ar.id); err != nil {
+			return 0, err
+		}
+		rotated++
+	}
+
+	// 4. secret_presets.pwd_*
+	type presetRow struct {
+		name  string
+		ct    []byte
+		nonce []byte
+	}
+	var presetRows []presetRow
+	r4, err := tx.Query(`SELECT name, pwd_ciphertext, pwd_nonce FROM secret_presets`)
+	if err != nil {
+		return 0, err
+	}
+	for r4.Next() {
+		var pr presetRow
+		if err := r4.Scan(&pr.name, &pr.ct, &pr.nonce); err != nil {
+			_ = r4.Close()
+			return 0, err
+		}
+		presetRows = append(presetRows, pr)
+	}
+	_ = r4.Close()
+	for _, pr := range presetRows {
+		aad := vault.PresetAAD(pr.name)
+		pt, err := oldVault.Decrypt(pr.ct, pr.nonce, aad)
+		if err != nil {
+			return 0, fmt.Errorf("decrypt preset %s: %w", pr.name, err)
+		}
+		newCT, newNonce, err := newVault.Encrypt(pt, aad)
+		vault.ZeroBytes(pt)
+		if err != nil {
+			return 0, err
+		}
+		if _, err := tx.Exec(`UPDATE secret_presets SET pwd_ciphertext = ?, pwd_nonce = ?, updated_at = CURRENT_TIMESTAMP WHERE name = ?`, newCT, newNonce, pr.name); err != nil {
+			return 0, err
+		}
+		rotated++
+	}
+
+	if err := tx.Commit(); err != nil {
+		return 0, err
+	}
+	return rotated, nil
+}
+
+type AuditFilter struct {
+	Action string
+	OSUser string
+	Limit  int
+}
+
+func (s *Store) InsertAuditLog(e protocol.AuditLogEntry) error {
+	if e.DetailJSON == "" {
+		e.DetailJSON = "{}"
+	}
+	_, err := s.db.Exec(`
+		INSERT INTO audit_logs (
+			os_uid, os_user, role, action, target_cluster, target_tenant,
+			target_user, reason, ticket, detail_json, result, error_message
+		) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+	`, e.OSUID, e.OSUser, e.Role, e.Action, e.TargetCluster, e.TargetTenant,
+		e.TargetUser, e.Reason, e.Ticket, e.DetailJSON, e.Result, e.ErrorMessage)
+	return err
+}
+
+func (s *Store) QueryAuditLogs(f AuditFilter) ([]protocol.AuditLogEntry, error) {
+	if f.Limit <= 0 || f.Limit > 500 {
+		f.Limit = 50
+	}
+	var conds []string
+	var args []any
+	if f.Action != "" {
+		conds = append(conds, "action = ?")
+		args = append(args, f.Action)
+	}
+	if f.OSUser != "" {
+		conds = append(conds, "os_user = ?")
+		args = append(args, f.OSUser)
+	}
+	q := `SELECT id, created_at, os_uid, os_user, role, action, target_cluster, target_tenant, target_user, reason, ticket, detail_json, result, error_message FROM audit_logs`
+	if len(conds) > 0 {
+		q += " WHERE " + strings.Join(conds, " AND ")
+	}
+	q += " ORDER BY id DESC LIMIT ?"
+	args = append(args, f.Limit)
+
+	rows, err := s.db.Query(q, args...)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+
+	var out []protocol.AuditLogEntry
+	for rows.Next() {
+		var e protocol.AuditLogEntry
+		if err := rows.Scan(
+			&e.ID, &e.CreatedAt, &e.OSUID, &e.OSUser, &e.Role, &e.Action,
+			&e.TargetCluster, &e.TargetTenant, &e.TargetUser, &e.Reason, &e.Ticket,
+			&e.DetailJSON, &e.Result, &e.ErrorMessage,
+		); err != nil {
+			return nil, err
+		}
+		out = append(out, e)
+	}
+	return out, rows.Err()
+}
+
+func (s *Store) UpsertToolVersion(tv protocol.ToolVersionInfo) error {
+	tx, err := s.db.Begin()
+	if err != nil {
+		return err
+	}
+	defer tx.Rollback()
+
+	if tv.IsDefault {
+		if _, err := tx.Exec(`UPDATE tool_versions SET is_default = 0 WHERE tool_kind = ?`, tv.ToolKind); err != nil {
+			return err
+		}
+	}
+	isDef := 0
+	if tv.IsDefault {
+		isDef = 1
+	}
+	enabled := 1
+	if !tv.Enabled {
+		enabled = 0
+	}
+	if tv.OBVersionRange == "" {
+		tv.OBVersionRange = "*"
+	}
+	_, err = tx.Exec(`
+		INSERT INTO tool_versions (tool_kind, version_tag, install_dir, java_home, gc_opts, ob_version_range, is_default, enabled)
+		VALUES (?, ?, ?, ?, ?, ?, ?, ?)
+		ON CONFLICT(tool_kind, version_tag) DO UPDATE SET
+			install_dir = excluded.install_dir,
+			java_home = excluded.java_home,
+			gc_opts = excluded.gc_opts,
+			ob_version_range = excluded.ob_version_range,
+			is_default = excluded.is_default,
+			enabled = excluded.enabled
+	`, tv.ToolKind, tv.VersionTag, tv.InstallDir, tv.JavaHome, tv.GCOpts, tv.OBVersionRange, isDef, enabled)
+	if err != nil {
+		return err
+	}
+	return tx.Commit()
+}
+
+func (s *Store) ListToolVersions() ([]protocol.ToolVersionInfo, error) {
+	rows, err := s.db.Query(`
+		SELECT id, tool_kind, version_tag, install_dir, java_home, gc_opts, ob_version_range, is_default, enabled
+		FROM tool_versions ORDER BY tool_kind, is_default DESC, version_tag
+	`)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+
+	var out []protocol.ToolVersionInfo
+	for rows.Next() {
+		var t protocol.ToolVersionInfo
+		var isDef, enabled int
+		if err := rows.Scan(&t.ID, &t.ToolKind, &t.VersionTag, &t.InstallDir, &t.JavaHome, &t.GCOpts, &t.OBVersionRange, &isDef, &enabled); err != nil {
+			return nil, err
+		}
+		t.IsDefault = isDef == 1
+		t.Enabled = enabled == 1
+		out = append(out, t)
+	}
+	return out, rows.Err()
+}

@@ -1,0 +1,18 @@
+meta:
+  extends:
+    - ../../base.yaml
+  ob_version_range: ">=4.3.0 <4.4.0"
+  compat_mode: oracle
+  env: prod
+
+tenant_parameters:
+  enable_sql_audit: "true"
+  ob_query_timeout: "10000000"
+  undo_retention: "1800"
+
+global_variables:
+  time_zone: "+08:00"
+  ob_trx_idle_timeout: "86400000000"
+  ob_trx_timeout: "86400000000"
+  nls_date_format: "YYYY-MM-DD HH24:MI:SS"
+  nls_timestamp_format: "YYYY-MM-DD HH24:MI:SS.FF6"

@@ -1,0 +1,46 @@
+env: prod # prod 或 test，初始化确定；测试与生产分别部署一套
+
+daemon:
+  socket_path: /run/obx/obxd.sock
+  db_path: /var/lib/obx/obx.db
+  master_key_path: /etc/obx/master.key
+  runner_user: _obxrunner            # 用于降权拉起 obclient / obdumper / obloader
+  task_work_dir: /var/lib/obx/jobs
+
+security:
+  require_vault_passphrase_for_reveal: true   # 是否对 secret reveal 开启独立查看口令
+  reveal_burn_seconds: 30                     # TUI 阅后即焚倒计时
+  allow_manual_pwd_for_unmanaged_in_test: true
+  max_onboard_probe_attempts: 3               # 防锁号单账号最大探测上限
+
+os_role_mapping:
+  admin:
+    users: ["root"]
+    groups: []
+  operator:
+    users: ["obuser"]                # 测试环境改为 ["obtest"]
+    groups: []
+  viewer:
+    users: ["view"]                  # 测试环境可留空
+    groups: []
+
+transfer_quotas:
+  viewer:
+    force_weak_read: true
+    max_thread: 4
+    max_mem: "2G"
+    max_file_size: "2G"
+  operator:
+    force_weak_read: false
+    max_thread: 8
+    max_mem: "4G"
+    max_file_size: "10G"
+  admin:
+    force_weak_read: false
+    max_thread: 16
+    max_mem: "8G"
+    max_file_size: "50G"
+
+templates:
+  baselines_dir: /etc/obx/templates/baselines
+  roles_file: /etc/obx/templates/roles/standard_roles.yaml

@@ -1,0 +1,448 @@
+package daemon
+
+import (
+	"context"
+	"encoding/json"
+	"errors"
+	"net/http"
+	"net/http/httptest"
+	"os"
+	"os/user"
+	"path/filepath"
+	"strings"
+	"testing"
+	"time"
+
+	"obtool/internal/auth"
+	"obtool/internal/client"
+	"obtool/internal/config"
+	"obtool/internal/protocol"
+	"obtool/internal/store"
+	"obtool/internal/vault"
+)
+
+func startTestServer(t *testing.T, roleForCurrentUser string, requirePassphrase bool) (*Server, *client.Client, *store.Store, string) {
+	t.Helper()
+	dir := t.TempDir()
+	u, err := user.Current()
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	cfg, err := config.DefaultConfig("test")
+	if err != nil {
+		t.Fatal(err)
+	}
+	sockDir, err := os.MkdirTemp("/tmp", "obx-*")
+	if err != nil {
+		t.Fatal(err)
+	}
+	cfg.Daemon.SocketPath = filepath.Join(sockDir, "obxd.sock")
+	cfg.Daemon.DBPath = filepath.Join(dir, "obx.db")
+	cfg.Daemon.MasterKeyPath = filepath.Join(dir, "master.key")
+	cfg.Security.RequireVaultPassphraseForReveal = requirePassphrase
+	cfg.OSRoleMapping = config.OSRoleMapping{}
+	switch roleForCurrentUser {
+	case "admin":
+		cfg.OSRoleMapping.Admin.Users = []string{u.Username}
+	case "viewer":
+		cfg.OSRoleMapping.Viewer.Users = []string{u.Username}
+	case "operator":
+		cfg.OSRoleMapping.Operator.Users = []string{u.Username}
+	}
+
+	key, err := vault.GenerateMasterKey(cfg.Daemon.MasterKeyPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	v, err := vault.New(key)
+	vault.ZeroBytes(key)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	st, err := store.Open(cfg.Daemon.DBPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	srv := NewServer(cfg, st, v)
+	startErrCh := make(chan error, 1)
+	go func() {
+		if serr := srv.Start(); serr != nil {
+			startErrCh <- serr
+		}
+	}()
+
+	cli := client.New(cfg.Daemon.SocketPath)
+	deadline := time.Now().Add(3 * time.Second)
+	for time.Now().Before(deadline) {
+		select {
+		case serr := <-startErrCh:
+			t.Fatalf("server failed to start: %v", serr)
+		default:
+		}
+		if _, err := cli.SessionProfile(context.Background()); err == nil {
+			break
+		}
+		time.Sleep(20 * time.Millisecond)
+	}
+
+	t.Cleanup(func() {
+		ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
+		defer cancel()
+		_ = srv.Shutdown(ctx)
+		_ = st.Close()
+		srv.currentVault().Close()
+		_ = os.RemoveAll(sockDir)
+	})
+	return srv, cli, st, dir
+}
+
+func TestDaemonRBACSecretRevealAndKeyRotate(t *testing.T) {
+	_, cli, st, _ := startTestServer(t, "admin", true)
+	ctx := context.Background()
+
+	// Set reveal passphrase hash
+	hash, err := vault.HashPassphrase("RevealPass!1")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := st.SetMeta(store.MetaKeyRevealPassphraseHash, hash); err != nil {
+		t.Fatal(err)
+	}
+
+	prof, err := cli.SessionProfile(ctx)
+	if err != nil {
+		t.Fatalf("SessionProfile: %v", err)
+	}
+	if prof.Role != auth.RoleAdmin || len(prof.Menus) != 9 || !prof.RequireRevealPassword {
+		t.Fatalf("unexpected profile: %+v", prof)
+	}
+
+	// Upsert cluster + account (SkipVerify=true)
+	if err := cli.UpsertCluster(ctx, protocol.ClusterUpsertReq{
+		ClusterName: "ob_c1", SourceType: "direct", OBVersion: "4.3.5.0", OBProxyHost: "127.0.0.1", OBProxyPort: 2883,
+	}); err != nil {
+		t.Fatal(err)
+	}
+	if err := cli.AddAccount(ctx, protocol.AddAccountReq{
+		ClusterName: "ob_c1", TenantName: "t_pay", CompatMode: "mysql",
+		RoleType: "readonly", Username: "ro_pay", Password: "SecretRo#2026", IsDefault: true, SkipVerify: true,
+	}); err != nil {
+		t.Fatal(err)
+	}
+
+	// Wrong vault passphrase must fail 403
+	_, err = cli.RevealSecret(ctx, protocol.SecretRevealReq{
+		ClusterName: "ob_c1", TenantName: "t_pay", Username: "ro_pay", VaultPassphrase: "wrong", Mode: "tui_burn",
+	})
+	if err == nil || !strings.Contains(err.Error(), "403") {
+		t.Fatalf("expected 403 on wrong reveal passphrase, got %v", err)
+	}
+
+	// Correct vault passphrase succeeds
+	rev, err := cli.RevealSecret(ctx, protocol.SecretRevealReq{
+		ClusterName: "ob_c1", TenantName: "t_pay", Username: "ro_pay", VaultPassphrase: "RevealPass!1",
+		Reason: "app-check", Ticket: "CHG001", Mode: "tui_burn",
+	})
+	if err != nil {
+		t.Fatalf("RevealSecret failed: %v", err)
+	}
+	if rev.Password != "SecretRo#2026" {
+		t.Fatalf("unexpected revealed password %q", rev.Password)
+	}
+
+	// Live key rotation
+	rot, err := cli.RotateKey(ctx)
+	if err != nil {
+		t.Fatalf("RotateKey failed: %v", err)
+	}
+	if rot.RotatedCount != 1 {
+		t.Fatalf("expected 1 rotated secret, got %d", rot.RotatedCount)
+	}
+
+	// Reveal again after rotation
+	rev2, err := cli.RevealSecret(ctx, protocol.SecretRevealReq{
+		ClusterName: "ob_c1", TenantName: "t_pay", Username: "ro_pay", VaultPassphrase: "RevealPass!1", Mode: "plain",
+	})
+	if err != nil || rev2.Password != "SecretRo#2026" {
+		t.Fatalf("reveal after rotation failed: %+v err=%v", rev2, err)
+	}
+
+	// Verify audit logs never contain plaintext password
+	logs, err := cli.ListAudit(ctx, "", 20)
+	if err != nil || len(logs) == 0 {
+		t.Fatalf("ListAudit failed: %v", err)
+	}
+	for _, l := range logs {
+		if strings.Contains(l.DetailJSON, "SecretRo#2026") || strings.Contains(l.ErrorMessage, "SecretRo#2026") {
+			t.Fatalf("audit log leaked plaintext password: %+v", l)
+		}
+	}
+}
+
+func TestDaemonViewerIsolation(t *testing.T) {
+	_, cli, st, _ := startTestServer(t, "viewer", false)
+	ctx := context.Background()
+
+	// Seed cluster + admin + readonly directly in store
+	cid, _ := st.UpsertCluster(store.ClusterRecord{
+		ClusterName: "ob_prod", SourceType: "direct", OBVersion: "4.3.5.0", OBProxyHost: "10.0.0.1", OBProxyPort: 2883,
+	})
+	tid, _ := st.UpsertTenant(store.TenantRecord{
+		ClusterID: cid, TenantName: "t_core", CompatMode: "mysql", OnboardSource: "onboarded",
+	})
+	_, _ = st.UpsertTenantAccount(store.AccountRecord{TenantID: tid, RoleType: "admin", Username: "root", CredentialStatus: "managed"})
+	_, _ = st.UpsertTenantAccount(store.AccountRecord{TenantID: tid, RoleType: "readonly", Username: "ro_core", CredentialStatus: "managed"})
+
+	prof, err := cli.SessionProfile(ctx)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if prof.Role != auth.RoleViewer || len(prof.Menus) != 3 {
+		t.Fatalf("unexpected viewer profile: %+v", prof)
+	}
+
+	// Viewer must only see readonly account, never admin account
+	tenants, err := cli.ListTenants(ctx)
+	if err != nil || len(tenants) != 1 {
+		t.Fatalf("ListTenants failed: %v", err)
+	}
+	if len(tenants[0].Accounts) != 1 || tenants[0].Accounts[0].Username != "ro_core" {
+		t.Fatalf("viewer saw unexpected accounts: %+v", tenants[0].Accounts)
+	}
+
+	// Viewer calling secret reveal must get 403 and log denied audit
+	_, err = cli.RevealSecret(ctx, protocol.SecretRevealReq{
+		ClusterName: "ob_prod", TenantName: "t_core", Username: "root",
+	})
+	if err == nil || !strings.Contains(err.Error(), "403") {
+		t.Fatalf("expected 403 for viewer secret reveal, got %v", err)
+	}
+
+	logs, err := st.QueryAuditLogs(store.AuditFilter{Action: "auth.denied", Limit: 5})
+	if err != nil || len(logs) != 1 || logs[0].Result != "denied" {
+		t.Fatalf("expected denied audit log, got %+v err=%v", logs, err)
+	}
+	_ = http.StatusForbidden
+}
+
+func TestDaemonOCPSyncAndOnboardScan(t *testing.T) {
+	_, cli, _, _ := startTestServer(t, "admin", false)
+	ctx := context.Background()
+
+	mockOCP := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch r.URL.Path {
+		case "/api/v2/ob/clusters":
+			_ = json.NewEncoder(w).Encode(map[string]any{
+				"successful": true,
+				"data": map[string]any{
+					"contents": []map[string]any{
+						{"id": 101, "name": "ob_ocp_c1", "obClusterId": 1, "obVersion": "4.3.5.0", "status": "RUNNING", "type": "PRIMARY", "tenantCount": 2},
+						{"id": 102, "name": "ob_ocp_c2", "obClusterId": 2, "obVersion": "3.2.4.4", "status": "RUNNING", "type": "PRIMARY", "tenantCount": 1},
+					},
+				},
+			})
+		case "/api/v2/obproxy/clusters":
+			_ = json.NewEncoder(w).Encode(map[string]any{
+				"successful": true,
+				"data": map[string]any{
+					"contents": []map[string]any{
+						{
+							"id": 1, "name": "obp_1", "address": "10.88.1.100", "port": 2883,
+							"obLinks": []map[string]any{{"clusterId": 101, "clusterName": "ob_ocp_c1"}},
+						},
+					},
+				},
+			})
+		case "/api/v2/ob/clusters/101/tenants":
+			_ = json.NewEncoder(w).Encode(map[string]any{
+				"successful": true,
+				"data": map[string]any{
+					"contents": []map[string]any{
+						{"id": 1, "name": "sys", "mode": "MYSQL", "status": "NORMAL"},
+						{"id": 2, "name": "t_app_mysql", "mode": "MYSQL", "status": "NORMAL"},
+						{"id": 3, "name": "t_app_ora", "mode": "ORACLE", "status": "NORMAL"},
+					},
+				},
+			})
+		default:
+			w.WriteHeader(http.StatusNotFound)
+		}
+	}))
+	defer mockOCP.Close()
+
+	// 1. Add OCP source
+	if err := cli.UpsertOCPSource(ctx, protocol.OCPSourceUpsertReq{
+		Name: "prod-ocp", Endpoint: mockOCP.URL, AuthType: "ak_sk",
+		AKOrUser: "ak1", SKOrPass: "sk1", InsecureTLS: true,
+	}); err != nil {
+		t.Fatalf("UpsertOCPSource: %v", err)
+	}
+
+	// 2. Discover clusters
+	discovered, err := cli.DiscoverOCPClusters(ctx, "prod-ocp")
+	if err != nil || len(discovered) != 2 {
+		t.Fatalf("DiscoverOCPClusters failed: len=%d err=%v", len(discovered), err)
+	}
+
+	// 3. Sync only cluster 101
+	syncResp, err := cli.SyncOCPClusters(ctx, "prod-ocp", protocol.OCPSyncReq{ClusterIDs: []int64{101}})
+	if err != nil || syncResp.SyncedCount != 1 || syncResp.Clusters[0] != "ob_ocp_c1" {
+		t.Fatalf("SyncOCPClusters failed: %+v err=%v", syncResp, err)
+	}
+
+	// 4. Onboard scan on OCP-synced cluster WITHOUT sys password
+	plan, err := cli.OnboardScan(ctx, protocol.OnboardScanReq{ClusterName: "ob_ocp_c1", ScanUsers: false})
+	if err != nil {
+		t.Fatalf("OnboardScan on OCP cluster failed: %v", err)
+	}
+	if len(plan.Tenants) != 2 || plan.Tenants[0].TenantName != "t_app_mysql" || plan.Tenants[1].CompatMode != "oracle" {
+		t.Fatalf("unexpected OCP scanned plan: %+v", plan.Tenants)
+	}
+
+	// 5. Manual endpoint override
+	if err := cli.SetClusterEndpoint(ctx, protocol.ClusterEndpointReq{
+		ClusterName: "ob_ocp_c1", OBProxyHost: "vip.ob.internal", OBProxyPort: 2883,
+	}); err != nil {
+		t.Fatalf("SetClusterEndpoint failed: %v", err)
+	}
+}
+
+type fakeSysProber struct {
+	valid map[string]string // "cluster:user" -> pwd
+}
+
+func (f *fakeSysProber) Ping(_ context.Context, c store.ClusterRecord, tenantName, username, password string) error {
+	if tenantName != "sys" {
+		return errors.New("unexpected tenant")
+	}
+	if want, ok := f.valid[c.ClusterName+":"+username]; ok && want == password {
+		return nil
+	}
+	return errors.New("access denied")
+}
+
+func (f *fakeSysProber) LockoutThreshold(_ context.Context, _ store.ClusterRecord, _, _, _, _ string) int {
+	return 5
+}
+
+func TestDaemonSysTenantManagementAndIsolation(t *testing.T) {
+	srv, cli, _, _ := startTestServer(t, "admin", false)
+	srv.prober = &fakeSysProber{
+		valid: map[string]string{
+			"ob_c1:root": "RootSys#1",
+			"ob_c1:view": "ViewSys#1",
+		},
+	}
+	ctx := context.Background()
+
+	if err := cli.UpsertCluster(ctx, protocol.ClusterUpsertReq{
+		ClusterName: "ob_c1", SourceType: "ocp", OBVersion: "4.3.5.0", OBProxyHost: "10.0.0.1", OBProxyPort: 2883,
+	}); err != nil {
+		t.Fatal(err)
+	}
+
+	// Probe both root@sys and custom read-only view@sys
+	probeResp, err := cli.ProbeClusterSys(ctx, protocol.ClusterProbeSysReq{
+		ClusterNames:      []string{"ob_c1"},
+		SysUser:           "root",
+		AdminPasswords:    []string{"Wrong1", "RootSys#1"},
+		SysROUser:         "view",
+		ReadonlyPasswords: []string{"ViewSys#1"},
+	})
+	if err != nil || probeResp.MatchedCount != 2 || probeResp.FailedCount != 0 {
+		t.Fatalf("ProbeClusterSys unexpected result: %+v err=%v", probeResp, err)
+	}
+
+	// Admin must see virtual [SYS] entry with both root & view accounts
+	tenants, err := cli.ListTenants(ctx)
+	if err != nil || len(tenants) != 1 || !tenants[0].IsSystem || tenants[0].TenantName != "sys" || len(tenants[0].Accounts) != 2 {
+		t.Fatalf("admin ListTenants expected 1 [SYS] tenant with 2 accounts, got %+v err=%v", tenants, err)
+	}
+
+	// Admin can reveal both root@sys and view@sys
+	revRoot, err := cli.RevealSecret(ctx, protocol.SecretRevealReq{ClusterName: "ob_c1", TenantName: "sys", Username: "root", Mode: "plain"})
+	if err != nil || revRoot.Password != "RootSys#1" {
+		t.Fatalf("reveal root@sys failed: %+v err=%v", revRoot, err)
+	}
+	revView, err := cli.RevealSecret(ctx, protocol.SecretRevealReq{ClusterName: "ob_c1", TenantName: "sys", Username: "view", Mode: "plain"})
+	if err != nil || revView.Password != "ViewSys#1" {
+		t.Fatalf("reveal view@sys failed: %+v err=%v", revView, err)
+	}
+
+	// Key rotation preserves both root@sys and view@sys
+	rot, err := cli.RotateKey(ctx)
+	if err != nil || rot.RotatedCount != 2 {
+		t.Fatalf("RotateKey expected 2 sys creds rotated, got %+v err=%v", rot, err)
+	}
+	revView2, err := cli.RevealSecret(ctx, protocol.SecretRevealReq{ClusterName: "ob_c1", TenantName: "sys", Username: "view", Mode: "plain"})
+	if err != nil || revView2.Password != "ViewSys#1" {
+		t.Fatalf("reveal view@sys after rotate failed: %+v err=%v", revView2, err)
+	}
+
+	// Viewer server must NOT see [SYS] tenant and gets 403 on exec/reveal
+	_, viewCli, viewSt, _ := startTestServer(t, "viewer", false)
+	_, _ = viewSt.UpsertCluster(store.ClusterRecord{
+		ClusterName: "ob_c1", SourceType: "ocp", OBVersion: "4.3.5.0", OBProxyHost: "10.0.0.1", OBProxyPort: 2883,
+	})
+	vTenants, err := viewCli.ListTenants(ctx)
+	if err != nil || len(vTenants) != 0 {
+		t.Fatalf("viewer must not see sys tenant, got %+v err=%v", vTenants, err)
+	}
+	_, err = viewCli.ExecSQL(ctx, protocol.ExecReq{ClusterName: "ob_c1", TenantName: "sys", SQL: "SELECT 1"})
+	if err == nil || !strings.Contains(err.Error(), "403") {
+		t.Fatalf("viewer exec on sys must return 403, got %v", err)
+	}
+}
+
+func TestDaemonClusterAndTenantDeleteWithRBAC(t *testing.T) {
+	_, cli, _, _ := startTestServer(t, "admin", false)
+	ctx := context.Background()
+
+	if err := cli.UpsertCluster(ctx, protocol.ClusterUpsertReq{
+		ClusterName: "ob_rm", SourceType: "direct", OBVersion: "4.3.5.0", OBProxyHost: "10.0.0.1", OBProxyPort: 2883,
+	}); err != nil {
+		t.Fatal(err)
+	}
+	if err := cli.AddAccount(ctx, protocol.AddAccountReq{
+		ClusterName: "ob_rm", TenantName: "t_a", CompatMode: "mysql",
+		RoleType: "biz", Username: "biz_a", SkipVerify: true,
+	}); err != nil {
+		t.Fatal(err)
+	}
+	if err := cli.AddAccount(ctx, protocol.AddAccountReq{
+		ClusterName: "ob_rm", TenantName: "t_b", CompatMode: "mysql",
+		RoleType: "readonly", Username: "ro_b", SkipVerify: true,
+	}); err != nil {
+		t.Fatal(err)
+	}
+
+	// Non-force cluster delete must return 409 Conflict
+	_, err := cli.DeleteCluster(ctx, "ob_rm", false)
+	if err == nil || !strings.Contains(err.Error(), "409") {
+		t.Fatalf("expected 409 Conflict when deleting cluster with tenants without force, got %v", err)
+	}
+
+	// Delete single tenant t_a
+	tResp, err := cli.DeleteTenant(ctx, "ob_rm", "t_a")
+	if err != nil || tResp.DeletedAccounts != 1 {
+		t.Fatalf("DeleteTenant failed: %+v err=%v", tResp, err)
+	}
+
+	// Force delete cluster ob_rm cascades t_b
+	cResp, err := cli.DeleteCluster(ctx, "ob_rm", true)
+	if err != nil || cResp.DeletedTenants != 1 || cResp.DeletedAccounts != 1 {
+		t.Fatalf("DeleteCluster(force=true) failed: %+v err=%v", cResp, err)
+	}
+
+	// Verify viewer cannot delete cluster or tenant (403)
+	_, viewCli, viewSt, _ := startTestServer(t, "viewer", false)
+	_, _ = viewSt.UpsertCluster(store.ClusterRecord{
+		ClusterName: "ob_safe", SourceType: "direct", OBVersion: "4.3.5.0", OBProxyHost: "10.0.0.1", OBProxyPort: 2883,
+	})
+	if _, err := viewCli.DeleteCluster(ctx, "ob_safe", true); err == nil || !strings.Contains(err.Error(), "403") {
+		t.Fatalf("expected 403 for viewer DeleteCluster, got %v", err)
+	}
+}

@@ -1,0 +1,270 @@
+package store
+
+import (
+	"path/filepath"
+	"testing"
+	"time"
+
+	"obtool/internal/protocol"
+	"obtool/internal/vault"
+)
+
+func TestStoreCRUDAndAtomicKeyRotation(t *testing.T) {
+	dir := t.TempDir()
+	st, err := Open(filepath.Join(dir, "obx.db"))
+	if err != nil {
+		t.Fatalf("Open store failed: %v", err)
+	}
+	defer st.Close()
+
+	k1, err := vault.GenerateMasterKey(filepath.Join(dir, "k1.key"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	v1, err := vault.New(k1)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer v1.Close()
+
+	sysCT, sysNonce, err := v1.Encrypt([]byte("SysPass#1"), vault.ClusterSysAAD("ob_prod_01", "root"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	cid, err := st.UpsertCluster(ClusterRecord{
+		ClusterName:      "ob_prod_01",
+		SourceType:       "direct",
+		OBVersion:        "4.3.5.0",
+		OBProxyHost:      "10.0.0.10",
+		OBProxyPort:      2883,
+		SysUser:          "root",
+		SysPwdCiphertext: sysCT,
+		SysPwdNonce:      sysNonce,
+	})
+	if err != nil {
+		t.Fatalf("UpsertCluster: %v", err)
+	}
+
+	tid, err := st.UpsertTenant(TenantRecord{
+		ClusterID:     cid,
+		TenantName:    "t_pay",
+		CompatMode:    "mysql",
+		Alias:         "支付核心",
+		OnboardSource: "onboarded",
+	})
+	if err != nil {
+		t.Fatalf("UpsertTenant: %v", err)
+	}
+
+	// 1:N accounts under same role
+	now := time.Now()
+	ro1CT, ro1Nonce, _ := v1.Encrypt([]byte("RoPass1!"), vault.AccountAAD("ob_prod_01", "t_pay", "ro_app"))
+	if _, err := st.UpsertTenantAccount(AccountRecord{
+		TenantID: tid, RoleType: "readonly", Username: "ro_app",
+		IsDefault: true, PwdCiphertext: ro1CT, PwdNonce: ro1Nonce, LastVerifiedAt: &now,
+	}); err != nil {
+		t.Fatal(err)
+	}
+	ro2CT, ro2Nonce, _ := v1.Encrypt([]byte("RoPass2!"), vault.AccountAAD("ob_prod_01", "t_pay", "view_bi"))
+	if _, err := st.UpsertTenantAccount(AccountRecord{
+		TenantID: tid, RoleType: "readonly", Username: "view_bi",
+		IsDefault: false, PwdCiphertext: ro2CT, PwdNonce: ro2Nonce, LastVerifiedAt: &now,
+	}); err != nil {
+		t.Fatal(err)
+	}
+
+	// Unmanaged biz account
+	if _, err := st.UpsertTenantAccount(AccountRecord{
+		TenantID: tid, RoleType: "biz", Username: "pay_rw", CredentialStatus: "unmanaged",
+	}); err != nil {
+		t.Fatal(err)
+	}
+
+	// Secret preset
+	preCT, preNonce, _ := v1.Encrypt([]byte("MonPass!"), vault.PresetAAD("monitor_default"))
+	if err := st.UpsertSecretPreset("monitor_default", "默认监控", preCT, preNonce); err != nil {
+		t.Fatal(err)
+	}
+
+	// Default readonly lookup
+	acc, err := st.GetAccount(tid, "ro")
+	if err != nil || acc == nil || acc.Username != "ro_app" {
+		t.Fatalf("expected default ro_app, got %+v err=%v", acc, err)
+	}
+
+	// Usage + Audit
+	if err := st.RecordUsage(1000, tid); err != nil {
+		t.Fatal(err)
+	}
+	if err := st.InsertAuditLog(protocol.AuditLogEntry{
+		OSUID: 0, OSUser: "root", Role: "admin", Action: "onboard.apply",
+		TargetCluster: "ob_prod_01", TargetTenant: "t_pay", Result: "success",
+	}); err != nil {
+		t.Fatal(err)
+	}
+	logs, err := st.QueryAuditLogs(AuditFilter{Limit: 10})
+	if err != nil || len(logs) != 1 {
+		t.Fatalf("expected 1 audit log, got %d err=%v", len(logs), err)
+	}
+
+	// Atomic key rotation
+	k2, err := vault.GenerateMasterKey(filepath.Join(dir, "k2.key"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	v2, err := vault.New(k2)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer v2.Close()
+
+	rotated, err := st.RotateMasterKey(v1, v2)
+	if err != nil {
+		t.Fatalf("RotateMasterKey failed: %v", err)
+	}
+	if rotated != 4 {
+		t.Fatalf("expected 4 rotated secrets (sys + 2 accounts + 1 preset), got %d", rotated)
+	}
+
+	accAfter, err := st.GetAccount(tid, "ro_app")
+	if err != nil {
+		t.Fatal(err)
+	}
+	pt, err := v2.Decrypt(accAfter.PwdCiphertext, accAfter.PwdNonce, vault.AccountAAD("ob_prod_01", "t_pay", "ro_app"))
+	if err != nil || string(pt) != "RoPass1!" {
+		t.Fatalf("decrypt after rotation mismatch: %q err=%v", pt, err)
+	}
+}
+
+func TestLosslessMigrationFromLegacyClustersTable(t *testing.T) {
+	dir := t.TempDir()
+	dbPath := filepath.Join(dir, "legacy.db")
+
+	// Simulate an already-deployed jump host DB without sys_ro_* columns
+	st1, err := Open(dbPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	// Recreate legacy clusters table lacking sys_ro_* columns with an existing cluster row
+	_, err = st1.db.Exec(`
+		DROP TABLE clusters;
+		CREATE TABLE clusters (
+			id                  INTEGER PRIMARY KEY AUTOINCREMENT,
+			cluster_name        TEXT NOT NULL UNIQUE,
+			source_type         TEXT NOT NULL CHECK (source_type IN ('ocp', 'direct')),
+			ocp_source_id       INTEGER,
+			ocp_cluster_id      INTEGER,
+			ob_version          TEXT NOT NULL,
+			obproxy_host        TEXT NOT NULL,
+			obproxy_port        INTEGER NOT NULL DEFAULT 2883,
+			sys_user            TEXT NOT NULL DEFAULT 'root',
+			sys_pwd_ciphertext  BLOB,
+			sys_pwd_nonce       BLOB,
+			bound_tool_version  TEXT NOT NULL DEFAULT '',
+			created_at          DATETIME NOT NULL DEFAULT CURRENT_TIMESTAMP,
+			updated_at          DATETIME NOT NULL DEFAULT CURRENT_TIMESTAMP
+		);
+		INSERT INTO clusters (cluster_name, source_type, ocp_cluster_id, ob_version, obproxy_host, obproxy_port)
+		VALUES ('ob_existing_ocp', 'ocp', 42, '4.3.5.0', '10.1.2.3', 2883);
+	`)
+	if err != nil {
+		t.Fatalf("setup legacy schema: %v", err)
+	}
+	_ = st1.Close()
+
+	// Re-open with new Open() -> must losslessly migrate in-place
+	st2, err := Open(dbPath)
+	if err != nil {
+		t.Fatalf("Open migrated db failed: %v", err)
+	}
+	defer st2.Close()
+
+	c, err := st2.GetClusterByName("ob_existing_ocp")
+	if err != nil || c == nil || c.OCPClusterID != 42 || c.OBProxyHost != "10.1.2.3" {
+		t.Fatalf("existing cluster data lost or corrupted after migration: %+v err=%v", c, err)
+	}
+
+	// Verify sys_ro_* cred storage + rotation
+	k1, _ := vault.GenerateMasterKey(filepath.Join(dir, "m1.key"))
+	v1, _ := vault.New(k1)
+	defer v1.Close()
+	roCT, roNonce, _ := v1.Encrypt([]byte("ViewSysPwd!"), vault.ClusterSysAAD("ob_existing_ocp", "view"))
+	if err := st2.UpdateClusterSysCred("ob_existing_ocp", "view", roCT, roNonce, true); err != nil {
+		t.Fatalf("UpdateClusterSysCred ro: %v", err)
+	}
+
+	k2, _ := vault.GenerateMasterKey(filepath.Join(dir, "m2.key"))
+	v2, _ := vault.New(k2)
+	defer v2.Close()
+	rot, err := st2.RotateMasterKey(v1, v2)
+	if err != nil || rot != 1 {
+		t.Fatalf("expected 1 rotated sys_ro secret, got %d err=%v", rot, err)
+	}
+	cAfter, _ := st2.GetClusterByName("ob_existing_ocp")
+	pt, err := v2.Decrypt(cAfter.SysROPwdCiphertext, cAfter.SysROPwdNonce, vault.ClusterSysAAD("ob_existing_ocp", "view"))
+	if err != nil || string(pt) != "ViewSysPwd!" {
+		t.Fatalf("sys_ro decrypt after rotation failed: %q err=%v", pt, err)
+	}
+}
+
+func TestDeleteClusterAndTenantCascadeWithTransferTasks(t *testing.T) {
+	dir := t.TempDir()
+	st, err := Open(filepath.Join(dir, "del.db"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer st.Close()
+
+	cid, err := st.UpsertCluster(ClusterRecord{
+		ClusterName: "ob_del_c1", SourceType: "direct", OBVersion: "4.3.5.0", OBProxyHost: "10.0.0.1", OBProxyPort: 2883,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	tid1, err := st.UpsertTenant(TenantRecord{ClusterID: cid, TenantName: "t_one", CompatMode: "mysql", OnboardSource: "onboarded"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	tid2, err := st.UpsertTenant(TenantRecord{ClusterID: cid, TenantName: "t_two", CompatMode: "oracle", OnboardSource: "onboarded"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	_, _ = st.UpsertTenantAccount(AccountRecord{TenantID: tid1, RoleType: "biz", Username: "u1", CredentialStatus: "unmanaged"})
+	_, _ = st.UpsertTenantAccount(AccountRecord{TenantID: tid2, RoleType: "readonly", Username: "u2", CredentialStatus: "unmanaged"})
+
+	// Insert transfer_tasks referencing both tenants to verify FK safety on delete
+	if _, err := st.db.Exec(`INSERT INTO transfer_tasks (id, task_type, os_uid, os_user, tenant_id, tool_version, params_summary, output_or_input, status, log_path) VALUES ('t1','dump',0,'root',?,'v5.0.0','{}','/tmp','success','/tmp/t1.log')`, tid1); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := st.db.Exec(`INSERT INTO transfer_tasks (id, task_type, os_uid, os_user, tenant_id, tool_version, params_summary, output_or_input, status, log_path) VALUES ('t2','dump',0,'root',?,'v5.0.0','{}','/tmp','success','/tmp/t2.log')`, tid2); err != nil {
+		t.Fatal(err)
+	}
+
+	// Verify ListClusters reports TenantCount=2, AccountCount=2
+	cls, err := st.ListClusters()
+	if err != nil || len(cls) != 1 || cls[0].TenantCount != 2 || cls[0].AccountCount != 2 {
+		t.Fatalf("unexpected cluster counts: %+v err=%v", cls, err)
+	}
+
+	// Non-force cluster delete must fail with ErrClusterHasTenants
+	if _, _, _, err := st.DeleteCluster("ob_del_c1", false); err == nil {
+		t.Fatalf("expected error deleting cluster with tenants without force")
+	}
+
+	// Single tenant delete must succeed and clean up its transfer task
+	delAcc, delTask, err := st.DeleteTenant("ob_del_c1", "t_one")
+	if err != nil || delAcc != 1 || delTask != 1 {
+		t.Fatalf("DeleteTenant unexpected: acc=%d task=%d err=%v", delAcc, delTask, err)
+	}
+
+	// Force cluster delete must cascade remaining tenant + account + task
+	delT, delA, delTk, err := st.DeleteCluster("ob_del_c1", true)
+	if err != nil || delT != 1 || delA != 1 || delTk != 1 {
+		t.Fatalf("DeleteCluster(force=true) unexpected: t=%d a=%d tk=%d err=%v", delT, delA, delTk, err)
+	}
+
+	clsAfter, _ := st.ListClusters()
+	if len(clsAfter) != 0 {
+		t.Fatalf("expected 0 clusters after delete, got %d", len(clsAfter))
+	}
+}

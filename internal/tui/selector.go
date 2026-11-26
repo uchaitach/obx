@@ -1,0 +1,528 @@
+package tui
+
+import (
+	"bufio"
+	"fmt"
+	"io"
+	"os"
+	"strconv"
+	"strings"
+
+	"github.com/charmbracelet/bubbles/textinput"
+	tea "github.com/charmbracelet/bubbletea"
+	"github.com/charmbracelet/lipgloss"
+)
+
+const (
+	ModeAuto  = "auto"
+	ModeTUI   = "tui"
+	ModeShell = "shell"
+)
+
+var configuredUIMode = ModeAuto
+
+// SetUIMode sets the active interactive rendering mode ("auto", "tui", "shell").
+func SetUIMode(mode string) {
+	switch strings.ToLower(strings.TrimSpace(mode)) {
+	case ModeShell:
+		configuredUIMode = ModeShell
+	case ModeTUI:
+		configuredUIMode = ModeTUI
+	default:
+		configuredUIMode = ModeAuto
+	}
+}
+
+// EffectiveUIMode resolves the active UI mode considering flags, OBX_UI, and TERM.
+func EffectiveUIMode() string {
+	if configuredUIMode == ModeShell || configuredUIMode == ModeTUI {
+		return configuredUIMode
+	}
+	switch strings.ToLower(strings.TrimSpace(os.Getenv("OBX_UI"))) {
+	case ModeShell:
+		return ModeShell
+	case ModeTUI:
+		return ModeTUI
+	}
+	termEnv := strings.ToLower(strings.TrimSpace(os.Getenv("TERM")))
+	if termEnv == "" || termEnv == "dumb" {
+		return ModeShell
+	}
+	return ModeTUI
+}
+
+// IsShellMode returns true when pure shell numbered menus should be used instead of Bubble Tea.
+func IsShellMode() bool {
+	return EffectiveUIMode() == ModeShell
+}
+
+// Option represents an item in a unified inline TUI / shell selection list or table.
+type Option struct {
+	ID         string
+	Label      string
+	Detail     string
+	Columns    []string // optional structured columns for table alignment
+	SearchText string
+	IsAction   bool // highlights [+ Add / Action] rows
+}
+
+func (o Option) matchText() string {
+	var parts []string
+	if o.Label != "" {
+		parts = append(parts, o.Label)
+	}
+	if o.Detail != "" {
+		parts = append(parts, o.Detail)
+	}
+	if len(o.Columns) > 0 {
+		parts = append(parts, strings.Join(o.Columns, " "))
+	}
+	if o.SearchText != "" {
+		parts = append(parts, o.SearchText)
+	}
+	return strings.ToLower(strings.Join(parts, " "))
+}
+
+func filterOptions(opts []Option, query string) []Option {
+	q := strings.TrimSpace(strings.ToLower(query))
+	if q == "" {
+		return opts
+	}
+	tokens := strings.Fields(q)
+	var out []Option
+	for _, o := range opts {
+		hay := o.matchText()
+		matched := true
+		for _, tok := range tokens {
+			if !strings.Contains(hay, tok) {
+				matched = false
+				break
+			}
+		}
+		if matched {
+			out = append(out, o)
+		}
+	}
+	return out
+}
+
+// SelectOne renders a 2-column (Label + Detail) inline selector with exact display-width alignment.
+func SelectOne(title, subtitle string, opts []Option, searchable bool) (*Option, error) {
+	return SelectTable(title, subtitle, nil, opts, searchable)
+}
+
+// SelectTable renders a multi-column aligned inline table selector (or pure Shell fallback).
+// Returns (nil, nil) if the user cancels / goes back via Esc/q/0.
+func SelectTable(title, subtitle string, headers []string, opts []Option, searchable bool) (*Option, error) {
+	if len(opts) == 0 {
+		return nil, nil
+	}
+	if IsShellMode() {
+		return selectTableShell(os.Stdin, os.Stderr, title, subtitle, headers, opts, searchable)
+	}
+	return selectTableTUI(title, subtitle, headers, opts, searchable)
+}
+
+func computeSelectorLayout(headers []string, opts []Option, maxRowWidth int, withNumPrefix bool) (isTable bool, colWidths []int, labelWidth int) {
+	var tableRows [][]string
+	for _, o := range opts {
+		if !o.IsAction && len(o.Columns) > 0 {
+			isTable = true
+			tableRows = append(tableRows, o.Columns)
+		}
+	}
+	if isTable {
+		colWidths = ComputeColumnWidths(headers, tableRows, maxRowWidth, 2)
+		// Compute label width for action rows underneath
+		for _, o := range opts {
+			if o.IsAction {
+				w := DisplayWidth(o.Label)
+				if withNumPrefix {
+					w += 3
+				}
+				if w > labelWidth {
+					labelWidth = w
+				}
+			}
+		}
+		if labelWidth < 20 {
+			labelWidth = 20
+		}
+		return true, colWidths, labelWidth
+	}
+
+	// Standard 2-column layout (Label + Detail)
+	rows := make([][]string, 0, len(opts))
+	hasDetail := false
+	for i, o := range opts {
+		lbl := o.Label
+		if withNumPrefix && i < 9 {
+			lbl = fmt.Sprintf("%d. %s", i+1, lbl)
+		} else if withNumPrefix {
+			lbl = "   " + lbl
+		}
+		if o.Detail != "" {
+			hasDetail = true
+		}
+		rows = append(rows, []string{lbl, o.Detail})
+	}
+	if !hasDetail {
+		colWidths = []int{maxRowWidth}
+		return false, colWidths, maxRowWidth
+	}
+	colWidths = ComputeColumnWidths(nil, rows, maxRowWidth, 3)
+	return false, colWidths, colWidths[0]
+}
+
+func selectOneShell(in io.Reader, out io.Writer, title, subtitle string, opts []Option, searchable bool) (*Option, error) {
+	return selectTableShell(in, out, title, subtitle, nil, opts, searchable)
+}
+
+func selectTableShell(in io.Reader, out io.Writer, title, subtitle string, headers []string, opts []Option, searchable bool) (*Option, error) {
+	reader := bufio.NewReader(in)
+	query := ""
+	termW := TerminalWidth()
+	for {
+		visible := filterOptions(opts, query)
+		fmt.Fprintf(out, "\n=== %s ===\n", title)
+		if subtitle != "" {
+			fmt.Fprintf(out, "%s\n", subtitle)
+		}
+		if query != "" {
+			fmt.Fprintf(out, "当前筛选: %q (输入 / 清空筛选)\n", query)
+		}
+
+		maxRowWidth := termW - 8
+		if maxRowWidth < 50 {
+			maxRowWidth = 50
+		}
+		isTable, colWidths, actionLblW := computeSelectorLayout(headers, visible, maxRowWidth, false)
+		if isTable && len(headers) > 0 {
+			fmt.Fprintf(out, "      %s\n", FormatRow(headers, colWidths, 2))
+			fmt.Fprintf(out, "      %s\n", FormatDivider(maxRowWidth))
+		}
+
+		if len(visible) == 0 {
+			fmt.Fprintln(out, "  (无匹配项)")
+		} else {
+			prevAction := false
+			for i, o := range visible {
+				if isTable && o.IsAction && !prevAction && i > 0 {
+					fmt.Fprintf(out, "      %s\n", FormatDivider(maxRowWidth))
+				}
+				prevAction = o.IsAction
+				if isTable && !o.IsAction && len(o.Columns) > 0 {
+					fmt.Fprintf(out, "  %2d) %s\n", i+1, FormatRow(o.Columns, colWidths, 2))
+				} else if isTable && o.IsAction {
+					if o.Detail != "" {
+						fmt.Fprintf(out, "  %2d) %s  %s\n", i+1, PadRight(o.Label, actionLblW), TruncateWidth(o.Detail, maxRowWidth-actionLblW-2))
+					} else {
+						fmt.Fprintf(out, "  %2d) %s\n", i+1, o.Label)
+					}
+				} else if len(colWidths) >= 2 && o.Detail != "" {
+					fmt.Fprintf(out, "  %2d) %s   %s\n", i+1, PadRight(o.Label, colWidths[0]), TruncateWidth(o.Detail, colWidths[1]))
+				} else {
+					fmt.Fprintf(out, "  %2d) %s\n", i+1, o.Label)
+				}
+			}
+		}
+		fmt.Fprintln(out, "   0) 返回 / 退出")
+		if searchable {
+			fmt.Fprint(out, "请输入编号 (或输入关键字筛选，0/q 返回): ")
+		} else {
+			fmt.Fprint(out, "请输入编号 (0/q 返回): ")
+		}
+		line, err := reader.ReadString('\n')
+		if err != nil && len(line) == 0 {
+			return nil, nil
+		}
+		ans := strings.TrimSpace(line)
+		if ans == "" || ans == "0" || strings.EqualFold(ans, "q") || strings.EqualFold(ans, "quit") || strings.EqualFold(ans, "back") {
+			return nil, nil
+		}
+		if idx, convErr := strconv.Atoi(ans); convErr == nil {
+			if idx >= 1 && idx <= len(visible) {
+				chosen := visible[idx-1]
+				return &chosen, nil
+			}
+			fmt.Fprintf(out, "无效编号 %d，请重新输入。\n", idx)
+			continue
+		}
+		if searchable {
+			if ans == "/" {
+				query = ""
+			} else {
+				query = strings.TrimPrefix(ans, "/")
+			}
+			continue
+		}
+		fmt.Fprintln(out, "请输入有效编号。")
+	}
+}
+
+type selectorModel struct {
+	title      string
+	subtitle   string
+	headers    []string
+	all        []Option
+	filtered   []Option
+	searchable bool
+	input      textinput.Model
+	cursor     int
+	offset     int
+	width      int
+	selected   *Option
+	cancelled  bool
+}
+
+func newSelectorModel(title, subtitle string, headers []string, opts []Option, searchable bool) selectorModel {
+	ti := textinput.New()
+	ti.Placeholder = "输入关键字实时过滤..."
+	// Leave ti.Width = 0 to avoid bubbles v0.20.0 placeholderView slice panic with multi-cell CJK text.
+	if searchable {
+		ti.Focus()
+	}
+	return selectorModel{
+		title:      title,
+		subtitle:   subtitle,
+		headers:    headers,
+		all:        opts,
+		filtered:   opts,
+		searchable: searchable,
+		input:      ti,
+		width:      TerminalWidth(),
+	}
+}
+
+func (m *selectorModel) applyFilter() {
+	m.filtered = filterOptions(m.all, m.input.Value())
+	if m.cursor >= len(m.filtered) {
+		m.cursor = 0
+		m.offset = 0
+	}
+}
+
+func (m *selectorModel) ensureVisible(maxShow int) {
+	if m.cursor < m.offset {
+		m.offset = m.cursor
+	}
+	if m.cursor >= m.offset+maxShow {
+		m.offset = m.cursor - maxShow + 1
+	}
+	if m.offset < 0 {
+		m.offset = 0
+	}
+}
+
+func (m selectorModel) Init() tea.Cmd {
+	if m.searchable {
+		return textinput.Blink
+	}
+	return nil
+}
+
+func (m selectorModel) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
+	const maxShow = 14
+	switch msg := msg.(type) {
+	case tea.WindowSizeMsg:
+		if msg.Width > 0 {
+			m.width = msg.Width
+		}
+		return m, nil
+	case tea.KeyMsg:
+		k := msg.String()
+		switch k {
+		case "ctrl+c", "esc":
+			m.cancelled = true
+			return m, tea.Quit
+		case "q":
+			if !m.searchable {
+				m.cancelled = true
+				return m, tea.Quit
+			}
+		case "up", "ctrl+p":
+			if m.cursor > 0 {
+				m.cursor--
+				m.ensureVisible(maxShow)
+			}
+			return m, nil
+		case "down", "ctrl+n":
+			if m.cursor+1 < len(m.filtered) {
+				m.cursor++
+				m.ensureVisible(maxShow)
+			}
+			return m, nil
+		case "k":
+			if !m.searchable {
+				if m.cursor > 0 {
+					m.cursor--
+					m.ensureVisible(maxShow)
+				}
+				return m, nil
+			}
+		case "j":
+			if !m.searchable {
+				if m.cursor+1 < len(m.filtered) {
+					m.cursor++
+					m.ensureVisible(maxShow)
+				}
+				return m, nil
+			}
+		case "enter":
+			if len(m.filtered) > 0 && m.cursor < len(m.filtered) {
+				c := m.filtered[m.cursor]
+				m.selected = &c
+			}
+			return m, tea.Quit
+		}
+		// Quick number keys 1-9 when not in searchable input mode
+		if !m.searchable && len(k) == 1 && k[0] >= '1' && k[0] <= '9' {
+			idx := int(k[0] - '1')
+			if idx < len(m.filtered) {
+				c := m.filtered[idx]
+				m.selected = &c
+				return m, tea.Quit
+			}
+		}
+	}
+
+	if m.searchable {
+		prev := m.input.Value()
+		var cmd tea.Cmd
+		m.input, cmd = m.input.Update(msg)
+		if m.input.Value() != prev {
+			m.applyFilter()
+		}
+		return m, cmd
+	}
+	return m, nil
+}
+
+func (m selectorModel) View() string {
+	const maxShow = 14
+	termW := m.width
+	if termW <= 0 {
+		termW = 100
+	}
+	maxRowW := termW - 4 // leave 2 cols for "> " prefix + 2 cols right margin
+	if maxRowW < 48 {
+		maxRowW = 48
+	}
+
+	headerStyle := lipgloss.NewStyle().Bold(true).Foreground(lipgloss.Color("39"))
+	colHdrStyle := lipgloss.NewStyle().Bold(true).Foreground(lipgloss.Color("250"))
+	selStyle := lipgloss.NewStyle().Bold(true).Foreground(lipgloss.Color("229")).Background(lipgloss.Color("57"))
+	actStyle := lipgloss.NewStyle().Bold(true).Foreground(lipgloss.Color("42"))
+	dimStyle := lipgloss.NewStyle().Foreground(lipgloss.Color("244"))
+
+	withNum := !m.searchable
+	isTable, colWidths, actionLblW := computeSelectorLayout(m.headers, m.all, maxRowW, withNum)
+	div := dimStyle.Render(FormatDivider(termW))
+
+	var sb strings.Builder
+	sb.WriteString("\n" + headerStyle.Render(m.title) + "\n")
+	if m.subtitle != "" {
+		sb.WriteString(dimStyle.Render(TruncateWidth(m.subtitle, termW-2)) + "\n")
+	}
+	if m.searchable {
+		sb.WriteString("搜索: " + m.input.View() + "\n")
+	}
+	sb.WriteString(div + "\n")
+
+	if isTable && len(m.headers) > 0 {
+		sb.WriteString("  " + colHdrStyle.Render(FormatRow(m.headers, colWidths, 2)) + "\n")
+		sb.WriteString(div + "\n")
+	}
+
+	if len(m.filtered) == 0 {
+		sb.WriteString(dimStyle.Render("  (无匹配项)") + "\n")
+	} else {
+		end := m.offset + maxShow
+		if end > len(m.filtered) {
+			end = len(m.filtered)
+		}
+		prevAction := false
+		for i := m.offset; i < end; i++ {
+			o := m.filtered[i]
+			if isTable && o.IsAction && !prevAction && i > m.offset {
+				sb.WriteString(div + "\n")
+			}
+			prevAction = o.IsAction
+
+			if isTable && !o.IsAction && len(o.Columns) > 0 {
+				rowText := FormatRow(o.Columns, colWidths, 2)
+				if i == m.cursor {
+					sb.WriteString(selStyle.Render("> "+rowText) + "\n")
+				} else {
+					sb.WriteString("  " + rowText + "\n")
+				}
+				continue
+			}
+
+			// 2-column or action row with uniform display-width padding on both selected & unselected states
+			lbl := o.Label
+			if withNum && !isTable {
+				if i < 9 {
+					lbl = fmt.Sprintf("%d. %s", i+1, lbl)
+				} else {
+					lbl = "   " + lbl
+				}
+			}
+
+			lblW := actionLblW
+			gapStr := "  "
+			detailMax := maxRowW - lblW - 2
+			if !isTable && len(colWidths) >= 2 {
+				lblW = colWidths[0]
+				gapStr = "   "
+				detailMax = colWidths[1]
+			}
+			paddedLbl := PadRight(lbl, lblW)
+			detailTxt := ""
+			if o.Detail != "" && detailMax > 4 {
+				detailTxt = TruncateWidth(o.Detail, detailMax)
+			}
+
+			if i == m.cursor {
+				fullLine := "> " + paddedLbl
+				if detailTxt != "" {
+					fullLine += gapStr + PadRight(detailTxt, detailMax)
+				}
+				sb.WriteString(selStyle.Render(fullLine) + "\n")
+			} else {
+				renderedLbl := paddedLbl
+				if o.IsAction {
+					renderedLbl = actStyle.Render(paddedLbl)
+				}
+				if detailTxt != "" {
+					sb.WriteString("  " + renderedLbl + gapStr + dimStyle.Render(detailTxt) + "\n")
+				} else {
+					sb.WriteString("  " + renderedLbl + "\n")
+				}
+			}
+		}
+		if len(m.filtered) > maxShow {
+			sb.WriteString(dimStyle.Render(fmt.Sprintf("  ... 显示 %d-%d / 共 %d 项", m.offset+1, end, len(m.filtered))) + "\n")
+		}
+	}
+
+	if m.searchable {
+		sb.WriteString("\n" + dimStyle.Render("方向键选择 | 直接输入过滤 | Enter 确认 | Esc 返回") + "\n")
+	} else {
+		sb.WriteString("\n" + dimStyle.Render("方向键或 1-9 选择 | Enter 确认 | Esc/q 返回") + "\n")
+	}
+	return sb.String()
+}
+
+func selectTableTUI(title, subtitle string, headers []string, opts []Option, searchable bool) (*Option, error) {
+	m := newSelectorModel(title, subtitle, headers, opts, searchable)
+	fm, err := tea.NewProgram(m).Run()
+	if err != nil {
+		return nil, err
+	}
+	res := fm.(selectorModel)
+	if res.cancelled {
+		return nil, nil
+	}
+	return res.selected, nil
+}

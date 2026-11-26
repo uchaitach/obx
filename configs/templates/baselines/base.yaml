@@ -1,0 +1,10 @@
+meta:
+  ob_version_range: "*"
+  compat_mode: common
+  env: common
+
+tenant_parameters:
+  enable_sql_audit: "true"
+
+global_variables:
+  time_zone: "+08:00"

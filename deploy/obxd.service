@@ -1,0 +1,19 @@
+[Unit]
+Description=obxd - OceanBase Jumpbox Privileged Operations Daemon
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=simple
+User=root
+Group=root
+ExecStart=/usr/local/sbin/obxd --config /etc/obx/config.yaml
+Restart=always
+RestartSec=3
+RuntimeDirectory=obx
+RuntimeDirectoryMode=0755
+UMask=0077
+LimitNOFILE=65536
+
+[Install]
+WantedBy=multi-user.target

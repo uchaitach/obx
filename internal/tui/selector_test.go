@@ -1,0 +1,159 @@
+package tui
+
+import (
+	"bytes"
+	"strings"
+	"testing"
+
+	"obtool/internal/auth"
+	"obtool/internal/protocol"
+)
+
+func TestEffectiveUIModeResolution(t *testing.T) {
+	t.Cleanup(func() { SetUIMode(ModeAuto) })
+
+	SetUIMode(ModeShell)
+	if !IsShellMode() {
+		t.Fatalf("expected shell mode when explicitly set")
+	}
+
+	SetUIMode(ModeTUI)
+	if IsShellMode() {
+		t.Fatalf("expected tui mode when explicitly set")
+	}
+
+	SetUIMode(ModeAuto)
+	t.Setenv("OBX_UI", "shell")
+	if !IsShellMode() {
+		t.Fatalf("expected shell mode via OBX_UI=shell")
+	}
+
+	t.Setenv("OBX_UI", "")
+	t.Setenv("TERM", "dumb")
+	if !IsShellMode() {
+		t.Fatalf("expected shell fallback when TERM=dumb")
+	}
+
+	t.Setenv("TERM", "xterm-256color")
+	if IsShellMode() {
+		t.Fatalf("expected inline tui mode for xterm-256color")
+	}
+}
+
+func TestSelectOneShellFilterAndSelect(t *testing.T) {
+	opts := []Option{
+		{ID: "c1", Label: "ob_prod_pay", Detail: "v4.3.5.0"},
+		{ID: "c2", Label: "ob_prod_crm", Detail: "v3.2.4.4"},
+		{ID: "add", Label: "[+ 注册集群]", IsAction: true},
+	}
+
+	// Filter by "crm", then pick item 1
+	in := strings.NewReader("crm\n1\n")
+	var out bytes.Buffer
+	chosen, err := selectOneShell(in, &out, "集群列表", "选一个", opts, true)
+	if err != nil {
+		t.Fatalf("selectOneShell error: %v", err)
+	}
+	if chosen == nil || chosen.ID != "c2" {
+		t.Fatalf("expected c2, got %+v (output=%s)", chosen, out.String())
+	}
+
+	// Cancel via 0
+	in2 := strings.NewReader("0\n")
+	var out2 bytes.Buffer
+	chosen2, err := selectOneShell(in2, &out2, "集群列表", "", opts, false)
+	if err != nil || chosen2 != nil {
+		t.Fatalf("expected nil on cancel, got %+v err=%v", chosen2, err)
+	}
+}
+
+func TestDisplayWidthAndCJKAlignment(t *testing.T) {
+	// CJK characters take 2 cells each; ASCII takes 1 cell.
+	s1 := "1. 免密连库"        // 3 + 8 = 11 cells
+	s2 := "9. 系统配置与审计中心" // 3 + 18 = 21 cells
+	if got := DisplayWidth(s1); got != 11 {
+		t.Fatalf("DisplayWidth(%q) = %d, want 11", s1, got)
+	}
+	if got := DisplayWidth(s2); got != 21 {
+		t.Fatalf("DisplayWidth(%q) = %d, want 21", s2, got)
+	}
+
+	p1 := PadRight(s1, 22)
+	p2 := PadRight(s2, 22)
+	if DisplayWidth(p1) != 22 || DisplayWidth(p2) != 22 {
+		t.Fatalf("PadRight mismatch: w(p1)=%d w(p2)=%d", DisplayWidth(p1), DisplayWidth(p2))
+	}
+
+	// Verify table row formatting keeps exact cell width across mixed CJK/ASCII rows
+	headers := []string{"集群名", "版本", "OBProxy 接入", "sys 凭证"}
+	rows := [][]string{
+		{"ob_prod_01", "v4.3.5.0", "10.0.0.1:2883", "root:OK"},
+		{"ob_core_pay_cn", "v3.2.4.4", "vip.ob.local:2883", "root:未纳管 | view:OK"},
+	}
+	widths := ComputeColumnWidths(headers, rows, 90, 2)
+	hLine := FormatRow(headers, widths, 2)
+	r1 := FormatRow(rows[0], widths, 2)
+	r2 := FormatRow(rows[1], widths, 2)
+	if DisplayWidth(hLine) != DisplayWidth(r1) || DisplayWidth(r1) != DisplayWidth(r2) {
+		t.Fatalf("table row display widths differ: hdr=%d r1=%d r2=%d\n%s\n%s\n%s",
+			DisplayWidth(hLine), DisplayWidth(r1), DisplayWidth(r2), hLine, r1, r2)
+	}
+
+	// Verify narrow terminal truncation never exceeds budget
+	narrowWidths := ComputeColumnWidths(headers, rows, 48, 2)
+	narrowRow := FormatRow(rows[1], narrowWidths, 2)
+	if DisplayWidth(narrowRow) > 48 {
+		t.Fatalf("narrow row exceeded budget 48: got %d (%q)", DisplayWidth(narrowRow), narrowRow)
+	}
+}
+
+func TestAllTUIViewsRenderWithoutPanic(t *testing.T) {
+	items := []protocol.TenantSummary{
+		{
+			ClusterName: "ob_prod",
+			TenantName:  "sys",
+			IsSystem:    true,
+			OBVersion:   "4.3.5.0",
+			CompatMode:  "mysql",
+			Alias:       "[SYS 系统租户]",
+			Accounts:    []protocol.AccountSummary{{Username: "root", RoleType: "admin", CredentialStatus: "managed"}},
+		},
+	}
+	// Empty query (renders CJK placeholder) + CJK query across normal and narrow terminals
+	for _, q := range []string{"", "支付核心租户超长中文关键字测试过滤输入"} {
+		pm := NewPickerModel("选择要连接的 OceanBase 租户", items, q)
+		pm.width = 100
+		if out := pm.View(); q == "" && !strings.Contains(out, "ob_prod/sys") {
+			t.Fatalf("unexpected PickerModel view at width 100: %s", out)
+		}
+		pm.width = 60
+		_ = pm.View()
+	}
+
+	sm := newSelectorModel("租户台账管理", "副标题", []string{"集群/租户", "模式"}, []Option{
+		{ID: "1", Label: "ob_prod/sys", Columns: []string{"ob_prod/sys", "mysql"}},
+		{ID: "add", Label: "[+ 扫描集群]", Detail: "自动发现", IsAction: true},
+	}, true)
+	sm.width = 60
+	_ = sm.View()
+	sm.input.SetValue("超长中文关键字测试输入不影响渲染")
+	sm.applyFilter()
+	_ = sm.View()
+
+	dm := NewDashboardModel(protocol.SessionProfile{
+		Env:    "prod",
+		OSUser: "root",
+		Role:   "admin",
+		Menus:  auth.VisibleMenus(auth.RoleAdmin),
+	})
+	dm.width = 80
+	if out := dm.View(); !strings.Contains(out, "免密连库") {
+		t.Fatalf("unexpected DashboardModel view: %s", out)
+	}
+
+	cm := NewClusterMultiModel("选择要同步的集群", []protocol.OCPDiscoveredCluster{
+		{ClusterName: "ob_c1", OBVersion: "4.3.5.0", Status: "RUNNING", TenantCount: 3, OBProxyHost: "10.0.0.1", OBProxyPort: 2883, EndpointSource: "obproxy_vip"},
+	})
+	cm.width = 80
+	_ = cm.View()
+}

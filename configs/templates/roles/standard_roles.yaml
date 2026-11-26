@@ -1,0 +1,53 @@
+password_policy:
+  random_length: 18
+  exclude_chars: "@#'\"$`\\"   # 避开 OB 连接串与 Shell 高危转义字符
+
+roles:
+  readonly:
+    username_pattern: "ro_{tenant}"       # 支持自定义命名模板
+    password_strategy: "random"           # random | vault_preset | prompt
+    description: "日常查询与数据导出只读用户"
+    mysql:
+      db_privileges: ["SELECT", "SHOW VIEW"]
+      global_privileges: ["PROCESS"]
+      extra_grants:
+        - "GRANT SELECT ON oceanbase.* TO '{user}'@'%'"
+    oracle:
+      system_privileges: ["CREATE SESSION", "SELECT ANY TABLE", "SELECT ANY DICTIONARY"]
+      extra_grants:
+        - "GRANT SELECT ON \"SYS\".* TO \"{user}\""
+
+  sync:
+    username_pattern: "sync_{tenant}"
+    password_strategy: "random"
+    description: "OMS / 数据同步链路专用账号"
+    mysql:
+      db_privileges: ["SELECT", "INSERT", "UPDATE", "DELETE", "CREATE", "ALTER", "INDEX"]
+      global_privileges: ["REPLICATION SLAVE", "REPLICATION CLIENT"]
+      extra_grants:
+        - "GRANT SELECT ON oceanbase.* TO '{user}'@'%'"
+    oracle:
+      system_privileges: ["CREATE SESSION", "SELECT ANY TABLE", "INSERT ANY TABLE", "UPDATE ANY TABLE", "DELETE ANY TABLE"]
+
+  monitor:
+    username_pattern: "mon_{tenant}"
+    password_strategy: "vault_preset"     # 监控等需跨租户统一口令时，引用 Vault 加密预设
+    password_preset: "monitor_default"
+    description: "监控采集与巡检专用账号"
+    mysql:
+      global_privileges: ["PROCESS", "SELECT"]
+      extra_grants:
+        - "GRANT SELECT ON oceanbase.* TO '{user}'@'%'"
+    oracle:
+      system_privileges: ["CREATE SESSION", "SELECT ANY DICTIONARY"]
+
+  archive:
+    username_pattern: "arch_{tenant}"
+    password_strategy: "random"
+    description: "历史数据归档与清理专用账号"
+    mysql:
+      db_privileges: ["SELECT", "DELETE"]
+      extra_grants:
+        - "GRANT SELECT ON oceanbase.* TO '{user}'@'%'"
+    oracle:
+      system_privileges: ["CREATE SESSION", "SELECT ANY TABLE", "DELETE ANY TABLE"]

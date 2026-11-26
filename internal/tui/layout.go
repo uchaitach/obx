@@ -1,0 +1,185 @@
+package tui
+
+import (
+	"os"
+	"strings"
+
+	"github.com/charmbracelet/lipgloss"
+	"golang.org/x/term"
+)
+
+// DisplayWidth returns the rendered terminal cell width of s (CJK=2, ASCII=1, ANSI codes=0).
+func DisplayWidth(s string) int {
+	return lipgloss.Width(s)
+}
+
+// TerminalWidth returns the current terminal column width, falling back to 100.
+func TerminalWidth() int {
+	for _, f := range []*os.File{os.Stdout, os.Stderr, os.Stdin} {
+		if w, _, err := term.GetSize(int(f.Fd())); err == nil && w > 0 {
+			return w
+		}
+	}
+	return 100
+}
+
+// TruncateWidth truncates s to fit within maxWidth terminal cells using pure ASCII "..."
+// to avoid East Asian ambiguous-width ellipsis rendering drift across SSH clients.
+func TruncateWidth(s string, maxWidth int) string {
+	if maxWidth <= 0 {
+		return ""
+	}
+	if DisplayWidth(s) <= maxWidth {
+		return s
+	}
+	if maxWidth <= 3 {
+		var sb strings.Builder
+		w := 0
+		for _, r := range s {
+			rw := lipgloss.Width(string(r))
+			if w+rw > maxWidth {
+				break
+			}
+			sb.WriteRune(r)
+			w += rw
+		}
+		return sb.String()
+	}
+
+	limit := maxWidth - 3
+	var sb strings.Builder
+	w := 0
+	for _, r := range s {
+		rw := lipgloss.Width(string(r))
+		if w+rw > limit {
+			break
+		}
+		sb.WriteRune(r)
+		w += rw
+	}
+	sb.WriteString("...")
+	return sb.String()
+}
+
+// PadRight pads (or truncates) s so its exact terminal cell width equals width.
+func PadRight(s string, width int) string {
+	if width <= 0 {
+		return ""
+	}
+	t := TruncateWidth(s, width)
+	pad := width - DisplayWidth(t)
+	if pad > 0 {
+		return t + strings.Repeat(" ", pad)
+	}
+	return t
+}
+
+// ComputeColumnWidths calculates display-cell column widths across headers and rows,
+// shrinking wide columns gracefully so the table never wraps past maxTotalWidth.
+func ComputeColumnWidths(headers []string, rows [][]string, maxTotalWidth, gap int) []int {
+	numCols := len(headers)
+	for _, r := range rows {
+		if len(r) > numCols {
+			numCols = len(r)
+		}
+	}
+	if numCols == 0 {
+		return nil
+	}
+	if gap <= 0 {
+		gap = 2
+	}
+	if maxTotalWidth <= 0 {
+		maxTotalWidth = 96
+	}
+
+	widths := make([]int, numCols)
+	for i, h := range headers {
+		if w := DisplayWidth(h); w > widths[i] {
+			widths[i] = w
+		}
+	}
+	for _, r := range rows {
+		for i, cell := range r {
+			if w := DisplayWidth(cell); w > widths[i] {
+				widths[i] = w
+			}
+		}
+	}
+
+	// Ensure every non-empty column has at least 2 cells
+	for i := range widths {
+		if widths[i] < 2 {
+			widths[i] = 2
+		}
+	}
+
+	totalGap := gap * (numCols - 1)
+	sumWidths := func() int {
+		s := totalGap
+		for _, w := range widths {
+			s += w
+		}
+		return s
+	}
+
+	// Shrink gracefully if total width exceeds terminal budget.
+	// Prefer shrinking the last column (typically description/accounts) first, then the widest column.
+	const minColWidth = 8
+	for sumWidths() > maxTotalWidth {
+		excess := sumWidths() - maxTotalWidth
+		last := numCols - 1
+		if widths[last] > minColWidth+6 {
+			shrink := excess
+			if widths[last]-shrink < minColWidth+6 {
+				shrink = widths[last] - (minColWidth + 6)
+			}
+			widths[last] -= shrink
+			continue
+		}
+		// Find widest shrinkable column
+		widestIdx := -1
+		widestVal := minColWidth
+		for i, w := range widths {
+			if w > widestVal {
+				widestVal = w
+				widestIdx = i
+			}
+		}
+		if widestIdx == -1 {
+			break
+		}
+		widths[widestIdx]--
+	}
+
+	return widths
+}
+
+// FormatRow formats cells into an aligned single line using precomputed display-cell widths.
+func FormatRow(cells []string, widths []int, gap int) string {
+	if len(widths) == 0 {
+		return ""
+	}
+	sep := strings.Repeat(" ", gap)
+	parts := make([]string, len(widths))
+	for i, w := range widths {
+		val := ""
+		if i < len(cells) {
+			val = cells[i]
+		}
+		parts[i] = PadRight(val, w)
+	}
+	return strings.Join(parts, sep)
+}
+
+// FormatDivider returns an ASCII horizontal divider constrained to terminal width.
+func FormatDivider(termWidth int) string {
+	w := termWidth - 2
+	if w < 40 {
+		w = 40
+	}
+	if w > 120 {
+		w = 120
+	}
+	return strings.Repeat("-", w)
+}
