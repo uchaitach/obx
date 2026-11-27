@@ -20,6 +20,8 @@ type SessionProfile struct {
 	RequireRevealPassword bool            `json:"require_reveal_passphrase"`
 	RevealBurnSeconds     int             `json:"reveal_burn_seconds"`
 	AllowManualPwdInTest  bool            `json:"allow_manual_pwd_in_test"`
+	CanLoad               bool            `json:"can_load"`
+	QuickExportMaxRows    int             `json:"quick_export_max_rows"`
 }
 
 type ClusterInfo struct {
@@ -642,4 +644,186 @@ type ProvisionExecResp struct {
 	OCPDuration  string                `json:"ocp_duration,omitempty"`
 	InitDuration string                `json:"init_duration,omitempty"`
 	Handoff      *ProvisionHandoffResp `json:"handoff,omitempty"`
+}
+
+// --- Safe Data Transfer (Quick Export + Pro obdumper/obloader) & Task Center ---
+
+type InspectDatabasesReq struct {
+	ClusterName   string `json:"cluster_name"`
+	TenantName    string `json:"tenant_name"`
+	AccountTarget string `json:"account_target,omitempty"`
+}
+
+type InspectDatabasesResp struct {
+	ClusterName string   `json:"cluster_name"`
+	TenantName  string   `json:"tenant_name"`
+	CompatMode  string   `json:"compat_mode"`
+	Databases   []string `json:"databases"`
+}
+
+type DBObjectInfo struct {
+	ObjectType string `json:"object_type"` // TABLE | VIEW | PROCEDURE | FUNCTION | TRIGGER | SEQUENCE | SYNONYM | TYPE | PACKAGE ...
+	ObjectName string `json:"object_name"`
+	EstRows    int64  `json:"est_rows,omitempty"`
+}
+
+type InspectObjectsReq struct {
+	ClusterName   string   `json:"cluster_name"`
+	TenantName    string   `json:"tenant_name"`
+	AccountTarget string   `json:"account_target,omitempty"`
+	Database      string   `json:"database"`
+	ObjectTypes   []string `json:"object_types,omitempty"` // empty = TABLE
+}
+
+type InspectObjectsResp struct {
+	Database string         `json:"database"`
+	Objects  []DBObjectInfo `json:"objects"`
+}
+
+type ValidateObjectsReq struct {
+	ClusterName   string   `json:"cluster_name"`
+	TenantName    string   `json:"tenant_name"`
+	AccountTarget string   `json:"account_target,omitempty"`
+	Database      string   `json:"database"`
+	ObjectType    string   `json:"object_type,omitempty"` // default TABLE
+	ObjectNames   []string `json:"object_names"`
+}
+
+type ValidateObjectsResp struct {
+	Valid   []DBObjectInfo `json:"valid"`
+	Missing []string       `json:"missing"`
+}
+
+type DumpSourceMeta struct {
+	Version      string    `json:"version"`
+	ClusterName  string    `json:"cluster_name"`
+	TenantName   string    `json:"tenant_name"`
+	SystemAlias  string    `json:"system_alias,omitempty"`
+	CompatMode   string    `json:"compat_mode"`
+	Database     string    `json:"database"`
+	ContentMode  string    `json:"content_mode"` // data | ddl | ddl_data
+	Format       string    `json:"format"`       // csv | sql | cut | ddl
+	Objects      []string  `json:"objects,omitempty"`
+	ObjectTypes  []string  `json:"object_types,omitempty"`
+	ExportedBy   string    `json:"exported_by"`
+	ExportedAt   time.Time `json:"exported_at"`
+}
+
+type TransferDumpReq struct {
+	Engine              string   `json:"engine"`                        // quick | obdumper
+	ClusterName         string   `json:"cluster_name"`
+	TenantName          string   `json:"tenant_name"`
+	AccountTarget       string   `json:"account_target,omitempty"`
+	Database            string   `json:"database"`
+	ContentMode         string   `json:"content_mode"`                  // data | ddl | ddl_data | query
+	Format              string   `json:"format"`                        // quick: xlsx|csv|sql|md|txt|json ; pro: csv|sql|cut|ddl
+	AllObjects          bool     `json:"all_objects,omitempty"`         // --all
+	ObjectTypes         []string `json:"object_types,omitempty"`        // TABLE, VIEW, PROCEDURE, FUNCTION, TRIGGER, SEQUENCE...
+	ObjectNames         []string `json:"object_names,omitempty"`        // specific object names
+	ExcludeTables       []string `json:"exclude_tables,omitempty"`      // --exclude-table
+	QuerySQL            string   `json:"query_sql,omitempty"`           // --query-sql or quick SQL export
+	Where               string   `json:"where,omitempty"`               // --where
+	Partition           string   `json:"partition,omitempty"`           // --partition
+	IncludeColumns      []string `json:"include_columns,omitempty"`
+	ExcludeColumns      []string `json:"exclude_columns,omitempty"`
+	OutputPath          string   `json:"output_path"`                   // file path for quick, dir path for obdumper
+	ColumnSplitter      string   `json:"column_splitter,omitempty"`     // CSV/CUT splitter
+	ColumnQuote         string   `json:"column_quote,omitempty"`        // CSV quote / <4.3.5 delimiter
+	FileEncoding        string   `json:"file_encoding,omitempty"`       // UTF-8 | GBK
+	BlockSizeMB         int      `json:"block_size_mb,omitempty"`       // --block-size
+	SkipHeader          bool     `json:"skip_header,omitempty"`
+	Compress            bool     `json:"compress,omitempty"`
+	WeakRead            bool     `json:"weak_read,omitempty"`
+	Thread              int      `json:"thread,omitempty"`
+	Mem                 string   `json:"mem,omitempty"`
+	ToolVersion         string   `json:"tool_version,omitempty"`        // admin override only
+	IncludeDDLInSQL     bool     `json:"include_ddl_in_sql,omitempty"`  // quick .sql option
+	Background          bool     `json:"background,omitempty"`
+	Verbose             bool     `json:"verbose,omitempty"`
+}
+
+type TransferLoadReq struct {
+	ClusterName     string            `json:"cluster_name"`
+	TenantName      string            `json:"tenant_name"`
+	AccountTarget   string            `json:"account_target,omitempty"`
+	Database        string            `json:"database"`
+	SourceType      string            `json:"source_type"`               // dump_dir | external_csv | sql_file
+	InputPath       string            `json:"input_path"`
+	ContentMode     string            `json:"content_mode"`              // data | ddl | ddl_data
+	Format          string            `json:"format"`                    // csv | sql | cut | ddl
+	TableNames      []string          `json:"table_names,omitempty"`     // target table(s)
+	RemapTables     map[string]string `json:"remap_tables,omitempty"`    // old->new (--remap-table)
+	ColumnSplitter  string            `json:"column_splitter,omitempty"`
+	ColumnQuote     string            `json:"column_quote,omitempty"`
+	FileEncoding    string            `json:"file_encoding,omitempty"`
+	SkipHeader      int               `json:"skip_header,omitempty"`
+	SkipFooter      int               `json:"skip_footer,omitempty"`
+	DateFormat      string            `json:"date_format,omitempty"`
+	MaxErrors       int               `json:"max_errors,omitempty"`
+	MaxDiscards     int               `json:"max_discards,omitempty"`
+	MaxTPS          int               `json:"max_tps,omitempty"`
+	BatchSize       int               `json:"batch_size,omitempty"`
+	Thread          int               `json:"thread,omitempty"`
+	Mem             string            `json:"mem,omitempty"`
+	ToolVersion     string            `json:"tool_version,omitempty"`
+	ConfirmTarget   string            `json:"confirm_target"`            // MUST equal "<cluster>/<tenant>"
+	Background      bool              `json:"background,omitempty"`
+	Verbose         bool              `json:"verbose,omitempty"`
+}
+
+type TransferPreflightReq struct {
+	TaskType string           `json:"task_type"` // dump | load
+	Dump     *TransferDumpReq `json:"dump,omitempty"`
+	Load     *TransferLoadReq `json:"load,omitempty"`
+}
+
+type TransferPreflightCheck struct {
+	Name    string `json:"name"`
+	Status  string `json:"status"` // ok | warn | error
+	Message string `json:"message"`
+}
+
+type TransferPreflightResp struct {
+	OK                 bool                     `json:"ok"`
+	HasWarnings        bool                     `json:"has_warnings"`
+	ResolvedToolTag    string                   `json:"resolved_tool_tag,omitempty"`
+	ResolvedToolDir    string                   `json:"resolved_tool_dir,omitempty"`
+	EffectiveThread    int                      `json:"effective_thread,omitempty"`
+	EffectiveMem       string                   `json:"effective_mem,omitempty"`
+	EffectiveWeakRead  bool                     `json:"effective_weak_read,omitempty"`
+	EstimatedRows      int64                    `json:"estimated_rows,omitempty"`
+	SuggestSwitchToPro bool                     `json:"suggest_switch_to_pro,omitempty"`
+	SourceMeta         *DumpSourceMeta          `json:"source_meta,omitempty"`
+	CrossTenantWarning string                   `json:"cross_tenant_warning,omitempty"`
+	EquivalentCLI      string                   `json:"equivalent_cli"`
+	Checks             []TransferPreflightCheck `json:"checks"`
+}
+
+type TransferTaskInfo struct {
+	ID            string     `json:"id"`
+	TaskType      string     `json:"task_type"` // dump | load
+	Engine        string     `json:"engine"`    // quick | obdumper | obloader
+	OSUID         uint32     `json:"os_uid"`
+	OSUser        string     `json:"os_user"`
+	ClusterName   string     `json:"cluster_name"`
+	TenantName    string     `json:"tenant_name"`
+	AccountUser   string     `json:"account_user"`
+	ToolVersion   string     `json:"tool_version"`
+	ParamsSummary string     `json:"params_summary"`
+	OutputOrInput string     `json:"output_or_input"`
+	Status        string     `json:"status"` // running | success | failed | canceled
+	LogPath       string     `json:"log_path"`
+	ProgressLine  string     `json:"progress_line,omitempty"`
+	RowsProcessed int64      `json:"rows_processed,omitempty"`
+	BytesWritten  int64      `json:"bytes_written,omitempty"`
+	StartedAt     time.Time  `json:"started_at"`
+	FinishedAt    *time.Time `json:"finished_at,omitempty"`
+}
+
+type TransferTaskLogsResp struct {
+	TaskID       string `json:"task_id"`
+	Status       string `json:"status"`
+	ProgressLine string `json:"progress_line,omitempty"`
+	Content      string `json:"content"`
+	Truncated    bool   `json:"truncated,omitempty"`
 }

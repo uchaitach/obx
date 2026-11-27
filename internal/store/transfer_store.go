@@ -1,0 +1,267 @@
+package store
+
+import (
+	"database/sql"
+	"errors"
+	"fmt"
+	"strings"
+	"time"
+
+	"obtool/internal/protocol"
+)
+
+type TransferTaskRecord struct {
+	ID            string
+	TaskType      string // dump | load
+	OSUID         uint32
+	OSUser        string
+	TenantID      int64
+	AccountID     int64
+	ClusterName   string
+	TenantName    string
+	AccountUser   string
+	ToolVersion   string
+	ParamsSummary string
+	OutputOrInput string
+	Status        string // running | success | failed | canceled
+	LogPath       string
+	StartedAt     time.Time
+	FinishedAt    *time.Time
+}
+
+func (s *Store) CreateTransferTask(rec TransferTaskRecord) error {
+	var accID any
+	if rec.AccountID > 0 {
+		accID = rec.AccountID
+	}
+	_, err := s.db.Exec(`
+		INSERT INTO transfer_tasks (
+			id, task_type, os_uid, os_user, tenant_id, account_id,
+			tool_version, params_summary, output_or_input, status, log_path, started_at
+		) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, CURRENT_TIMESTAMP)
+	`, rec.ID, rec.TaskType, rec.OSUID, rec.OSUser, rec.TenantID, accID,
+		rec.ToolVersion, rec.ParamsSummary, rec.OutputOrInput, rec.Status, rec.LogPath)
+	return err
+}
+
+func (s *Store) UpdateTransferTaskStatus(id, status, paramsSummary string) error {
+	finished := status == "success" || status == "failed" || status == "canceled"
+	if finished {
+		if paramsSummary != "" {
+			_, err := s.db.Exec(`
+				UPDATE transfer_tasks
+				SET status = ?, params_summary = ?, finished_at = CURRENT_TIMESTAMP
+				WHERE id = ?
+			`, status, paramsSummary, id)
+			return err
+		}
+		_, err := s.db.Exec(`
+			UPDATE transfer_tasks
+			SET status = ?, finished_at = CURRENT_TIMESTAMP
+			WHERE id = ?
+		`, status, id)
+		return err
+	}
+	if paramsSummary != "" {
+		_, err := s.db.Exec(`UPDATE transfer_tasks SET status = ?, params_summary = ? WHERE id = ?`, status, paramsSummary, id)
+		return err
+	}
+	_, err := s.db.Exec(`UPDATE transfer_tasks SET status = ? WHERE id = ?`, status, id)
+	return err
+}
+
+func (s *Store) GetTransferTask(id string) (*TransferTaskRecord, error) {
+	var r TransferTaskRecord
+	var accID sql.NullInt64
+	var accUser sql.NullString
+	var fin sql.NullTime
+	err := s.db.QueryRow(`
+		SELECT tt.id, tt.task_type, tt.os_uid, tt.os_user, tt.tenant_id, tt.account_id,
+		       c.cluster_name, t.tenant_name, ta.username,
+		       tt.tool_version, tt.params_summary, tt.output_or_input, tt.status, tt.log_path,
+		       tt.started_at, tt.finished_at
+		FROM transfer_tasks tt
+		JOIN tenants t ON tt.tenant_id = t.id
+		JOIN clusters c ON t.cluster_id = c.id
+		LEFT JOIN tenant_accounts ta ON tt.account_id = ta.id
+		WHERE tt.id = ?
+	`, id).Scan(
+		&r.ID, &r.TaskType, &r.OSUID, &r.OSUser, &r.TenantID, &accID,
+		&r.ClusterName, &r.TenantName, &accUser,
+		&r.ToolVersion, &r.ParamsSummary, &r.OutputOrInput, &r.Status, &r.LogPath,
+		&r.StartedAt, &fin,
+	)
+	if errors.Is(err, sql.ErrNoRows) {
+		return nil, nil
+	}
+	if err != nil {
+		return nil, err
+	}
+	if accID.Valid {
+		r.AccountID = accID.Int64
+	}
+	if accUser.Valid {
+		r.AccountUser = accUser.String
+	}
+	if fin.Valid {
+		t := fin.Time
+		r.FinishedAt = &t
+	}
+	return &r, nil
+}
+
+func (s *Store) ListTransferTasks(osUID uint32, isAdmin bool, status string, limit int) ([]TransferTaskRecord, error) {
+	if limit <= 0 {
+		limit = 50
+	}
+	q := `
+		SELECT tt.id, tt.task_type, tt.os_uid, tt.os_user, tt.tenant_id, tt.account_id,
+		       c.cluster_name, t.tenant_name, ta.username,
+		       tt.tool_version, tt.params_summary, tt.output_or_input, tt.status, tt.log_path,
+		       tt.started_at, tt.finished_at
+		FROM transfer_tasks tt
+		JOIN tenants t ON tt.tenant_id = t.id
+		JOIN clusters c ON t.cluster_id = c.id
+		LEFT JOIN tenant_accounts ta ON tt.account_id = ta.id
+		WHERE 1=1
+	`
+	var args []any
+	if !isAdmin {
+		q += ` AND tt.os_uid = ?`
+		args = append(args, osUID)
+	}
+	if status != "" {
+		q += ` AND tt.status = ?`
+		args = append(args, status)
+	}
+	q += ` ORDER BY tt.started_at DESC LIMIT ?`
+	args = append(args, limit)
+
+	rows, err := s.db.Query(q, args...)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+
+	var out []TransferTaskRecord
+	for rows.Next() {
+		var r TransferTaskRecord
+		var accID sql.NullInt64
+		var accUser sql.NullString
+		var fin sql.NullTime
+		if err := rows.Scan(
+			&r.ID, &r.TaskType, &r.OSUID, &r.OSUser, &r.TenantID, &accID,
+			&r.ClusterName, &r.TenantName, &accUser,
+			&r.ToolVersion, &r.ParamsSummary, &r.OutputOrInput, &r.Status, &r.LogPath,
+			&r.StartedAt, &fin,
+		); err != nil {
+			return nil, err
+		}
+		if accID.Valid {
+			r.AccountID = accID.Int64
+		}
+		if accUser.Valid {
+			r.AccountUser = accUser.String
+		}
+		if fin.Valid {
+			t := fin.Time
+			r.FinishedAt = &t
+		}
+		out = append(out, r)
+	}
+	return out, rows.Err()
+}
+
+// ResolveToolVersion implements 3-tier routing:
+// 1. explicitTag (admin override)
+// 2. clusterBoundTag (cluster strong binding)
+// 3. obVersion range match (e.g. "4.x", "2.x,3.x", "*")
+// 4. default enabled tool of the given kind
+func (s *Store) ResolveToolVersion(toolKind, explicitTag, clusterBoundTag, obVersion string) (*protocol.ToolVersionInfo, error) {
+	all, err := s.ListToolVersions()
+	if err != nil {
+		return nil, err
+	}
+	var cands []protocol.ToolVersionInfo
+	for _, tv := range all {
+		if !tv.Enabled {
+			continue
+		}
+		if tv.ToolKind == toolKind || ((toolKind == "obdumper" || toolKind == "obloader") && tv.ToolKind == "ob-loader-dumper") {
+			cands = append(cands, tv)
+		}
+	}
+	if len(cands) == 0 {
+		return nil, fmt.Errorf("未注册可用的 %s 工具版本（请先通过 obx tool register 登记）", toolKind)
+	}
+
+	// Tier 1: explicit override
+	if strings.TrimSpace(explicitTag) != "" {
+		for i := range cands {
+			if cands[i].VersionTag == strings.TrimSpace(explicitTag) {
+				return &cands[i], nil
+			}
+		}
+		return nil, fmt.Errorf("指定的 %s 版本标签 %q 未注册", toolKind, explicitTag)
+	}
+
+	// Tier 2: cluster bound version
+	if strings.TrimSpace(clusterBoundTag) != "" {
+		for i := range cands {
+			if cands[i].VersionTag == strings.TrimSpace(clusterBoundTag) {
+				return &cands[i], nil
+			}
+		}
+		return nil, fmt.Errorf("集群绑定的 %s 版本标签 %q 未注册", toolKind, clusterBoundTag)
+	}
+
+	// Tier 3: OB version range match (specific range takes precedence over "*")
+	var wildcardMatch *protocol.ToolVersionInfo
+	for i := range cands {
+		rng := strings.TrimSpace(cands[i].OBVersionRange)
+		if rng == "" || rng == "*" {
+			if wildcardMatch == nil || cands[i].IsDefault {
+				tv := cands[i]
+				wildcardMatch = &tv
+			}
+			continue
+		}
+		if matchOBRange(obVersion, rng) {
+			return &cands[i], nil
+		}
+	}
+
+	// Tier 4: default tool
+	for i := range cands {
+		if cands[i].IsDefault {
+			return &cands[i], nil
+		}
+	}
+	if wildcardMatch != nil {
+		return wildcardMatch, nil
+	}
+	return &cands[0], nil
+}
+
+func matchOBRange(obVersion, rangeExpr string) bool {
+	v := strings.TrimPrefix(strings.TrimSpace(obVersion), "v")
+	if v == "" {
+		return false
+	}
+	maj := strings.Split(v, ".")[0]
+	for _, part := range strings.Split(rangeExpr, ",") {
+		p := strings.TrimSpace(strings.TrimPrefix(part, "v"))
+		if p == "*" {
+			return true
+		}
+		if strings.HasSuffix(p, ".x") || strings.HasSuffix(p, ".*") {
+			prefix := strings.TrimSuffix(strings.TrimSuffix(p, ".x"), ".*")
+			if strings.HasPrefix(v, prefix+".") || maj == prefix {
+				return true
+			}
+		} else if strings.HasPrefix(v, p) {
+			return true
+		}
+	}
+	return false
+}

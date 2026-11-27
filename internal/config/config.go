@@ -27,6 +27,8 @@ type SecurityConfig struct {
 	RevealBurnSeconds               int  `yaml:"reveal_burn_seconds"`
 	AllowManualPwdForUnmanagedTest  bool `yaml:"allow_manual_pwd_for_unmanaged_in_test"`
 	MaxOnboardProbeAttempts         int  `yaml:"max_onboard_probe_attempts"`
+	AllowOperatorLoadInProd         bool `yaml:"allow_operator_load_in_prod"`
+	QuickExportMaxRows              int  `yaml:"quick_export_max_rows"`
 }
 
 type RoleSubject struct {
@@ -92,6 +94,8 @@ func DefaultConfig(env string) (*Config, error) {
 			RevealBurnSeconds:               30,
 			AllowManualPwdForUnmanagedTest:  true,
 			MaxOnboardProbeAttempts:         3,
+			AllowOperatorLoadInProd:         false,
+			QuickExportMaxRows:              100000,
 		},
 		OSRoleMapping: OSRoleMapping{
 			Admin:    RoleSubject{Users: []string{"root"}, Groups: []string{}},
@@ -127,6 +131,9 @@ func Load(path string) (*Config, error) {
 	}
 	if cfg.Security.MaxOnboardProbeAttempts <= 0 {
 		cfg.Security.MaxOnboardProbeAttempts = 3
+	}
+	if cfg.Security.QuickExportMaxRows <= 0 {
+		cfg.Security.QuickExportMaxRows = 100000
 	}
 	return &cfg, nil
 }

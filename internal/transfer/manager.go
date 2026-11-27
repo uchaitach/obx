@@ -1,0 +1,641 @@
+package transfer
+
+import (
+	"bufio"
+	"context"
+	"crypto/rand"
+	"encoding/hex"
+	"encoding/json"
+	"fmt"
+	"io"
+	"os"
+	"os/exec"
+	"path/filepath"
+	"strings"
+	"sync"
+	"time"
+
+	"obtool/internal/auth"
+	"obtool/internal/config"
+	"obtool/internal/protocol"
+	"obtool/internal/store"
+	"obtool/internal/transfer/quickexport"
+)
+
+type runningState struct {
+	engine       string
+	cancel       context.CancelFunc
+	pid          int
+	progressLine string
+	rows         int64
+	bytes        int64
+	canceled     bool
+	mu           sync.Mutex
+}
+
+func (rs *runningState) setProgress(line string, rows, bytes int64) {
+	rs.mu.Lock()
+	defer rs.mu.Unlock()
+	if line != "" {
+		rs.progressLine = line
+	}
+	if rows > 0 {
+		rs.rows = rows
+	}
+	if bytes > 0 {
+		rs.bytes = bytes
+	}
+}
+
+func (rs *runningState) snapshot() (engine, line string, rows, bytes int64) {
+	rs.mu.Lock()
+	defer rs.mu.Unlock()
+	return rs.engine, rs.progressLine, rs.rows, rs.bytes
+}
+
+type SavedTaskRequest struct {
+	TaskType string                    `json:"task_type"` // dump | load
+	Dump     *protocol.TransferDumpReq `json:"dump,omitempty"`
+	Load     *protocol.TransferLoadReq `json:"load,omitempty"`
+}
+
+type StartContext struct {
+	OSUID       uint32
+	OSGID       uint32
+	OSUser      string
+	Role        auth.Role
+	Cluster     *store.ClusterRecord
+	Tenant      *store.TenantRecord
+	Account     *store.AccountRecord
+	Password    string
+	SysUser     string
+	SysPassword string
+	HasSysCred  bool
+	Retry       bool
+}
+
+type Manager struct {
+	cfg *config.Config
+	st  *store.Store
+
+	mu      sync.RWMutex
+	running map[string]*runningState
+}
+
+func NewManager(cfg *config.Config, st *store.Store) *Manager {
+	return &Manager{
+		cfg:     cfg,
+		st:      st,
+		running: make(map[string]*runningState),
+	}
+}
+
+func (m *Manager) taskWorkRoot() string {
+	if m.cfg.Daemon.TaskWorkDir != "" {
+		return m.cfg.Daemon.TaskWorkDir
+	}
+	return "/var/lib/obx/jobs"
+}
+
+func newTaskID(prefix string) string {
+	var b [4]byte
+	_, _ = rand.Read(b[:])
+	return fmt.Sprintf("%s-%s-%s", prefix, time.Now().Format("20060102-150405"), hex.EncodeToString(b[:]))
+}
+
+func (m *Manager) StartDump(sc StartContext, req protocol.TransferDumpReq) (*protocol.TransferTaskInfo, error) {
+	engine := strings.ToLower(strings.TrimSpace(req.Engine))
+	if engine == "" {
+		engine = "obdumper"
+	}
+	req.Engine = engine
+
+	if err := validateSafePath(req.OutputPath); err != nil {
+		return nil, err
+	}
+
+	var tool *protocol.ToolVersionInfo
+	if engine != "quick" {
+		explicit := ""
+		if sc.Role == auth.RoleAdmin {
+			explicit = req.ToolVersion
+		}
+		tv, err := m.st.ResolveToolVersion("obdumper", explicit, sc.Cluster.BoundToolVersion, sc.Cluster.OBVersion)
+		if err != nil {
+			return nil, err
+		}
+		if err := checkToolHealth(tv, "obdumper"); err != nil {
+			return nil, err
+		}
+		tool = tv
+	}
+
+	compiled, err := CompileDumpCommand(CompileDumpInput{
+		Req:         req,
+		Host:        sc.Cluster.OBProxyHost,
+		Port:        sc.Cluster.OBProxyPort,
+		ClusterName: sc.Cluster.ClusterName,
+		TenantName:  sc.Tenant.TenantName,
+		CompatMode:  sc.Tenant.CompatMode,
+		OBVersion:   sc.Cluster.OBVersion,
+		AccountUser: sc.Account.Username,
+		SysUser:     sc.SysUser,
+		Tool:        tool,
+		Role:        sc.Role,
+		Cfg:         m.cfg,
+		Retry:       sc.Retry,
+	})
+	if err != nil {
+		return nil, err
+	}
+	if compiled.NeedSysCred && !sc.HasSysCred {
+		return nil, fmt.Errorf("集群 %s 为 OB %s (< 4.0)，需要已纳管的 sys 租户只读凭据", sc.Cluster.ClusterName, sc.Cluster.OBVersion)
+	}
+
+	taskID := newTaskID("dump")
+	taskDir := filepath.Join(m.taskWorkRoot(), taskID)
+	if err := os.MkdirAll(taskDir, 0o700); err != nil {
+		return nil, fmt.Errorf("创建任务工作目录失败: %w", err)
+	}
+	logPath := filepath.Join(taskDir, "task.log")
+	if err := saveTaskRequest(taskDir, SavedTaskRequest{TaskType: "dump", Dump: &req}); err != nil {
+		return nil, err
+	}
+
+	rec := store.TransferTaskRecord{
+		ID:            taskID,
+		TaskType:      "dump",
+		OSUID:         sc.OSUID,
+		OSUser:        sc.OSUser,
+		TenantID:      sc.Tenant.ID,
+		AccountID:     sc.Account.ID,
+		ClusterName:   sc.Cluster.ClusterName,
+		TenantName:    sc.Tenant.TenantName,
+		AccountUser:   sc.Account.Username,
+		ToolVersion:   compiled.ToolVersion,
+		ParamsSummary: compiled.EquivalentCLI,
+		OutputOrInput: req.OutputPath,
+		Status:        "running",
+		LogPath:       logPath,
+		StartedAt:     time.Now(),
+	}
+	if err := m.st.CreateTransferTask(rec); err != nil {
+		return nil, err
+	}
+
+	ctx, cancel := context.WithCancel(context.Background())
+	rs := &runningState{
+		engine:       engine,
+		cancel:       cancel,
+		progressLine: "任务已启动，正在初始化...",
+	}
+	m.mu.Lock()
+	m.running[taskID] = rs
+	m.mu.Unlock()
+
+	if engine == "quick" {
+		go m.runQuickDump(ctx, taskID, logPath, rs, sc, req, compiled)
+	} else {
+		go m.runProProcess(ctx, taskID, taskDir, logPath, rs, sc, compiled, &req, true)
+	}
+
+	return m.buildTaskInfo(rec), nil
+}
+
+func (m *Manager) StartLoad(sc StartContext, req protocol.TransferLoadReq) (*protocol.TransferTaskInfo, error) {
+	if !auth.CanLoadInEnv(sc.Role, m.cfg.Env, m.cfg.Security.AllowOperatorLoadInProd) {
+		return nil, fmt.Errorf("FORBIDDEN: 当前环境 (%s) 禁止角色 %s 执行数据导入", m.cfg.Env, sc.Role)
+	}
+	expectedConfirm := fmt.Sprintf("%s/%s", sc.Cluster.ClusterName, sc.Tenant.TenantName)
+	if strings.TrimSpace(req.ConfirmTarget) != expectedConfirm {
+		return nil, fmt.Errorf("导入二次确认不匹配：必须精确输入目标 %q", expectedConfirm)
+	}
+	if err := validateSafePath(req.InputPath); err != nil {
+		return nil, err
+	}
+	if _, err := os.Stat(req.InputPath); err != nil {
+		return nil, fmt.Errorf("导入源路径不可访问: %w", err)
+	}
+
+	explicit := ""
+	if sc.Role == auth.RoleAdmin {
+		explicit = req.ToolVersion
+	}
+	tv, err := m.st.ResolveToolVersion("obloader", explicit, sc.Cluster.BoundToolVersion, sc.Cluster.OBVersion)
+	if err != nil {
+		return nil, err
+	}
+	if err := checkToolHealth(tv, "obloader"); err != nil {
+		return nil, err
+	}
+
+	compiled, err := CompileLoadCommand(CompileLoadInput{
+		Req:         req,
+		Host:        sc.Cluster.OBProxyHost,
+		Port:        sc.Cluster.OBProxyPort,
+		ClusterName: sc.Cluster.ClusterName,
+		TenantName:  sc.Tenant.TenantName,
+		CompatMode:  sc.Tenant.CompatMode,
+		OBVersion:   sc.Cluster.OBVersion,
+		AccountUser: sc.Account.Username,
+		SysUser:     sc.SysUser,
+		Tool:        tv,
+		Role:        sc.Role,
+		Cfg:         m.cfg,
+		Retry:       sc.Retry,
+	})
+	if err != nil {
+		return nil, err
+	}
+	if compiled.NeedSysCred && !sc.HasSysCred {
+		return nil, fmt.Errorf("集群 %s 为 OB %s (< 4.0)，需要已纳管的 sys 租户只读凭据", sc.Cluster.ClusterName, sc.Cluster.OBVersion)
+	}
+
+	taskID := newTaskID("load")
+	taskDir := filepath.Join(m.taskWorkRoot(), taskID)
+	if err := os.MkdirAll(taskDir, 0o700); err != nil {
+		return nil, fmt.Errorf("创建任务工作目录失败: %w", err)
+	}
+	logPath := filepath.Join(taskDir, "task.log")
+	if err := saveTaskRequest(taskDir, SavedTaskRequest{TaskType: "load", Load: &req}); err != nil {
+		return nil, err
+	}
+
+	rec := store.TransferTaskRecord{
+		ID:            taskID,
+		TaskType:      "load",
+		OSUID:         sc.OSUID,
+		OSUser:        sc.OSUser,
+		TenantID:      sc.Tenant.ID,
+		AccountID:     sc.Account.ID,
+		ClusterName:   sc.Cluster.ClusterName,
+		TenantName:    sc.Tenant.TenantName,
+		AccountUser:   sc.Account.Username,
+		ToolVersion:   compiled.ToolVersion,
+		ParamsSummary: compiled.EquivalentCLI,
+		OutputOrInput: req.InputPath,
+		Status:        "running",
+		LogPath:       logPath,
+		StartedAt:     time.Now(),
+	}
+	if err := m.st.CreateTransferTask(rec); err != nil {
+		return nil, err
+	}
+
+	ctx, cancel := context.WithCancel(context.Background())
+	rs := &runningState{
+		engine:       "obloader",
+		cancel:       cancel,
+		progressLine: "导入任务已启动，正在初始化...",
+	}
+	m.mu.Lock()
+	m.running[taskID] = rs
+	m.mu.Unlock()
+
+	go m.runProProcess(ctx, taskID, taskDir, logPath, rs, sc, compiled, nil, false)
+	return m.buildTaskInfo(rec), nil
+}
+
+func (m *Manager) runQuickDump(ctx context.Context, taskID, logPath string, rs *runningState, sc StartContext, req protocol.TransferDumpReq, compiled *CompiledCommand) {
+	defer func() {
+		m.mu.Lock()
+		delete(m.running, taskID)
+		m.mu.Unlock()
+	}()
+
+	lf, err := os.OpenFile(logPath, os.O_CREATE|os.O_WRONLY|os.O_APPEND, 0o600)
+	if err != nil {
+		_ = m.st.UpdateTransferTaskStatus(taskID, "failed", "")
+		return
+	}
+	defer lf.Close()
+
+	res, runErr := quickexport.Run(ctx, quickexport.Options{
+		Host:            sc.Cluster.OBProxyHost,
+		Port:            sc.Cluster.OBProxyPort,
+		ClusterName:     sc.Cluster.ClusterName,
+		TenantName:      sc.Tenant.TenantName,
+		CompatMode:      sc.Tenant.CompatMode,
+		Username:        sc.Account.Username,
+		Password:        sc.Password,
+		Database:        req.Database,
+		IsViewer:        sc.Role == auth.RoleViewer,
+		WeakRead:        compiled.Quota.WeakRead,
+		ContentMode:     req.ContentMode,
+		Format:          req.Format,
+		Tables:          req.ObjectNames,
+		QuerySQL:        req.QuerySQL,
+		Where:           req.Where,
+		IncludeColumns:  req.IncludeColumns,
+		ExcludeColumns:  req.ExcludeColumns,
+		IncludeDDLInSQL: req.IncludeDDLInSQL,
+		OutputPath:      req.OutputPath,
+		MaxRows:         m.cfg.Security.QuickExportMaxRows,
+		OwnerUID:        int(sc.OSUID),
+		OwnerGID:        int(sc.OSGID),
+		LogWriter:       lf,
+		ProgressCb: func(rows int64, line string) {
+			rs.setProgress(line, rows, 0)
+		},
+	})
+	sc.Password = ""
+	sc.SysPassword = ""
+
+	if runErr != nil {
+		rs.mu.Lock()
+		wasCanceled := rs.canceled || ctx.Err() != nil
+		rs.mu.Unlock()
+		if wasCanceled {
+			fmt.Fprintf(lf, "\n[CANCELED] 任务已被用户中止\n")
+			_ = m.st.UpdateTransferTaskStatus(taskID, "canceled", "")
+		} else {
+			fmt.Fprintf(lf, "\n[FAILED] %v\n", runErr)
+			_ = m.st.UpdateTransferTaskStatus(taskID, "failed", "")
+		}
+		return
+	}
+
+	rs.setProgress(fmt.Sprintf("导出完成: %d 行, %d 字节", res.RowsExported, res.BytesWritten), res.RowsExported, res.BytesWritten)
+	_ = m.st.UpdateTransferTaskStatus(taskID, "success", "")
+}
+
+func (m *Manager) runProProcess(ctx context.Context, taskID, taskDir, logPath string, rs *runningState, sc StartContext, compiled *CompiledCommand, dumpReq *protocol.TransferDumpReq, isDump bool) {
+	defer func() {
+		m.mu.Lock()
+		delete(m.running, taskID)
+		m.mu.Unlock()
+	}()
+
+	lf, err := os.OpenFile(logPath, os.O_CREATE|os.O_WRONLY|os.O_APPEND, 0o600)
+	if err != nil {
+		_ = m.st.UpdateTransferTaskStatus(taskID, "failed", "")
+		return
+	}
+	defer lf.Close()
+
+	// Create isolated 0700 credential directory in /tmp (owned by _obxrunner when daemon runs as root)
+	// so _obxrunner can read it without ever granting traversal access into /var/lib/obx (0700 root:root).
+	credDir, err := os.MkdirTemp("", "obx-job-cred-*")
+	if err != nil {
+		fmt.Fprintf(lf, "[FAILED] 创建隔离凭据目录失败: %v\n", err)
+		_ = m.st.UpdateTransferTaskStatus(taskID, "failed", "")
+		return
+	}
+	_ = os.Chmod(credDir, 0o700)
+	defer os.RemoveAll(credDir)
+
+	credFile := filepath.Join(credDir, "cred.env")
+	var credContent strings.Builder
+	fmt.Fprintf(&credContent, "OBX_DB_PASSWORD=%s\n", sc.Password)
+	if compiled.NeedSysCred && sc.HasSysCred {
+		fmt.Fprintf(&credContent, "OBX_SYS_USER=%s\n", sc.SysUser)
+		fmt.Fprintf(&credContent, "OBX_SYS_PASSWORD=%s\n", sc.SysPassword)
+	}
+	if err := os.WriteFile(credFile, []byte(credContent.String()), 0o600); err != nil {
+		fmt.Fprintf(lf, "[FAILED] 写入隔离凭据失败: %v\n", err)
+		_ = m.st.UpdateTransferTaskStatus(taskID, "failed", "")
+		return
+	}
+	sc.Password = ""
+	sc.SysPassword = ""
+
+	if isDump && dumpReq != nil {
+		if err := os.MkdirAll(dumpReq.OutputPath, 0o755); err != nil {
+			fmt.Fprintf(lf, "[FAILED] 创建导出目录失败: %v\n", err)
+			_ = m.st.UpdateTransferTaskStatus(taskID, "failed", "")
+			return
+		}
+	}
+
+	if rUID, rGID, ok := lookupRunnerUGID(m.cfg.Daemon.RunnerUser); ok {
+		_ = os.Chown(credDir, rUID, rGID)
+		_ = os.Chown(credFile, rUID, rGID)
+		if isDump && dumpReq != nil {
+			_ = os.Chown(dumpReq.OutputPath, rUID, rGID)
+		}
+	}
+
+	fmt.Fprintf(lf, "[%s] 启动 %s %s\n", time.Now().Format("15:04:05"), filepath.Base(compiled.BinaryPath), compiled.ToolVersion)
+	fmt.Fprintf(lf, "[%s] 等价命令: %s\n", time.Now().Format("15:04:05"), compiled.EquivalentCLI)
+	fmt.Fprintf(lf, "[%s] 参数列表: %s\n", time.Now().Format("15:04:05"), strings.Join(compiled.Args, " "))
+
+	cmd := exec.Command(compiled.BinaryPath, compiled.Args...)
+	configureProcAttr(cmd, m.cfg.Daemon.RunnerUser)
+
+	env := []string{
+		"PATH=" + os.Getenv("PATH"),
+		"LANG=en_US.UTF-8",
+		"OBX_CRED_FILE=" + credFile,
+		"OBX_MEM=" + compiled.Quota.Mem,
+	}
+	if compiled.JavaHome != "" {
+		env = append(env, "JAVA_HOME="+compiled.JavaHome)
+		env = append(env, "PATH="+filepath.Join(compiled.JavaHome, "bin")+":"+os.Getenv("PATH"))
+	}
+	if compiled.GCOpts != "" {
+		env = append(env, "JAVA_OPTS="+compiled.GCOpts+" -Xmx"+compiled.Quota.Mem)
+	} else {
+		env = append(env, "JAVA_OPTS=-Xmx"+compiled.Quota.Mem)
+	}
+	cmd.Env = env
+
+	pr, pw := io.Pipe()
+	cmd.Stdout = pw
+	cmd.Stderr = pw
+
+	if err := cmd.Start(); err != nil {
+		_ = pw.Close()
+		_ = pr.Close()
+		fmt.Fprintf(lf, "[FAILED] 启动进程失败: %v\n", err)
+		_ = m.st.UpdateTransferTaskStatus(taskID, "failed", "")
+		return
+	}
+
+	rs.mu.Lock()
+	rs.pid = cmd.Process.Pid
+	rs.mu.Unlock()
+
+	// Monitor context cancellation to kill entire process group
+	doneCh := make(chan struct{})
+	go func() {
+		select {
+		case <-ctx.Done():
+			killProcessGroup(cmd.Process.Pid)
+		case <-doneCh:
+		}
+	}()
+
+	// Stream child output silently to log file while updating compact progress line
+	scanDone := make(chan struct{})
+	go func() {
+		defer close(scanDone)
+		scanner := bufio.NewScanner(pr)
+		scanner.Buffer(make([]byte, 64*1024), 1024*1024)
+		for scanner.Scan() {
+			line := scanner.Text()
+			fmt.Fprintln(lf, line)
+			trimmed := strings.TrimSpace(line)
+			if trimmed != "" {
+				rs.setProgress(trimmed, 0, 0)
+			}
+		}
+	}()
+
+	waitErr := cmd.Wait()
+	close(doneCh)
+	_ = pw.Close()
+	<-scanDone
+	_ = pr.Close()
+
+	rs.mu.Lock()
+	wasCanceled := rs.canceled || ctx.Err() != nil
+	rs.mu.Unlock()
+
+	if wasCanceled {
+		fmt.Fprintf(lf, "\n[CANCELED] 任务已被用户中止\n")
+		_ = m.st.UpdateTransferTaskStatus(taskID, "canceled", "")
+		return
+	}
+	if waitErr != nil {
+		fmt.Fprintf(lf, "\n[FAILED] 进程退出异常: %v\n", waitErr)
+		_ = m.st.UpdateTransferTaskStatus(taskID, "failed", "")
+		return
+	}
+
+	// Write source metadata fingerprint and transfer ownership to initiating user
+	if isDump && dumpReq != nil {
+		_ = WriteDumpSourceMeta(dumpReq.OutputPath, protocol.DumpSourceMeta{
+			Version:     "1",
+			ClusterName: sc.Cluster.ClusterName,
+			TenantName:  sc.Tenant.TenantName,
+			SystemAlias: sc.Tenant.Alias,
+			CompatMode:  sc.Tenant.CompatMode,
+			Database:    dumpReq.Database,
+			ContentMode: dumpReq.ContentMode,
+			Format:      dumpReq.Format,
+			Objects:     dumpReq.ObjectNames,
+			ObjectTypes: dumpReq.ObjectTypes,
+			ExportedBy:  sc.OSUser,
+			ExportedAt:  time.Now(),
+		})
+		chownRecursive(dumpReq.OutputPath, int(sc.OSUID), int(sc.OSGID))
+	}
+
+	fmt.Fprintf(lf, "\n[SUCCESS] 任务执行完成\n")
+	_ = m.st.UpdateTransferTaskStatus(taskID, "success", "")
+}
+
+func (m *Manager) CancelTask(taskID string) error {
+	m.mu.RLock()
+	rs, ok := m.running[taskID]
+	m.mu.RUnlock()
+	if !ok {
+		return fmt.Errorf("任务 %s 当前未在运行中", taskID)
+	}
+	rs.mu.Lock()
+	rs.canceled = true
+	pid := rs.pid
+	cancel := rs.cancel
+	rs.mu.Unlock()
+	if cancel != nil {
+		cancel()
+	}
+	if pid > 0 {
+		killProcessGroup(pid)
+	}
+	return nil
+}
+
+func (m *Manager) LoadSavedRequest(taskID string) (*SavedTaskRequest, error) {
+	p := filepath.Join(m.taskWorkRoot(), taskID, "request.json")
+	b, err := os.ReadFile(p)
+	if err != nil {
+		return nil, fmt.Errorf("未找到任务 %s 的原始参数记录，无法续导: %w", taskID, err)
+	}
+	var req SavedTaskRequest
+	if err := json.Unmarshal(b, &req); err != nil {
+		return nil, err
+	}
+	return &req, nil
+}
+
+func (m *Manager) GetTaskInfo(rec store.TransferTaskRecord) *protocol.TransferTaskInfo {
+	return m.buildTaskInfo(rec)
+}
+
+func (m *Manager) buildTaskInfo(rec store.TransferTaskRecord) *protocol.TransferTaskInfo {
+	engine := "obdumper"
+	if rec.TaskType == "load" {
+		engine = "obloader"
+	} else if rec.ToolVersion == "quick-builtin" {
+		engine = "quick"
+	}
+	info := &protocol.TransferTaskInfo{
+		ID:            rec.ID,
+		TaskType:      rec.TaskType,
+		Engine:        engine,
+		OSUID:         rec.OSUID,
+		OSUser:        rec.OSUser,
+		ClusterName:   rec.ClusterName,
+		TenantName:    rec.TenantName,
+		AccountUser:   rec.AccountUser,
+		ToolVersion:   rec.ToolVersion,
+		ParamsSummary: rec.ParamsSummary,
+		OutputOrInput: rec.OutputOrInput,
+		Status:        rec.Status,
+		LogPath:       rec.LogPath,
+		StartedAt:     rec.StartedAt,
+		FinishedAt:    rec.FinishedAt,
+	}
+	m.mu.RLock()
+	rs, ok := m.running[rec.ID]
+	m.mu.RUnlock()
+	if ok {
+		eng, line, rows, bytes := rs.snapshot()
+		if eng != "" {
+			info.Engine = eng
+		}
+		info.ProgressLine = line
+		info.RowsProcessed = rows
+		info.BytesWritten = bytes
+	}
+	return info
+}
+
+func (m *Manager) ReadTaskLogs(rec store.TransferTaskRecord, tailLines int) (*protocol.TransferTaskLogsResp, error) {
+	if tailLines <= 0 {
+		tailLines = 120
+	}
+	data, err := os.ReadFile(rec.LogPath)
+	if err != nil {
+		if os.IsNotExist(err) {
+			return &protocol.TransferTaskLogsResp{
+				TaskID: rec.ID,
+				Status: rec.Status,
+			}, nil
+		}
+		return nil, err
+	}
+	lines := strings.Split(string(data), "\n")
+	truncated := false
+	if len(lines) > tailLines {
+		lines = lines[len(lines)-tailLines:]
+		truncated = true
+	}
+	info := m.buildTaskInfo(rec)
+	return &protocol.TransferTaskLogsResp{
+		TaskID:       rec.ID,
+		Status:       rec.Status,
+		ProgressLine: info.ProgressLine,
+		Content:      strings.Join(lines, "\n"),
+		Truncated:    truncated,
+	}, nil
+}
+
+func saveTaskRequest(taskDir string, req SavedTaskRequest) error {
+	b, err := json.MarshalIndent(req, "", "  ")
+	if err != nil {
+		return err
+	}
+	return os.WriteFile(filepath.Join(taskDir, "request.json"), b, 0o600)
+}

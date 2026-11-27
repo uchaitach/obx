@@ -430,6 +430,85 @@ func (c *Client) RenderProvisionHandoff(ctx context.Context, jobID string, req p
 	return &out, err
 }
 
+func (c *Client) InspectDatabases(ctx context.Context, req protocol.InspectDatabasesReq) (*protocol.InspectDatabasesResp, error) {
+	var out protocol.InspectDatabasesResp
+	err := c.doJSON(ctx, http.MethodPost, "/v1/transfer/inspect/databases", req, &out)
+	return &out, err
+}
+
+func (c *Client) InspectObjects(ctx context.Context, req protocol.InspectObjectsReq) (*protocol.InspectObjectsResp, error) {
+	var out protocol.InspectObjectsResp
+	err := c.doJSON(ctx, http.MethodPost, "/v1/transfer/inspect/objects", req, &out)
+	return &out, err
+}
+
+func (c *Client) ValidateObjects(ctx context.Context, req protocol.ValidateObjectsReq) (*protocol.ValidateObjectsResp, error) {
+	var out protocol.ValidateObjectsResp
+	err := c.doJSON(ctx, http.MethodPost, "/v1/transfer/validate-objects", req, &out)
+	return &out, err
+}
+
+func (c *Client) TransferPreflight(ctx context.Context, req protocol.TransferPreflightReq) (*protocol.TransferPreflightResp, error) {
+	var out protocol.TransferPreflightResp
+	err := c.doJSON(ctx, http.MethodPost, "/v1/transfer/preflight", req, &out)
+	return &out, err
+}
+
+func (c *Client) StartDump(ctx context.Context, req protocol.TransferDumpReq) (*protocol.TransferTaskInfo, error) {
+	var out protocol.TransferTaskInfo
+	err := c.doJSONWithTimeout(ctx, 2*time.Minute, http.MethodPost, "/v1/transfer/dump", req, &out)
+	return &out, err
+}
+
+func (c *Client) StartLoad(ctx context.Context, req protocol.TransferLoadReq) (*protocol.TransferTaskInfo, error) {
+	var out protocol.TransferTaskInfo
+	err := c.doJSONWithTimeout(ctx, 2*time.Minute, http.MethodPost, "/v1/transfer/load", req, &out)
+	return &out, err
+}
+
+func (c *Client) ListTransferTasks(ctx context.Context, status string, limit int) ([]protocol.TransferTaskInfo, error) {
+	q := url.Values{}
+	if status != "" {
+		q.Set("status", status)
+	}
+	if limit > 0 {
+		q.Set("limit", strconv.Itoa(limit))
+	}
+	path := "/v1/transfer/tasks"
+	if enc := q.Encode(); enc != "" {
+		path += "?" + enc
+	}
+	var out []protocol.TransferTaskInfo
+	err := c.doJSON(ctx, http.MethodGet, path, nil, &out)
+	return out, err
+}
+
+func (c *Client) GetTransferTask(ctx context.Context, taskID string) (*protocol.TransferTaskInfo, error) {
+	var out protocol.TransferTaskInfo
+	err := c.doJSON(ctx, http.MethodGet, "/v1/transfer/tasks/"+url.PathEscape(taskID), nil, &out)
+	return &out, err
+}
+
+func (c *Client) GetTransferTaskLogs(ctx context.Context, taskID string, tailLines int) (*protocol.TransferTaskLogsResp, error) {
+	path := "/v1/transfer/tasks/" + url.PathEscape(taskID) + "/logs"
+	if tailLines > 0 {
+		path += "?tail=" + strconv.Itoa(tailLines)
+	}
+	var out protocol.TransferTaskLogsResp
+	err := c.doJSON(ctx, http.MethodGet, path, nil, &out)
+	return &out, err
+}
+
+func (c *Client) CancelTransferTask(ctx context.Context, taskID string) error {
+	return c.doJSON(ctx, http.MethodPost, "/v1/transfer/tasks/"+url.PathEscape(taskID)+"/cancel", nil, nil)
+}
+
+func (c *Client) RetryTransferTask(ctx context.Context, taskID string) (*protocol.TransferTaskInfo, error) {
+	var out protocol.TransferTaskInfo
+	err := c.doJSON(ctx, http.MethodPost, "/v1/transfer/tasks/"+url.PathEscape(taskID)+"/retry", nil, &out)
+	return &out, err
+}
+
 // ConnectPTY opens an interactive PTY bridge over the UDS socket.
 func (c *Client) ConnectPTY(req protocol.ConnectPTYReq) (int, error) {
 	fd := int(os.Stdin.Fd())
