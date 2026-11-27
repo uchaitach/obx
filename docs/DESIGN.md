@@ -210,131 +210,75 @@ obtool/
 
 1. **OCP OpenAPI 对接规范（基于 OCP V4.1+ / V4.5）**：
    - **认证方式**：优先使用 **AK/SK 签名认证**（`Authorization: OCP-ACCESS-KEY-HMACSHA1 {AK}:{Signature}` + RFC1123 `Date`，严格按请求方法、Content-MD5、Content-Type、Date、Host、`x-ocp-headers`、URI+排序 Query 构造 `message` 计算 `HMAC-SHA1`），兼容 HTTP Basic 认证（AK/SK 加密存于 Vault）。
-   - **流控与容错**：识别 `HTTP 429` 与 `RateLimit-Reset` 响应头做指数退避重试，常规元数据同步缓存至本地 SQLite，避免高频请求打满 OCP 限流窗口。
+   - **流控与容错**：识别 `HTTP 429` 与 `RateLimit-Reset` 响应头做指数退避重试，常规元数据同步缓存至本地元库，避免高频请求打满 OCP 限流窗口。
    - **核心使用接口**：
-     - 集群与版本发现：`GET /api/v2/ob/clusters`
+     - 集群与版本/Zone 拓扑发现：`GET /api/v2/ob/clusters`、`GET /api/v2/ob/clusters/{id}`
      - 租户列表与详情：`GET /api/v2/ob/clusters/{id}/tenants`、`GET /api/v2/ob/tenants`
-     - Unit 规格与资源查询：查询可用 Unit 规格套餐与 Zone 资源水位
+     - Unit 规格套餐查询：`GET /api/v2/ob/unitSpecs`（按集群实时拉取规格选项，支持模糊筛选与勾选）
      - OBProxy 接入地址发现：`GET /api/v2/obproxy/clusters` 及关联集群关系
-     - 标准化建租户：`POST /api/v2/ob/clusters/{id}/tenants` 并轮询异步任务实例状态 `GET /api/v2/tasks/instances/{taskId}`（注意：OCP 创建租户后不会明文返回或同步工具所需的自定义运维用户，由 `obx` 紧接着直连新租户接管初始化）。
+     - 标准化建租户：`POST /api/v2/ob/clusters/{id}/tenants` 并轮询异步任务实例状态 `GET /api/v2/tasks/instances/{taskId}`（注意：OCP 创建租户后不会明文返回或同步工具所需的业务/运维账号，由 `obx` 紧接着直连新租户接管初始化）。
 2. **直连兜底模式**：
-   - 针对未纳入 OCP 的集群，DBA 录入集群 OBProxy 地址与 `sys` 租户凭证后，`obxd` 直连 `sys` 租户查询租户列表、OB 版本与 Unit 规格信息，并可直接执行 `CREATE RESOURCE UNIT / POOL / TENANT` 完成部署，体验与 OCP 模式完全一致。
+   - 针对未纳入 OCP 的集群，DBA 录入集群 OBProxy 地址与 `sys` 租户凭证后，`obxd` 支持直连 `sys` 租户做资产盘点、老租户纳管与运维查询；**新建租户本体当前统一通过 OCP API 完成**（暂不做直连 `sys` 执行 `CREATE TENANT`）。
 
 ---
 
 ### 4.2 租户标准化部署（新建租户，仅 `admin`）
 
-#### 4.2.1 标准化部署流水线
-1. **选择目标集群**：从已纳管集群列表中选取目标集群，自动识别 OB 版本（2.x/3.x 或 4.x）与接入方式（OCP / 直连）。
-2. **选择资源与规格**：选择兼容模式（MySQL / Oracle）、字符集/Collation、主 Zone 分布，以及 **Unit 规格套餐**（优先调用 OCP API 拉取现网规格套餐；无 OCP 时读取本地 `specs.yaml`）。
-3. **预览与执行建租户**：生成标准资源单元、资源池与租户创建请求（OCP API 提交或直连 SQL 执行），等待租户就绪并自动探测 OBProxy 路由连通性。
-4. **租户内对象标准化初始化**：
-   - 设置新租户管理员强随机密码（或指定密码）并立即加密入库；
-   - 按方言适配器创建**业务库 / Schema** 与**业务用户**（自动补充导数所需最小系统视图权限）；
-   - 按 YAML 权限模板批量创建 4 类标准化运维用户：**只读（`readonly`）、同步（`sync`）、监控（`monitor`）、归档（`archive`）**（自动按 MySQL `SELECT ON oceanbase.*` / Oracle `SELECT ON "SYS".*` 补齐导数权限）。
-5. **套用分层参数与变量基线**：加载 `版本 × 兼容模式 × 环境` 合并后的全局参数（`ALTER SYSTEM SET ...`）与全局变量（`SET GLOBAL ...`），逐项下发并校验生效。
-6. **自动纳管入库**：将租户元数据及全部新建账号加密写入 SQLite Vault，新租户即刻对 `obuser`/`view` 按权限生效可用。
-7. **强制 `--dry-run` 预览**：任意新建或补齐流程执行前，均支持预览完整变更摘要与每条拟执行 SQL（密码字段脱敏），确认后方可执行。
+#### 4.2.1 标准化部署流水线（选择为主、两阶段容错）
+1. **选择目标集群（仅 OCP 纳管集群）**：从已关联 OCP 的集群中选取目标集群，自动识别 OB 版本，并**实时调用 OCP API 拉取集群 Zone 拓扑、副本形态与可用 Unit 规格列表**。
+2. **选择资源与基础规范（尽量免手输）**：
+   - **Zone 副本形态**：跟随目标集群的 Zone 分布自动确定，无需逐 Zone 手工配置；
+   - **Unit 数量**：默认固定 `1`（当前不展开 `unit_num > 1`）；
+   - **Unit 规格**：从 OCP 实时拉取的规格列表中**模糊搜索/勾选**；
+   - **Primary Zone 智能均衡推荐**：**严禁默认 `RANDOM`**（避免分布式执行计划），且均衡仅针对前两个主承载 Zone（如 `zone1` 与 `zone2`，不包含第 3 个备选/仲裁 Zone 如 `zone3`）；向导自动从 OCP 拉取该集群现有业务租户的 `primaryZone` 分布，仅按**业务租户数量**（与 CPU 核数无关）统计以 `zone1` 开头与以 `zone2` 开头的数量，数量更少者自动作为首选推荐（如 `zone2;zone1` 或 `zone1;zone2`，理想状态下集群内各占一半），下拉同时展示当前统计数量并保留 `zone1;zone2;zone3` 等自定义分号顺序备选（绝不出现逗号 `,`）；
+   - **白名单**：固定默认 `%`，不增加多余交互；
+   - **兼容模式与字符集**：下拉选择 `MySQL` / `Oracle` 及对应字符集/Collation；
+   - **负载场景（`TP` / `AP`）与 `loadType` 自动联动**：
+     - 业务入口统一只区分 **`TP`（OLTP）** 与 **`AP`（OLAP）** 两个场景；
+     - `OB < 4.3`：调 OCP API 不传 `loadType`，仅依靠 `obx` 基线参数控制；
+     - `OB >= 4.3`：从对应版本基线配置中自动带出默认 `ocp_load_type` 映射（如 `TP -> EXPRESS_OLTP` 可改 `COMPLEX_OLTP`、`AP -> OLAP` 可改 `HTAP`），允许 DBA 在确认前下拉微调，OCP 建完后再由 `obx` 基线参数覆写团队最终规范；
+   - **业务标识、业务库与业务用户（顺手快捷交互）**：
+     - 输入租户名、**业务系统名**（存入 `tenants.alias`，兼作模糊搜租户别名与安全交付单系统名）；
+     - **MySQL 模式**：支持建 1 个或多个业务库、1 个或多个业务用户，并指定各业务用户拥有读写权限的目标业务库（高频单库/单用户场景回车即自动绑定、跳过映射步骤；多库多用户场景提供勾选映射界面，支持一键全选所建业务库）。业务用户除拥有绑定业务库的读写与 DDL 权限外，**默认额外授予全租户只读权限（`GRANT SELECT ON *.*`）**；
+     - **Oracle 模式**：用户即 Schema（无独立建库映射步骤），支持便捷录入 1 个或多个业务用户（默认大写），授予 `CONNECT, RESOURCE` 及常用开发对象权限（模板可配），并**默认额外授予全租户只读权限（`GRANT SELECT ANY TABLE, SELECT ANY DICTIONARY`）**。
+3. **强制 Dry-Run 预览与二次确认**：
+   - 执行前输出完整脱敏确认卡片：OCP 建租户请求参数（集群/规格/Primary Zone/`loadType`）、拟建业务库与全部账号清单（含命名与密码策略，密码脱敏）、拟下发的租户参数与全局变量清单。
+4. **阶段一：OCP 建租户与立即加密落库**：
+   - 调用 `POST /api/v2/ob/clusters/{id}/tenants` 创建租户并轮询 `GET /api/v2/tasks/instances/{taskId}` 至成功；
+   - 一旦租户就绪，**立即**将租户元数据与管理员（`root`/`SYS`）密码加密写入本地 Vault，并在 `provision_jobs` 表推进任务状态，确保后续初始化阶段任何异常都不会丢失管理员密码。
+5. **阶段二：租户内幂等初始化与断点续跑**：
+   - 自动探测 OBProxy 路由连通性（带重试等待路由刷新）；
+   - 按方言适配器幂等创建**业务库 / Schema**、**业务主账号**，以及勾选启用的标准化运维账号（`readonly`、`sync`、`monitor`、`archive`，自动补齐 MySQL `SELECT ON oceanbase.*` / Oracle `SELECT ON "SYS".*` 导数权限）；
+   - 按 **`OB 版本 × 兼容模式 × 场景（TP / AP）`** 加载数据库中的租户基线，逐项执行 `ALTER SYSTEM SET` 与 `SET GLOBAL`；
+   - 将全部新建账号加密写入 Vault，新租户即刻按 RBAC 角色生效可用；
+   - **安全风控边界**：仅允许对 `obx` 自身发起且未完成的 `provision_jobs` 执行**幂等断点续跑初始化**；**不做「接管外部手工建的空租户全量初始化」**，杜绝误伤已投产生产租户（外部手工建的租户统一走「老租户纳管 + 零侵入合规补齐」）。
+6. **双对象可复制纯文本交付单**：
+   - 建完后直接在当前终端滚屏按**无边框纯文本块**分上下两段输出（清晰分割线区分，零花哨表格边框干扰鼠标划词复制粘贴，全程写审计）：
+     - **【给安全部门】**：系统名（`alias`）、**仅业务用户**的 OB 三段式用户名（`user@tenant#cluster`）及用户密码（不含管理员及运维用户）；
+     - **【给研发人员】**：仅覆盖**业务用户**与**只读用户**，包含 OBProxy 连接信息、租户/库名及 **`obx conn` 免密连库命令**；只读用户附带密码，**业务用户严禁附带明文密码**，自动附注提示「业务用户密码请提交安全服务流程申请」。
 
-#### 4.2.2 声明式 YAML 模板体系（分层继承）
+#### 4.2.2 数据库化角色模板与参数/变量基线（免手工改文件）
 
-##### 1. 模板录入与维护生命周期（三阶段）
-1. **初次初始化录入（一次性建基线）**：`obx init` 会在 `/etc/obx/templates/` 释放默认模板骨架（覆盖 `base` / OB 3.x & 4.x / MySQL & Oracle / `prod` & `test`）。DBA 只需在上线初期把团队规范整理入 YAML；亦可通过 **`obx baseline export <cluster/tenant>`** 直接从现网一个调优好的标杆租户抓取非默认参数与全局变量生成 YAML 草稿，微调确认后执行 `obx template validate` 即可启用。
-2. **随版本与规范热更新**：后续引入新 OB 版本（如 4.4）或变更参数规范时，直接编辑或从 Git 仓库同步更新 YAML，运行 `obx template validate && obx template reload` 即刻生效（**无需重新编译工具**），并可用 `obx baseline diff --all` 盘点存量租户差异。
-3. **建租户单次个例微调**：日常建租户自动命中合并后的基线，零手工录入；仅针对个别特殊租户，可在 `--dry-run` 预览步骤中做单次参数覆盖，不污染全局模板。
+##### 1. 存储定位与维护方式（元库优先 + 兼容未来 OB 4.4 元库）
+- **全数据库管理**：角色模板（`role_templates`）、集群参数基线与租户参数/变量基线（`baseline_profiles` / `baseline_items`）全部存入 `obxd` 元数据库，初始化时自动写入开箱即用的默认数据。
+- **工具内交互定制为主**：DBA 直接在 `obx` 交互菜单中完成增、删、改、启停、绑定预存密码与从现网标杆租户抓取基线，**日常无需用 `vi` 手改本地 YAML 文件**。
+- **可选 YAML 导入/导出**：保留 `obx template export` / `import`（零明文校验），用于将测试跳板机调优好的模板一键备份或迁移到生产跳板机。
+- **元库多后端前瞻约束**：开发测试阶段使用轻量单文件 SQLite；所有新增表结构与 DAO 层遵循标准 ANSI/MySQL 兼容语法并通过存储接口隔离，支持后续投产时将 `obxd` 元库平滑切换为 **OceanBase 4.4 MySQL 模式**。
 
-##### 2. 运维用户密码确定机制（YAML 零明文红线）
-**YAML 模板文件严禁存放任何明文密码**（可安全纳入 Git 版本控制）。建租户或老租户零侵入补齐创建账号时，按角色通过 `password_strategy` 决定密码生成方式（建租户时也支持单次覆盖）：
-- **`random`（推荐默认，一户一密）**：自动生成 16～20 位强随机密码（含大小写字母、数字与安全符号，**自动剔除 `@ # ' " $ \` \\` 等 OB 连接串与 Shell 转义高危字符**），建完直接 AES-256-GCM 加密写入 Vault；日常免密连接，需要交付应用或外部对接时由 DBA 通过 `obx secret reveal` 取出。
-- **`vault_preset`（引用 Vault 加密预设密码）**：适用于监控采集、测试统一只读等确需跨租户统一密码的账号。DBA 预先通过 `obx secret preset set <preset_name>` 将统一密码加密存入 SQLite `secret_presets` 表，YAML 模板中仅写引用标识（如 `password_preset: monitor_default`），模板本身零明文。
-- **`prompt`（创建时人工掩码输入）**：建租户向导中由 DBA 现场掩码输入指定密码（适用于业务方指定固定密码的场景），下发建账号后同样加密存入 Vault。
+##### 2. 账号命名与按类预存密码策略（零明文红线）
+- **命名规则可配**：每类运维账号在角色模板中支持配置固定用户名（如全集群统一叫 `ro_user` / `view`）或带租户占位符（如 `ro_{tenant}`）。
+- **按类预存固定密码（免手输）**：
+  - 除业务账号外，**管理员（`admin`）、只读（`readonly`）、同步（`sync`）、监控（`monitor`）、归档（`archive`）均支持按角色类别绑定 Vault 预存固定密码（`vault_preset`，存于 `secret_presets` 表）**，同时支持按需切换为强随机密码（`random`，18 位自动剔除 `@ # ' " $ \` \\` 高危字符）或单次手输（`prompt`）；
+  - 业务主账号在生产默认使用强随机密码（或手输），测试环境额外支持与用户名同名/随机/手输。
 
-##### 3. 分层继承规则与模板示例
-基线与权限模板采用 **4 层自顶向下合并**（下层覆盖上层同名项）：
-`base.yaml` → `version（如 3.2 / 4.2 / 4.3）` → `mode（mysql / oracle）` → `env（prod / test）`
-
-**示例 1：版本参数与变量基线模板（`configs/templates/baselines/4.3/mysql/prod.yaml`）**
-```yaml
-meta:
-  extends:
-    - ../../base.yaml
-    - ../common.yaml
-  ob_version_range: ">=4.3.0 <4.4.0"
-  compat_mode: mysql
-  env: prod
-
-tenant_parameters:
-  # OB 4.3 MySQL 生产租户建议基线参数
-  enable_sql_audit: "true"
-  ob_query_timeout: "10000000"
-  undo_retention: "1800"
-  default_progressive_merge_num: "0"
-
-global_variables:
-  # 租户全局会话变量基线
-  time_zone: "+08:00"
-  ob_trx_idle_timeout: "86400000000"
-  ob_trx_timeout: "86400000000"
-  max_connections: "4000"
-  wait_timeout: "28800"
-```
-
-**示例 2：4 类运维用户标准化权限模板（`configs/templates/roles/standard_roles.yaml`）**
-```yaml
-password_policy:
-  random_length: 18
-  exclude_chars: "@#'\"$`\\"   # 避开 OB 连接串与 Shell 高危转义字符
-
-roles:
-  readonly:
-    username_pattern: "ro_{tenant}"       # 支持自定义命名模板
-    password_strategy: "random"           # random | vault_preset | prompt
-    description: "日常查询与数据导出只读用户"
-    mysql:
-      db_privileges: ["SELECT", "SHOW VIEW"]
-      global_privileges: ["PROCESS"]
-      extra_grants:
-        - "GRANT SELECT ON oceanbase.* TO '{user}'@'%'"
-    oracle:
-      system_privileges: ["CREATE SESSION", "SELECT ANY TABLE", "SELECT ANY DICTIONARY"]
-      extra_grants:
-        - "GRANT SELECT ON \"SYS\".* TO \"{user}\""
-
-  sync:
-    username_pattern: "sync_{tenant}"
-    password_strategy: "random"
-    description: "OMS / 数据同步链路专用账号"
-    mysql:
-      db_privileges: ["SELECT", "INSERT", "UPDATE", "DELETE", "CREATE", "ALTER", "INDEX"]
-      global_privileges: ["REPLICATION SLAVE", "REPLICATION CLIENT"]
-      extra_grants:
-        - "GRANT SELECT ON oceanbase.* TO '{user}'@'%'"
-    oracle:
-      system_privileges: ["CREATE SESSION", "SELECT ANY TABLE", "INSERT ANY TABLE", "UPDATE ANY TABLE", "DELETE ANY TABLE"]
-
-  monitor:
-    username_pattern: "mon_{tenant}"
-    password_strategy: "vault_preset"     # 监控等需跨租户统一口令时，引用 Vault 加密预设
-    password_preset: "monitor_default"
-    description: "监控采集与巡检专用账号"
-    mysql:
-      global_privileges: ["PROCESS", "SELECT"]
-      extra_grants:
-        - "GRANT SELECT ON oceanbase.* TO '{user}'@'%'"
-    oracle:
-      system_privileges: ["CREATE SESSION", "SELECT ANY DICTIONARY"]
-
-  archive:
-    username_pattern: "arch_{tenant}"
-    password_strategy: "random"
-    description: "历史数据归档与清理专用账号"
-    mysql:
-      db_privileges: ["SELECT", "DELETE"]
-      extra_grants:
-        - "GRANT SELECT ON oceanbase.* TO '{user}'@'%'"
-    oracle:
-      system_privileges: ["CREATE SESSION", "SELECT ANY TABLE", "DELETE ANY TABLE"]
-```
+##### 3. 参数与变量基线维度（不区分 `prod` / `test`）
+测试环境统一遵循生产规范，基线不再按 `prod`/`test` 拆分，分为两大作用域：
+- **集群参数基线（`scope = cluster`）**：按 **`OB 版本`** 维护（如 `4.2` / `4.3` / `4.4`）；本期先提供工具内录入、编辑与导入导出能力，为后续新集群参数标准化预留。
+- **租户参数与全局变量基线（`scope = tenant`）**：按 **`OB 版本 × 兼容模式（mysql / oracle）× 负载场景（TP / AP）`** 维护，包含：
+  - `ocp_load_type`（仅 `OB >= 4.3` 生效，如 `TP -> EXPRESS_OLTP`、`AP -> OLAP`）；
+  - 租户参数项（`tenant_param`，执行 `ALTER SYSTEM SET ...`）；
+  - 租户全局变量项（`global_var`，执行 `SET GLOBAL ...`）。
+  - 支持内置默认基线、工具内可视化增删改，以及从现网标杆租户一键抓取非默认参数/变量直接保存为模板。
 
 ---
 
@@ -475,7 +419,7 @@ roles:
 - 读取指定租户（或全量/按标签筛选的多个租户）当前实际参数与全局变量：
   - OB 4.x：`oceanbase.GV$OB_PARAMETERS` + `SHOW GLOBAL VARIABLES`
   - OB 2.x/3.x：`SHOW PARAMETERS` + `SHOW GLOBAL VARIABLES`
-- 自动解析该租户对应的 `版本 × 模式 × 环境` 合并基线 YAML，逐项比对输出 `MATCH` / `DRIFT`（当前值 vs 期望值）/ `MISSING`，支持表格高亮与 JSON 输出，用于发布前核查与周期性配置审计（默认只读，不自动修改线上参数）。
+- 自动从元库加载该租户对应的 **`OB 版本 × 兼容模式 × 场景（TP / AP）`** 租户基线（不区分 `prod`/`test`），逐项比对输出 `MATCH` / `DRIFT`（当前值 vs 期望值）/ `MISSING`，支持表格高亮与 JSON 输出，用于发布前核查与周期性配置审计（默认只读，不自动修改线上参数）。
 
 #### 4.6.2 操作审计（`obx audit`）
 - 覆盖全部关键事件：`auth.denied`（越权拦截）、`conn.open` / `conn.close`、`exec.sql`、`transfer.dump` / `transfer.load`、`tenant.create` / `tenant.remediate`、`onboard.scan` / `onboard.apply`、`secret.reveal`、`key.rotate`、`config.change`。
@@ -636,6 +580,83 @@ CREATE TABLE IF NOT EXISTS secret_presets (
     pwd_nonce       BLOB NOT NULL,
     updated_at      DATETIME NOT NULL DEFAULT CURRENT_TIMESTAMP
 );
+
+-- 11. 资产巡检忽略清单（如 OCP 元数据库集群、备集群、临时测试租户等）
+CREATE TABLE IF NOT EXISTS ignored_assets (
+    asset_type   TEXT NOT NULL CHECK (asset_type IN ('cluster', 'tenant')),
+    cluster_name TEXT NOT NULL,
+    tenant_name  TEXT NOT NULL DEFAULT '',
+    reason       TEXT NOT NULL DEFAULT '',
+    created_at   DATETIME NOT NULL DEFAULT CURRENT_TIMESTAMP,
+    PRIMARY KEY (asset_type, cluster_name, tenant_name)
+);
+
+-- 12. Vault 加密候选探测密码池（admin / readonly 跨集群复用，AAD=probe_pool:<pool_type>）
+CREATE TABLE IF NOT EXISTS probe_pools (
+    pool_type      TEXT PRIMARY KEY CHECK (pool_type IN ('admin', 'readonly')),
+    item_count     INTEGER NOT NULL DEFAULT 0,
+    pwd_ciphertext BLOB NOT NULL,
+    pwd_nonce      BLOB NOT NULL,
+    updated_at     DATETIME NOT NULL DEFAULT CURRENT_TIMESTAMP
+);
+
+-- 13. 数据库化角色模板（支持 admin / readonly / sync / monitor / archive 工具内定制与按类绑定预存密码）
+CREATE TABLE IF NOT EXISTS role_templates (
+    role_key          TEXT PRIMARY KEY,               -- admin | readonly | sync | monitor | archive
+    display_name      TEXT NOT NULL,
+    enabled_default   INTEGER NOT NULL DEFAULT 1,     -- 建租户向导默认是否勾选创建
+    username_pattern  TEXT NOT NULL,                  -- 支持固定名 (如 ro_user) 或占位符 (如 ro_{tenant})
+    password_strategy TEXT NOT NULL CHECK (password_strategy IN ('vault_preset', 'random', 'prompt')),
+    password_preset   TEXT NOT NULL DEFAULT '',       -- 引用 secret_presets.name
+    mysql_spec_json   TEXT NOT NULL DEFAULT '{}',     -- MySQL 权限定义 JSON
+    oracle_spec_json  TEXT NOT NULL DEFAULT '{}',     -- Oracle 权限定义 JSON
+    description       TEXT NOT NULL DEFAULT '',
+    updated_at        DATETIME NOT NULL DEFAULT CURRENT_TIMESTAMP
+);
+
+-- 14. 参数与变量基线主表（不区分 prod/test；按 OB版本 + 作用域(cluster|tenant) + 模式 + TP/AP 场景管理）
+CREATE TABLE IF NOT EXISTS baseline_profiles (
+    id                INTEGER PRIMARY KEY AUTOINCREMENT,
+    name              TEXT NOT NULL UNIQUE,           -- 唯一标识，如 ob4.3-mysql-tp / ob4.3-cluster
+    scope             TEXT NOT NULL CHECK (scope IN ('cluster', 'tenant')),
+    ob_version        TEXT NOT NULL,                  -- 如 4.2 / 4.3 / 4.4 / 3.2
+    compat_mode       TEXT NOT NULL DEFAULT 'common' CHECK (compat_mode IN ('common', 'mysql', 'oracle')),
+    workload_type     TEXT NOT NULL DEFAULT 'common' CHECK (workload_type IN ('common', 'tp', 'ap')),
+    ocp_load_type     TEXT NOT NULL DEFAULT '',       -- OB >= 4.3 建租户默认 loadType (EXPRESS_OLTP|COMPLEX_OLTP|OLAP|HTAP)
+    is_default        INTEGER NOT NULL DEFAULT 0,
+    description       TEXT NOT NULL DEFAULT '',
+    updated_at        DATETIME NOT NULL DEFAULT CURRENT_TIMESTAMP
+);
+
+-- 15. 参数与变量基线明细项
+CREATE TABLE IF NOT EXISTS baseline_items (
+    id          INTEGER PRIMARY KEY AUTOINCREMENT,
+    profile_id  INTEGER NOT NULL REFERENCES baseline_profiles(id) ON DELETE CASCADE,
+    item_kind   TEXT NOT NULL CHECK (item_kind IN ('cluster_param', 'tenant_param', 'global_var')),
+    param_name  TEXT NOT NULL,
+    param_value TEXT NOT NULL,
+    comment     TEXT NOT NULL DEFAULT '',
+    UNIQUE(profile_id, item_kind, param_name)
+);
+
+-- 16. 租户标准化创建任务状态机（保障两阶段落库与幂等断点续跑，物理隔离已投产老租户）
+CREATE TABLE IF NOT EXISTS provision_jobs (
+    id              TEXT PRIMARY KEY,                 -- UUID
+    os_uid          INTEGER NOT NULL,
+    os_user         TEXT NOT NULL,
+    cluster_name    TEXT NOT NULL,
+    tenant_name     TEXT NOT NULL,
+    system_alias    TEXT NOT NULL DEFAULT '',         -- 业务系统名（同步写入 tenants.alias 与安全交付单）
+    compat_mode     TEXT NOT NULL CHECK (compat_mode IN ('mysql', 'oracle')),
+    workload_type   TEXT NOT NULL CHECK (workload_type IN ('tp', 'ap')),
+    ocp_task_id     INTEGER NOT NULL DEFAULT 0,
+    stage           TEXT NOT NULL CHECK (stage IN ('ocp_creating', 'ocp_ready', 'initializing', 'completed', 'failed')),
+    plan_json       TEXT NOT NULL,                    -- 脱敏部署计划快照（严禁存明文密码）
+    steps_json      TEXT NOT NULL DEFAULT '[]',       -- 各子步骤执行状态（建库/各账号/参数/变量）
+    error_message   TEXT NOT NULL DEFAULT '',
+    created_at      DATETIME NOT NULL DEFAULT CURRENT_TIMESTAMP,
+    updated_at      DATETIME NOT NULL DEFAULT CURRENT_TIMESTAMP
+);
 ```
 
 ### 5.2 `obx` ↔ `obxd` Unix Domain Socket 通信协议
@@ -657,6 +678,11 @@ CREATE TABLE IF NOT EXISTS secret_presets (
   - `obx secret reveal`（管理员查看明文密码）始终强制独立全屏 30 秒阅后即焚，绝不留痕于终端滚屏。
 - **导数静默收敛体验（Phase 2 `obdumper`/`obloader` 规范）**：
   - 导数前配置向导采用 Inline TUI；一旦确认启动，全量原始日志静默落盘至任务日志文件（绝不直接刷满屏幕淹没历史），终端原地展示固定 4~6 行紧凑进度区（实时提取当前表、完成数、耗时与最新关键行）；结束后自动折叠过程信息，仅在正常滚屏永久留下简洁汇总卡片（成功时展示汇总表/数据目录/日志路径；失败时仅高亮截取关键 `ERROR` 片段 + 日志路径）。按需通过 `--verbose` 或 `obx task logs <id>` 查看完整原始日志。
+- **三层零文件资产纳管与分环境策略（v0.4.0）**：
+  - `obx onboard` 按 **第 1 层（OCP → 集群缺口与忽略列表）**、**第 2 层（集群 → 现网未纳管租户与并发一步纳管）**、**第 3 层（已纳管租户 → 账号缺口筛选、重扫内部新用户、补密与角色归属修正）** 组织，全状态沉淀于本地 SQLite，彻底免除落地 YAML 中间文件。
+  - **准入保护**：第 2 层并发探测时，管理员密码未匹配的租户不写入正常连库列表，保留在未纳管缺口视图待后续补录或标记忽略。
+  - **Vault 候选池复用与环境分流**：`admin`/`readonly` 固定候选密码池支持加密存入 Vault（随 `obx key rotate` 原子轮换）跨集群一键复用；业务账号按环境自动分流——`prod` 环境严禁批量探测业务密码（仅登记用户名标为 `unmanaged` 按需补密），`test` 环境支持并发尝试「用户名同名密码」并温和降级未命中项。
+- **中文分组帮助与精简参数**：`obx -h` 按「日常连接与查询 / 资产接入与纳管 / 凭据安全与审计 / 部署与系统维护」4 组中文呈现（隐藏 `completion` 与调试/明文传密低频参数，底层保持向后兼容）。
 - **非交互脚本模式**：若检测到无 TTY、显式传入 `--non-interactive` 或 `-h`/`--help`，严格走纯 CLI 行为，缺参直接返回非零退出码，绝不挂起等待输入。
 
 ### 6.2 CLI 命令速查表
@@ -670,12 +696,11 @@ CREATE TABLE IF NOT EXISTS secret_presets (
 | `obx load [cluster/tenant] [flags]` | 安全数据/结构导入（支持 `--remap-table`、静默紧凑进度区与断点续导） | `admin`, `operator` |
 | `obx task list \| logs <id>` | 查看导数任务状态与执行日志（非 admin 仅看本人任务） | 全角色 |
 | `obx tenant [list \| delete <cluster/tenant>]` | 无参进入租户资源列表交互菜单；`list` 查清单；`delete` 本地安全下线（仅 `admin`，绝不动远端 OB） | 列表/直连全角色；`delete` 仅 `admin` |
-| `obx tenant create [flags] [--dry-run]` | 选集群/规格/基线，标准化创建新租户与 4 类运维账号 | `admin` |
+| `obx tenant create [--dry-run]` / `resume <job_id>` | 通过 OCP API 标准化新建租户（Unit 规格/PrimaryZone/TP-AP 联动）+ 租户内初始化 + 断点续跑 + 双交付单 | `admin` |
 | `obx tenant remediate <cluster/tenant> [--dry-run]` | 老租户缺失运维账号零侵入合规补齐 | `admin` |
 | `obx onboard [scan \| apply \| add-account]` | 无参进入纳管交互菜单；`scan`/`apply`/`add-account` 批量渐进纳管老租户 | `admin` |
-| `obx baseline diff <cluster/tenant \| --all>` | 对比现网租户参数/变量与版本 YAML 基线差异 | `admin` |
-| `obx baseline export <cluster/tenant> [-o file.yaml]` | 从现网标杆租户抓取非默认参数与变量生成 YAML 基线草稿 | `admin` |
-| `obx template [validate]` | 校验基线与运维角色 YAML 模板（语法、密码策略与零明文规范） | `admin` |
+| `obx baseline [list \| diff \| capture]` | 工具内管理集群/租户（`OB版本 × 模式 × TP/AP`）参数变量基线、现网标杆抓取与漂移巡检 Diff | `admin` |
+| `obx template [roles \| export \| import \| validate]` | 工具内定制数据库化角色模板（含按类预存密码绑定），及可选 YAML 导入导出与零明文校验 | `admin` |
 | `obx secret [reveal \| preset]` | 无参进入凭据交互菜单；`reveal` 单账号 30s 阅后即焚查密；`preset` 管理 `vault_preset` | `admin` |
 | `obx key [rotate]` | 主密钥在线重加密轮换 | `admin` |
 | `obx ocp [add \| sync \| list \| delete]` | 无参进入 OCP 数据源列表交互菜单；管理 OCP 4.x 接入与集群勾选同步 | `admin` |
@@ -755,5 +780,5 @@ templates:
 | 阶段 | 核心交付范围 | 关键验收标准 |
 | :--- | :--- | :--- |
 | **Phase 1：MVP（安全基座 + 一站式引导 + OCP 同步 + 老租户纳管 + 免密连库）** | 1. `obxd` + `obx` 双进程通信、`SO_PEERCRED`、三级 RBAC 动态菜单裁剪<br>2. 一站式交互引导初始化 `obx init`（二进制安装、`_obxrunner`、配置/密钥、`systemd` 启动与 OCP 引导）<br>3. OCP 4.x（AK/SK HMACSHA1 & Basic）集群发现、OBProxy 匹配、勾选同步与免 `sys` 密码 `onboard scan`<br>4. AES-256-GCM Vault、`master.key` 分离存放与 `obx secret reveal` 阅后即焚<br>5. `_obxrunner` + PTY 免密连库、`fzf` 模糊搜索与 Frecency、操作审计 | • `view`/`obuser`/`root` 登录看到严格不同的菜单且密码零明文暴露<br>• 拷贝 `obx`/`obxd` 到跳板机后单条 `obx init` 交互完成部署并同步 OCP 集群<br>• 同名租户 `cluster/tenant` 不误连，100+ 租户模糊检索毫秒级响应<br>• 重启 `obxd` 后免密服务自动恢复，单账号解密全程可审计 |
-| **Phase 2：运维闭环（安全导数 + 标准化部署 + 基线巡检）** | 1. 多版本 `obdumper`/`obloader` 注册表、三级路由与安全参数编译器<br>2. 导出 6 步向导（含精准对象多选）与导入安全子集、配额控制、前后台任务<br>3. 声明式分层 YAML 模板、新租户标准化部署（`--dry-run` + 4 类运维账号）<br>4. 老租户零侵入合规补齐 & 基线漂移 Diff 巡检 | • OB 2.x/3.x 自动静默注入 sys 凭据，OB 4.x 自动省略，命令行无明文密码<br>• 任何高危/毁灭性参数在架构上不可触发<br>• 老租户补齐严格不触碰已有库、账号、密码和权限 |
-| **Phase 3：生态深化（OCP 建租户与规格套餐联动）** | 1. 从 OCP 拉取 Unit 规格套餐列表<br>2. 通过 OCP API 创建新租户并轮询异步任务，接管后联动本地标准化初始化<br>3. 主备集群联动与批量密码轮换 | • 新建租户与 OCP 平台保持完全同步<br>• OCP 不可用时可平滑降级至直连模式，核心日常运维不中断 |
+| **Phase 2：运维闭环（标准化建租户 + 基线巡检 + 安全导数）** | 1. **租户标准化创建闭环（优先）**：OCP 4.x 拓扑/Unit 规格拉取与建租户、Primary Zone 分号排序、`TP/AP` 与 OB 4.3+ `loadType` 联动、数据库化角色模板（按类预存固定密码）与集群/租户基线管理、两阶段落库与 `provision_jobs` 断点续跑、安全/研发双对象交付单<br>2. **老租户零侵入合规补齐 & 基线巡检**：`tenant remediate`、`baseline diff` 与标杆租户一键抓取<br>3. **安全通用导数**：多版本 `obdumper`/`obloader` 三级路由、6 步导出向导、导入安全子集、配额控制与任务中心 | • 通过 OCP API 全程“以选代填”建租户，建完即完成库/账号/参数初始化与自动纳管<br>• 失败后可对自建任务幂等续跑，绝不误伤外部已投产租户；输出安全/研发两份可复制交付单<br>• 导数命令行零明文，任何高危/毁灭性参数在架构上不可触发 |
+| **Phase 3：生态与生产元库深化** | 1. 元数据库多后端支持：生产环境从 SQLite 平滑切换至 **OceanBase 4.4 MySQL 模式**元库<br>2. 新建集群参数标准化下发（启用已录入的集群参数基线）<br>3. 主备集群联动与远端数据库账号批量密码轮换 | • 生产投产支持 OB 4.4 MySQL 元库高可用运行，开发测试保持 SQLite 零依赖体验<br>• 集群与租户全生命周期均具备标准化巡检与治理闭环 |

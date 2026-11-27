@@ -55,7 +55,7 @@ func runAdminCenterMenu(ctx context.Context, cli *client.Client, prof *protocol.
 			{ID: "secret", Label: "凭据与预设密码 (obx secret)", Detail: "单账号阅后即焚查密、管理 vault_preset 预设密码"},
 			{ID: "tool", Label: "多版本工具管理 (obx tool)", Detail: "注册与健康检查 ob-loader-dumper / obclient"},
 			{ID: "audit", Label: "操作审计日志 (obx audit)", Detail: "按动作类型筛选查看安全审计记录"},
-			{ID: "template", Label: "YAML 模板校验 (obx template)", Detail: "检查基线与角色模板语法及零明文规范"},
+			{ID: "template", Label: "角色模板与基线管理 (obx template / baseline)", Detail: "工具内定制运维角色、预存密码绑定、集群与租户基线及导入导出"},
 			{ID: "key_rotate", Label: "在线轮换主密钥 (obx key rotate)", Detail: "原子重加密全部 Vault 凭证并替换 master.key"},
 		}
 		sel, err := tui.SelectOne("系统配置与审计中心", "选择模块进入（Esc/q 返回主菜单）", opts, false)
@@ -97,7 +97,7 @@ func runAdminCenterMenu(ctx context.Context, cli *client.Client, prof *protocol.
 				pauseBeforeMenu()
 			}
 		case "template":
-			if err := runTemplateValidateAction(ctx, cli); err != nil {
+			if err := runRoleTemplateManagerMenu(ctx, cli); err != nil {
 				fmt.Fprintf(os.Stderr, "校验失败: %v\n", err)
 			}
 			pauseBeforeMenu()
@@ -517,7 +517,9 @@ func runTenantDetailMenu(ctx context.Context, cli *client.Client, prof *protocol
 			opts = append(opts, tui.Option{ID: "reveal", Label: "解密单账号密码 (30s 阅后即焚)", Detail: "管理员专属单账号解密并写审计"})
 			if !t.IsSystem {
 				opts = append(opts,
+					tui.Option{ID: "rescan", Label: "重扫租户内新增用户并补探只读池", Detail: "自动发现后来新建的数据库账号"},
 					tui.Option{ID: "add_acc", Label: "补充/更新该租户账号凭证", Detail: "新增或更新该租户下某个数据库账号密码"},
+					tui.Option{ID: "fix_role", Label: "修正账号角色归属 / 设默认账号", Detail: "调整 biz/readonly/admin 等归类"},
 					tui.Option{ID: "delete", Label: "下线/删除本地租户记录", Detail: "仅删跳板机本地台账与密文，不动远端 OB"},
 				)
 			}
@@ -576,6 +578,57 @@ func runTenantDetailMenu(ctx context.Context, cli *client.Client, prof *protocol
 				fmt.Fprintf(os.Stderr, "解密失败: %v\n", err)
 				pauseBeforeMenu()
 			}
+		case "rescan":
+			pools, _ := cli.ListProbePools(ctx)
+			useSavedRO := false
+			for _, p := range pools {
+				if p.PoolType == "readonly" && p.ItemCount > 0 {
+					useSavedRO = promptYesNo(reader, fmt.Sprintf("是否使用 Vault 只读候选池 (%d 条) 补探? [Y/n]: ", p.ItemCount), true)
+					break
+				}
+			}
+			tryBiz := prof.Env == config.EnvTest && promptYesNo(reader, "TEST 环境: 新增业务账号是否尝试同名密码? [Y/n]: ", true)
+			resp, rerr := cli.RescanTenant(ctx, protocol.RescanTenantReq{
+				ClusterName: t.ClusterName, TenantName: t.TenantName, UseSavedReadonlyPool: useSavedRO, TryUsernameAsBizPwd: tryBiz,
+			})
+			if rerr != nil {
+				fmt.Fprintf(os.Stderr, "重扫失败: %v\n", rerr)
+			} else {
+				fmt.Println("✓ " + resp.Message)
+			}
+			pauseBeforeMenu()
+		case "fix_role":
+			if len(t.Accounts) == 0 {
+				fmt.Println("当前租户下暂无账号。")
+				pauseBeforeMenu()
+				continue
+			}
+			var aOpts []tui.Option
+			for _, a := range t.Accounts {
+				aOpts = append(aOpts, tui.Option{ID: a.Username, Label: a.Username, Detail: fmt.Sprintf("%s (%s)", a.RoleType, a.CredentialStatus)})
+			}
+			pickedAcc, perr := tui.SelectOne("选择要修改角色归属的账号", "", aOpts, false)
+			if perr == nil && pickedAcc != nil {
+				roleOpt, rerr := tui.SelectOne("选择准确的角色归属", "", []tui.Option{
+					{ID: "biz", Label: "biz (业务读写)"},
+					{ID: "readonly", Label: "readonly (只读)"},
+					{ID: "admin", Label: "admin (管理员)"},
+					{ID: "sync", Label: "sync (同步)"},
+					{ID: "monitor", Label: "monitor (监控)"},
+					{ID: "archive", Label: "archive (归档)"},
+				}, false)
+				if rerr == nil && roleOpt != nil {
+					isDef := promptYesNo(reader, "是否同时设为该角色默认连接账号? [y/N]: ", false)
+					if err := cli.UpdateAccountMeta(ctx, protocol.UpdateAccountMetaReq{
+						ClusterName: t.ClusterName, TenantName: t.TenantName, Username: pickedAcc.ID, RoleType: roleOpt.ID, IsDefault: &isDef,
+					}); err != nil {
+						fmt.Fprintf(os.Stderr, "修改失败: %v\n", err)
+					} else {
+						fmt.Printf("✓ 已更新 %s 为 %s\n", pickedAcc.ID, roleOpt.ID)
+					}
+				}
+			}
+			pauseBeforeMenu()
 		case "add_acc":
 			if err := interactiveAddAccount(ctx, cli, t.ClusterName, t.TenantName); err != nil {
 				fmt.Fprintf(os.Stderr, "登记失败: %v\n", err)
@@ -759,57 +812,6 @@ func interactivePickOCPAndSync(ctx context.Context, cli *client.Client, overwrit
 		return err
 	}
 	return interactiveSyncOCPClusters(ctx, cli, sel.ID, overwriteEP)
-}
-
-// runOnboardInteractiveMenu implements the interactive menu for `obx onboard`.
-func runOnboardInteractiveMenu(ctx context.Context, cli *client.Client) error {
-	prof, err := cli.SessionProfile(ctx)
-	if err != nil {
-		return err
-	}
-	if prof.Role != auth.RoleAdmin {
-		return fmt.Errorf("权限不足: 老租户纳管仅限 admin 角色")
-	}
-
-	for {
-		opts := []tui.Option{
-			{ID: "scan", Label: "扫描集群未纳管租户 (onboard scan)", Detail: "优先通过 OCP API 发现，生成无明文密码的 onboard_plan.yaml"},
-			{ID: "apply", Label: "批量执行纳管清单 (onboard apply)", Detail: "内存候选密码池防锁号校验并加密入库"},
-			{ID: "add_account", Label: "单租户补充/登记账号 (onboard add-account)", Detail: "为指定租户按需补录管理员/业务/只读账号凭证"},
-			{ID: "ocp_sync", Label: "从 OCP 同步集群清单 (ocp sync)", Detail: "若目标集群尚未注册，可先从 OCP 同步"},
-		}
-		sel, err := tui.SelectOne("老租户渐进纳管 (obx onboard)", "零侵入发现、分级密码池纳管与按需补齐（Esc 返回）", opts, false)
-		if err != nil {
-			return err
-		}
-		if sel == nil {
-			return nil
-		}
-
-		reader := bufio.NewReader(os.Stdin)
-		switch sel.ID {
-		case "scan":
-			if err := interactivePickClusterAndScan(ctx, cli); err != nil {
-				fmt.Fprintf(os.Stderr, "扫描失败: %v\n", err)
-			}
-			pauseBeforeMenu()
-		case "apply":
-			if err := interactiveOnboardApply(ctx, reader, cli); err != nil {
-				fmt.Fprintf(os.Stderr, "纳管执行失败: %v\n", err)
-			}
-			pauseBeforeMenu()
-		case "add_account":
-			if err := interactiveAddAccount(ctx, cli, "", ""); err != nil {
-				fmt.Fprintf(os.Stderr, "账号登记失败: %v\n", err)
-			}
-			pauseBeforeMenu()
-		case "ocp_sync":
-			if err := interactivePickOCPAndSync(ctx, cli, false); err != nil {
-				fmt.Fprintf(os.Stderr, "OCP 同步失败: %v\n", err)
-			}
-			pauseBeforeMenu()
-		}
-	}
 }
 
 func interactivePickClusterAndScan(ctx context.Context, cli *client.Client) error {

@@ -16,6 +16,7 @@ import (
 	"obtool/internal/auth"
 	"obtool/internal/client"
 	"obtool/internal/config"
+	"obtool/internal/ob"
 	"obtool/internal/protocol"
 	"obtool/internal/store"
 	"obtool/internal/vault"
@@ -311,21 +312,31 @@ func TestDaemonOCPSyncAndOnboardScan(t *testing.T) {
 }
 
 type fakeSysProber struct {
-	valid map[string]string // "cluster:user" -> pwd
+	valid map[string]string            // "cluster:user" or "cluster:tenant:user" -> pwd
+	users map[string][]ob.DiscoveredUser // "tenant" -> users
 }
 
 func (f *fakeSysProber) Ping(_ context.Context, c store.ClusterRecord, tenantName, username, password string) error {
-	if tenantName != "sys" {
-		return errors.New("unexpected tenant")
+	if want, ok := f.valid[c.ClusterName+":"+tenantName+":"+username]; ok {
+		if want == password {
+			return nil
+		}
+		return errors.New("access denied")
 	}
-	if want, ok := f.valid[c.ClusterName+":"+username]; ok && want == password {
-		return nil
+	if tenantName == "sys" {
+		if want, ok := f.valid[c.ClusterName+":"+username]; ok && want == password {
+			return nil
+		}
 	}
 	return errors.New("access denied")
 }
 
 func (f *fakeSysProber) LockoutThreshold(_ context.Context, _ store.ClusterRecord, _, _, _, _ string) int {
-	return 5
+	return 6
+}
+
+func (f *fakeSysProber) ListUsers(_ context.Context, _ store.ClusterRecord, tenantName, _, _, _ string) ([]ob.DiscoveredUser, error) {
+	return f.users[tenantName], nil
 }
 
 func TestDaemonSysTenantManagementAndIsolation(t *testing.T) {
@@ -444,5 +455,134 @@ func TestDaemonClusterAndTenantDeleteWithRBAC(t *testing.T) {
 	})
 	if _, err := viewCli.DeleteCluster(ctx, "ob_safe", true); err == nil || !strings.Contains(err.Error(), "403") {
 		t.Fatalf("expected 403 for viewer DeleteCluster, got %v", err)
+	}
+}
+
+func TestDaemonThreeLayerOnboardPoolsCoverageAndMeta(t *testing.T) {
+	srv, cli, _, _ := startTestServer(t, "admin", false)
+	srv.prober = &fakeSysProber{
+		valid: map[string]string{
+			"aptv4:t_core:root":     "AdmSaved#1",
+			"aptv4:t_core:ro_app":   "RoSaved#1",
+			"aptv4:t_core:biz_same": "biz_same",
+		},
+		users: map[string][]ob.DiscoveredUser{
+			"t_core": {
+				{Username: "ro_app", SuggestedRole: "readonly"},
+				{Username: "biz_same", SuggestedRole: "biz"},
+				{Username: "ambig_u", SuggestedRole: "biz"},
+			},
+		},
+	}
+	ctx := context.Background()
+
+	mockOCP := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch r.URL.Path {
+		case "/api/v2/ob/clusters":
+			_ = json.NewEncoder(w).Encode(map[string]any{
+				"successful": true,
+				"data": map[string]any{
+					"contents": []map[string]any{
+						{"id": 101, "name": "aptv4", "obClusterId": 1, "obVersion": "4.2.5.3", "status": "RUNNING", "type": "PRIMARY", "tenantCount": 3},
+					},
+				},
+			})
+		case "/api/v2/obproxy/clusters":
+			_ = json.NewEncoder(w).Encode(map[string]any{"successful": true, "data": map[string]any{"contents": []any{}}})
+		case "/api/v2/ob/clusters/101/tenants":
+			_ = json.NewEncoder(w).Encode(map[string]any{
+				"successful": true,
+				"data": map[string]any{
+					"contents": []map[string]any{
+						{"id": 1, "name": "t_core", "mode": "MYSQL", "status": "NORMAL"},
+						{"id": 2, "name": "t_unknown_adm", "mode": "MYSQL", "status": "NORMAL"},
+						{"id": 3, "name": "t_bak_ignored", "mode": "MYSQL", "status": "NORMAL"},
+					},
+				},
+			})
+		default:
+			w.WriteHeader(http.StatusNotFound)
+		}
+	}))
+	defer mockOCP.Close()
+
+	if err := cli.UpsertOCPSource(ctx, protocol.OCPSourceUpsertReq{
+		Name: "ocp1", Endpoint: mockOCP.URL, AuthType: "basic", AKOrUser: "u", SKOrPass: "p", InsecureTLS: true,
+	}); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := cli.SyncOCPClusters(ctx, "ocp1", protocol.OCPSyncReq{}); err != nil {
+		t.Fatal(err)
+	}
+
+	// Ignore t_bak_ignored + save admin/readonly Vault probe pools
+	if err := cli.IgnoreAsset(ctx, protocol.IgnoreAssetReq{AssetType: "tenant", ClusterName: "aptv4", TenantName: "t_bak_ignored", Reason: "备租户"}); err != nil {
+		t.Fatal(err)
+	}
+	if err := cli.SaveProbePool(ctx, protocol.ProbePoolSetReq{PoolType: "admin", Passwords: []string{"AdmSaved#1"}}); err != nil {
+		t.Fatal(err)
+	}
+	if err := cli.SaveProbePool(ctx, protocol.ProbePoolSetReq{PoolType: "readonly", Passwords: []string{"RoSaved#1"}}); err != nil {
+		t.Fatal(err)
+	}
+	pools, err := cli.ListProbePools(ctx)
+	if err != nil || len(pools) != 2 {
+		t.Fatalf("ListProbePools unexpected: %+v err=%v", pools, err)
+	}
+
+	// RotateKey must preserve probe pools
+	if _, err := cli.RotateKey(ctx); err != nil {
+		t.Fatal(err)
+	}
+
+	// Coverage before onboarding: 2 unmanaged, 1 ignored
+	covBefore, err := cli.GetClusterCoverage(ctx, "aptv4")
+	if err != nil || covBefore.TotalRemote != 3 || covBefore.UnmanagedCount != 2 || covBefore.IgnoredCount != 1 {
+		t.Fatalf("covBefore unexpected: %+v err=%v", covBefore, err)
+	}
+
+	// Onboard using saved pools + test-env username==biz password
+	obResp, err := cli.OnboardCluster(ctx, protocol.OnboardClusterReq{
+		ClusterName:          "aptv4",
+		UseSavedAdminPool:    true,
+		UseSavedReadonlyPool: true,
+		TryUsernameAsBizPwd:  true,
+		Concurrency:          4,
+	})
+	if err != nil {
+		t.Fatalf("OnboardCluster failed: %v", err)
+	}
+	if obResp.OnboardedTenants != 1 || obResp.UnmatchedTenants != 1 || obResp.ManagedAccounts != 3 || obResp.UnmanagedAccounts != 1 {
+		t.Fatalf("OnboardCluster unexpected counts: %+v", obResp)
+	}
+
+	// Coverage after: 1 managed, 1 unmatched_admin remains unmanaged, 1 ignored
+	covAfter, err := cli.GetClusterCoverage(ctx, "aptv4")
+	if err != nil || covAfter.ManagedCount != 1 || covAfter.UnmanagedCount != 1 || covAfter.IgnoredCount != 1 {
+		t.Fatalf("covAfter unexpected: %+v err=%v", covAfter, err)
+	}
+
+	// Update role classification of ambig_u from biz -> readonly
+	isDef := true
+	if err := cli.UpdateAccountMeta(ctx, protocol.UpdateAccountMetaReq{
+		ClusterName: "aptv4", TenantName: "t_core", Username: "ambig_u", RoleType: "readonly", IsDefault: &isDef,
+	}); err != nil {
+		t.Fatalf("UpdateAccountMeta failed: %v", err)
+	}
+
+	// Rescan t_core picks up newly added ro_extra
+	srv.prober.(*fakeSysProber).users["t_core"] = append(srv.prober.(*fakeSysProber).users["t_core"], ob.DiscoveredUser{Username: "ro_extra", SuggestedRole: "readonly"})
+	srv.prober.(*fakeSysProber).valid["aptv4:t_core:ro_extra"] = "RoSaved#1"
+	rsResp, err := cli.RescanTenant(ctx, protocol.RescanTenantReq{
+		ClusterName: "aptv4", TenantName: "t_core", UseSavedReadonlyPool: true,
+	})
+	if err != nil || rsResp.NewAccounts != 1 || rsResp.NewlyManaged != 1 {
+		t.Fatalf("RescanTenant unexpected: %+v err=%v", rsResp, err)
+	}
+
+	// Viewer must be denied access to pools / coverage
+	_, viewCli, _, _ := startTestServer(t, "viewer", false)
+	if _, err := viewCli.ListProbePools(ctx); err == nil || !strings.Contains(err.Error(), "403") {
+		t.Fatalf("expected 403 for viewer ListProbePools, got %v", err)
 	}
 }

@@ -101,8 +101,74 @@ type TenantItem struct {
 	ClusterName string `json:"clusterName"`
 	Mode        string `json:"mode"`
 	Status      string `json:"status"`
+	PrimaryZone string `json:"primaryZone"`
 	Description string `json:"description"`
 	OBVersion   string `json:"obVersion"`
+}
+
+type ClusterZoneItem struct {
+	Name       string `json:"name"`
+	RegionName string `json:"regionName"`
+	IDCName    string `json:"idcName"`
+	Status     string `json:"status"`
+	Servers    []struct {
+		ID int64 `json:"id"`
+	} `json:"servers"`
+	Stats *struct {
+		CPUCoresTotal    float64 `json:"cpuCoreTotal"`
+		CPUCoresAssigned float64 `json:"cpuCoreAssigned"`
+		MemInBytesTotal  float64 `json:"memoryInBytesTotal"`
+		MemInBytesUsed   float64 `json:"memoryInBytesAssigned"`
+	} `json:"stats,omitempty"`
+}
+
+type ClusterDetail struct {
+	ID          int64             `json:"id"`
+	Name        string            `json:"name"`
+	OBClusterID int64             `json:"obClusterId"`
+	OBVersion   string            `json:"obVersion"`
+	Status      string            `json:"status"`
+	Zones       []ClusterZoneItem `json:"zones"`
+}
+
+type UnitSpecItem struct {
+	Name        string  `json:"name"`
+	MinCPUCores float64 `json:"minCpuCoreCount"`
+	MaxCPUCores float64 `json:"maxCpuCoreCount"`
+	MinMemoryGB float64 `json:"minMemorySize"`
+	MaxMemoryGB float64 `json:"maxMemorySize"`
+	Type        string  `json:"type"`
+}
+
+type CreateTenantResourcePool struct {
+	UnitSpecName string `json:"unitSpecName"`
+	UnitCount    int    `json:"unitCount"`
+}
+
+type CreateTenantZoneParam struct {
+	Name         string                   `json:"name"`
+	ReplicaType  string                   `json:"replicaType"`
+	ResourcePool CreateTenantResourcePool `json:"resourcePool"`
+}
+
+type CreateTenantReq struct {
+	Name         string                  `json:"name"`
+	Mode         string                  `json:"mode"` // MYSQL | ORACLE
+	Charset      string                  `json:"charset"`
+	Collation    string                  `json:"collation,omitempty"`
+	PrimaryZone  string                  `json:"primaryZone"`
+	Whitelist    string                  `json:"whitelist"`
+	RootPassword string                  `json:"rootPassword"`
+	LoadType     string                  `json:"loadType,omitempty"` // OB >= 4.3 only
+	Description  string                  `json:"description,omitempty"`
+	Zones        []CreateTenantZoneParam `json:"zones"`
+}
+
+type TaskInstance struct {
+	ID          int64  `json:"id"`
+	Name        string `json:"name"`
+	Status      string `json:"status"` // RUNNING | SUCCESSFUL | FAILED
+	Description string `json:"description,omitempty"`
 }
 
 type apiEnvelope[T any] struct {
@@ -184,6 +250,9 @@ func (c *Client) doRequest(ctx context.Context, method, pathWithQuery string, bo
 		req.Header.Set("Accept", "application/json")
 		if contentType != "" {
 			req.Header.Set("Content-Type", contentType)
+		}
+		if contentMD5 != "" {
+			req.Header.Set("Content-MD5", contentMD5)
 		}
 
 		if c.authType == AuthBasic {
@@ -364,4 +433,90 @@ func resolveClusterEndpoint(cl ClusterItem, proxies []OBProxyClusterItem) (strin
 		return addr, port, "rootserver_fallback"
 	}
 	return "", 2883, "unresolved"
+}
+
+func (c *Client) GetClusterDetail(ctx context.Context, ocpClusterID int64) (*ClusterDetail, error) {
+	path := fmt.Sprintf("/api/v2/ob/clusters/%d", ocpClusterID)
+	var env apiEnvelope[ClusterDetail]
+	if err := c.doRequest(ctx, http.MethodGet, path, nil, &env); err != nil {
+		return nil, err
+	}
+	if !env.Successful && env.Error != nil {
+		return nil, fmt.Errorf("OCP error %d: %s", env.Error.Code, env.Error.Message)
+	}
+	return &env.Data, nil
+}
+
+func (c *Client) ListUnitSpecs(ctx context.Context) ([]protocol.OCPUnitSpecInfo, error) {
+	var env apiEnvelope[pagedData[UnitSpecItem]]
+	if err := c.doRequest(ctx, http.MethodGet, "/api/v2/ob/unitSpecs?page=1&size=200", nil, &env); err != nil {
+		return nil, err
+	}
+	if !env.Successful && env.Error != nil {
+		return nil, fmt.Errorf("OCP error %d: %s", env.Error.Code, env.Error.Message)
+	}
+	out := make([]protocol.OCPUnitSpecInfo, 0, len(env.Data.Contents))
+	for _, u := range env.Data.Contents {
+		out = append(out, protocol.OCPUnitSpecInfo{
+			Name:      u.Name,
+			MinCPU:    u.MinCPUCores,
+			MaxCPU:    u.MaxCPUCores,
+			MinMemGB:  u.MinMemoryGB,
+			MaxMemGB:  u.MaxMemoryGB,
+			Type:      u.Type,
+			Supported: true,
+		})
+	}
+	return out, nil
+}
+
+func (c *Client) CreateTenant(ctx context.Context, ocpClusterID int64, req CreateTenantReq) (*TaskInstance, error) {
+	body, err := json.Marshal(req)
+	if err != nil {
+		return nil, err
+	}
+	path := fmt.Sprintf("/api/v2/ob/clusters/%d/tenants", ocpClusterID)
+	var env apiEnvelope[TaskInstance]
+	if err := c.doRequest(ctx, http.MethodPost, path, body, &env); err != nil {
+		return nil, err
+	}
+	if !env.Successful && env.Error != nil {
+		return nil, fmt.Errorf("OCP error %d: %s", env.Error.Code, env.Error.Message)
+	}
+	return &env.Data, nil
+}
+
+func (c *Client) GetTaskInstance(ctx context.Context, taskID int64) (*TaskInstance, error) {
+	path := fmt.Sprintf("/api/v2/tasks/instances/%d", taskID)
+	var env apiEnvelope[TaskInstance]
+	if err := c.doRequest(ctx, http.MethodGet, path, nil, &env); err != nil {
+		return nil, err
+	}
+	if !env.Successful && env.Error != nil {
+		return nil, fmt.Errorf("OCP error %d: %s", env.Error.Code, env.Error.Message)
+	}
+	return &env.Data, nil
+}
+
+func (c *Client) WaitTask(ctx context.Context, taskID int64, pollInterval time.Duration) (*TaskInstance, error) {
+	if pollInterval <= 0 {
+		pollInterval = 2 * time.Second
+	}
+	for {
+		ti, err := c.GetTaskInstance(ctx, taskID)
+		if err != nil {
+			return nil, err
+		}
+		switch strings.ToUpper(strings.TrimSpace(ti.Status)) {
+		case "SUCCESSFUL", "SUCCESS", "COMPLETED":
+			return ti, nil
+		case "FAILED", "ERROR", "CANCELED":
+			return ti, fmt.Errorf("OCP task #%d failed (%s): %s", taskID, ti.Status, ti.Description)
+		}
+		select {
+		case <-ctx.Done():
+			return ti, ctx.Err()
+		case <-time.After(pollInterval):
+		}
+	}
 }

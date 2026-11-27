@@ -18,9 +18,8 @@ import (
 	"obtool/internal/protocol"
 	"obtool/internal/search"
 	"obtool/internal/tui"
+	"obtool/internal/version"
 )
-
-const version = "0.3.2-mvp"
 
 var (
 	flagSocketPath     string
@@ -54,10 +53,49 @@ func newClient() *client.Client {
 	return client.New(getSocketPath())
 }
 
+const chineseUsageTemplate = `用法:{{if .Runnable}}
+  {{.UseLine}}{{end}}{{if .HasAvailableSubCommands}}
+  {{.CommandPath}} [子命令]{{end}}{{if gt (len .Aliases) 0}}
+
+别名:
+  {{.NameAndAliases}}{{end}}{{if .HasExample}}
+
+常用示例:
+{{.Example}}{{end}}{{if .HasAvailableSubCommands}}{{$cmds := .Commands}}{{if eq (len .Groups) 0}}
+
+可用子命令:{{range $cmds}}{{if (or .IsAvailableCommand (eq .Name "help"))}}
+  {{rpad .Name .NamePadding }} {{.Short}}{{end}}{{end}}{{else}}{{range $group := .Groups}}{{$hasVisible := false}}{{range $cmds}}{{if and (eq .GroupID $group.ID) .IsAvailableCommand}}{{$hasVisible = true}}{{end}}{{end}}{{if $hasVisible}}
+
+{{$group.Title}}:{{range $cmds}}{{if (and (eq .GroupID $group.ID) .IsAvailableCommand)}}
+  {{rpad .Name .NamePadding }} {{.Short}}{{end}}{{end}}{{end}}{{end}}{{if not .AllChildCommandsHaveGroup}}{{$hasUngrouped := false}}{{range $cmds}}{{if (and (eq .GroupID "") .IsAvailableCommand)}}{{$hasUngrouped = true}}{{end}}{{end}}{{if $hasUngrouped}}
+
+其他命令:{{range $cmds}}{{if (and (eq .GroupID "") .IsAvailableCommand)}}
+  {{rpad .Name .NamePadding }} {{.Short}}{{end}}{{end}}{{end}}{{end}}{{end}}{{end}}{{if .HasAvailableLocalFlags}}
+
+参数:
+{{.LocalFlags.FlagUsages | trimTrailingWhitespaces}}{{end}}{{if .HasAvailableInheritedFlags}}
+
+全局参数:
+{{.InheritedFlags.FlagUsages | trimTrailingWhitespaces}}{{end}}{{if .HasHelpSubCommands}}
+
+补充帮助:{{range .Commands}}{{if .IsAdditionalHelpTopicCommand}}
+  {{rpad .CommandPath .CommandPathPadding}} {{.Short}}{{end}}{{end}}{{end}}{{if .HasAvailableSubCommands}}
+
+提示: 运行 "{{.CommandPath}} <子命令> -h" 查看具体子命令用法。{{end}}
+`
+
 func buildRootCmd() *cobra.Command {
 	root := &cobra.Command{
-		Use:           "obx",
-		Short:         "obx — OceanBase 跳板机轻量租户运维工作台",
+		Use:   "obx",
+		Short: "obx — OceanBase 跳板机轻量运维工作台",
+		Long: "obx — OceanBase 跳板机轻量运维工作台\n" +
+			"支持多集群/多版本（OB 2.x/3.x/4.x、MySQL/Oracle）免密连库、三层资产纳管与细粒度安全隔离。\n" +
+			"直接运行 `obx` 进入交互工作台；任意命令无参运行均自动进入对应交互菜单。",
+		Example: "  obx                          打开交互式主工作台\n" +
+			"  obx conn                     模糊搜索并免密连接租户\n" +
+			"  obx cluster                  查看集群、配置 sys 凭证或本地下线\n" +
+			"  obx onboard                  三层资产缺口发现与一键并发纳管\n" +
+			"  obx --ui shell               切换为纯 Shell 编号菜单模式",
 		SilenceUsage:  true,
 		SilenceErrors: true,
 		PersistentPreRun: func(cmd *cobra.Command, args []string) {
@@ -71,35 +109,68 @@ func buildRootCmd() *cobra.Command {
 		},
 	}
 
+	root.CompletionOptions.DisableDefaultCmd = true
+	root.SetHelpCommand(&cobra.Command{Use: "help", Hidden: true})
+	root.SetUsageTemplate(chineseUsageTemplate)
+
 	root.PersistentFlags().StringVar(&flagSocketPath, "socket", "", "obxd Unix Socket 路径")
-	root.PersistentFlags().StringVar(&flagConfigPath, "config", config.DefaultConfigPath, "配置文件路径 (用于 init / template / socket 发现)")
-	root.PersistentFlags().BoolVar(&flagNonInteractive, "non-interactive", false, "禁用交互提示，缺参直接报错返回")
-	root.PersistentFlags().StringVar(&flagUIMode, "ui", "auto", "交互界面模式 (auto | tui | shell，也可通过 OBX_UI=shell 指定)")
+	root.PersistentFlags().StringVar(&flagConfigPath, "config", config.DefaultConfigPath, "配置文件路径")
+	root.PersistentFlags().BoolVar(&flagNonInteractive, "non-interactive", false, "非交互脚本模式（缺参直接报错不挂起）")
+	root.PersistentFlags().StringVar(&flagUIMode, "ui", "auto", "交互界面模式: auto | tui | shell (可用 OBX_UI=shell)")
+	_ = root.PersistentFlags().MarkHidden("socket")
+	_ = root.PersistentFlags().MarkHidden("config")
+	root.PersistentFlags().BoolP("help", "h", false, "查看帮助信息")
+
+	root.AddGroup(
+		&cobra.Group{ID: "daily", Title: "日常连接与查询"},
+		&cobra.Group{ID: "assets", Title: "资产接入与纳管（仅 admin）"},
+		&cobra.Group{ID: "security", Title: "凭据安全与审计（仅 admin）"},
+		&cobra.Group{ID: "system", Title: "部署与系统维护"},
+	)
 
 	connCmd := buildConnCmd()
 	execCmd := buildExecCmd()
 	tenantCmd := buildTenantCmd()
-	clusterCmd := buildClusterCmd()
+	connCmd.GroupID = "daily"
+	execCmd.GroupID = "daily"
+	tenantCmd.GroupID = "daily"
+
 	ocpCmd := buildOCPCmd()
+	clusterCmd := buildClusterCmd()
 	onboardCmd := buildOnboardCmd()
+	ocpCmd.GroupID = "assets"
+	clusterCmd.GroupID = "assets"
+	onboardCmd.GroupID = "assets"
+
 	secretCmd := buildSecretCmd()
-	keyCmd := buildKeyCmd()
 	auditCmd := buildAuditCmd()
-	toolCmd := buildToolCmd()
-	templateCmd := buildTemplateCmd()
+	keyCmd := buildKeyCmd()
+	secretCmd.GroupID = "security"
+	auditCmd.GroupID = "security"
+	keyCmd.GroupID = "security"
+
 	initCmd := buildInitCmd()
 	upgradeCmd := buildUpgradeCmd()
+	toolCmd := buildToolCmd()
+	templateCmd := buildTemplateCmd()
+	baselineCmd := buildBaselineCmd()
 	verCmd := &cobra.Command{
-		Use:   "version",
-		Short: "显示版本信息",
+		Use:     "version",
+		Short:   "显示版本与 Git 构建信息",
+		GroupID: "system",
 		Run: func(cmd *cobra.Command, args []string) {
-			fmt.Printf("obx %s\n", version)
+			fmt.Printf("obx %s\n", version.Full())
 		},
 	}
+	initCmd.GroupID = "system"
+	upgradeCmd.GroupID = "system"
+	toolCmd.GroupID = "system"
+	templateCmd.GroupID = "system"
+	baselineCmd.GroupID = "assets"
 
 	root.AddCommand(
-		connCmd, execCmd, tenantCmd, clusterCmd, ocpCmd, onboardCmd,
-		secretCmd, keyCmd, auditCmd, toolCmd, templateCmd, initCmd, upgradeCmd, verCmd,
+		connCmd, execCmd, tenantCmd, clusterCmd, ocpCmd, onboardCmd, baselineCmd,
+		secretCmd, auditCmd, keyCmd, initCmd, upgradeCmd, toolCmd, templateCmd, verCmd,
 	)
 
 	// Dynamically hide admin-only commands in --help based on obxd session profile when daemon is reachable
@@ -108,6 +179,7 @@ func buildRootCmd() *cobra.Command {
 			clusterCmd.Hidden = true
 			ocpCmd.Hidden = true
 			onboardCmd.Hidden = true
+			baselineCmd.Hidden = true
 			secretCmd.Hidden = true
 			keyCmd.Hidden = true
 			auditCmd.Hidden = true
@@ -133,6 +205,10 @@ func runInteractiveDashboard() error {
 		switch menuID {
 		case "connect":
 			return true, doConnectInteractive(ctx, cli, prof, "", "")
+		case "provision":
+			return true, runProvisionHubMenu(ctx, cli)
+		case "baseline":
+			return true, runBaselineManagerMenu(ctx, cli)
 		case "secret_reveal":
 			return true, doRevealInteractive(ctx, cli, prof)
 		case "onboard":
@@ -382,7 +458,136 @@ func buildTenantCmd() *cobra.Command {
 	}
 	delCmd.Flags().BoolVarP(&delYes, "yes", "y", false, "跳过名称二次确认（适合脚本自动化）")
 
-	tenantCmd.AddCommand(listCmd, delCmd)
+	var crCluster, crName, crAlias, crMode, crWorkload, crUnitSpec, crPrimaryZone, crCharset, crLoadType, crBaseline string
+	var crBizDBs, crBizUsers, crAdminStrat, crAdminPreset, crBizPwdStrat string
+	var crDryRun, crVerbose bool
+	createCmd := &cobra.Command{
+		Use:   "create",
+		Short: "通过 OCP API 标准化创建新租户（支持无参向导与非交互参数模式）",
+		RunE: func(cmd *cobra.Command, args []string) error {
+			ctx := context.Background()
+			cli := newClient()
+			if crName == "" && isInteractiveTTY() {
+				prof, err := cli.SessionProfile(ctx)
+				if err != nil {
+					return err
+				}
+				return runProvisionWizard(ctx, cli, prof, crCluster)
+			}
+			if crCluster == "" || crName == "" || crUnitSpec == "" {
+				return fmt.Errorf("非交互建租户时 --cluster、--name、--unit-spec 必填（或无参进入交互向导）")
+			}
+			if crPrimaryZone == "" {
+				meta, err := cli.GetProvisionMeta(ctx, crCluster)
+				if err != nil {
+					return err
+				}
+				if len(meta.PrimaryZoneOptions) == 0 {
+					return fmt.Errorf("未从 OCP 获取到集群 %s 的 Primary Zone 推荐项", crCluster)
+				}
+				crPrimaryZone = meta.PrimaryZoneOptions[0].PrimaryZone
+			}
+			var bizUsers []protocol.ProvisionBizUserSpec
+			dbs := splitCSVNonEmpty(crBizDBs)
+			for _, u := range splitCSVNonEmpty(crBizUsers) {
+				bizUsers = append(bizUsers, protocol.ProvisionBizUserSpec{
+					Username:         u,
+					Databases:        dbs,
+					PasswordStrategy: firstNonEmptyStr(crBizPwdStrat, "random"),
+				})
+			}
+			req := protocol.ProvisionReq{
+				ClusterName:      crCluster,
+				TenantName:       crName,
+				SystemAlias:      firstNonEmptyStr(crAlias, crName),
+				CompatMode:       firstNonEmptyStr(crMode, "mysql"),
+				WorkloadType:     firstNonEmptyStr(crWorkload, "tp"),
+				UnitSpecName:     crUnitSpec,
+				PrimaryZone:      crPrimaryZone,
+				Charset:          firstNonEmptyStr(crCharset, "utf8mb4"),
+				OCPLoadType:      crLoadType,
+				BaselineName:     crBaseline,
+				BizDatabases:     dbs,
+				BizUsers:         bizUsers,
+				AdminPwdStrategy: crAdminStrat,
+				AdminPwdPreset:   crAdminPreset,
+				Verbose:          crVerbose,
+			}
+			if crDryRun {
+				plan, err := cli.PlanProvision(ctx, req)
+				if err != nil {
+					return err
+				}
+				printProvisionDryRunCard(plan)
+				return nil
+			}
+			resp, err := cli.ExecuteProvision(ctx, req)
+			if err != nil {
+				return err
+			}
+			printProvisionExecSummary(resp, crVerbose)
+			return nil
+		},
+	}
+	createCmd.Flags().StringVar(&crCluster, "cluster", "", "目标 OCP 集群名称")
+	createCmd.Flags().StringVar(&crName, "name", "", "新租户名称")
+	createCmd.Flags().StringVar(&crAlias, "system", "", "业务系统名称（存入别名并用于安全交付单）")
+	createCmd.Flags().StringVar(&crMode, "mode", "mysql", "兼容模式 (mysql | oracle)")
+	createCmd.Flags().StringVar(&crWorkload, "workload", "tp", "业务负载场景 (tp | ap)")
+	createCmd.Flags().StringVar(&crUnitSpec, "unit-spec", "", "OCP Unit 规格名 (如 4C16G)")
+	createCmd.Flags().StringVar(&crPrimaryZone, "primary-zone", "", "Primary Zone 分号序列（留空自动按双主 Zone 租户数均衡推荐）")
+	createCmd.Flags().StringVar(&crCharset, "charset", "utf8mb4", "租户字符集")
+	createCmd.Flags().StringVar(&crLoadType, "load-type", "", "OB >= 4.3 OCP loadType 覆盖项")
+	createCmd.Flags().StringVar(&crBaseline, "baseline", "", "指定基线模板名称（留空自动匹配）")
+	createCmd.Flags().StringVar(&crBizDBs, "biz-dbs", "", "MySQL 业务库名列表（逗号分隔）")
+	createCmd.Flags().StringVar(&crBizUsers, "biz-users", "", "业务用户名列表（逗号分隔）")
+	createCmd.Flags().StringVar(&crBizPwdStrat, "biz-pwd-strategy", "random", "业务用户密码策略 (random | same_as_username)")
+	createCmd.Flags().StringVar(&crAdminStrat, "admin-pwd-strategy", "", "管理员密码策略 (vault_preset | random)")
+	createCmd.Flags().StringVar(&crAdminPreset, "admin-pwd-preset", "", "管理员绑定的预存密码名")
+	createCmd.Flags().BoolVar(&crDryRun, "dry-run", false, "仅输出 Dry-Run 确认卡片，不执行")
+	createCmd.Flags().BoolVar(&crVerbose, "verbose", false, "输出详细脱敏执行 SQL")
+
+	resumeCmd := &cobra.Command{
+		Use:   "resume [job_id]",
+		Short: "幂等断点续跑未完成的标准化建租户任务（仅 admin，绝不触碰外部老租户）",
+		Args:  cobra.MaximumNArgs(1),
+		RunE: func(cmd *cobra.Command, args []string) error {
+			ctx := context.Background()
+			cli := newClient()
+			if len(args) == 0 {
+				if !isInteractiveTTY() {
+					return fmt.Errorf("非交互模式必须指定 <job_id>")
+				}
+				return runProvisionResumeMenu(ctx, cli)
+			}
+			resp, err := cli.ResumeProvisionJob(ctx, args[0])
+			if err != nil {
+				return err
+			}
+			printProvisionExecSummary(resp, false)
+			return nil
+		},
+	}
+
+	jobsCmd := &cobra.Command{
+		Use:   "jobs",
+		Short: "查看租户标准化创建任务列表",
+		RunE: func(cmd *cobra.Command, args []string) error {
+			list, err := newClient().ListProvisionJobs(context.Background(), 30)
+			if err != nil {
+				return err
+			}
+			w := tabwriter.NewWriter(os.Stdout, 0, 2, 2, ' ', 0)
+			fmt.Fprintln(w, "JOB_ID\tTARGET\tSYSTEM\tMODE/WL\tSTAGE\tOCP_TASK\tUPDATED_AT")
+			for _, j := range list {
+				fmt.Fprintf(w, "%s\t%s/%s\t%s\t%s/%s\t%s\t%d\t%s\n",
+					j.ID, j.ClusterName, j.TenantName, j.SystemAlias, j.CompatMode, strings.ToUpper(j.WorkloadType), j.Stage, j.OCPTaskID, j.UpdatedAt.Format("2006-01-02 15:04:05"))
+			}
+			return w.Flush()
+		},
+	}
+
+	tenantCmd.AddCommand(listCmd, createCmd, resumeCmd, jobsCmd, delCmd)
 	return tenantCmd
 }
 
@@ -438,6 +643,7 @@ func buildClusterCmd() *cobra.Command {
 	addCmd.Flags().StringVar(&sysUser, "sys-user", "root", "sys 租户用户名")
 	addCmd.Flags().StringVar(&sysPwd, "sys-password", "", "sys 租户密码")
 	addCmd.Flags().StringVar(&boundTool, "tool-version", "", "集群强绑定的导数工具版本标签")
+	_ = addCmd.Flags().MarkHidden("sys-password")
 
 	listCmd := &cobra.Command{
 		Use:   "list",
@@ -552,6 +758,8 @@ func buildClusterCmd() *cobra.Command {
 	setSysCmd.Flags().StringVar(&setSysROUser, "ro-user", "", "可选：sys 租户自定义只读账号名（如 view）")
 	setSysCmd.Flags().StringVar(&setSysROPwd, "ro-password", "", "sys 只读账号密码")
 	setSysCmd.Flags().BoolVar(&setSysSkipVerify, "skip-verify", false, "跳过线上连通性校验")
+	_ = setSysCmd.Flags().MarkHidden("password")
+	_ = setSysCmd.Flags().MarkHidden("ro-password")
 
 	var probeClusters, probeSysUser, probeSysROUser string
 	probeSysCmd := &cobra.Command{
@@ -668,6 +876,7 @@ func buildOCPCmd() *cobra.Command {
 	addCmd.Flags().StringVar(&skOrPass, "sk-or-pass", "", "SecretKey 或 OCP 密码")
 	addCmd.Flags().BoolVar(&insecureTLS, "insecure-tls", false, "跳过 HTTPS 证书校验")
 	addCmd.Flags().BoolVar(&noSync, "no-sync", false, "仅保存数据源，暂不同步集群")
+	_ = addCmd.Flags().MarkHidden("sk-or-pass")
 
 	listCmd := &cobra.Command{
 		Use:   "list",
@@ -886,13 +1095,86 @@ func buildOnboardCmd() *cobra.Command {
 	}
 	addAccountCmd.Flags().StringVar(&accRole, "role", "", "账号角色 (admin|biz|readonly|sync|monitor|archive)")
 	addAccountCmd.Flags().StringVarP(&accUser, "username", "u", "", "数据库用户名")
-	addAccountCmd.Flags().StringVar(&accPwd, "password", "", "密码（建议留空由交互提示隐藏输入）")
+	addAccountCmd.Flags().StringVar(&accPwd, "password", "", "密码")
 	addAccountCmd.Flags().StringVar(&accMode, "mode", "mysql", "租户模式 (mysql|oracle，仅首次登记租户时生效)")
 	addAccountCmd.Flags().StringVar(&accAlias, "alias", "", "业务别名")
 	addAccountCmd.Flags().BoolVar(&accDefault, "default", false, "设为该角色的默认连接账号")
 	addAccountCmd.Flags().BoolVar(&accSkipVerify, "skip-verify", false, "跳过线上连通性校验（离线登记）")
+	_ = addAccountCmd.Flags().MarkHidden("password")
 
-	onboardCmd.AddCommand(scanCmd, applyCmd, addAccountCmd)
+	var covCluster string
+	coverageCmd := &cobra.Command{
+		Use:   "coverage",
+		Short: "实时比对集群现网租户与本地纳管覆盖率及缺口",
+		RunE: func(cmd *cobra.Command, args []string) error {
+			if covCluster == "" {
+				return fmt.Errorf("--cluster 必填")
+			}
+			cov, err := newClient().GetClusterCoverage(context.Background(), covCluster)
+			if err != nil {
+				return err
+			}
+			fmt.Printf("集群 %s (发现源:%s) -> 现网共 %d | 已纳管 %d | 未纳管缺口 %d | 已忽略 %d\n",
+				cov.ClusterName, cov.Source, cov.TotalRemote, cov.ManagedCount, cov.UnmanagedCount, cov.IgnoredCount)
+			w := tabwriter.NewWriter(os.Stdout, 0, 2, 2, ' ', 0)
+			fmt.Fprintln(w, "TENANT\tMODE\tSTATUS\tACCOUNTS\tHAS_ADMIN\tHAS_RO\tUNMANAGED\tNOTE")
+			for _, it := range cov.Items {
+				fmt.Fprintf(w, "%s\t%s\t%s\t%d\t%v\t%v\t%d\t%s\n",
+					it.TenantName, it.CompatMode, it.Status, it.AccountCount, it.HasAdmin, it.HasReadonly, it.UnmanagedCount, it.IgnoreReason)
+			}
+			return w.Flush()
+		},
+	}
+	coverageCmd.Flags().StringVar(&covCluster, "cluster", "", "目标集群名称")
+
+	var runCluster string
+	var runConcurrency int
+	var runUseSaved, runTryBiz bool
+	runCmd := &cobra.Command{
+		Use:   "run",
+		Short: "零落地文件并发扫描并纳管集群未纳管租户（支持复用 Vault 候选池）",
+		RunE: func(cmd *cobra.Command, args []string) error {
+			if runCluster == "" {
+				return fmt.Errorf("--cluster 必填")
+			}
+			ctx := context.Background()
+			cli := newClient()
+			prof, err := cli.SessionProfile(ctx)
+			if err != nil {
+				return err
+			}
+			if !runUseSaved && isInteractiveTTY() {
+				return interactiveOnboardCluster(ctx, bufio.NewReader(os.Stdin), cli, prof, runCluster, nil)
+			}
+			var extraAdm, extraRO []string
+			if isInteractiveTTY() && !runUseSaved {
+				aRaw, _ := promptHidden("输入管理员候选密码池 (逗号分隔): ")
+				extraAdm = splitCSVNonEmpty(aRaw)
+				rRaw, _ := promptHidden("输入只读候选密码池 (逗号分隔，可回车跳过): ")
+				extraRO = splitCSVNonEmpty(rRaw)
+			}
+			resp, err := cli.OnboardCluster(ctx, protocol.OnboardClusterReq{
+				ClusterName:          runCluster,
+				AdminPasswords:       extraAdm,
+				ReadonlyPasswords:    extraRO,
+				UseSavedAdminPool:    runUseSaved,
+				UseSavedReadonlyPool: runUseSaved,
+				TryUsernameAsBizPwd:  runTryBiz,
+				Concurrency:          runConcurrency,
+			})
+			if err != nil {
+				return err
+			}
+			printOnboardClusterResult(resp)
+			return nil
+		},
+	}
+	runCmd.Flags().StringVar(&runCluster, "cluster", "", "目标集群名称")
+	runCmd.Flags().BoolVar(&runUseSaved, "use-saved-pools", true, "复用 Vault 中已保存的管理员/只读候选密码池")
+	runCmd.Flags().BoolVar(&runTryBiz, "try-same-name-biz", true, "测试环境尝试用户名同名业务密码（生产环境自动禁用）")
+	runCmd.Flags().IntVar(&runConcurrency, "concurrency", 8, "并发探测协程数")
+
+	onboardCmd.AddCommand(coverageCmd, runCmd, addAccountCmd, scanCmd, applyCmd)
 	return onboardCmd
 }
 
@@ -970,6 +1252,7 @@ func buildSecretCmd() *cobra.Command {
 	revealCmd.Flags().StringVar(&ticket, "ticket", "", "关联单号（可选）")
 	revealCmd.Flags().StringVar(&passphrase, "passphrase", "", "Vault 独立查看口令")
 	revealCmd.Flags().BoolVar(&plain, "plain", false, "在终端输出单行明文（默认使用阅后即焚弹窗）")
+	_ = revealCmd.Flags().MarkHidden("passphrase")
 
 	presetCmd := &cobra.Command{
 		Use:   "preset",
@@ -1205,15 +1488,94 @@ func buildToolCmd() *cobra.Command {
 	return toolCmd
 }
 
-func buildTemplateCmd() *cobra.Command {
-	tplCmd := &cobra.Command{
-		Use:   "template",
-		Short: "基线与运维角色 YAML 模板校验管理（无参直接校验）",
+func buildBaselineCmd() *cobra.Command {
+	baseCmd := &cobra.Command{
+		Use:   "baseline",
+		Short: "集群与租户参数/变量基线管理（仅 admin，无参进入交互菜单）",
 		RunE: func(cmd *cobra.Command, args []string) error {
 			if !isInteractiveTTY() {
 				return cmd.Help()
 			}
-			return runTemplateValidateAction(context.Background(), newClient())
+			return runBaselineManagerMenu(context.Background(), newClient())
+		},
+	}
+
+	var scope, obVer, mode, wl string
+	listCmd := &cobra.Command{
+		Use:   "list",
+		Short: "列出元库中全部集群与租户基线模板",
+		RunE: func(cmd *cobra.Command, args []string) error {
+			list, err := newClient().ListBaselines(context.Background(), scope, obVer, mode, wl)
+			if err != nil {
+				return err
+			}
+			w := tabwriter.NewWriter(os.Stdout, 0, 2, 2, ' ', 0)
+			fmt.Fprintln(w, "NAME\tSCOPE\tOB_VER\tMODE/WL\tLOAD_TYPE\tITEMS")
+			for _, b := range list {
+				fmt.Fprintf(w, "%s\t%s\t%s\t%s/%s\t%s\t%d\n",
+					b.Name, b.Scope, b.OBVersion, b.CompatMode, strings.ToUpper(b.WorkloadType), firstNonEmptyStr(b.OCPLoadType, "-"), len(b.Items))
+			}
+			return w.Flush()
+		},
+	}
+	listCmd.Flags().StringVar(&scope, "scope", "", "过滤作用域 (cluster | tenant)")
+	listCmd.Flags().StringVar(&obVer, "ob-version", "", "过滤 OB 版本 (如 4.3)")
+	listCmd.Flags().StringVar(&mode, "mode", "", "过滤兼容模式 (mysql | oracle)")
+	listCmd.Flags().StringVar(&wl, "workload", "", "过滤场景 (tp | ap)")
+
+	var capName, capWL, capLT string
+	capCmd := &cobra.Command{
+		Use:   "capture <cluster/tenant>",
+		Short: "从现网标杆租户一键抓取参数与全局变量并保存为基线",
+		Args:  cobra.ExactArgs(1),
+		RunE: func(cmd *cobra.Command, args []string) error {
+			parts := strings.SplitN(args[0], "/", 2)
+			if len(parts) != 2 {
+				return fmt.Errorf("目标格式必须为 <cluster/tenant>")
+			}
+			if capName == "" {
+				capName = fmt.Sprintf("cap-%s-%s", parts[1], capWL)
+			}
+			saved, err := newClient().CaptureBaseline(context.Background(), protocol.BaselineCaptureReq{
+				ClusterName: parts[0], TenantName: parts[1], ProfileName: capName, WorkloadType: capWL, OCPLoadType: capLT,
+			})
+			if err != nil {
+				return err
+			}
+			fmt.Printf("✓ 已从 %s 抓取 %d 项参数/变量并保存为基线 %s\n", args[0], len(saved.Items), saved.Name)
+			return nil
+		},
+	}
+	capCmd.Flags().StringVar(&capName, "name", "", "保存的基线名称")
+	capCmd.Flags().StringVar(&capWL, "workload", "tp", "归属场景 (tp | ap)")
+	capCmd.Flags().StringVar(&capLT, "load-type", "", "OB >= 4.3 默认 loadType")
+
+	delCmd := &cobra.Command{
+		Use:   "delete <name>",
+		Short: "删除指定基线模板",
+		Args:  cobra.ExactArgs(1),
+		RunE: func(cmd *cobra.Command, args []string) error {
+			if err := newClient().DeleteBaseline(context.Background(), args[0]); err != nil {
+				return err
+			}
+			fmt.Printf("基线 %s 已删除\n", args[0])
+			return nil
+		},
+	}
+
+	baseCmd.AddCommand(listCmd, capCmd, delCmd)
+	return baseCmd
+}
+
+func buildTemplateCmd() *cobra.Command {
+	tplCmd := &cobra.Command{
+		Use:   "template",
+		Short: "数据库化角色模板与基线导入导出管理（仅 admin，无参进入交互菜单）",
+		RunE: func(cmd *cobra.Command, args []string) error {
+			if !isInteractiveTTY() {
+				return cmd.Help()
+			}
+			return runRoleTemplateManagerMenu(context.Background(), newClient())
 		},
 	}
 	var rolesFile, baselinesDir string
@@ -1244,7 +1606,59 @@ func buildTemplateCmd() *cobra.Command {
 	}
 	valCmd.Flags().StringVar(&rolesFile, "roles-file", "", "角色模板文件路径")
 	valCmd.Flags().StringVar(&baselinesDir, "baselines-dir", "", "基线目录路径")
-	tplCmd.AddCommand(valCmd)
+
+	rolesCmd := &cobra.Command{
+		Use:   "roles",
+		Short: "查看或交互式定制元库中的角色模板",
+		RunE: func(cmd *cobra.Command, args []string) error {
+			ctx := context.Background()
+			cli := newClient()
+			if isInteractiveTTY() {
+				return runRoleTemplateManagerMenu(ctx, cli)
+			}
+			roles, err := cli.ListRoleTemplates(ctx)
+			if err != nil {
+				return err
+			}
+			w := tabwriter.NewWriter(os.Stdout, 0, 2, 2, ' ', 0)
+			fmt.Fprintln(w, "ROLE\tDEFAULT\tPATTERN\tPWD_STRATEGY\tPRESET")
+			for _, r := range roles {
+				fmt.Fprintf(w, "%s\t%v\t%s\t%s\t%s\n", r.RoleKey, r.EnabledDefault, r.UsernamePattern, r.PasswordStrategy, firstNonEmptyStr(r.PasswordPreset, "-"))
+			}
+			return w.Flush()
+		},
+	}
+
+	var expOut string
+	expCmd := &cobra.Command{
+		Use:   "export",
+		Short: "导出元库全部角色模板与基线为无明文 YAML（跨跳板机迁移用）",
+		RunE: func(cmd *cobra.Command, args []string) error {
+			if err := exportBundleToFile(context.Background(), newClient(), expOut); err != nil {
+				return err
+			}
+			fmt.Printf("✓ 已导出全部角色模板与基线至 %s\n", expOut)
+			return nil
+		},
+	}
+	expCmd.Flags().StringVarP(&expOut, "output", "o", "obx_templates_bundle.yaml", "输出 YAML 文件路径")
+
+	var impIn string
+	impCmd := &cobra.Command{
+		Use:   "import",
+		Short: "从无明文 YAML 文件导入角色模板与基线至元库",
+		RunE: func(cmd *cobra.Command, args []string) error {
+			resp, err := importBundleFromFile(context.Background(), newClient(), impIn)
+			if err != nil {
+				return err
+			}
+			fmt.Printf("✓ 已导入角色模板 %d 条、基线模板 %d 套\n", resp.RolesImported, resp.BaselinesImported)
+			return nil
+		},
+	}
+	impCmd.Flags().StringVarP(&impIn, "file", "f", "obx_templates_bundle.yaml", "待导入 YAML 文件路径")
+
+	tplCmd.AddCommand(rolesCmd, expCmd, impCmd, valCmd)
 	return tplCmd
 }
 

@@ -62,6 +62,7 @@ func NewServer(cfg *config.Config, st *store.Store, v *vault.Vault) *Server {
 	mux.HandleFunc("/v1/session/profile", s.handleSessionProfile)
 	mux.HandleFunc("/v1/tenants", s.handleTenants)
 	mux.HandleFunc("/v1/tenants/", s.handleTenantByKey)
+	mux.HandleFunc("/v1/tenants/account-meta", s.handleUpdateAccountMeta)
 	mux.HandleFunc("/v1/clusters", s.handleClusters)
 	mux.HandleFunc("/v1/clusters/", s.handleClusterByName)
 	mux.HandleFunc("/v1/clusters/endpoint", s.handleClusterEndpoint)
@@ -69,6 +70,11 @@ func NewServer(cfg *config.Config, st *store.Store, v *vault.Vault) *Server {
 	mux.HandleFunc("/v1/clusters/probe-sys", s.handleClusterProbeSys)
 	mux.HandleFunc("/v1/ocp/sources", s.handleOCPSources)
 	mux.HandleFunc("/v1/ocp/sources/", s.handleOCPSourceAction)
+	mux.HandleFunc("/v1/assets/ignored", s.handleIgnoredAssets)
+	mux.HandleFunc("/v1/onboard/pools", s.handleOnboardPools)
+	mux.HandleFunc("/v1/onboard/coverage", s.handleOnboardCoverage)
+	mux.HandleFunc("/v1/onboard/cluster", s.handleOnboardCluster)
+	mux.HandleFunc("/v1/onboard/rescan-tenant", s.handleOnboardRescanTenant)
 	mux.HandleFunc("/v1/onboard/scan", s.handleOnboardScan)
 	mux.HandleFunc("/v1/onboard/apply", s.handleOnboardApply)
 	mux.HandleFunc("/v1/onboard/account", s.handleAddAccount)
@@ -82,6 +88,16 @@ func NewServer(cfg *config.Config, st *store.Store, v *vault.Vault) *Server {
 	mux.HandleFunc("/v1/tools", s.handleTools)
 	mux.HandleFunc("/v1/tools/check", s.handleToolsCheck)
 	mux.HandleFunc("/v1/templates/validate", s.handleTemplatesValidate)
+	mux.HandleFunc("/v1/templates/roles", s.handleRoleTemplates)
+	mux.HandleFunc("/v1/templates/bundle", s.handleTemplateBundle)
+	mux.HandleFunc("/v1/baselines", s.handleBaselines)
+	mux.HandleFunc("/v1/baselines/", s.handleBaselineByName)
+	mux.HandleFunc("/v1/baselines/capture", s.handleBaselineCapture)
+	mux.HandleFunc("/v1/provision/meta", s.handleProvisionMeta)
+	mux.HandleFunc("/v1/provision/plan", s.handleProvisionPlan)
+	mux.HandleFunc("/v1/provision/execute", s.handleProvisionExecute)
+	mux.HandleFunc("/v1/provision/jobs", s.handleProvisionJobs)
+	mux.HandleFunc("/v1/provision/jobs/", s.handleProvisionJobAction)
 
 	s.httpSrv = &http.Server{
 		Handler: mux,
@@ -1675,6 +1691,393 @@ func (s *Server) handleOCPSourceAction(w http.ResponseWriter, r *http.Request) {
 		SyncedCount: len(syncedNames),
 		Clusters:    syncedNames,
 	})
+}
+
+func (s *Server) handleIgnoredAssets(w http.ResponseWriter, r *http.Request) {
+	switch r.Method {
+	case http.MethodGet:
+		if _, ok := s.requireRole(w, r, auth.ActionOnboard, "", "", ""); !ok {
+			return
+		}
+		assetType := r.URL.Query().Get("asset_type")
+		list, err := s.st.ListIgnoredAssets(assetType)
+		if err != nil {
+			writeError(w, http.StatusInternalServerError, err.Error())
+			return
+		}
+		writeJSON(w, http.StatusOK, list)
+
+	case http.MethodPost:
+		var req protocol.IgnoreAssetReq
+		if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
+			writeError(w, http.StatusBadRequest, err.Error())
+			return
+		}
+		pc, ok := s.requireRole(w, r, auth.ActionOnboard, req.ClusterName, req.TenantName, "")
+		if !ok {
+			return
+		}
+		if req.ClusterName == "" || (req.AssetType != "cluster" && req.AssetType != "tenant") {
+			writeError(w, http.StatusBadRequest, "asset_type (cluster|tenant) and cluster_name are required")
+			return
+		}
+		if req.AssetType == "tenant" && req.TenantName == "" {
+			writeError(w, http.StatusBadRequest, "tenant_name is required when asset_type is tenant")
+			return
+		}
+		if err := s.st.SetIgnoredAsset(req.AssetType, req.ClusterName, req.TenantName, req.Reason); err != nil {
+			writeError(w, http.StatusInternalServerError, err.Error())
+			return
+		}
+		_ = s.st.InsertAuditLog(protocol.AuditLogEntry{
+			OSUID: pc.Identity.UID, OSUser: pc.Identity.Username, Role: string(pc.Role),
+			Action: "asset.ignore", TargetCluster: req.ClusterName, TargetTenant: req.TenantName,
+			Reason: req.Reason, DetailJSON: fmt.Sprintf(`{"asset_type":%q}`, req.AssetType), Result: "success",
+		})
+		writeJSON(w, http.StatusOK, map[string]string{"status": "ignored"})
+
+	case http.MethodDelete:
+		assetType := r.URL.Query().Get("asset_type")
+		clusterName := r.URL.Query().Get("cluster")
+		tenantName := r.URL.Query().Get("tenant")
+		pc, ok := s.requireRole(w, r, auth.ActionOnboard, clusterName, tenantName, "")
+		if !ok {
+			return
+		}
+		if err := s.st.RemoveIgnoredAsset(assetType, clusterName, tenantName); err != nil {
+			writeError(w, http.StatusNotFound, err.Error())
+			return
+		}
+		_ = s.st.InsertAuditLog(protocol.AuditLogEntry{
+			OSUID: pc.Identity.UID, OSUser: pc.Identity.Username, Role: string(pc.Role),
+			Action: "asset.unignore", TargetCluster: clusterName, TargetTenant: tenantName,
+			DetailJSON: fmt.Sprintf(`{"asset_type":%q}`, assetType), Result: "success",
+		})
+		writeJSON(w, http.StatusOK, map[string]string{"status": "removed"})
+
+	default:
+		writeError(w, http.StatusMethodNotAllowed, "method not allowed")
+	}
+}
+
+func (s *Server) handleOnboardPools(w http.ResponseWriter, r *http.Request) {
+	switch r.Method {
+	case http.MethodGet:
+		if _, ok := s.requireRole(w, r, auth.ActionOnboard, "", "", ""); !ok {
+			return
+		}
+		list, err := s.st.ListProbePools()
+		if err != nil {
+			writeError(w, http.StatusInternalServerError, err.Error())
+			return
+		}
+		writeJSON(w, http.StatusOK, list)
+
+	case http.MethodPost:
+		pc, ok := s.requireRole(w, r, auth.ActionOnboard, "", "", "")
+		if !ok {
+			return
+		}
+		var req protocol.ProbePoolSetReq
+		if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
+			writeError(w, http.StatusBadRequest, err.Error())
+			return
+		}
+		defer wipeStrings(req.Passwords)
+
+		if req.PoolType != "admin" && req.PoolType != "readonly" {
+			writeError(w, http.StatusBadRequest, "pool_type must be admin or readonly")
+			return
+		}
+		var merged []string
+		defer wipeStrings(merged)
+		if req.Append {
+			existing, err := s.loadSavedPool(req.PoolType)
+			if err != nil {
+				writeError(w, http.StatusInternalServerError, err.Error())
+				return
+			}
+			merged = mergeDistinctPools(existing, req.Passwords)
+			wipeStrings(existing)
+		} else {
+			merged = mergeDistinctPools(req.Passwords, nil)
+		}
+		if len(merged) == 0 {
+			writeError(w, http.StatusBadRequest, "at least one password is required (use DELETE to clear)")
+			return
+		}
+		payload, err := json.Marshal(merged)
+		if err != nil {
+			writeError(w, http.StatusInternalServerError, err.Error())
+			return
+		}
+		ct, nonce, err := s.currentVault().Encrypt(payload, vault.ProbePoolAAD(req.PoolType))
+		vault.ZeroBytes(payload)
+		if err != nil {
+			writeError(w, http.StatusInternalServerError, err.Error())
+			return
+		}
+		if err := s.st.UpsertProbePool(req.PoolType, len(merged), ct, nonce); err != nil {
+			writeError(w, http.StatusInternalServerError, err.Error())
+			return
+		}
+		_ = s.st.InsertAuditLog(protocol.AuditLogEntry{
+			OSUID: pc.Identity.UID, OSUser: pc.Identity.Username, Role: string(pc.Role),
+			Action: "onboard.pool.set", TargetUser: req.PoolType,
+			DetailJSON: fmt.Sprintf(`{"pool_type":%q,"item_count":%d,"append":%v}`, req.PoolType, len(merged), req.Append),
+			Result:     "success",
+		})
+		writeJSON(w, http.StatusOK, map[string]any{"pool_type": req.PoolType, "item_count": len(merged), "status": "saved"})
+
+	case http.MethodDelete:
+		poolType := r.URL.Query().Get("pool_type")
+		pc, ok := s.requireRole(w, r, auth.ActionOnboard, "", "", poolType)
+		if !ok {
+			return
+		}
+		if err := s.st.DeleteProbePool(poolType); err != nil {
+			writeError(w, http.StatusNotFound, err.Error())
+			return
+		}
+		_ = s.st.InsertAuditLog(protocol.AuditLogEntry{
+			OSUID: pc.Identity.UID, OSUser: pc.Identity.Username, Role: string(pc.Role),
+			Action: "onboard.pool.delete", TargetUser: poolType, Result: "success",
+		})
+		writeJSON(w, http.StatusOK, map[string]string{"pool_type": poolType, "status": "deleted"})
+
+	default:
+		writeError(w, http.StatusMethodNotAllowed, "method not allowed")
+	}
+}
+
+func (s *Server) handleOnboardCoverage(w http.ResponseWriter, r *http.Request) {
+	if r.Method != http.MethodGet {
+		writeError(w, http.StatusMethodNotAllowed, "method not allowed")
+		return
+	}
+	clusterName := r.URL.Query().Get("cluster")
+	if _, ok := s.requireRole(w, r, auth.ActionOnboard, clusterName, "", ""); !ok {
+		return
+	}
+	if clusterName == "" {
+		writeError(w, http.StatusBadRequest, "cluster query parameter is required")
+		return
+	}
+	resp, err := onboard.InspectClusterTenantCoverage(r.Context(), s.st, s.currentVault(), clusterName)
+	if err != nil {
+		writeError(w, http.StatusBadRequest, err.Error())
+		return
+	}
+	writeJSON(w, http.StatusOK, resp)
+}
+
+func (s *Server) handleOnboardCluster(w http.ResponseWriter, r *http.Request) {
+	if r.Method != http.MethodPost {
+		writeError(w, http.StatusMethodNotAllowed, "method not allowed")
+		return
+	}
+	var req protocol.OnboardClusterReq
+	if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
+		writeError(w, http.StatusBadRequest, err.Error())
+		return
+	}
+	defer wipeStrings(req.AdminPasswords)
+	defer wipeStrings(req.ReadonlyPasswords)
+
+	pc, ok := s.requireRole(w, r, auth.ActionOnboard, req.ClusterName, "", "")
+	if !ok {
+		return
+	}
+	if req.ClusterName == "" {
+		writeError(w, http.StatusBadRequest, "cluster_name is required")
+		return
+	}
+
+	adminPool := mergeDistinctPools(req.AdminPasswords, nil)
+	if req.UseSavedAdminPool {
+		saved, err := s.loadSavedPool("admin")
+		if err != nil {
+			wipeStrings(adminPool)
+			writeError(w, http.StatusInternalServerError, err.Error())
+			return
+		}
+		adminPool = mergeDistinctPools(adminPool, saved)
+		wipeStrings(saved)
+	}
+	roPool := mergeDistinctPools(req.ReadonlyPasswords, nil)
+	if req.UseSavedReadonlyPool {
+		saved, err := s.loadSavedPool("readonly")
+		if err != nil {
+			wipeStrings(adminPool)
+			wipeStrings(roPool)
+			writeError(w, http.StatusInternalServerError, err.Error())
+			return
+		}
+		roPool = mergeDistinctPools(roPool, saved)
+		wipeStrings(saved)
+	}
+
+	// Enforce environment rule server-side: prod MUST NEVER blindly probe biz usernames as passwords.
+	trySameNameBiz := s.cfg.Env == config.EnvTest && req.TryUsernameAsBizPwd
+
+	resp, err := onboard.OnboardClusterTenants(r.Context(), s.st, s.currentVault(), s.prober, onboard.OnboardClusterInput{
+		ClusterName:         req.ClusterName,
+		TenantNames:         req.TenantNames,
+		AdminPasswords:      adminPool,
+		ReadonlyPasswords:   roPool,
+		TryUsernameAsBizPwd: trySameNameBiz,
+		MaxProbeAttempts:    s.cfg.Security.MaxOnboardProbeAttempts,
+		Concurrency:         req.Concurrency,
+	})
+	res := "success"
+	errMsg := ""
+	detail := "{}"
+	if err != nil {
+		res = "failed"
+		errMsg = err.Error()
+	} else {
+		detail = fmt.Sprintf(`{"onboarded":%d,"unmatched":%d,"managed_acc":%d,"unmanaged_acc":%d,"try_biz_same_name":%v}`,
+			resp.OnboardedTenants, resp.UnmatchedTenants, resp.ManagedAccounts, resp.UnmanagedAccounts, trySameNameBiz)
+	}
+	_ = s.st.InsertAuditLog(protocol.AuditLogEntry{
+		OSUID: pc.Identity.UID, OSUser: pc.Identity.Username, Role: string(pc.Role),
+		Action: "onboard.cluster", TargetCluster: req.ClusterName, DetailJSON: detail, Result: res, ErrorMessage: errMsg,
+	})
+	if err != nil {
+		writeError(w, http.StatusBadRequest, err.Error())
+		return
+	}
+	writeJSON(w, http.StatusOK, resp)
+}
+
+func (s *Server) handleOnboardRescanTenant(w http.ResponseWriter, r *http.Request) {
+	if r.Method != http.MethodPost {
+		writeError(w, http.StatusMethodNotAllowed, "method not allowed")
+		return
+	}
+	var req protocol.RescanTenantReq
+	if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
+		writeError(w, http.StatusBadRequest, err.Error())
+		return
+	}
+	defer wipeStrings(req.ReadonlyPasswords)
+
+	pc, ok := s.requireRole(w, r, auth.ActionOnboard, req.ClusterName, req.TenantName, "")
+	if !ok {
+		return
+	}
+	if req.ClusterName == "" || req.TenantName == "" {
+		writeError(w, http.StatusBadRequest, "cluster_name and tenant_name are required")
+		return
+	}
+	roPool := mergeDistinctPools(req.ReadonlyPasswords, nil)
+	if req.UseSavedReadonlyPool {
+		saved, err := s.loadSavedPool("readonly")
+		if err != nil {
+			wipeStrings(roPool)
+			writeError(w, http.StatusInternalServerError, err.Error())
+			return
+		}
+		roPool = mergeDistinctPools(roPool, saved)
+		wipeStrings(saved)
+	}
+	trySameNameBiz := s.cfg.Env == config.EnvTest && req.TryUsernameAsBizPwd
+
+	resp, err := onboard.RescanManagedTenant(r.Context(), s.st, s.currentVault(), s.prober, onboard.RescanTenantInput{
+		ClusterName:         req.ClusterName,
+		TenantName:          req.TenantName,
+		ReadonlyPasswords:   roPool,
+		TryUsernameAsBizPwd: trySameNameBiz,
+		MaxProbeAttempts:    s.cfg.Security.MaxOnboardProbeAttempts,
+	})
+	res := "success"
+	errMsg := ""
+	if err != nil {
+		res = "failed"
+		errMsg = err.Error()
+	}
+	_ = s.st.InsertAuditLog(protocol.AuditLogEntry{
+		OSUID: pc.Identity.UID, OSUser: pc.Identity.Username, Role: string(pc.Role),
+		Action: "onboard.rescan_tenant", TargetCluster: req.ClusterName, TargetTenant: req.TenantName,
+		Result: res, ErrorMessage: errMsg,
+	})
+	if err != nil {
+		writeError(w, http.StatusBadRequest, err.Error())
+		return
+	}
+	writeJSON(w, http.StatusOK, resp)
+}
+
+func (s *Server) handleUpdateAccountMeta(w http.ResponseWriter, r *http.Request) {
+	if r.Method != http.MethodPost {
+		writeError(w, http.StatusMethodNotAllowed, "method not allowed")
+		return
+	}
+	var req protocol.UpdateAccountMetaReq
+	if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
+		writeError(w, http.StatusBadRequest, err.Error())
+		return
+	}
+	pc, ok := s.requireRole(w, r, auth.ActionOnboard, req.ClusterName, req.TenantName, req.Username)
+	if !ok {
+		return
+	}
+	if req.ClusterName == "" || req.TenantName == "" || req.Username == "" {
+		writeError(w, http.StatusBadRequest, "cluster_name, tenant_name, username are required")
+		return
+	}
+	if err := s.st.UpdateTenantAccountMeta(req.ClusterName, req.TenantName, req.Username, req.RoleType, req.IsDefault); err != nil {
+		status := http.StatusBadRequest
+		if errors.Is(err, store.ErrNotFound) {
+			status = http.StatusNotFound
+		}
+		writeError(w, status, err.Error())
+		return
+	}
+	_ = s.st.InsertAuditLog(protocol.AuditLogEntry{
+		OSUID: pc.Identity.UID, OSUser: pc.Identity.Username, Role: string(pc.Role),
+		Action: "account.update_meta", TargetCluster: req.ClusterName, TargetTenant: req.TenantName, TargetUser: req.Username,
+		DetailJSON: fmt.Sprintf(`{"role_type":%q}`, req.RoleType), Result: "success",
+	})
+	writeJSON(w, http.StatusOK, map[string]string{"status": "updated"})
+}
+
+func (s *Server) loadSavedPool(poolType string) ([]string, error) {
+	ct, nonce, _, found, err := s.st.GetProbePool(poolType)
+	if err != nil || !found {
+		return nil, err
+	}
+	pt, err := s.currentVault().Decrypt(ct, nonce, vault.ProbePoolAAD(poolType))
+	if err != nil {
+		return nil, err
+	}
+	defer vault.ZeroBytes(pt)
+	var list []string
+	if err := json.Unmarshal(pt, &list); err != nil {
+		return nil, err
+	}
+	return list, nil
+}
+
+func mergeDistinctPools(primary, secondary []string) []string {
+	seen := make(map[string]bool)
+	var out []string
+	for _, list := range [][]string{primary, secondary} {
+		for _, item := range list {
+			if item == "" || seen[item] {
+				continue
+			}
+			seen[item] = true
+			out = append(out, item)
+		}
+	}
+	return out
+}
+
+func wipeStrings(s []string) {
+	for i := range s {
+		s[i] = ""
+	}
 }
 
 func writeJSON(w http.ResponseWriter, status int, v any) {

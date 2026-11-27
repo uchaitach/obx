@@ -1,0 +1,608 @@
+package daemon
+
+import (
+	"context"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"net/http"
+	"net/url"
+	"strconv"
+	"strings"
+	"time"
+
+	"obtool/internal/auth"
+	"obtool/internal/ocp"
+	"obtool/internal/protocol"
+	"obtool/internal/provision"
+	"obtool/internal/store"
+	"obtool/internal/vault"
+)
+
+func (s *Server) ocpClientForCluster(c *store.ClusterRecord) (*ocp.Client, error) {
+	if c == nil || c.OCPSourceID <= 0 || c.OCPClusterID <= 0 {
+		return nil, fmt.Errorf("集群 %q 未关联 OCP 数据源（租户标准化创建当前仅支持 OCP 纳管集群）", func() string {
+			if c != nil {
+				return c.ClusterName
+			}
+			return ""
+		}())
+	}
+	src, err := s.st.GetOCPSourceByID(c.OCPSourceID)
+	if err != nil {
+		return nil, err
+	}
+	if src == nil {
+		return nil, fmt.Errorf("集群 %q 绑定的 OCP 数据源不存在", c.ClusterName)
+	}
+	skBytes, err := s.currentVault().Decrypt(src.SKCiphertext, src.SKNonce, vault.OCPSourceAAD(src.Name))
+	if err != nil {
+		return nil, fmt.Errorf("解密 OCP 凭证失败: %w", err)
+	}
+	sk := string(skBytes)
+	vault.ZeroBytes(skBytes)
+	cli := ocp.NewClient(src.Endpoint, ocp.AuthType(src.AuthType), src.AKOrUser, sk, src.InsecureTLS)
+	return cli, nil
+}
+
+func (s *Server) handleRoleTemplates(w http.ResponseWriter, r *http.Request) {
+	switch r.Method {
+	case http.MethodGet:
+		if _, ok := s.requireRole(w, r, auth.ActionConfigManage, "", "", ""); !ok {
+			return
+		}
+		list, err := s.st.ListRoleTemplates()
+		if err != nil {
+			writeError(w, http.StatusInternalServerError, err.Error())
+			return
+		}
+		writeJSON(w, http.StatusOK, list)
+
+	case http.MethodPost:
+		pc, ok := s.requireRole(w, r, auth.ActionConfigManage, "", "", "")
+		if !ok {
+			return
+		}
+		var req protocol.RoleTemplateInfo
+		if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
+			writeError(w, http.StatusBadRequest, err.Error())
+			return
+		}
+		if err := s.st.UpsertRoleTemplate(req); err != nil {
+			writeError(w, http.StatusBadRequest, err.Error())
+			return
+		}
+		_ = s.st.InsertAuditLog(protocol.AuditLogEntry{
+			OSUID: pc.Identity.UID, OSUser: pc.Identity.Username, Role: string(pc.Role),
+			Action: "template.role.save", TargetUser: req.RoleKey,
+			DetailJSON: fmt.Sprintf(`{"pattern":%q,"strategy":%q,"preset":%q}`, req.UsernamePattern, req.PasswordStrategy, req.PasswordPreset),
+			Result:     "success",
+		})
+		writeJSON(w, http.StatusOK, map[string]string{"status": "saved"})
+
+	default:
+		writeError(w, http.StatusMethodNotAllowed, "method not allowed")
+	}
+}
+
+func (s *Server) handleBaselines(w http.ResponseWriter, r *http.Request) {
+	switch r.Method {
+	case http.MethodGet:
+		if _, ok := s.requireRole(w, r, auth.ActionBaseline, "", "", ""); !ok {
+			return
+		}
+		q := r.URL.Query()
+		list, err := s.st.ListBaselineProfiles(q.Get("scope"), q.Get("ob_version"), q.Get("compat_mode"), q.Get("workload_type"))
+		if err != nil {
+			writeError(w, http.StatusInternalServerError, err.Error())
+			return
+		}
+		writeJSON(w, http.StatusOK, list)
+
+	case http.MethodPost:
+		pc, ok := s.requireRole(w, r, auth.ActionBaseline, "", "", "")
+		if !ok {
+			return
+		}
+		var req protocol.BaselineProfileInfo
+		if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
+			writeError(w, http.StatusBadRequest, err.Error())
+			return
+		}
+		saved, err := s.st.UpsertBaselineProfile(req)
+		if err != nil {
+			writeError(w, http.StatusBadRequest, err.Error())
+			return
+		}
+		_ = s.st.InsertAuditLog(protocol.AuditLogEntry{
+			OSUID: pc.Identity.UID, OSUser: pc.Identity.Username, Role: string(pc.Role),
+			Action: "baseline.save", TargetCluster: saved.Name,
+			DetailJSON: fmt.Sprintf(`{"scope":%q,"ob_version":%q,"mode":%q,"workload":%q,"items":%d}`, saved.Scope, saved.OBVersion, saved.CompatMode, saved.WorkloadType, len(saved.Items)),
+			Result:     "success",
+		})
+		writeJSON(w, http.StatusOK, saved)
+
+	default:
+		writeError(w, http.StatusMethodNotAllowed, "method not allowed")
+	}
+}
+
+func (s *Server) handleBaselineByName(w http.ResponseWriter, r *http.Request) {
+	rawName := strings.TrimPrefix(r.URL.Path, "/v1/baselines/")
+	name, err := url.PathUnescape(rawName)
+	if err != nil || strings.TrimSpace(name) == "" {
+		writeError(w, http.StatusBadRequest, "baseline name required")
+		return
+	}
+
+	switch r.Method {
+	case http.MethodGet:
+		if _, ok := s.requireRole(w, r, auth.ActionBaseline, "", "", ""); !ok {
+			return
+		}
+		bp, err := s.st.GetBaselineProfileByName(name)
+		if err != nil {
+			writeError(w, http.StatusInternalServerError, err.Error())
+			return
+		}
+		if bp == nil {
+			writeError(w, http.StatusNotFound, fmt.Sprintf("baseline %q not found", name))
+			return
+		}
+		writeJSON(w, http.StatusOK, bp)
+
+	case http.MethodDelete:
+		pc, ok := s.requireRole(w, r, auth.ActionBaseline, "", "", "")
+		if !ok {
+			return
+		}
+		if err := s.st.DeleteBaselineProfile(name); err != nil {
+			if errors.Is(err, store.ErrNotFound) {
+				writeError(w, http.StatusNotFound, err.Error())
+				return
+			}
+			writeError(w, http.StatusInternalServerError, err.Error())
+			return
+		}
+		_ = s.st.InsertAuditLog(protocol.AuditLogEntry{
+			OSUID: pc.Identity.UID, OSUser: pc.Identity.Username, Role: string(pc.Role),
+			Action: "baseline.delete", TargetCluster: name, Result: "success",
+		})
+		writeJSON(w, http.StatusOK, map[string]string{"status": "deleted"})
+
+	default:
+		writeError(w, http.StatusMethodNotAllowed, "method not allowed")
+	}
+}
+
+func (s *Server) handleBaselineCapture(w http.ResponseWriter, r *http.Request) {
+	if r.Method != http.MethodPost {
+		writeError(w, http.StatusMethodNotAllowed, "method not allowed")
+		return
+	}
+	var req protocol.BaselineCaptureReq
+	if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
+		writeError(w, http.StatusBadRequest, err.Error())
+		return
+	}
+	pc, ok := s.requireRole(w, r, auth.ActionBaseline, req.ClusterName, req.TenantName, "")
+	if !ok {
+		return
+	}
+	saved, err := provision.CaptureBaselineFromTenant(r.Context(), s.st, s.currentVault(), req)
+	if err != nil {
+		_ = s.st.InsertAuditLog(protocol.AuditLogEntry{
+			OSUID: pc.Identity.UID, OSUser: pc.Identity.Username, Role: string(pc.Role),
+			Action: "baseline.capture", TargetCluster: req.ClusterName, TargetTenant: req.TenantName,
+			Result: "failed", ErrorMessage: err.Error(),
+		})
+		writeError(w, http.StatusBadRequest, err.Error())
+		return
+	}
+	_ = s.st.InsertAuditLog(protocol.AuditLogEntry{
+		OSUID: pc.Identity.UID, OSUser: pc.Identity.Username, Role: string(pc.Role),
+		Action: "baseline.capture", TargetCluster: req.ClusterName, TargetTenant: req.TenantName,
+		DetailJSON: fmt.Sprintf(`{"profile":%q,"items":%d}`, saved.Name, len(saved.Items)),
+		Result:     "success",
+	})
+	writeJSON(w, http.StatusOK, saved)
+}
+
+func (s *Server) handleTemplateBundle(w http.ResponseWriter, r *http.Request) {
+	switch r.Method {
+	case http.MethodGet:
+		if _, ok := s.requireRole(w, r, auth.ActionConfigManage, "", "", ""); !ok {
+			return
+		}
+		roles, err := s.st.ListRoleTemplates()
+		if err != nil {
+			writeError(w, http.StatusInternalServerError, err.Error())
+			return
+		}
+		baselines, err := s.st.ListBaselineProfiles("", "", "", "")
+		if err != nil {
+			writeError(w, http.StatusInternalServerError, err.Error())
+			return
+		}
+		writeJSON(w, http.StatusOK, protocol.TemplateBundle{
+			RoleTemplates: roles,
+			Baselines:     baselines,
+		})
+
+	case http.MethodPost:
+		pc, ok := s.requireRole(w, r, auth.ActionConfigManage, "", "", "")
+		if !ok {
+			return
+		}
+		var req protocol.TemplateBundle
+		if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
+			writeError(w, http.StatusBadRequest, err.Error())
+			return
+		}
+		rc, bc := 0, 0
+		for _, rt := range req.RoleTemplates {
+			if err := s.st.UpsertRoleTemplate(rt); err != nil {
+				writeError(w, http.StatusBadRequest, fmt.Sprintf("import role %s: %v", rt.RoleKey, err))
+				return
+			}
+			rc++
+		}
+		for _, bp := range req.Baselines {
+			if _, err := s.st.UpsertBaselineProfile(bp); err != nil {
+				writeError(w, http.StatusBadRequest, fmt.Sprintf("import baseline %s: %v", bp.Name, err))
+				return
+			}
+			bc++
+		}
+		_ = s.st.InsertAuditLog(protocol.AuditLogEntry{
+			OSUID: pc.Identity.UID, OSUser: pc.Identity.Username, Role: string(pc.Role),
+			Action: "template.bundle.import",
+			DetailJSON: fmt.Sprintf(`{"roles":%d,"baselines":%d}`, rc, bc),
+			Result:     "success",
+		})
+		writeJSON(w, http.StatusOK, protocol.TemplateBundleImportResp{
+			RolesImported:     rc,
+			BaselinesImported: bc,
+		})
+
+	default:
+		writeError(w, http.StatusMethodNotAllowed, "method not allowed")
+	}
+}
+
+func (s *Server) fetchClusterZonesAndTenants(ctx context.Context, cluster *store.ClusterRecord) ([]protocol.OCPZoneInfo, []string, []ocp.TenantItem, []protocol.OCPUnitSpecInfo, error) {
+	ocpCli, err := s.ocpClientForCluster(cluster)
+	if err != nil {
+		return nil, nil, nil, nil, err
+	}
+	detail, err := ocpCli.GetClusterDetail(ctx, cluster.OCPClusterID)
+	if err != nil {
+		return nil, nil, nil, nil, fmt.Errorf("查询 OCP 集群拓扑失败: %w", err)
+	}
+	var zones []protocol.OCPZoneInfo
+	var zoneNames []string
+	for _, z := range detail.Zones {
+		info := protocol.OCPZoneInfo{
+			Name:        z.Name,
+			RegionName:  z.RegionName,
+			IDCName:     z.IDCName,
+			Status:      z.Status,
+			ServerCount: len(z.Servers),
+		}
+		if z.Stats != nil {
+			info.FreeCPU = z.Stats.CPUCoresTotal - z.Stats.CPUCoresAssigned
+			if z.Stats.MemInBytesTotal > 0 {
+				info.FreeMemGB = (z.Stats.MemInBytesTotal - z.Stats.MemInBytesUsed) / (1024 * 1024 * 1024)
+			}
+		}
+		zones = append(zones, info)
+		zoneNames = append(zoneNames, z.Name)
+	}
+	tenants, _ := ocpCli.ListClusterTenants(ctx, cluster.OCPClusterID)
+	specs, err := ocpCli.ListUnitSpecs(ctx)
+	if err != nil {
+		return nil, nil, nil, nil, fmt.Errorf("拉取 OCP Unit 规格列表失败: %w", err)
+	}
+	return zones, zoneNames, tenants, specs, nil
+}
+
+func (s *Server) handleProvisionMeta(w http.ResponseWriter, r *http.Request) {
+	if r.Method != http.MethodGet {
+		writeError(w, http.StatusMethodNotAllowed, "method not allowed")
+		return
+	}
+	clusterName := strings.TrimSpace(r.URL.Query().Get("cluster"))
+	if _, ok := s.requireRole(w, r, auth.ActionTenantCreate, clusterName, "", ""); !ok {
+		return
+	}
+	if clusterName == "" {
+		writeError(w, http.StatusBadRequest, "cluster query parameter is required")
+		return
+	}
+	cluster, err := s.st.GetClusterByName(clusterName)
+	if err != nil {
+		writeError(w, http.StatusInternalServerError, err.Error())
+		return
+	}
+	if cluster == nil {
+		writeError(w, http.StatusNotFound, fmt.Sprintf("集群 %q 不存在", clusterName))
+		return
+	}
+
+	zones, zoneNames, tenants, specs, err := s.fetchClusterZonesAndTenants(r.Context(), cluster)
+	if err != nil {
+		writeError(w, http.StatusBadRequest, err.Error())
+		return
+	}
+	pzOpts, zoneCounts := provision.RecommendPrimaryZones(zoneNames, tenants)
+	roleTpls, _ := s.st.ListRoleTemplates()
+	baselines, _ := s.st.ListBaselineProfiles("tenant", "", "", "")
+	presets, _ := s.st.ListSecretPresets()
+
+	writeJSON(w, http.StatusOK, protocol.ProvisionMetaResp{
+		ClusterName:        cluster.ClusterName,
+		OBVersion:          cluster.OBVersion,
+		SupportsLoadType:   provision.SupportsLoadType(cluster.OBVersion),
+		OCPClusterID:       cluster.OCPClusterID,
+		Zones:              zones,
+		PrimaryZoneOptions: pzOpts,
+		ZoneTenantCounts:   zoneCounts,
+		UnitSpecs:          specs,
+		RoleTemplates:      roleTpls,
+		Baselines:          baselines,
+		Presets:            presets,
+	})
+}
+
+func (s *Server) handleProvisionPlan(w http.ResponseWriter, r *http.Request) {
+	if r.Method != http.MethodPost {
+		writeError(w, http.StatusMethodNotAllowed, "method not allowed")
+		return
+	}
+	var req protocol.ProvisionReq
+	if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
+		writeError(w, http.StatusBadRequest, err.Error())
+		return
+	}
+	if _, ok := s.requireRole(w, r, auth.ActionTenantCreate, req.ClusterName, req.TenantName, ""); !ok {
+		return
+	}
+	cluster, err := s.st.GetClusterByName(req.ClusterName)
+	if err != nil || cluster == nil {
+		writeError(w, http.StatusNotFound, fmt.Sprintf("集群 %q 不存在", req.ClusterName))
+		return
+	}
+	_, zoneNames, _, _, err := s.fetchClusterZonesAndTenants(r.Context(), cluster)
+	if err != nil {
+		writeError(w, http.StatusBadRequest, err.Error())
+		return
+	}
+	plan, err := provision.BuildPlan(s.st, *cluster, zoneNames, req)
+	if err != nil {
+		writeError(w, http.StatusBadRequest, err.Error())
+		return
+	}
+	writeJSON(w, http.StatusOK, plan)
+}
+
+func (s *Server) handleProvisionExecute(w http.ResponseWriter, r *http.Request) {
+	if r.Method != http.MethodPost {
+		writeError(w, http.StatusMethodNotAllowed, "method not allowed")
+		return
+	}
+	var req protocol.ProvisionReq
+	if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
+		writeError(w, http.StatusBadRequest, err.Error())
+		return
+	}
+	pc, ok := s.requireRole(w, r, auth.ActionTenantCreate, req.ClusterName, req.TenantName, "")
+	if !ok {
+		return
+	}
+	cluster, err := s.st.GetClusterByName(req.ClusterName)
+	if err != nil || cluster == nil {
+		writeError(w, http.StatusNotFound, fmt.Sprintf("集群 %q 不存在", req.ClusterName))
+		return
+	}
+	ocpCli, err := s.ocpClientForCluster(cluster)
+	if err != nil {
+		writeError(w, http.StatusBadRequest, err.Error())
+		return
+	}
+	detail, err := ocpCli.GetClusterDetail(r.Context(), cluster.OCPClusterID)
+	if err != nil {
+		writeError(w, http.StatusBadRequest, fmt.Sprintf("查询 OCP 集群拓扑失败: %v", err))
+		return
+	}
+	var zoneNames []string
+	for _, z := range detail.Zones {
+		zoneNames = append(zoneNames, z.Name)
+	}
+
+	resp, execErr := provision.Execute(r.Context(), provision.ExecuteInput{
+		Store:         s.st,
+		Vault:         s.currentVault(),
+		OCPClient:     ocpCli,
+		SQLOpener:     provision.LiveSQLOpener{},
+		Cluster:       *cluster,
+		Zones:         zoneNames,
+		Request:       req,
+		OSUID:         pc.Identity.UID,
+		OSUser:        pc.Identity.Username,
+		Env:           s.cfg.Env,
+		PollInterval:  1 * time.Second,
+		RouteWaitStep: 500 * time.Millisecond,
+		RouteRetries:  10,
+	})
+	if execErr != nil {
+		jobID := ""
+		if resp != nil {
+			jobID = resp.Job.ID
+		}
+		_ = s.st.InsertAuditLog(protocol.AuditLogEntry{
+			OSUID: pc.Identity.UID, OSUser: pc.Identity.Username, Role: string(pc.Role),
+			Action: "tenant.create", TargetCluster: req.ClusterName, TargetTenant: req.TenantName,
+			DetailJSON: fmt.Sprintf(`{"job_id":%q,"mode":%q,"workload":%q,"primary_zone":%q,"unit_spec":%q}`, jobID, req.CompatMode, req.WorkloadType, req.PrimaryZone, req.UnitSpecName),
+			Result:     "failed", ErrorMessage: execErr.Error(),
+		})
+		if resp != nil {
+			// Return structured job info with error message so caller can display failed steps & resume ID
+			w.Header().Set("Content-Type", "application/json")
+			w.WriteHeader(http.StatusInternalServerError)
+			_ = json.NewEncoder(w).Encode(protocol.ErrorResponse{Error: execErr.Error()})
+			return
+		}
+		writeError(w, http.StatusBadRequest, execErr.Error())
+		return
+	}
+
+	_ = s.st.InsertAuditLog(protocol.AuditLogEntry{
+		OSUID: pc.Identity.UID, OSUser: pc.Identity.Username, Role: string(pc.Role),
+		Action: "tenant.create", TargetCluster: req.ClusterName, TargetTenant: req.TenantName,
+		DetailJSON: fmt.Sprintf(`{"job_id":%q,"mode":%q,"workload":%q,"primary_zone":%q,"unit_spec":%q,"ocp_task":%d}`, resp.Job.ID, req.CompatMode, req.WorkloadType, req.PrimaryZone, req.UnitSpecName, resp.Job.OCPTaskID),
+		Result:     "success",
+	})
+	writeJSON(w, http.StatusOK, resp)
+}
+
+func (s *Server) handleProvisionJobs(w http.ResponseWriter, r *http.Request) {
+	if r.Method != http.MethodGet {
+		writeError(w, http.StatusMethodNotAllowed, "method not allowed")
+		return
+	}
+	if _, ok := s.requireRole(w, r, auth.ActionTenantCreate, "", "", ""); !ok {
+		return
+	}
+	limit, _ := strconv.Atoi(r.URL.Query().Get("limit"))
+	recs, err := s.st.ListProvisionJobs(limit)
+	if err != nil {
+		writeError(w, http.StatusInternalServerError, err.Error())
+		return
+	}
+	out := make([]protocol.ProvisionJobInfo, 0, len(recs))
+	for i := range recs {
+		out = append(out, provision.JobRecordToInfo(&recs[i]))
+	}
+	writeJSON(w, http.StatusOK, out)
+}
+
+func (s *Server) handleProvisionJobAction(w http.ResponseWriter, r *http.Request) {
+	rest := strings.TrimPrefix(r.URL.Path, "/v1/provision/jobs/")
+	parts := strings.Split(strings.Trim(rest, "/"), "/")
+	if len(parts) == 0 || parts[0] == "" {
+		writeError(w, http.StatusBadRequest, "job id required")
+		return
+	}
+	jobID, _ := url.PathUnescape(parts[0])
+	action := ""
+	if len(parts) >= 2 {
+		action = parts[1]
+	}
+
+	// GET /v1/provision/jobs/{id}
+	if action == "" {
+		if r.Method != http.MethodGet {
+			writeError(w, http.StatusMethodNotAllowed, "method not allowed")
+			return
+		}
+		if _, ok := s.requireRole(w, r, auth.ActionTenantCreate, "", "", ""); !ok {
+			return
+		}
+		rec, err := s.st.GetProvisionJob(jobID)
+		if err != nil {
+			writeError(w, http.StatusInternalServerError, err.Error())
+			return
+		}
+		if rec == nil {
+			writeError(w, http.StatusNotFound, fmt.Sprintf("job %q not found", jobID))
+			return
+		}
+		writeJSON(w, http.StatusOK, provision.JobRecordToInfo(rec))
+		return
+	}
+
+	if r.Method != http.MethodPost {
+		writeError(w, http.StatusMethodNotAllowed, "method not allowed")
+		return
+	}
+
+	switch action {
+	case "resume":
+		pc, ok := s.requireRole(w, r, auth.ActionTenantCreate, "", "", "")
+		if !ok {
+			return
+		}
+		resp, err := provision.Resume(r.Context(), s.st, s.currentVault(), provision.LiveSQLOpener{}, jobID, s.cfg.Env, 6, 500*time.Millisecond)
+		if err != nil {
+			_ = s.st.InsertAuditLog(protocol.AuditLogEntry{
+				OSUID: pc.Identity.UID, OSUser: pc.Identity.Username, Role: string(pc.Role),
+				Action: "tenant.resume", DetailJSON: fmt.Sprintf(`{"job_id":%q}`, jobID),
+				Result: "failed", ErrorMessage: err.Error(),
+			})
+			writeError(w, http.StatusBadRequest, err.Error())
+			return
+		}
+		_ = s.st.InsertAuditLog(protocol.AuditLogEntry{
+			OSUID: pc.Identity.UID, OSUser: pc.Identity.Username, Role: string(pc.Role),
+			Action: "tenant.resume", TargetCluster: resp.Job.ClusterName, TargetTenant: resp.Job.TenantName,
+			DetailJSON: fmt.Sprintf(`{"job_id":%q}`, jobID), Result: "success",
+		})
+		writeJSON(w, http.StatusOK, resp)
+
+	case "handoff":
+		pc, ok := s.requireRole(w, r, auth.ActionSecretReveal, "", "", "")
+		if !ok {
+			return
+		}
+		var req protocol.ProvisionHandoffReq
+		_ = json.NewDecoder(r.Body).Decode(&req)
+
+		rec, err := s.st.GetProvisionJob(jobID)
+		if err != nil {
+			writeError(w, http.StatusInternalServerError, err.Error())
+			return
+		}
+		if rec == nil {
+			writeError(w, http.StatusNotFound, fmt.Sprintf("job %q not found", jobID))
+			return
+		}
+
+		// Enforce optional Vault reveal passphrase when generating plaintext security handoff
+		if s.cfg.Security.RequireVaultPassphraseForReveal {
+			hash, hasHash, err := s.st.GetMeta(store.MetaKeyRevealPassphraseHash)
+			if err != nil {
+				writeError(w, http.StatusInternalServerError, err.Error())
+				return
+			}
+			if hasHash {
+				okPass, verr := vault.VerifyPassphrase(req.VaultPassphrase, hash)
+				if verr != nil || !okPass {
+					_ = s.st.InsertAuditLog(protocol.AuditLogEntry{
+						OSUID: pc.Identity.UID, OSUser: pc.Identity.Username, Role: string(pc.Role),
+						Action: "secret.reveal", TargetCluster: rec.ClusterName, TargetTenant: rec.TenantName,
+						DetailJSON: fmt.Sprintf(`{"mode":"provision_handoff","job_id":%q}`, jobID),
+						Result:     "denied", ErrorMessage: "invalid vault reveal passphrase",
+					})
+					writeError(w, http.StatusForbidden, "invalid vault reveal passphrase")
+					return
+				}
+			}
+		}
+
+		handoff, err := provision.RenderHandoff(s.st, s.currentVault(), rec, req.IncludeROPass)
+		if err != nil {
+			writeError(w, http.StatusBadRequest, err.Error())
+			return
+		}
+		_ = s.st.InsertAuditLog(protocol.AuditLogEntry{
+			OSUID: pc.Identity.UID, OSUser: pc.Identity.Username, Role: string(pc.Role),
+			Action: "secret.reveal", TargetCluster: rec.ClusterName, TargetTenant: rec.TenantName,
+			DetailJSON: fmt.Sprintf(`{"mode":"provision_handoff","job_id":%q}`, jobID),
+			Result:     "success",
+		})
+		writeJSON(w, http.StatusOK, handoff)
+
+	default:
+		writeError(w, http.StatusNotFound, "unknown provision job action: "+action)
+	}
+}

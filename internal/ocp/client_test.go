@@ -152,3 +152,106 @@ func TestOCPBasicAuth(t *testing.T) {
 	}
 	_ = url.URL{}
 }
+
+func TestOCPProvisionAPIsAndPostSignature(t *testing.T) {
+	const testAK = "ak_prov"
+	const testSK = "sk_prov_secret"
+	var polls int32
+	var lastBody map[string]any
+
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		authHdr := r.Header.Get("Authorization")
+		if !strings.HasPrefix(authHdr, "OCP-ACCESS-KEY-HMACSHA1 "+testAK+":") {
+			w.WriteHeader(http.StatusUnauthorized)
+			return
+		}
+		gotSig := strings.TrimPrefix(authHdr, "OCP-ACCESS-KEY-HMACSHA1 "+testAK+":")
+		cq := buildCanonicalQuery(r.URL.RawQuery)
+		wantSig := SignMessage(r.Method, r.Header.Get("Content-MD5"), r.Header.Get("Content-Type"), r.Header.Get("Date"), r.Host, "", r.URL.Path, cq, testSK)
+		if gotSig != wantSig {
+			t.Fatalf("POST/GET signature mismatch on %s %s: got %s want %s", r.Method, r.URL.Path, gotSig, wantSig)
+		}
+
+		switch {
+		case r.Method == http.MethodGet && r.URL.Path == "/api/v2/ob/clusters/10":
+			_ = json.NewEncoder(w).Encode(map[string]any{
+				"successful": true,
+				"data": map[string]any{
+					"id": 10, "name": "apv4", "obVersion": "4.3.5.3", "status": "RUNNING",
+					"zones": []map[string]any{
+						{"name": "zone1", "status": "RUNNING"},
+						{"name": "zone2", "status": "RUNNING"},
+						{"name": "zone3", "status": "RUNNING"},
+					},
+				},
+			})
+		case r.Method == http.MethodGet && r.URL.Path == "/api/v2/ob/unitSpecs":
+			_ = json.NewEncoder(w).Encode(map[string]any{
+				"successful": true,
+				"data": map[string]any{
+					"contents": []map[string]any{
+						{"name": "4C16G", "minCpuCoreCount": 4, "maxCpuCoreCount": 4, "minMemorySize": 16, "maxMemorySize": 16},
+					},
+				},
+			})
+		case r.Method == http.MethodPost && r.URL.Path == "/api/v2/ob/clusters/10/tenants":
+			lastBody = nil
+			_ = json.NewDecoder(r.Body).Decode(&lastBody)
+			_ = json.NewEncoder(w).Encode(map[string]any{
+				"successful": true,
+				"data":       map[string]any{"id": 7001, "name": "Create tenant", "status": "RUNNING"},
+			})
+		case r.Method == http.MethodGet && r.URL.Path == "/api/v2/tasks/instances/7001":
+			st := "RUNNING"
+			if atomic.AddInt32(&polls, 1) >= 2 {
+				st = "SUCCESSFUL"
+			}
+			_ = json.NewEncoder(w).Encode(map[string]any{
+				"successful": true,
+				"data":       map[string]any{"id": 7001, "name": "Create tenant", "status": st},
+			})
+		default:
+			w.WriteHeader(http.StatusNotFound)
+		}
+	}))
+	defer srv.Close()
+
+	cli := NewClient(srv.URL, AuthAKSK, testAK, testSK, true)
+	ctx := context.Background()
+
+	detail, err := cli.GetClusterDetail(ctx, 10)
+	if err != nil || len(detail.Zones) != 3 {
+		t.Fatalf("GetClusterDetail failed: %+v err=%v", detail, err)
+	}
+	specs, err := cli.ListUnitSpecs(ctx)
+	if err != nil || len(specs) != 1 || specs[0].Name != "4C16G" {
+		t.Fatalf("ListUnitSpecs failed: %+v err=%v", specs, err)
+	}
+
+	// Verify loadType omitted when empty (OB < 4.3)
+	task, err := cli.CreateTenant(ctx, 10, CreateTenantReq{
+		Name: "t_42", Mode: "MYSQL", Charset: "utf8mb4", PrimaryZone: "zone2;zone1", Whitelist: "%", RootPassword: "Pwd",
+	})
+	if err != nil || task.ID != 7001 {
+		t.Fatalf("CreateTenant 4.2 failed: %+v err=%v", task, err)
+	}
+	if _, hasLT := lastBody["loadType"]; hasLT {
+		t.Fatalf("expected loadType omitted when empty, got %+v", lastBody)
+	}
+
+	// Verify loadType sent when set (OB >= 4.3)
+	_, err = cli.CreateTenant(ctx, 10, CreateTenantReq{
+		Name: "t_43", Mode: "MYSQL", Charset: "utf8mb4", PrimaryZone: "zone1;zone2", Whitelist: "%", RootPassword: "Pwd", LoadType: "EXPRESS_OLTP",
+	})
+	if err != nil {
+		t.Fatalf("CreateTenant 4.3 failed: %v", err)
+	}
+	if lastBody["loadType"] != "EXPRESS_OLTP" {
+		t.Fatalf("expected loadType=EXPRESS_OLTP, got %+v", lastBody)
+	}
+
+	done, err := cli.WaitTask(ctx, 7001, 10*time.Millisecond)
+	if err != nil || done.Status != "SUCCESSFUL" {
+		t.Fatalf("WaitTask failed: %+v err=%v", done, err)
+	}
+}
