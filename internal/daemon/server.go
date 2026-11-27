@@ -25,6 +25,7 @@ import (
 	"obtool/internal/protocol"
 	"obtool/internal/ptyrunner"
 	"obtool/internal/store"
+	"obtool/internal/transfer"
 	"obtool/internal/vault"
 )
 
@@ -38,10 +39,11 @@ type peerContext struct {
 }
 
 type Server struct {
-	cfg      *config.Config
-	st       *store.Store
-	resolver *auth.Resolver
-	prober   onboard.Prober
+	cfg         *config.Config
+	st          *store.Store
+	resolver    *auth.Resolver
+	prober      onboard.Prober
+	transferMgr *transfer.Manager
 
 	vaultMu sync.RWMutex
 	vault   *vault.Vault
@@ -52,11 +54,12 @@ type Server struct {
 
 func NewServer(cfg *config.Config, st *store.Store, v *vault.Vault) *Server {
 	s := &Server{
-		cfg:      cfg,
-		st:       st,
-		vault:    v,
-		resolver: auth.NewResolver(cfg.OSRoleMapping),
-		prober:   onboard.LiveProber{},
+		cfg:         cfg,
+		st:          st,
+		vault:       v,
+		resolver:    auth.NewResolver(cfg.OSRoleMapping),
+		prober:      onboard.LiveProber{},
+		transferMgr: transfer.NewManager(cfg, st),
 	}
 	mux := http.NewServeMux()
 	mux.HandleFunc("/v1/session/profile", s.handleSessionProfile)
@@ -98,6 +101,14 @@ func NewServer(cfg *config.Config, st *store.Store, v *vault.Vault) *Server {
 	mux.HandleFunc("/v1/provision/execute", s.handleProvisionExecute)
 	mux.HandleFunc("/v1/provision/jobs", s.handleProvisionJobs)
 	mux.HandleFunc("/v1/provision/jobs/", s.handleProvisionJobAction)
+	mux.HandleFunc("/v1/transfer/inspect/databases", s.handleTransferInspectDatabases)
+	mux.HandleFunc("/v1/transfer/inspect/objects", s.handleTransferInspectObjects)
+	mux.HandleFunc("/v1/transfer/validate-objects", s.handleTransferValidateObjects)
+	mux.HandleFunc("/v1/transfer/preflight", s.handleTransferPreflight)
+	mux.HandleFunc("/v1/transfer/dump", s.handleTransferDump)
+	mux.HandleFunc("/v1/transfer/load", s.handleTransferLoad)
+	mux.HandleFunc("/v1/transfer/tasks", s.handleTransferTasks)
+	mux.HandleFunc("/v1/transfer/tasks/", s.handleTransferTaskAction)
 
 	s.httpSrv = &http.Server{
 		Handler: mux,
@@ -188,16 +199,19 @@ func (s *Server) handleSessionProfile(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	_, hasPassHash, _ := s.st.GetMeta(store.MetaKeyRevealPassphraseHash)
+	canLoad := auth.CanLoadInEnv(pc.Role, s.cfg.Env, s.cfg.Security.AllowOperatorLoadInProd)
 	resp := protocol.SessionProfile{
 		Env:                   s.cfg.Env,
 		OSUser:                pc.Identity.Username,
 		OSUID:                 pc.Identity.UID,
 		Role:                  pc.Role,
-		Menus:                 auth.VisibleMenus(pc.Role),
+		Menus:                 auth.VisibleMenusForEnv(pc.Role, s.cfg.Env, s.cfg.Security.AllowOperatorLoadInProd),
 		AllowedAccountRoles:   auth.AllowedAccountRoles(pc.Role),
 		RequireRevealPassword: s.cfg.Security.RequireVaultPassphraseForReveal && hasPassHash,
 		RevealBurnSeconds:     s.cfg.Security.RevealBurnSeconds,
 		AllowManualPwdInTest:  s.cfg.Env == config.EnvTest && s.cfg.Security.AllowManualPwdForUnmanagedTest,
+		CanLoad:               canLoad,
+		QuickExportMaxRows:    s.cfg.Security.QuickExportMaxRows,
 	}
 	writeJSON(w, http.StatusOK, resp)
 }

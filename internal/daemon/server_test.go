@@ -586,3 +586,56 @@ func TestDaemonThreeLayerOnboardPoolsCoverageAndMeta(t *testing.T) {
 		t.Fatalf("expected 403 for viewer ListProbePools, got %v", err)
 	}
 }
+
+func TestTransferProdLoadGuardAndTaskIsolation(t *testing.T) {
+	ctx := context.Background()
+	srv, opCli, st, _ := startTestServer(t, "operator", false)
+	srv.cfg.Env = config.EnvProd
+	srv.cfg.Security.AllowOperatorLoadInProd = false
+
+	prof, err := opCli.SessionProfile(ctx)
+	if err != nil {
+		t.Fatalf("SessionProfile: %v", err)
+	}
+	if prof.CanLoad {
+		t.Fatalf("prod operator should have CanLoad=false by default")
+	}
+	for _, m := range prof.Menus {
+		if m.ID == "load" {
+			t.Fatalf("prod operator should NOT see load menu by default")
+		}
+	}
+	if _, err := opCli.StartLoad(ctx, protocol.TransferLoadReq{
+		ClusterName: "c1", TenantName: "t1", Database: "db1", InputPath: "/tmp/in", ConfirmTarget: "c1/t1",
+	}); err == nil || !strings.Contains(err.Error(), "403") {
+		t.Fatalf("expected 403 for prod operator StartLoad, got %v", err)
+	}
+
+	// Seed a cluster, tenant, and two tasks (one owned by other UID 99999, one by current user)
+	cid, _ := st.UpsertCluster(store.ClusterRecord{ClusterName: "c_iso", OBVersion: "4.3.5.0", OBProxyHost: "127.0.0.1", OBProxyPort: 2883})
+	tid, _ := st.UpsertTenant(store.TenantRecord{ClusterID: cid, TenantName: "t_iso", CompatMode: "mysql"})
+	_ = st.CreateTransferTask(store.TransferTaskRecord{
+		ID: "dump-other-user", TaskType: "dump", OSUID: 99999, OSUser: "otheruser",
+		TenantID: tid, ToolVersion: "quick-builtin", ParamsSummary: "obx dump c_iso/t_iso",
+		OutputOrInput: "/tmp/other.xlsx", Status: "success", LogPath: "/tmp/other.log",
+	})
+	_ = st.CreateTransferTask(store.TransferTaskRecord{
+		ID: "dump-self-user", TaskType: "dump", OSUID: prof.OSUID, OSUser: prof.OSUser,
+		TenantID: tid, ToolVersion: "quick-builtin", ParamsSummary: "obx dump c_iso/t_iso",
+		OutputOrInput: "/tmp/self.xlsx", Status: "success", LogPath: "/tmp/self.log",
+	})
+
+	tasks, err := opCli.ListTransferTasks(ctx, "", 20)
+	if err != nil {
+		t.Fatalf("ListTransferTasks: %v", err)
+	}
+	if len(tasks) != 1 || tasks[0].ID != "dump-self-user" {
+		t.Fatalf("expected operator to see only own task, got: %+v", tasks)
+	}
+	if _, err := opCli.GetTransferTask(ctx, "dump-other-user"); err == nil || !strings.Contains(err.Error(), "403") {
+		t.Fatalf("expected 403 when operator accesses other user's task, got: %v", err)
+	}
+	if err := opCli.CancelTransferTask(ctx, "dump-other-user"); err == nil || !strings.Contains(err.Error(), "403") {
+		t.Fatalf("expected 403 when operator cancels other user's task, got: %v", err)
+	}
+}

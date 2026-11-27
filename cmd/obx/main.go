@@ -5,6 +5,7 @@ import (
 	"context"
 	"fmt"
 	"os"
+	"path/filepath"
 	"strings"
 	"text/tabwriter"
 
@@ -17,6 +18,7 @@ import (
 	"obtool/internal/config"
 	"obtool/internal/protocol"
 	"obtool/internal/search"
+	"obtool/internal/transfer/quickexport"
 	"obtool/internal/tui"
 	"obtool/internal/version"
 )
@@ -130,9 +132,15 @@ func buildRootCmd() *cobra.Command {
 
 	connCmd := buildConnCmd()
 	execCmd := buildExecCmd()
+	dumpCmd := buildDumpCmd()
+	loadCmd := buildLoadCmd()
+	taskCmd := buildTaskCmd()
 	tenantCmd := buildTenantCmd()
 	connCmd.GroupID = "daily"
 	execCmd.GroupID = "daily"
+	dumpCmd.GroupID = "daily"
+	loadCmd.GroupID = "daily"
+	taskCmd.GroupID = "daily"
 	tenantCmd.GroupID = "daily"
 
 	ocpCmd := buildOCPCmd()
@@ -169,12 +177,15 @@ func buildRootCmd() *cobra.Command {
 	baselineCmd.GroupID = "assets"
 
 	root.AddCommand(
-		connCmd, execCmd, tenantCmd, clusterCmd, ocpCmd, onboardCmd, baselineCmd,
+		connCmd, execCmd, dumpCmd, loadCmd, taskCmd, tenantCmd, clusterCmd, ocpCmd, onboardCmd, baselineCmd,
 		secretCmd, auditCmd, keyCmd, initCmd, upgradeCmd, toolCmd, templateCmd, verCmd,
 	)
 
-	// Dynamically hide admin-only commands in --help based on obxd session profile when daemon is reachable
+	// Dynamically hide restricted commands in --help based on obxd session profile when daemon is reachable
 	if prof, err := newClient().SessionProfile(context.Background()); err == nil {
+		if !prof.CanLoad {
+			loadCmd.Hidden = true
+		}
 		if prof.Role != auth.RoleAdmin {
 			clusterCmd.Hidden = true
 			ocpCmd.Hidden = true
@@ -205,6 +216,12 @@ func runInteractiveDashboard() error {
 		switch menuID {
 		case "connect":
 			return true, doConnectInteractive(ctx, cli, prof, "", "")
+		case "dump":
+			return true, runDumpWizard(ctx, cli, prof, "")
+		case "load":
+			return true, runLoadWizard(ctx, cli, prof, "")
+		case "tasks":
+			return true, runTaskCenterMenu(ctx, cli, prof)
 		case "provision":
 			return true, runProvisionHubMenu(ctx, cli)
 		case "baseline":
@@ -216,7 +233,7 @@ func runInteractiveDashboard() error {
 		case "admin_center":
 			return true, runAdminCenterMenu(ctx, cli, prof)
 		default:
-			fmt.Printf("\n[%s] 该模块将在后续 Phase 2 完善（当前可使用对应 CLI 子命令或等待更新）。\n", menuID)
+			fmt.Printf("\n[%s] 未知菜单项。\n", menuID)
 			waitEnter()
 			return true, nil
 		}
@@ -333,10 +350,10 @@ func doConnectInteractive(ctx context.Context, cli *client.Client, prof *protoco
 }
 
 func buildExecCmd() *cobra.Command {
-	var userFlag, dbFlag, sqlFlag, fileFlag string
+	var userFlag, dbFlag, sqlFlag, fileFlag, outFlag string
 	cmd := &cobra.Command{
 		Use:   "exec <cluster/tenant>",
-		Short: "免密执行单条 SQL 或 SQL 文件",
+		Short: "免密执行单条 SQL 或 SQL 文件（支持 -o 直出 Excel/CSV/SQL/MD/TXT/JSON）",
 		Args:  cobra.ExactArgs(1),
 		RunE: func(cmd *cobra.Command, args []string) error {
 			if sqlFlag == "" && fileFlag == "" {
@@ -367,6 +384,31 @@ func buildExecCmd() *cobra.Command {
 				}
 				return fmt.Errorf("未找到租户 %q", args[0])
 			}
+			if strings.TrimSpace(outFlag) != "" {
+				absOut, err := filepath.Abs(strings.TrimSpace(outFlag))
+				if err != nil {
+					return err
+				}
+				fmtName, err := inferQuickFormatOrError(absOut, "")
+				if err != nil {
+					return err
+				}
+				task, err := cli.StartDump(ctx, protocol.TransferDumpReq{
+					Engine:        "quick",
+					ClusterName:   target.ClusterName,
+					TenantName:    target.TenantName,
+					AccountTarget: userFlag,
+					Database:      dbFlag,
+					ContentMode:   "query",
+					Format:        fmtName,
+					QuerySQL:      sqlText,
+					OutputPath:    absOut,
+				})
+				if err != nil {
+					return err
+				}
+				return watchTransferTask(ctx, cli, task.ID, false)
+			}
 			resp, err := cli.ExecSQL(ctx, protocol.ExecReq{
 				ClusterName:   target.ClusterName,
 				TenantName:    target.TenantName,
@@ -395,7 +437,382 @@ func buildExecCmd() *cobra.Command {
 	cmd.Flags().StringVarP(&dbFlag, "database", "D", "", "默认数据库")
 	cmd.Flags().StringVarP(&sqlFlag, "execute", "e", "", "要执行的 SQL")
 	cmd.Flags().StringVarP(&fileFlag, "file", "f", "", "SQL 脚本文件")
+	cmd.Flags().StringVarP(&outFlag, "out", "o", "", "将查询结果直出为所见即所得文件 (.xlsx/.csv/.sql/.md/.txt/.json)")
 	return cmd
+}
+
+func buildDumpCmd() *cobra.Command {
+	var engineFlag, userFlag, dbFlag, modeFlag, formatFlag, tablesFlag, excludeFlag string
+	var querySQLFlag, whereFlag, outFlag, splitterFlag, quoteFlag, encFlag, memFlag, toolVerFlag string
+	var threadFlag, blockSizeFlag int
+	var allFlag, skipHeaderFlag, compressFlag, weakReadFlag, includeDDLFlag, bgFlag, verboseFlag, skipPreflightFlag bool
+
+	cmd := &cobra.Command{
+		Use:   "dump [cluster/tenant]",
+		Short: "安全数据导出（双引擎：轻量所见即所得 Excel/表格 + 专业多版本 obdumper）",
+		Args:  cobra.MaximumNArgs(1),
+		RunE: func(cmd *cobra.Command, args []string) error {
+			ctx := context.Background()
+			cli := newClient()
+			prof, err := cli.SessionProfile(ctx)
+			if err != nil {
+				return err
+			}
+			preTarget := ""
+			if len(args) == 1 {
+				preTarget = args[0]
+			}
+			if (preTarget == "" || (dbFlag == "" && querySQLFlag == "")) && isInteractiveTTY() {
+				return runDumpWizard(ctx, cli, prof, preTarget)
+			}
+			if preTarget == "" || outFlag == "" {
+				return fmt.Errorf("非交互导出必须指定 <cluster/tenant> 与 -o/--out 输出路径（或无参进入交互向导）")
+			}
+			tenants, err := cli.ListTenants(ctx)
+			if err != nil {
+				return err
+			}
+			kind, target, _ := search.ResolveTarget(tenants, preTarget)
+			if kind != search.ResolveSingle || target == nil {
+				return fmt.Errorf("未能唯一匹配租户 %q，请使用 <cluster/tenant>", preTarget)
+			}
+			absOut, err := filepath.Abs(outFlag)
+			if err != nil {
+				return err
+			}
+			eng := strings.ToLower(strings.TrimSpace(engineFlag))
+			if eng == "" {
+				if quickexport.FormatFromPath(absOut) != "" {
+					eng = "quick"
+				} else {
+					eng = "obdumper"
+				}
+			}
+			fmtName := strings.ToLower(strings.TrimSpace(formatFlag))
+			if fmtName == "" {
+				if eng == "quick" {
+					fmtName, err = inferQuickFormatOrError(absOut, "")
+					if err != nil {
+						return err
+					}
+				} else {
+					fmtName = "csv"
+				}
+			}
+			cmode := strings.ToLower(strings.TrimSpace(modeFlag))
+			if cmode == "" {
+				if strings.TrimSpace(querySQLFlag) != "" {
+					cmode = "query"
+				} else {
+					cmode = "data"
+				}
+			}
+			req := protocol.TransferDumpReq{
+				Engine:          eng,
+				ClusterName:     target.ClusterName,
+				TenantName:      target.TenantName,
+				AccountTarget:   userFlag,
+				Database:        dbFlag,
+				ContentMode:     cmode,
+				Format:          fmtName,
+				AllObjects:      allFlag,
+				ObjectNames:     splitCSVNonEmpty(tablesFlag),
+				ExcludeTables:   splitCSVNonEmpty(excludeFlag),
+				QuerySQL:        querySQLFlag,
+				Where:           whereFlag,
+				OutputPath:      absOut,
+				ColumnSplitter:  splitterFlag,
+				ColumnQuote:     quoteFlag,
+				FileEncoding:    encFlag,
+				BlockSizeMB:     blockSizeFlag,
+				SkipHeader:      skipHeaderFlag,
+				Compress:        compressFlag,
+				WeakRead:        weakReadFlag,
+				Thread:          threadFlag,
+				Mem:             memFlag,
+				ToolVersion:     toolVerFlag,
+				IncludeDDLInSQL: includeDDLFlag,
+				Background:      bgFlag,
+				Verbose:         verboseFlag,
+			}
+			if !skipPreflightFlag {
+				pf, err := cli.TransferPreflight(ctx, protocol.TransferPreflightReq{TaskType: "dump", Dump: &req})
+				if err != nil {
+					return err
+				}
+				if !pf.OK {
+					printPreflightSummary("导出", pf, req.ClusterName, req.TenantName, req.Database, req.OutputPath)
+					return fmt.Errorf("导出前置预检未通过，请先修正上述错误项")
+				}
+			}
+			task, err := cli.StartDump(ctx, req)
+			if err != nil {
+				return err
+			}
+			if bgFlag {
+				fmt.Printf("task_id=%s\nstatus=%s\noutput=%s\n", task.ID, task.Status, task.OutputOrInput)
+				return nil
+			}
+			return watchTransferTask(ctx, cli, task.ID, verboseFlag)
+		},
+	}
+	cmd.Flags().StringVar(&engineFlag, "engine", "", "导出引擎: quick | obdumper (默认按输出后缀自动判断)")
+	cmd.Flags().StringVarP(&userFlag, "user", "u", "", "连接账号或角色")
+	cmd.Flags().StringVarP(&dbFlag, "database", "D", "", "目标库名/Schema")
+	cmd.Flags().StringVar(&modeFlag, "mode", "", "导出内容: data | ddl | ddl_data | query")
+	cmd.Flags().StringVar(&formatFlag, "format", "", "导出格式: quick(xlsx/csv/sql/md/txt/json) | pro(csv/sql/cut/ddl)")
+	cmd.Flags().StringVar(&tablesFlag, "tables", "", "指定导出的表名列表（逗号分隔）")
+	cmd.Flags().BoolVar(&allFlag, "all", false, "导出整库全部对象（仅专业模式）")
+	cmd.Flags().StringVar(&excludeFlag, "exclude-table", "", "排除的表名列表（逗号分隔）")
+	cmd.Flags().StringVar(&querySQLFlag, "query-sql", "", "自定义 SELECT 查询语句导出")
+	cmd.Flags().StringVar(&whereFlag, "where", "", "WHERE 过滤条件")
+	cmd.Flags().StringVarP(&outFlag, "out", "o", "", "输出文件路径（轻量）或目录路径（专业）")
+	cmd.Flags().StringVar(&splitterFlag, "column-splitter", "", "列分隔符")
+	cmd.Flags().StringVar(&quoteFlag, "column-quote", "", "字段定界符（低于 V4.3.5 自动编译为 --column-delimiter）")
+	cmd.Flags().StringVar(&encFlag, "encoding", "", "文件编码 (UTF-8 | GBK)")
+	cmd.Flags().IntVar(&blockSizeFlag, "block-size", 0, "分片大小 (MB)")
+	cmd.Flags().BoolVar(&skipHeaderFlag, "skip-header", false, "不写表头行")
+	cmd.Flags().BoolVar(&compressFlag, "compress", false, "启用 GZIP 压缩")
+	cmd.Flags().BoolVar(&weakReadFlag, "weak-read", false, "启用弱一致性读")
+	cmd.Flags().IntVar(&threadFlag, "thread", 0, "并发线程数（受角色安全配额封顶）")
+	cmd.Flags().StringVar(&memFlag, "mem", "", "JVM 内存上限（如 2G/4G）")
+	cmd.Flags().StringVar(&toolVerFlag, "tool-version", "", "显式指定 obdumper 版本标签（仅 admin）")
+	cmd.Flags().BoolVar(&includeDDLFlag, "include-ddl", false, "轻量 .sql 导出时附带建表 DDL")
+	cmd.Flags().BoolVar(&bgFlag, "bg", false, "后台静默执行并立即返回任务 ID")
+	cmd.Flags().BoolVar(&verboseFlag, "verbose", false, "完成后输出详细任务日志")
+	cmd.Flags().BoolVar(&skipPreflightFlag, "skip-preflight", false, "跳过 CLI 侧预检直接提交（仍受服务端强校验）")
+	return cmd
+}
+
+func buildLoadCmd() *cobra.Command {
+	var userFlag, dbFlag, srcTypeFlag, modeFlag, formatFlag, tablesFlag, remapFlag string
+	var inputFlag, splitterFlag, quoteFlag, encFlag, dateFmtFlag, memFlag, toolVerFlag, confirmTargetFlag string
+	var skipHeaderFlag, skipFooterFlag, maxErrFlag, maxDiscFlag, maxTPSFlag, batchFlag, threadFlag int
+	var bgFlag, verboseFlag, skipPreflightFlag bool
+
+	cmd := &cobra.Command{
+		Use:   "load [cluster/tenant]",
+		Short: "安全受控数据导入（生产默认仅 admin，永久禁绝 7 类清表高危参数）",
+		Args:  cobra.MaximumNArgs(1),
+		RunE: func(cmd *cobra.Command, args []string) error {
+			ctx := context.Background()
+			cli := newClient()
+			prof, err := cli.SessionProfile(ctx)
+			if err != nil {
+				return err
+			}
+			if !prof.CanLoad {
+				return fmt.Errorf("当前环境 (%s) 角色 %s 无数据导入权限（生产环境默认仅限 root 执行）", prof.Env, prof.Role)
+			}
+			preTarget := ""
+			if len(args) == 1 {
+				preTarget = args[0]
+			}
+			if (preTarget == "" || inputFlag == "") && isInteractiveTTY() {
+				return runLoadWizard(ctx, cli, prof, preTarget)
+			}
+			if preTarget == "" || inputFlag == "" || dbFlag == "" {
+				return fmt.Errorf("非交互导入必须指定 <cluster/tenant>、-D <db> 与 -f <input>（或无参进入交互向导）")
+			}
+			tenants, err := cli.ListTenants(ctx)
+			if err != nil {
+				return err
+			}
+			kind, target, _ := search.ResolveTarget(tenants, preTarget)
+			if kind != search.ResolveSingle || target == nil {
+				return fmt.Errorf("未能唯一匹配租户 %q，请使用 <cluster/tenant>", preTarget)
+			}
+			absIn, err := filepath.Abs(inputFlag)
+			if err != nil {
+				return err
+			}
+			expectedConfirm := fmt.Sprintf("%s/%s", target.ClusterName, target.TenantName)
+			if strings.TrimSpace(confirmTargetFlag) != expectedConfirm {
+				return fmt.Errorf("防误导安全拦截：非交互导入必须显式传入 --confirm-target %q", expectedConfirm)
+			}
+			req := protocol.TransferLoadReq{
+				ClusterName:    target.ClusterName,
+				TenantName:     target.TenantName,
+				AccountTarget:  userFlag,
+				Database:       dbFlag,
+				SourceType:     firstNonEmptyStr(srcTypeFlag, "dump_dir"),
+				InputPath:      absIn,
+				ContentMode:    firstNonEmptyStr(modeFlag, "data"),
+				Format:         firstNonEmptyStr(formatFlag, "csv"),
+				TableNames:     splitCSVNonEmpty(tablesFlag),
+				RemapTables:    parseRemapPairs(remapFlag),
+				ColumnSplitter: splitterFlag,
+				ColumnQuote:    quoteFlag,
+				FileEncoding:   encFlag,
+				SkipHeader:     skipHeaderFlag,
+				SkipFooter:     skipFooterFlag,
+				DateFormat:     dateFmtFlag,
+				MaxErrors:      maxErrFlag,
+				MaxDiscards:    maxDiscFlag,
+				MaxTPS:         maxTPSFlag,
+				BatchSize:      batchFlag,
+				Thread:         threadFlag,
+				Mem:            memFlag,
+				ToolVersion:    toolVerFlag,
+				ConfirmTarget:  confirmTargetFlag,
+				Background:     bgFlag,
+				Verbose:        verboseFlag,
+			}
+			if !skipPreflightFlag {
+				pf, err := cli.TransferPreflight(ctx, protocol.TransferPreflightReq{TaskType: "load", Load: &req})
+				if err != nil {
+					return err
+				}
+				if !pf.OK {
+					printPreflightSummary("导入", pf, req.ClusterName, req.TenantName, req.Database, req.InputPath)
+					return fmt.Errorf("导入前置预检未通过，请先修正上述错误项")
+				}
+			}
+			task, err := cli.StartLoad(ctx, req)
+			if err != nil {
+				return err
+			}
+			if bgFlag {
+				fmt.Printf("task_id=%s\nstatus=%s\ninput=%s\n", task.ID, task.Status, task.OutputOrInput)
+				return nil
+			}
+			return watchTransferTask(ctx, cli, task.ID, verboseFlag)
+		},
+	}
+	cmd.Flags().StringVarP(&userFlag, "user", "u", "", "连接账号或角色")
+	cmd.Flags().StringVarP(&dbFlag, "database", "D", "", "目标库名/Schema")
+	cmd.Flags().StringVar(&srcTypeFlag, "source-type", "dump_dir", "导入源类型: dump_dir | external_csv | sql_file")
+	cmd.Flags().StringVarP(&inputFlag, "file", "f", "", "导入目录或文件路径")
+	cmd.Flags().StringVar(&modeFlag, "mode", "data", "导入内容: data | ddl | ddl_data")
+	cmd.Flags().StringVar(&formatFlag, "format", "csv", "文件格式: csv | sql | cut | ddl")
+	cmd.Flags().StringVar(&tablesFlag, "tables", "", "目标表名列表（逗号分隔）")
+	cmd.Flags().StringVar(&remapFlag, "remap-table", "", "表名映射 old1:new1,old2:new2（需 obloader V4.3.7+）")
+	cmd.Flags().StringVar(&splitterFlag, "column-splitter", "", "列分隔符")
+	cmd.Flags().StringVar(&quoteFlag, "column-quote", "", "字段定界符")
+	cmd.Flags().StringVar(&encFlag, "encoding", "", "文件编码 (UTF-8 | GBK)")
+	cmd.Flags().IntVar(&skipHeaderFlag, "skip-header", 0, "跳过表头行数")
+	cmd.Flags().IntVar(&skipFooterFlag, "skip-footer", 0, "跳过表尾行数")
+	cmd.Flags().StringVar(&dateFmtFlag, "date-format", "", "日期时间格式")
+	cmd.Flags().IntVar(&maxErrFlag, "max-errors", 0, "最大允许错误行数")
+	cmd.Flags().IntVar(&maxDiscFlag, "max-discards", 0, "最大允许丢弃行数")
+	cmd.Flags().IntVar(&maxTPSFlag, "max-tps", 0, "最大写入 TPS 限流")
+	cmd.Flags().IntVar(&batchFlag, "batch", 0, "批提交大小")
+	cmd.Flags().IntVar(&threadFlag, "thread", 0, "并发线程数")
+	cmd.Flags().StringVar(&memFlag, "mem", "", "JVM 内存上限")
+	cmd.Flags().StringVar(&toolVerFlag, "tool-version", "", "显式指定 obloader 版本标签（仅 admin）")
+	cmd.Flags().StringVar(&confirmTargetFlag, "confirm-target", "", "强制二次确认目标（必须精确等于 <cluster/tenant>）")
+	cmd.Flags().BoolVar(&bgFlag, "bg", false, "后台静默执行并立即返回任务 ID")
+	cmd.Flags().BoolVar(&verboseFlag, "verbose", false, "完成后输出详细任务日志")
+	cmd.Flags().BoolVar(&skipPreflightFlag, "skip-preflight", false, "跳过 CLI 侧预检直接提交")
+	return cmd
+}
+
+func buildTaskCmd() *cobra.Command {
+	taskCmd := &cobra.Command{
+		Use:   "task",
+		Short: "导数任务中心（进度查看、日志、中止与断点续导）",
+		RunE: func(cmd *cobra.Command, args []string) error {
+			ctx := context.Background()
+			cli := newClient()
+			prof, err := cli.SessionProfile(ctx)
+			if err != nil {
+				return err
+			}
+			if isInteractiveTTY() {
+				return runTaskCenterMenu(ctx, cli, prof)
+			}
+			tasks, err := cli.ListTransferTasks(ctx, "", 50)
+			if err != nil {
+				return err
+			}
+			printTransferTasksTable(tasks, prof.Role == auth.RoleAdmin)
+			return nil
+		},
+	}
+
+	var statusFlag string
+	var limitFlag int
+	listCmd := &cobra.Command{
+		Use:   "list",
+		Short: "查看导数任务列表（非 admin 仅看本人任务）",
+		RunE: func(cmd *cobra.Command, args []string) error {
+			ctx := context.Background()
+			cli := newClient()
+			prof, err := cli.SessionProfile(ctx)
+			if err != nil {
+				return err
+			}
+			tasks, err := cli.ListTransferTasks(ctx, statusFlag, limitFlag)
+			if err != nil {
+				return err
+			}
+			printTransferTasksTable(tasks, prof.Role == auth.RoleAdmin)
+			return nil
+		},
+	}
+	listCmd.Flags().StringVar(&statusFlag, "status", "", "按状态筛选 (running | success | failed | canceled)")
+	listCmd.Flags().IntVar(&limitFlag, "limit", 50, "最大返回条数")
+
+	var tailFlag int
+	logsCmd := &cobra.Command{
+		Use:   "logs <task_id>",
+		Short: "查看指定导数任务日志",
+		Args:  cobra.ExactArgs(1),
+		RunE: func(cmd *cobra.Command, args []string) error {
+			resp, err := newClient().GetTransferTaskLogs(context.Background(), args[0], tailFlag)
+			if err != nil {
+				return err
+			}
+			fmt.Printf("Task: %s | Status: %s\n", resp.TaskID, resp.Status)
+			if resp.ProgressLine != "" {
+				fmt.Printf("Progress: %s\n", resp.ProgressLine)
+			}
+			fmt.Println("----------------------------------------")
+			fmt.Print(resp.Content)
+			if !strings.HasSuffix(resp.Content, "\n") {
+				fmt.Println()
+			}
+			return nil
+		},
+	}
+	logsCmd.Flags().IntVar(&tailFlag, "tail", 120, "显示日志末尾行数")
+
+	cancelCmd := &cobra.Command{
+		Use:   "cancel <task_id>",
+		Short: "中止运行中的导数任务并清理整个进程树",
+		Args:  cobra.ExactArgs(1),
+		RunE: func(cmd *cobra.Command, args []string) error {
+			if err := newClient().CancelTransferTask(context.Background(), args[0]); err != nil {
+				return err
+			}
+			fmt.Printf("✓ 已发送中止信号给任务 %s\n", args[0])
+			return nil
+		},
+	}
+
+	var retryBG bool
+	retryCmd := &cobra.Command{
+		Use:   "retry <task_id>",
+		Short: "基于原参数断点续导 / 重试失败或中止的任务",
+		Args:  cobra.ExactArgs(1),
+		RunE: func(cmd *cobra.Command, args []string) error {
+			ctx := context.Background()
+			cli := newClient()
+			task, err := cli.RetryTransferTask(ctx, args[0])
+			if err != nil {
+				return err
+			}
+			if retryBG {
+				fmt.Printf("task_id=%s\nstatus=%s\n", task.ID, task.Status)
+				return nil
+			}
+			return watchTransferTask(ctx, cli, task.ID, false)
+		},
+	}
+	retryCmd.Flags().BoolVar(&retryBG, "bg", false, "后台静默执行续导任务")
+
+	taskCmd.AddCommand(listCmd, logsCmd, cancelCmd, retryCmd)
+	return taskCmd
 }
 
 func buildTenantCmd() *cobra.Command {
