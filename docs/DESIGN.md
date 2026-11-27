@@ -342,74 +342,62 @@ obtool/
 
 ---
 
-### 4.5 安全通用导数（多版本 `obdumper` / `obloader` 封装）
+### 4.5 安全通用导数（专业 `obdumper`/`obloader` + 轻量所见即所得快导）与任务中心
 
-#### 4.5.1 多版本导数工具注册表与三级路由
-为应对 OB 2.x/3.x/4.x 并存及各版本参数演进（例如 `--column-quote` 始于导数工具 V4.3.5、`--remap-table` / `--skip-existing-object` 始于 V4.3.7、`--skip-header N` 始于 V5.0.0），建立独立的工具版本管理机制：
+#### 4.5.1 双引擎定位与多版本工具路由
+为同时兼顾「百万级大表/整库/全对象 DDL 专业导数」与「小表/查询结果秒级所见即所得表格导出」，采用双引擎协同设计：
 
-1. **多版本注册表**（配置于 `config.yaml` / SQLite `tool_versions` 表）：
-   - 每套本地解压的 `ob-loader-dumper`（以及可选 `obclient`）独立登记：版本标签（如 `v3.3.x`、`v4.2.8`、`v4.3.7`、`v5.0.0`）、安装路径、专用 `JAVA_HOME`、OS 适用的 `GC_OPTS`（如麒麟系统下兼容 CMS/G1）、适用的 OB 版本区间、默认标记。
-   - 提供 `obx tool check`（仅 `admin`）：一键校验各版本可执行文件存在性、JDK 可用性及真实 `--version` 回显。
-2. **三级路由优先级**：
-   1. **单次显式指定**（仅 `admin` 开放 `--tool-version` / 交互切换，避免普通用户误选）；
-   2. **集群级强制绑定**（某个老集群可锁死指定版本，如 OB 2.2.77 强制使用指定兼容版本）；
-   3. **目标集群 OB 版本自动匹配**（匹配最适合该 OB 版本的导数工具，未命中则走全局默认版本）。
-3. **跨版本能力感知参数编译**：
-   - 命令构建器根据最终选定的导数工具版本自动调整参数：
-     - `< V4.3.5`：将 CSV 包围符参数由 `--column-quote` 自动映射为 `--column-delimiter`；
-     - `< V4.3.7`：若用户请求 `--remap-table` 等高版本特性，执行前友好拦截提示版本不支持，不将非法参数直接透传报错；
-     - OB `< 4.0.0` 集群：`obxd` 自动从 Vault 静默注入该集群 `sys` 租户只读元数据凭据，OB `>= 4.0.0` 自动省略。
+1. **轻量快导引擎（零 JVM、纯 Go 原生直出单文件）**：
+   - 由 `obxd` 通过只读/弱读流式游标直接生成单文件，无需启动 JVM 与外部工具，适合 10 万行以内的日常快照、对账与业务交付（默认上限 `quick_export_max_rows: 100000`，超限自动提示一键切换 `obdumper` 专业模式）。
+   - 支持 **5 种所见即所得格式**（全部使用 Go 标准库实现，零额外三方依赖）：
+     - **Excel 工作簿（`.xlsx`）**：表头加粗、自动列宽与筛选，支持单表或多表分 Sheet 存入同一 Excel 文件，彻底避免 Windows Excel 中文乱码；
+     - **Excel 友好 CSV（`.csv`）**：自动带 UTF-8 BOM；
+     - **轻量单文件 SQL（`.sql`）**：可选带 `CREATE TABLE` + 批量 `INSERT INTO`，适合小表随手备份恢复；
+     - **Markdown / 对齐文本表（`.md` / `.txt`）**：直接粘贴进文档与工单；
+     - **JSON / JSONL（`.json`）**：供研发脚本消费。
+   - **双入口融合**：在 `obx dump` 首页提供「轻量快导」与「专业大导数」二选一；同时 `obx exec` 支持 `-o/--out <file.xlsx|csv|sql|md|txt|json>` 一键把查询结果另存为文件。
 
-#### 4.5.2 导出全流程 6 步交互向导（`obx dump`）
-兼顾 TUI 交互式体验与命令行直达，导出全程按以下 6 步流转（命令行已传参数自动跳过对应步骤）：
+2. **专业大导数引擎（多版本 `ob-loader-dumper` 注册表与三级路由）**：
+   - 复用 `tool_versions` 注册表（支持独立 `JAVA_HOME`、`GC_OPTS`、`ob_version_range`）按 **单次显式指定（仅 `admin`） > 集群强绑定 > OB 版本区间自动匹配 > 默认版本** 自动路由。
+   - **跨版本能力感知参数编译**：
+     - `< V4.3.5`：将 CSV 包围符 `--column-quote` 自动映射为 `--column-delimiter`；
+     - `< V4.3.7`：若请求 `--remap-table` 等高版本特性，预检阶段即拦截提示；
+     - OB `< 4.0.0`：自动静默注入集群 `sys` 只读元数据凭据，OB `>= 4.0.0` 自动省略；
+     - **防打爆 CPU 硬护栏**：**所有导出与导入命令始终显式注入保守 `--thread` 与 `--mem`（绝不留空走工具默认 `CPU×2`）**；`prod` 环境 `view` 默认 `--thread 2`（上限 `4`）且强制 `--weak-read`，`obuser` 默认 `4`（上限 `8`），`root` 默认 `4`（上限 `16`）；导出多表 DDL 自动封顶 `--thread <= 4`。
+   - **零明文传密与产物属主移交**：任务在私有隔离工作目录（`0700` 归 `_obxrunner`）运行，优先通过加密凭据文件（V4.2+/V5.0.0 `security.properties` / 隔离配置）传密，命令行与日志永不落盘明文；导出默认落用户当前目录（自动拦截 `/etc`、`/var/lib/obx` 等敏感系统路径），执行期由 `_obxrunner` 写入，完成后由 `obxd` 自动 `chown` 移交给发起 OS 用户，并在导出目录写入轻量来源指纹（`.obx_dump_meta.json`）。
 
-1. **Step 1 选租户 & 连接账号**：`fzf` 模糊检索 `集群/租户`；按角色筛选可选账号（`view` 仅 `readonly` 自动跳过选择；`obuser` 选 `biz`/`readonly`；`root` 全选）。
-2. **Step 2 选目标库 / Schema**：`obxd` 实时连库拉取当前账号可见库（MySQL 自动过滤系统库；Oracle 默认当前 Schema 或列出可见 Schema），支持单库及多库选择。
-3. **Step 3 选导出内容与格式**：
-   - 仅导出数据：`CSV`（推荐）/ `SQL Insert` / `CUT`（自定义多字符分隔符）
-   - 仅导出结构定义：`DDL`（`--ddl`）
-   - 导出结构 + 数据：`DDL` + `CSV` / `SQL` / `CUT`
-   - 自定义查询结果导出：`--query-sql`（直接输入 SQL 或选本地 `.sql` 文件，自动跳过第 4 步）
-4. **Step 4 选对象范围与特定对象（精准多选）**：
-   - **整库导出**（`--all`）：默认自动附加 `--exclude-object-types USER,ROLE`（避免非必要租户级用户混入），支持可选排除表 `--exclude-table`。
-   - **指定单个或多个特定对象**：
-     - **按租户兼容模式动态展示可选对象类型**（支持同次混选多类对象）：
-       - MySQL 模式：`TABLE`、`VIEW`、`TRIGGER`、`FUNCTION`、`PROCEDURE`、`TABLE-GROUP`
-       - Oracle 模式：除上述外，增加 `SEQUENCE`、`SYNONYM`、`TYPE`、`TYPE-BODY`、`PACKAGE`、`PACKAGE-BODY`
-       - *（若第 3 步选「仅导出数据」，此处自动只开放 `TABLE`）*
-     - **两种选对象交互方式随时切换**：
-       - **实时列表模糊多选**：`obxd` 实时查出对象清单，TUI 边输入关键词过滤、边按空格多选，顶部实时统计（如 `已选：TABLE(3), VIEW(1), PROCEDURE(1)`）；
-       - **清单粘贴 / 文件读取**：适合数千张表场景，直接粘贴逗号分隔表名/通配符（如 `t_order,t_pay_2026*`）或读取本地 `objects.txt`。
-     - **表数据细粒度过滤**（可选）：`--where` 过滤条件、`--partition` 指定分区、`--include-column-names` / `--exclude-column-names` 列过滤。
-5. **Step 5 输出路径、格式与保护参数**：
-   - 输出目录（默认 `./obx_dump_<tenant>_<db>_<ts>`）+ **跳板机可用磁盘空间预检**；
-   - 文件编码（`UTF-8`/`GBK`）、单文件切分大小（`--block-size`，默认 `1024MB`）、是否压缩、CSV/CUT 分隔符/包围符/NULL 表示（默认 `\N`）、是否忽略表头（`--skip-header`）；
-   - 备副本弱读开关（`--weak-read`，生产 `view` 默认开启）；
-   - 资源配额保护：按角色限制最大 `--thread`、`--mem` 及 `--max-file-size`；**导出多表 DDL 时按官档建议自动限制 `--thread <= 4`**，防止压垮 `sys` 租户内部视图导致超时；
-   - 运行模式：前台实时查看进度，或后台异步执行（SSH 断开不中断）。
-6. **Step 6 任务确认卡片 & 监控 / 续导**：
-   - 展示完整参数确认卡片，同时生成一条**脱敏后的等价 `obx dump` 命令行**方便复制沉淀；
-   - 运行中实时追踪日志与表级统计表，支持查看任务明细及中断后一键 **`--retry` 断点续导**。
+#### 4.5.2 渐进式可回退交互向导与两道前置预检（Preflight Check）
+导出与导入均采用**有状态步骤机**，确保交互人性化、防误操作：
+- **随时 `Esc` 回退上一步**并保留已选/已填值；顶部持续展示步骤进度与上下文面包屑；确认页支持**原地局部修改**（改完直回确认页无需重走）；单可用账号/整库/自定义 SQL 等场景自动智能跳步。
+- **防线 1（选对象当下实时校验）**：列表多选模式直接查库拉取当前账号真实可见的库与对象（MySQL `information_schema` / Oracle `ALL_OBJECTS`）；手工粘贴/文件清单输入后当场连库逐一核对存在性，不存在或无权可见的对象立刻红字标出供原地修正。
+- **防线 2（确认页提交前 5 项一站式预检条）**：
+  1. **对象与权限**：验证对象存在与 `SELECT`/`INSERT`/`CREATE` 权限（专业导数同步检 `oceanbase.*`/`"SYS".*` 及 OB `< 4.0` `sys` 凭证连通性；`--query-sql` 用 `EXPLAIN` 预检语法与只读合规）；
+  2. **路径、文件与磁盘**：校验输出目录非敏感路径、可写与挂载点剩余磁盘空间；导入校验本地文件/目录非空可读且扩展名与格式匹配；
+  3. **工具版本与能力**：校验路由到的 `ob-loader-dumper` 与 `JAVA_HOME` 健康度及高版本参数兼容性；
+  4. **轻量快导行数预估**：估算导出行数，超出安全上限时当场提示一键切换为 `obdumper` 专业模式；
+  5. **跨租户来源核对**：导入 `obx dump` 目录时比对 `.obx_dump_meta.json` 来源租户，不一致立即红字高亮告警。
 
-#### 4.5.3 导入通用安全子集（`obx load`，仅 `admin` / `operator`）
-- **支持范围**：单表/多表（含非常实用的异名表重映射 `--remap-table`）、整库 DDL/数据（**导入 DDL 时默认强制开启 `--skip-existing-object`**，跳过已存在对象绝不覆盖）。
-- **支持格式**：`DDL`、`CSV`、`SQL`（含 Batch Insert）、`CUT`。
-- **常用保护选项**：编码（`--file-encoding` / `--character-set`）、跳过文件首尾记录（`--skip-header N` / `--skip-footer N`，按版本适配）、列过滤、日期校验替代（`--date-format` / `--default-date`）、脏数据容错（`--max-errors` / `--max-discards` / `--strict`）、流控限速（`--max-tps` / `--batch` / `--thread` / `--mem`）、断点续导（`--retry`）。
+#### 4.5.3 数据导出（`obx dump`）与安全导入（`obx load`）
+- **导出（`obx dump`）**：覆盖 4 类内容（仅数据 / 仅 DDL / DDL+数据 / 自定义 `--query-sql`）；DDL 支持按对象类别单选或组合多选（MySQL `TABLE`/`VIEW`/`TRIGGER`/`FUNCTION`/`PROCEDURE`/`TABLE-GROUP`，Oracle 增加 `SEQUENCE`/`SYNONYM`/`TYPE`/`TYPE-BODY`/`PACKAGE`/`PACKAGE-BODY`）；支持单/多对象精准导出与整库导出（`--all`，默认排除 `USER,ROLE` 并支持 `--exclude-table`）；高级选项（并发、弱读、分隔符、定界符、`--where`、`--partition`、编码、切分大小、压缩）默认折叠收起。
+- **导入（`obx load`）**：
+  - **角色边界**：测试环境（`env=test`）开放给 `obtest` 与 `root`；**生产环境（`env=prod`）默认仅限 `root`（DBA）**，对 `obuser` 隐藏并拦截（可通过 `config.yaml` 中 `security.allow_operator_load_in_prod: true` 按需开放）。
+  - **3 类导入源**：`obx dump` 整目录导入（自动识别来源与结构）、单/多 `.sql` 文件导入、**第三方外部 CSV/CUT 文件导入**（支持目标表指定、`--remap-table`、分隔符/定界符、编码、`--skip-header`/`--skip-footer`、`--date-format`、`--max-errors`/`--max-discards`、`--max-tps`）；导入 DDL 强制 `--skip-existing-object`。
+  - **防导错租户强确认**：确认页红色高亮展示 `集群/租户 + 系统名 + 目标库表`（跨租户导入额外红字告警），**强制手工输入目标 `<集群/租户>` 名称二次确认**后方可启动。
 
-#### 4.5.4 架构级明确不集成清单（安全硬边界）
+#### 4.5.4 运行体验与任务中心（`obx task`）
+- **前后台双模式与静默紧凑进度区**：确认页可选「前台跟踪」或「直接后台异步提交」；前台跟踪时原始日志静默落盘，终端原地显示 4~6 行紧凑进度（状态、当前表/对象、耗时、最新关键行），完成后折叠为简洁汇总卡片（加 `--verbose` 可打印原始日志）。
+- **直觉化防误杀键位**：
+  - 按 **`b`**：无损转入后台继续运行并立即返回命令行；
+  - 按 **`Ctrl-C`**：弹出三选一确认（中止并杀死任务 / 仅断开终端留后台继续跑 / 继续观察），避免误杀大导数任务。
+- **任务中心（`obx task list | logs | cancel | retry`）**：`obuser`/`obtest`/`view` 仅查看与管理本人任务，`root` 可全局管控全部用户任务；支持列表过滤、实时/历史日志追踪、一键强杀取消（清理子进程树与临时凭据）及一键断点续导（`--retry`）。
+
+#### 4.5.5 架构级明确不集成清单（安全硬边界）
 为从根源杜绝误操作与功能膨胀，工具在**架构层面永久不集成**以下两类功能：
-1. **高危 / 毁灭性参数（含 `admin` 在内亦不通过 `obx` 提供）**：
-   - `--delete-from-table`（官档警示：搭配 `--all`/`--table '*'` 时哪怕本地无数据文件也会清库）
-   - `--truncate-table`（导入前清空目标表）
-   - `--replace-object`（先 `DROP` 已有表再重建，直接丢失业务数据）
-   - `--drop-object`（导出 DDL 前置 `DROP` 语句）
-   - `--replace-data`（主键/唯一键冲突覆盖线上已有数据）
-   - `--direct`（旁路导入：直连 RPC 锁表、高资源消耗且不支持 `--max-errors`）
-   - `--yes` / `-y`（跳过高危确认）
-   - *注：极少数特殊场景需使用上述参数时，由 DBA 直接在 `root` 下调用原生 `obdumper`/`obloader` 完成，不经过普通跳板通道。*
+1. **高危 / 毁灭性参数（生产与测试、含 `admin` 在内均不通过 `obx` 提供）**：
+   - `--delete-from-table`、`--truncate-table`、`--replace-object`、`--drop-object`、`--replace-data`、`--direct`、`-y`/`--yes`。
 2. **冷门与非跳板通用生态**：
-   - 云存储/大数据生态（Amazon S3 / Aliyun OSS / HDFS / Hive / ORC / Parquet / Avro / HBase-OBKV）；
-   - `--pos` 定长字节格式、`--mix` 混合文件（官档明确不推荐）、复杂 `--ctl-path` 预处理函数脚本、ODP Sharding 逻辑库（`--logical-database`）。
+   - 云存储/大数据生态（S3 / OSS / HDFS / Hive / ORC / Parquet / Avro / HBase-OBKV）；
+   - `--pos` 定长格式、`--mix` 混合文件、复杂 `--ctl-path` 脚本、ODP Sharding 逻辑库（`--logical-database`）。
 
 ---
 
@@ -691,10 +679,10 @@ CREATE TABLE IF NOT EXISTS provision_jobs (
 | :--- | :--- | :--- |
 | `obx [--ui auto\|tui\|shell]` | 启动角色专属交互式主工作台（支持 Inline TUI 与纯 Shell 模式切换） | 全角色 |
 | `obx conn [cluster/tenant] [-u role_or_user]` | 免密连接租户（同名租户自动弹窗确认，支持模糊搜索） | 全角色 |
-| `obx exec <cluster/tenant> [-u user] (-e sql \| -f file)` | 免密执行单条 SQL 或 SQL 脚本文件 | 全角色（受账号读写范围约束） |
-| `obx dump [cluster/tenant] [flags]` | 安全数据/结构导出（6 步向导 + 静默紧凑进度区，`--retry` 续导，`--verbose` 原始日志） | 全角色 |
-| `obx load [cluster/tenant] [flags]` | 安全数据/结构导入（支持 `--remap-table`、静默紧凑进度区与断点续导） | `admin`, `operator` |
-| `obx task list \| logs <id>` | 查看导数任务状态与执行日志（非 admin 仅看本人任务） | 全角色 |
+| `obx exec <cluster/tenant> [-u user] (-e sql \| -f file) [-o out.xlsx\|csv\|sql\|md\|json]` | 免密执行单条 SQL/脚本文件，支持 `-o` 一键另存为所见即所得表格文件 | 全角色（受账号读写范围约束） |
+| `obx dump [cluster/tenant] [flags]` | 数据/结构导出（支持轻量所见即所得快导与专业 `obdumper` 双引擎、Preflight 预检、静默紧凑进度区） | 全角色（受配额与弱读约束） |
+| `obx load [cluster/tenant] [flags]` | 安全数据/结构导入（支持 `obx dump` 目录 / 第三方 CSV / SQL、`--remap-table`、手打目标强确认与防跨租户误导） | 生产默认 `admin`；测试 `admin`/`operator` |
+| `obx task [list \| logs \| cancel \| retry]` | 任务中心：查看进度与日志、强杀中止运行中任务与一键断点续导（非 admin 仅看本人任务） | 全角色 |
 | `obx tenant [list \| delete <cluster/tenant>]` | 无参进入租户资源列表交互菜单；`list` 查清单；`delete` 本地安全下线（仅 `admin`，绝不动远端 OB） | 列表/直连全角色；`delete` 仅 `admin` |
 | `obx tenant create [--dry-run]` / `resume <job_id>` | 通过 OCP API 标准化新建租户（Unit 规格/PrimaryZone/TP-AP 联动）+ 租户内初始化 + 断点续跑 + 双交付单 | `admin` |
 | `obx tenant remediate <cluster/tenant> [--dry-run]` | 老租户缺失运维账号零侵入合规补齐 | `admin` |
