@@ -208,6 +208,136 @@ func (s *Server) handleBaselineCapture(w http.ResponseWriter, r *http.Request) {
 	writeJSON(w, http.StatusOK, saved)
 }
 
+func (s *Server) handleBaselineDiff(w http.ResponseWriter, r *http.Request) {
+	if r.Method != http.MethodPost {
+		writeError(w, http.StatusMethodNotAllowed, "method not allowed")
+		return
+	}
+	var req protocol.BaselineDiffReq
+	if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
+		writeError(w, http.StatusBadRequest, err.Error())
+		return
+	}
+	pc, ok := s.requireRole(w, r, auth.ActionBaseline, req.ClusterName, req.TenantName, "")
+	if !ok {
+		return
+	}
+	resp, err := provision.DiffBaseline(r.Context(), s.st, s.currentVault(), req)
+	if err != nil {
+		_ = s.st.InsertAuditLog(protocol.AuditLogEntry{
+			OSUID: pc.Identity.UID, OSUser: pc.Identity.Username, Role: string(pc.Role),
+			Action: "baseline.diff", TargetCluster: req.ClusterName, TargetTenant: req.TenantName,
+			Result: "failed", ErrorMessage: err.Error(),
+		})
+		writeError(w, http.StatusBadRequest, err.Error())
+		return
+	}
+	_ = s.st.InsertAuditLog(protocol.AuditLogEntry{
+		OSUID: pc.Identity.UID, OSUser: pc.Identity.Username, Role: string(pc.Role),
+		Action: "baseline.diff", TargetCluster: req.ClusterName, TargetTenant: req.TenantName,
+		DetailJSON: fmt.Sprintf(`{"scope":%q,"baseline":%q,"match":%d,"drift":%d,"missing":%d}`,
+			resp.Scope, resp.BaselineName, resp.MatchCount, resp.DriftCount, resp.MissingCount),
+		Result: "success",
+	})
+	writeJSON(w, http.StatusOK, resp)
+}
+
+func (s *Server) handleBaselineBatchDiff(w http.ResponseWriter, r *http.Request) {
+	if r.Method != http.MethodPost {
+		writeError(w, http.StatusMethodNotAllowed, "method not allowed")
+		return
+	}
+	var req protocol.BaselineBatchDiffReq
+	if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
+		writeError(w, http.StatusBadRequest, err.Error())
+		return
+	}
+	pc, ok := s.requireRole(w, r, auth.ActionBaseline, req.ClusterName, "", "")
+	if !ok {
+		return
+	}
+	resp, err := provision.BatchDiffBaselines(r.Context(), s.st, s.currentVault(), req)
+	if err != nil {
+		writeError(w, http.StatusInternalServerError, err.Error())
+		return
+	}
+	_ = s.st.InsertAuditLog(protocol.AuditLogEntry{
+		OSUID: pc.Identity.UID, OSUser: pc.Identity.Username, Role: string(pc.Role),
+		Action: "baseline.diff_batch", TargetCluster: req.ClusterName,
+		DetailJSON: fmt.Sprintf(`{"total":%d,"clean":%d,"drift":%d,"error":%d}`,
+			resp.TotalTargets, resp.CleanTargets, resp.DriftTargets, resp.ErrorTargets),
+		Result: "success",
+	})
+	writeJSON(w, http.StatusOK, resp)
+}
+
+func (s *Server) handleBaselineFix(w http.ResponseWriter, r *http.Request) {
+	if r.Method != http.MethodPost {
+		writeError(w, http.StatusMethodNotAllowed, "method not allowed")
+		return
+	}
+	var req protocol.BaselineFixReq
+	if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
+		writeError(w, http.StatusBadRequest, err.Error())
+		return
+	}
+	pc, ok := s.requireRole(w, r, auth.ActionBaseline, req.ClusterName, req.TenantName, "")
+	if !ok {
+		return
+	}
+	resp, err := provision.ExecuteBaselineFix(r.Context(), s.cfg, s.st, s.currentVault(), req)
+	if err != nil {
+		_ = s.st.InsertAuditLog(protocol.AuditLogEntry{
+			OSUID: pc.Identity.UID, OSUser: pc.Identity.Username, Role: string(pc.Role),
+			Action: "baseline.fix", TargetCluster: req.ClusterName, TargetTenant: req.TenantName,
+			Result: "failed", ErrorMessage: err.Error(),
+		})
+		writeError(w, http.StatusBadRequest, err.Error())
+		return
+	}
+	var changedNames []string
+	for _, item := range resp.Results {
+		if item.Status == "success" {
+			changedNames = append(changedNames, fmt.Sprintf("%s:%s→%s", item.ParamName, item.OldValue, item.NewValue))
+		}
+	}
+	_ = s.st.InsertAuditLog(protocol.AuditLogEntry{
+		OSUID: pc.Identity.UID, OSUser: pc.Identity.Username, Role: string(pc.Role),
+		Action: "baseline.fix", TargetCluster: req.ClusterName, TargetTenant: req.TenantName,
+		DetailJSON: fmt.Sprintf(`{"scope":%q,"baseline":%q,"succeeded":%d,"blocked":%d,"failed":%d,"changes":%q}`,
+			resp.Scope, resp.BaselineName, resp.Succeeded, resp.Blocked, resp.Failed, strings.Join(changedNames, ",")),
+		Result: "success",
+	})
+	writeJSON(w, http.StatusOK, resp)
+}
+
+func (s *Server) handleUpdateTenantWorkload(w http.ResponseWriter, r *http.Request) {
+	if r.Method != http.MethodPost {
+		writeError(w, http.StatusMethodNotAllowed, "method not allowed")
+		return
+	}
+	var req protocol.UpdateTenantWorkloadReq
+	if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
+		writeError(w, http.StatusBadRequest, err.Error())
+		return
+	}
+	pc, ok := s.requireRole(w, r, auth.ActionBaseline, req.ClusterName, req.TenantName, "")
+	if !ok {
+		return
+	}
+	if err := s.st.UpdateTenantWorkloadType(req.ClusterName, req.TenantName, req.WorkloadType); err != nil {
+		writeError(w, http.StatusBadRequest, err.Error())
+		return
+	}
+	_ = s.st.InsertAuditLog(protocol.AuditLogEntry{
+		OSUID: pc.Identity.UID, OSUser: pc.Identity.Username, Role: string(pc.Role),
+		Action: "tenant.workload", TargetCluster: req.ClusterName, TargetTenant: req.TenantName,
+		DetailJSON: fmt.Sprintf(`{"workload_type":%q}`, req.WorkloadType),
+		Result:     "success",
+	})
+	writeJSON(w, http.StatusOK, map[string]string{"status": "updated"})
+}
+
 func (s *Server) handleTemplateBundle(w http.ResponseWriter, r *http.Request) {
 	switch r.Method {
 	case http.MethodGet:

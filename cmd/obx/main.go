@@ -1004,7 +1004,28 @@ func buildTenantCmd() *cobra.Command {
 		},
 	}
 
-	tenantCmd.AddCommand(listCmd, createCmd, resumeCmd, jobsCmd, delCmd)
+	setWLCmd := &cobra.Command{
+		Use:   "set-workload <cluster/tenant> <tp|ap|common>",
+		Short: "设置租户独立的业务负载场景（用于 OB 4.4+ 基线巡检精确匹配，仅 admin）",
+		Args:  cobra.ExactArgs(2),
+		RunE: func(cmd *cobra.Command, args []string) error {
+			parts := strings.SplitN(args[0], "/", 2)
+			if len(parts) != 2 || parts[0] == "" || parts[1] == "" {
+				return fmt.Errorf("目标格式必须为 <cluster/tenant>")
+			}
+			if err := newClient().UpdateTenantWorkload(context.Background(), protocol.UpdateTenantWorkloadReq{
+				ClusterName:  parts[0],
+				TenantName:   parts[1],
+				WorkloadType: args[1],
+			}); err != nil {
+				return err
+			}
+			fmt.Printf("✓ 已更新租户 %s 负载场景为 %s\n", args[0], strings.ToUpper(args[1]))
+			return nil
+		},
+	}
+
+	tenantCmd.AddCommand(listCmd, createCmd, resumeCmd, jobsCmd, setWLCmd, delCmd)
 	return tenantCmd
 }
 
@@ -1980,7 +2001,183 @@ func buildBaselineCmd() *cobra.Command {
 		},
 	}
 
-	baseCmd.AddCommand(listCmd, capCmd, delCmd)
+	var diffScope, diffCluster, diffBaseline, diffWorkload, diffOut, diffExportSQL, diffFixParams, diffConfirm string
+	var diffAll, diffIncludeCluster, diffJSON bool
+	diffCmd := &cobra.Command{
+		Use:   "diff [cluster/tenant | cluster]",
+		Short: "基线漂移巡检（单租户/集群级/批量汇总、报告与SQL导出、多选受控修复）",
+		Args:  cobra.MaximumNArgs(1),
+		RunE: func(cmd *cobra.Command, args []string) error {
+			ctx := context.Background()
+			cli := newClient()
+			prof, err := cli.SessionProfile(ctx)
+			if err != nil {
+				return err
+			}
+
+			// Batch mode: --all or --cluster without positional target
+			if diffAll || (diffCluster != "" && len(args) == 0 && diffScope != "cluster") {
+				if isInteractiveTTY() && !diffJSON && diffOut == "" {
+					return runBatchBaselineDiffFlow(ctx, cli, prof, diffCluster, diffIncludeCluster)
+				}
+				batch, err := cli.BatchDiffBaseline(ctx, protocol.BaselineBatchDiffReq{
+					ClusterName:    diffCluster,
+					IncludeCluster: diffIncludeCluster,
+					BaselineName:   diffBaseline,
+				})
+				if err != nil {
+					return err
+				}
+				if diffOut != "" {
+					if err := exportBaselineDiffReport(diffOut, batch.Results); err != nil {
+						return err
+					}
+					fmt.Fprintf(os.Stderr, "✓ 已导出批量基线巡检报告: %s\n", diffOut)
+				}
+				if diffJSON {
+					return printJSONIndented(batch)
+				}
+				printBatchBaselineSummary(batch)
+				return nil
+			}
+
+			// Interactive wizard when no target given on TTY
+			if len(args) == 0 {
+				if !isInteractiveTTY() {
+					return fmt.Errorf("非交互模式请指定 <cluster/tenant>、--scope cluster <cluster> 或 --all")
+				}
+				if diffScope == "cluster" {
+					clusters, err := cli.ListClusters(ctx)
+					if err != nil {
+						return err
+					}
+					var cOpts []tui.Option
+					for _, cl := range clusters {
+						cOpts = append(cOpts, tui.Option{ID: cl.ClusterName, Label: cl.ClusterName, Detail: "OB " + cl.OBVersion})
+					}
+					cSel, err := tui.SelectOne("选择要巡检的集群", "", cOpts, true)
+					if err != nil || cSel == nil {
+						return err
+					}
+					return runSingleBaselineDiffFlow(ctx, cli, prof, "cluster", cSel.ID, "", diffBaseline)
+				}
+				tenants, err := cli.ListTenants(ctx)
+				if err != nil {
+					return err
+				}
+				t, err := tui.PickTenantInteractive("选择要巡检的租户", tenants, "")
+				if err != nil || t == nil {
+					return err
+				}
+				return runSingleBaselineDiffFlow(ctx, cli, prof, "tenant", t.ClusterName, t.TenantName, diffBaseline)
+			}
+
+			// Single target mode
+			target := strings.TrimSpace(args[0])
+			scope := strings.ToLower(strings.TrimSpace(diffScope))
+			var clName, tnName string
+			if scope == "cluster" || (!strings.Contains(target, "/") && scope == "") {
+				if strings.Contains(target, "/") {
+					return fmt.Errorf("集群级巡检目标应为 <cluster>，当前为 %q", target)
+				}
+				scope = "cluster"
+				clName = target
+			} else {
+				scope = "tenant"
+				parts := strings.SplitN(target, "/", 2)
+				if len(parts) != 2 || parts[0] == "" || parts[1] == "" {
+					return fmt.Errorf("租户级巡检目标格式必须为 <cluster/tenant>")
+				}
+				clName, tnName = parts[0], parts[1]
+			}
+
+			if isInteractiveTTY() && !diffJSON && diffOut == "" && diffExportSQL == "" && diffFixParams == "" {
+				return runSingleBaselineDiffFlow(ctx, cli, prof, scope, clName, tnName, diffBaseline)
+			}
+
+			resp, err := cli.DiffBaseline(ctx, protocol.BaselineDiffReq{
+				Scope:        scope,
+				ClusterName:  clName,
+				TenantName:   tnName,
+				BaselineName: diffBaseline,
+				WorkloadType: diffWorkload,
+			})
+			if err != nil {
+				return err
+			}
+			if resp.NeedsWorkloadPrompt {
+				return fmt.Errorf("%s", resp.ErrorMessage)
+			}
+			if diffOut != "" {
+				if err := exportBaselineDiffReport(diffOut, []protocol.BaselineDiffResp{*resp}); err != nil {
+					return err
+				}
+				fmt.Fprintf(os.Stderr, "✓ 已导出基线巡检报告: %s\n", diffOut)
+			}
+			if diffExportSQL != "" {
+				if err := exportBaselineFixSQLFile(diffExportSQL, resp); err != nil {
+					return err
+				}
+				fmt.Fprintf(os.Stderr, "✓ 已导出修复与回滚 SQL 脚本: %s\n", diffExportSQL)
+			}
+
+			// Optional controlled non-interactive fix for explicitly named params
+			if strings.TrimSpace(diffFixParams) != "" {
+				want := make(map[string]bool)
+				for _, p := range splitCSVNonEmpty(diffFixParams) {
+					want[strings.ToLower(p)] = true
+				}
+				var sels []protocol.BaselineFixSelection
+				for _, it := range resp.Items {
+					if it.Status == "DRIFT" && want[strings.ToLower(it.ParamName)] {
+						sels = append(sels, protocol.BaselineFixSelection{
+							ItemKind:      it.ItemKind,
+							ParamName:     it.ParamName,
+							ExpectedValue: it.ExpectedValue,
+						})
+					}
+				}
+				if len(sels) == 0 {
+					return fmt.Errorf("未在漂移项中匹配到待修复参数: %s", diffFixParams)
+				}
+				fixResp, err := cli.FixBaseline(ctx, protocol.BaselineFixReq{
+					Scope:         scope,
+					ClusterName:   clName,
+					TenantName:    tnName,
+					BaselineName:  resp.BaselineName,
+					ConfirmTarget: diffConfirm,
+					Items:         sels,
+				})
+				if err != nil {
+					return err
+				}
+				if diffJSON {
+					return printJSONIndented(fixResp)
+				}
+				printBaselineFixResult(fixResp)
+				return nil
+			}
+
+			if diffJSON {
+				return printJSONIndented(resp)
+			}
+			printBaselineDiffReport(resp)
+			return nil
+		},
+	}
+	diffCmd.Flags().StringVar(&diffScope, "scope", "", "巡检作用域: tenant | cluster")
+	diffCmd.Flags().BoolVar(&diffAll, "all", false, "批量巡检全部已纳管租户")
+	diffCmd.Flags().StringVar(&diffCluster, "cluster", "", "批量巡检指定集群下全部租户")
+	diffCmd.Flags().BoolVar(&diffIncludeCluster, "include-cluster", false, "批量巡检时同时包含集群级参数")
+	diffCmd.Flags().StringVar(&diffBaseline, "baseline", "", "显式指定对比基线名称")
+	diffCmd.Flags().StringVar(&diffWorkload, "workload", "", "临时覆盖 OB 4.4+ 租户场景 (tp | ap)")
+	diffCmd.Flags().BoolVar(&diffJSON, "json", false, "以 JSON 格式输出结果")
+	diffCmd.Flags().StringVarP(&diffOut, "out", "o", "", "导出巡检报告文件 (.xlsx | .csv)")
+	diffCmd.Flags().StringVar(&diffExportSQL, "export-sql", "", "导出「修复 SQL + 回滚 SQL」变更脚本")
+	diffCmd.Flags().StringVar(&diffFixParams, "fix-params", "", "非交互指定要对齐修复的参数名列表（逗号分隔，自动受静态/只读护栏约束）")
+	diffCmd.Flags().StringVar(&diffConfirm, "confirm-target", "", "生产环境在线修复必填目标确认 (<cluster/tenant> 或 <cluster>)")
+
+	baseCmd.AddCommand(listCmd, diffCmd, capCmd, delCmd)
 	return baseCmd
 }
 

@@ -638,4 +638,14 @@ func TestTransferProdLoadGuardAndTaskIsolation(t *testing.T) {
 	if err := opCli.CancelTransferTask(ctx, "dump-other-user"); err == nil || !strings.Contains(err.Error(), "403") {
 		t.Fatalf("expected 403 when operator cancels other user's task, got: %v", err)
 	}
+	// Non-admin must be denied baseline diff/fix/workload endpoints
+	if _, err := opCli.DiffBaseline(ctx, protocol.BaselineDiffReq{ClusterName: "c_iso", TenantName: "t_iso"}); err == nil || !strings.Contains(err.Error(), "403") {
+		t.Fatalf("expected 403 for operator DiffBaseline, got: %v", err)
+	}
+	if _, err := opCli.FixBaseline(ctx, protocol.BaselineFixReq{ClusterName: "c_iso", TenantName: "t_iso"}); err == nil || !strings.Contains(err.Error(), "403") {
+		t.Fatalf("expected 403 for operator FixBaseline, got: %v", err)
+	}
+	if err := opCli.UpdateTenantWorkload(ctx, protocol.UpdateTenantWorkloadReq{ClusterName: "c_iso", TenantName: "t_iso", WorkloadType: "tp"}); err == nil || !strings.Contains(err.Error(), "403") {
+		t.Fatalf("expected 403 for operator UpdateTenantWorkload, got: %v", err)
+	}
 }

@@ -960,19 +960,85 @@ func runBaselineManagerMenu(ctx context.Context, cli *client.Client) error {
 			})
 		}
 		opts = append(opts,
+			tui.Option{ID: "action:diff_tenant", Label: "[▶ 单租户基线漂移巡检与受控修复]", Detail: "只读对比 + 复选框多选修复 + 导出修复/回滚 SQL 与 Excel 报告", IsAction: true},
+			tui.Option{ID: "action:diff_cluster", Label: "[▶ 集群级参数漂移巡检与受控修复]", Detail: "通过 sys 租户核对集群参数基线（含静态/只读参数护栏）", IsAction: true},
+			tui.Option{ID: "action:diff_batch", Label: "[▶ 整集群 / 全量租户批量巡检与导出报告]", Detail: "并发巡检汇总表 + 一键导出多 Sheet Excel + 钻取单目标修复", IsAction: true},
 			tui.Option{ID: "action:new", Label: "[+ 新建集群或租户基线模板]", Detail: "按 OB版本 / 作用域(cluster|tenant) / 模式 / TP-AP 创建", IsAction: true},
 			tui.Option{ID: "action:capture", Label: "[+ 从现网标杆租户一键抓取基线]", Detail: "自动读取租户当前参数与全局变量存入元库", IsAction: true},
 			tui.Option{ID: "action:export", Label: "[导出全部角色与基线模板为 YAML]", Detail: "用于备份或迁移至其他跳板机（零明文）", IsAction: true},
 			tui.Option{ID: "action:import", Label: "[从 YAML 文件导入角色与基线模板]", Detail: "自动做零明文安全校验后写入元库", IsAction: true},
 		)
 
-		sel, err := tui.SelectTable("参数与变量基线管理 (obx baseline)", "不区分 prod/test；支持集群参数基线与租户(版本×模式×TP/AP)基线（Esc 返回）",
+		sel, err := tui.SelectTable("参数与变量基线管理 (obx baseline)", "不区分 prod/test；支持集群/租户基线管理、漂移巡检与受控对齐修复（Esc 返回）",
 			[]string{"基线名", "作用域", "OB版本", "模式/场景", "loadType", "条目数"}, opts, true)
 		if err != nil || sel == nil {
 			return err
 		}
 
 		switch {
+		case sel.ID == "action:diff_tenant":
+			prof, err := cli.SessionProfile(ctx)
+			if err != nil {
+				return err
+			}
+			tenants, err := cli.ListTenants(ctx)
+			if err != nil {
+				return err
+			}
+			t, err := tui.PickTenantInteractive("选择要巡检的 OceanBase 租户", tenants, "")
+			if err != nil || t == nil {
+				continue
+			}
+			if err := runSingleBaselineDiffFlow(ctx, cli, prof, "tenant", t.ClusterName, t.TenantName, ""); err != nil {
+				fmt.Fprintf(os.Stderr, "巡检失败: %v\n", err)
+				pauseBeforeMenu()
+			}
+
+		case sel.ID == "action:diff_cluster":
+			prof, err := cli.SessionProfile(ctx)
+			if err != nil {
+				return err
+			}
+			clusters, err := cli.ListClusters(ctx)
+			if err != nil {
+				return err
+			}
+			var cOpts []tui.Option
+			for _, cl := range clusters {
+				cOpts = append(cOpts, tui.Option{ID: cl.ClusterName, Label: cl.ClusterName, Detail: fmt.Sprintf("OB %s · %s:%d", cl.OBVersion, cl.OBProxyHost, cl.OBProxyPort)})
+			}
+			cSel, err := tui.SelectOne("选择要巡检集群级参数的集群", "", cOpts, true)
+			if err != nil || cSel == nil {
+				continue
+			}
+			if err := runSingleBaselineDiffFlow(ctx, cli, prof, "cluster", cSel.ID, "", ""); err != nil {
+				fmt.Fprintf(os.Stderr, "集群巡检失败: %v\n", err)
+				pauseBeforeMenu()
+			}
+
+		case sel.ID == "action:diff_batch":
+			prof, err := cli.SessionProfile(ctx)
+			if err != nil {
+				return err
+			}
+			clusters, _ := cli.ListClusters(ctx)
+			cOpts := []tui.Option{{ID: "__all__", Label: "全部已纳管集群与租户（含集群级参数）"}}
+			for _, cl := range clusters {
+				cOpts = append(cOpts, tui.Option{ID: cl.ClusterName, Label: "仅集群: " + cl.ClusterName, Detail: fmt.Sprintf("OB %s · %d 个租户", cl.OBVersion, cl.TenantCount)})
+			}
+			cSel, err := tui.SelectOne("选择批量基线巡检范围", "", cOpts, true)
+			if err != nil || cSel == nil {
+				continue
+			}
+			cFilter := cSel.ID
+			if cFilter == "__all__" {
+				cFilter = ""
+			}
+			if err := runBatchBaselineDiffFlow(ctx, cli, prof, cFilter, true); err != nil {
+				fmt.Fprintf(os.Stderr, "批量巡检失败: %v\n", err)
+				pauseBeforeMenu()
+			}
+
 		case sel.ID == "action:new":
 			scopeSel, err := tui.SelectOne("选择基线作用域", "", []tui.Option{
 				{ID: "tenant", Label: "租户参数与全局变量基线 (tenant)", Detail: "按 OB版本 × 模式(mysql/oracle) × 场景(TP/AP)"},
