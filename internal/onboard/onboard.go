@@ -4,6 +4,7 @@ import (
 	"context"
 	"fmt"
 	"strings"
+	"sync"
 	"time"
 
 	"gopkg.in/yaml.v3"
@@ -43,6 +44,7 @@ type PlanAccount struct {
 type Prober interface {
 	Ping(ctx context.Context, cluster store.ClusterRecord, tenantName, username, password string) error
 	LockoutThreshold(ctx context.Context, cluster store.ClusterRecord, tenantName, compatMode, adminUser, adminPwd string) int
+	ListUsers(ctx context.Context, cluster store.ClusterRecord, tenantName, compatMode, adminUser, adminPwd string) ([]ob.DiscoveredUser, error)
 }
 
 type LiveProber struct{}
@@ -60,6 +62,530 @@ func (LiveProber) LockoutThreshold(ctx context.Context, c store.ClusterRecord, t
 	return ob.CheckLockoutThreshold(ctx, db, compatMode)
 }
 
+func (LiveProber) ListUsers(ctx context.Context, c store.ClusterRecord, tenantName, compatMode, adminUser, adminPwd string) ([]ob.DiscoveredUser, error) {
+	db, err := ob.OpenDB(ctx, c.OBProxyHost, c.OBProxyPort, adminUser, tenantName, c.ClusterName, adminPwd, "")
+	if err != nil {
+		return nil, err
+	}
+	defer db.Close()
+	return ob.ListUsersInTenant(ctx, db, compatMode)
+}
+
+// DiscoverClusterTenants discovers live user tenants for a cluster (OCP API first, sys SQL fallback).
+func DiscoverClusterTenants(ctx context.Context, st *store.Store, v *vault.Vault, clusterName string) ([]ob.DiscoveredTenant, string, *store.ClusterRecord, error) {
+	cluster, err := st.GetClusterByName(clusterName)
+	if err != nil {
+		return nil, "", nil, err
+	}
+	if cluster == nil {
+		return nil, "", nil, fmt.Errorf("cluster %q not found", clusterName)
+	}
+
+	if cluster.SourceType == "ocp" && cluster.OCPSourceID > 0 && cluster.OCPClusterID > 0 {
+		src, err := st.GetOCPSourceByID(cluster.OCPSourceID)
+		if err != nil {
+			return nil, "", nil, err
+		}
+		if src == nil {
+			return nil, "", nil, fmt.Errorf("OCP source id=%d for cluster %q not found", cluster.OCPSourceID, clusterName)
+		}
+		skBytes, err := v.Decrypt(src.SKCiphertext, src.SKNonce, vault.OCPSourceAAD(src.Name))
+		if err != nil {
+			return nil, "", nil, fmt.Errorf("decrypt OCP credentials: %w", err)
+		}
+		sk := string(skBytes)
+		vault.ZeroBytes(skBytes)
+
+		ocpCli := ocp.NewClient(src.Endpoint, ocp.AuthType(src.AuthType), src.AKOrUser, sk, src.InsecureTLS)
+		sk = ""
+		ocpTenants, err := ocpCli.ListClusterTenants(ctx, cluster.OCPClusterID)
+		if err != nil {
+			return nil, "", nil, fmt.Errorf("list tenants from OCP for cluster %s: %w", cluster.ClusterName, err)
+		}
+		var out []ob.DiscoveredTenant
+		for _, ot := range ocpTenants {
+			out = append(out, ob.DiscoveredTenant{
+				TenantName: ot.Name,
+				CompatMode: ot.Mode,
+			})
+		}
+		return out, "ocp", cluster, nil
+	}
+
+	if len(cluster.SysPwdCiphertext) == 0 {
+		return nil, "", nil, fmt.Errorf("cluster %q has no sys tenant credentials stored", clusterName)
+	}
+	sysPwdBytes, err := v.Decrypt(cluster.SysPwdCiphertext, cluster.SysPwdNonce, vault.ClusterSysAAD(cluster.ClusterName, cluster.SysUser))
+	if err != nil {
+		return nil, "", nil, fmt.Errorf("decrypt sys pwd: %w", err)
+	}
+	sysPwd := string(sysPwdBytes)
+	vault.ZeroBytes(sysPwdBytes)
+
+	sysDB, err := ob.OpenDB(ctx, cluster.OBProxyHost, cluster.OBProxyPort, cluster.SysUser, "sys", cluster.ClusterName, sysPwd, "")
+	if err != nil {
+		return nil, "", nil, fmt.Errorf("connect sys tenant of %s: %w", cluster.ClusterName, err)
+	}
+	defer sysDB.Close()
+
+	obMajor := ob.ParseMajorVersion(cluster.OBVersion)
+	out, err := ob.ListTenantsFromSys(ctx, sysDB, obMajor)
+	if err != nil {
+		return nil, "", nil, fmt.Errorf("list tenants from sys: %w", err)
+	}
+	return out, "sys", cluster, nil
+}
+
+// InspectClusterTenantCoverage compares live cluster tenants with local managed tenants and ignored list.
+func InspectClusterTenantCoverage(ctx context.Context, st *store.Store, v *vault.Vault, clusterName string) (*protocol.ClusterTenantCoverageResp, error) {
+	discovered, srcType, _, err := DiscoverClusterTenants(ctx, st, v, clusterName)
+	if err != nil {
+		return nil, err
+	}
+
+	existingTenants, err := st.ListTenantsWithAccounts(0)
+	if err != nil {
+		return nil, err
+	}
+	localMap := make(map[string]protocol.TenantSummary)
+	for _, t := range existingTenants {
+		if t.ClusterName == clusterName {
+			localMap[t.TenantName] = t
+		}
+	}
+
+	ignoredList, err := st.ListIgnoredAssets("tenant")
+	if err != nil {
+		return nil, err
+	}
+	ignoredMap := make(map[string]string)
+	for _, ig := range ignoredList {
+		if ig.ClusterName == clusterName {
+			ignoredMap[ig.TenantName] = ig.Reason
+		}
+	}
+
+	resp := &protocol.ClusterTenantCoverageResp{
+		ClusterName: clusterName,
+		Source:      srcType,
+		TotalRemote: len(discovered),
+	}
+	for _, dt := range discovered {
+		item := protocol.ClusterTenantGapItem{
+			TenantName: dt.TenantName,
+			CompatMode: dt.CompatMode,
+			Status:     "unmanaged",
+		}
+		if reason, isIgnored := ignoredMap[dt.TenantName]; isIgnored {
+			item.Status = "ignored"
+			item.IgnoreReason = reason
+			resp.IgnoredCount++
+		} else if lt, ok := localMap[dt.TenantName]; ok {
+			item.Status = "managed"
+			item.AccountCount = len(lt.Accounts)
+			for _, a := range lt.Accounts {
+				if a.RoleType == "admin" && a.CredentialStatus == "managed" {
+					item.HasAdmin = true
+				}
+				if a.RoleType == "readonly" && a.CredentialStatus == "managed" {
+					item.HasReadonly = true
+				}
+				if a.CredentialStatus != "managed" {
+					item.UnmanagedCount++
+				}
+			}
+			resp.ManagedCount++
+		} else {
+			resp.UnmanagedCount++
+		}
+		resp.Items = append(resp.Items, item)
+	}
+	return resp, nil
+}
+
+type OnboardClusterInput struct {
+	ClusterName         string
+	TenantNames         []string // empty = all unmanaged non-ignored tenants
+	AdminPasswords      []string
+	ReadonlyPasswords   []string
+	TryUsernameAsBizPwd bool // only true in test env when requested
+	MaxProbeAttempts    int
+	Concurrency         int
+}
+
+// OnboardClusterTenants performs zero-file concurrent discovery + onboarding on a cluster.
+// Tenants whose admin password cannot be verified are NOT written into the managed tenants table;
+// they remain in Layer-2 unmanaged gap list so they never pollute `obx conn`.
+func OnboardClusterTenants(
+	ctx context.Context,
+	st *store.Store,
+	v *vault.Vault,
+	prober Prober,
+	in OnboardClusterInput,
+) (*protocol.OnboardClusterResp, error) {
+	defer wipePool(in.AdminPasswords)
+	defer wipePool(in.ReadonlyPasswords)
+
+	discovered, _, cluster, err := DiscoverClusterTenants(ctx, st, v, in.ClusterName)
+	if err != nil {
+		return nil, err
+	}
+	if in.MaxProbeAttempts <= 0 {
+		in.MaxProbeAttempts = 3
+	}
+	if in.Concurrency <= 0 {
+		in.Concurrency = 8
+	}
+	if in.Concurrency > 16 {
+		in.Concurrency = 16
+	}
+
+	existingTenants, err := st.ListTenantsWithAccounts(0)
+	if err != nil {
+		return nil, err
+	}
+	existingSet := make(map[string]bool)
+	for _, t := range existingTenants {
+		if t.ClusterName == in.ClusterName {
+			existingSet[t.TenantName] = true
+		}
+	}
+	ignoredList, err := st.ListIgnoredAssets("tenant")
+	if err != nil {
+		return nil, err
+	}
+	ignoredSet := make(map[string]bool)
+	for _, ig := range ignoredList {
+		if ig.ClusterName == in.ClusterName {
+			ignoredSet[ig.TenantName] = true
+		}
+	}
+	explicitSet := make(map[string]bool, len(in.TenantNames))
+	for _, n := range in.TenantNames {
+		if t := strings.TrimSpace(n); t != "" {
+			explicitSet[t] = true
+		}
+	}
+
+	var targets []ob.DiscoveredTenant
+	for _, dt := range discovered {
+		if len(explicitSet) > 0 {
+			if explicitSet[dt.TenantName] {
+				targets = append(targets, dt)
+			}
+			continue
+		}
+		if existingSet[dt.TenantName] || ignoredSet[dt.TenantName] {
+			continue
+		}
+		targets = append(targets, dt)
+	}
+
+	resp := &protocol.OnboardClusterResp{
+		ClusterName: in.ClusterName,
+		Results:     make([]protocol.OnboardClusterTenantResult, len(targets)),
+	}
+	if len(targets) == 0 {
+		return resp, nil
+	}
+
+	sem := make(chan struct{}, in.Concurrency)
+	var wg sync.WaitGroup
+
+	for i, dt := range targets {
+		wg.Add(1)
+		go func(idx int, target ob.DiscoveredTenant) {
+			defer wg.Done()
+			sem <- struct{}{}
+			defer func() { <-sem }()
+
+			res := onboardSingleTenant(ctx, st, v, prober, *cluster, target, in)
+			resp.Results[idx] = res
+		}(i, dt)
+	}
+	wg.Wait()
+
+	for _, r := range resp.Results {
+		if r.Status == "onboarded" {
+			resp.OnboardedTenants++
+		} else {
+			resp.UnmatchedTenants++
+		}
+		resp.ManagedAccounts += r.ManagedAccounts
+		resp.UnmanagedAccounts += r.UnmanagedAccounts
+	}
+	return resp, nil
+}
+
+func onboardSingleTenant(
+	ctx context.Context,
+	st *store.Store,
+	v *vault.Vault,
+	prober Prober,
+	cluster store.ClusterRecord,
+	dt ob.DiscoveredTenant,
+	in OnboardClusterInput,
+) protocol.OnboardClusterTenantResult {
+	adminUser := "root"
+	if dt.CompatMode == "oracle" {
+		adminUser = "SYS"
+	}
+	res := protocol.OnboardClusterTenantResult{
+		TenantName: dt.TenantName,
+		CompatMode: dt.CompatMode,
+		AdminUser:  adminUser,
+	}
+
+	if len(in.AdminPasswords) == 0 {
+		res.Status = "unmatched_admin"
+		res.Message = "未提供管理员候选密码"
+		return res
+	}
+
+	matchedAdminPwd, matched, probeErr := probeWithCap(ctx, prober, cluster, dt.TenantName, adminUser, in.AdminPasswords, in.MaxProbeAttempts)
+	if !matched {
+		res.Status = "unmatched_admin"
+		if probeErr != nil {
+			res.Message = probeErr.Error()
+		} else {
+			res.Message = "管理员密码未匹配"
+		}
+		return res
+	}
+
+	tid, err := st.UpsertTenant(store.TenantRecord{
+		ClusterID:     cluster.ID,
+		TenantName:    dt.TenantName,
+		CompatMode:    dt.CompatMode,
+		Status:        "active",
+		OnboardSource: "onboarded",
+	})
+	if err != nil {
+		res.Status = "failed"
+		res.Message = err.Error()
+		return res
+	}
+
+	ct, nonce, err := v.Encrypt([]byte(matchedAdminPwd), vault.AccountAAD(cluster.ClusterName, dt.TenantName, adminUser))
+	if err != nil {
+		res.Status = "failed"
+		res.Message = err.Error()
+		return res
+	}
+	now := time.Now()
+	if _, err := st.UpsertTenantAccount(store.AccountRecord{
+		TenantID: tid, RoleType: "admin", Username: adminUser,
+		IsDefault: true, CredentialStatus: "managed", PwdCiphertext: ct, PwdNonce: nonce, LastVerifiedAt: &now,
+	}); err != nil {
+		res.Status = "failed"
+		res.Message = err.Error()
+		return res
+	}
+	res.ManagedAccounts++
+
+	th := prober.LockoutThreshold(ctx, cluster, dt.TenantName, dt.CompatMode, adminUser, matchedAdminPwd)
+	safeCap := computeSafeProbeCap(th, in.MaxProbeAttempts)
+
+	users, uerr := prober.ListUsers(ctx, cluster, dt.TenantName, dt.CompatMode, adminUser, matchedAdminPwd)
+	matchedAdminPwd = ""
+	if uerr == nil {
+		for _, du := range users {
+			accManaged, accErr := saveOrProbeDiscoveredUser(ctx, st, v, prober, cluster, dt.TenantName, tid, du, in.ReadonlyPasswords, in.TryUsernameAsBizPwd, safeCap)
+			if accErr != nil {
+				continue
+			}
+			if accManaged {
+				res.ManagedAccounts++
+			} else {
+				res.UnmanagedAccounts++
+			}
+		}
+	}
+
+	res.Status = "onboarded"
+	if uerr != nil {
+		res.Message = fmt.Sprintf("管理员已纳管（扫描内部用户提示: %v）", uerr)
+	}
+	return res
+}
+
+func saveOrProbeDiscoveredUser(
+	ctx context.Context,
+	st *store.Store,
+	v *vault.Vault,
+	prober Prober,
+	cluster store.ClusterRecord,
+	tenantName string,
+	tenantID int64,
+	du ob.DiscoveredUser,
+	roPool []string,
+	tryUsernameAsBiz bool,
+	safeCap int,
+) (managed bool, err error) {
+	role := du.SuggestedRole
+	if role == "" {
+		role = "biz"
+	}
+
+	var matchedPwd string
+	switch role {
+	case "readonly":
+		if len(roPool) > 0 && safeCap > 0 {
+			if pwd, ok, _ := probeWithCap(ctx, prober, cluster, tenantName, du.Username, roPool, safeCap); ok {
+				matchedPwd = pwd
+			}
+		}
+	case "biz":
+		// Test environment option: probe password == username once if lockout threshold allows.
+		if tryUsernameAsBiz && safeCap > 0 {
+			if pwd, ok, _ := probeWithCap(ctx, prober, cluster, tenantName, du.Username, []string{du.Username}, 1); ok {
+				matchedPwd = pwd
+			}
+		}
+	}
+
+	if matchedPwd != "" {
+		ct, nonce, err := v.Encrypt([]byte(matchedPwd), vault.AccountAAD(cluster.ClusterName, tenantName, du.Username))
+		matchedPwd = ""
+		if err != nil {
+			return false, err
+		}
+		now := time.Now()
+		_, err = st.UpsertTenantAccount(store.AccountRecord{
+			TenantID: tenantID, RoleType: role, Username: du.Username,
+			CredentialStatus: "managed", PwdCiphertext: ct, PwdNonce: nonce, LastVerifiedAt: &now,
+		})
+		return err == nil, err
+	}
+
+	_, err = st.UpsertTenantAccount(store.AccountRecord{
+		TenantID: tenantID, RoleType: role, Username: du.Username,
+		CredentialStatus: "unmanaged",
+	})
+	return false, err
+}
+
+type RescanTenantInput struct {
+	ClusterName         string
+	TenantName          string
+	ReadonlyPasswords   []string
+	TryUsernameAsBizPwd bool
+	MaxProbeAttempts    int
+}
+
+// RescanManagedTenant uses the stored admin credential of a managed tenant to discover newly added OB users
+// and optionally probe credentials for unmanaged readonly (or test-env same-name biz) accounts.
+func RescanManagedTenant(
+	ctx context.Context,
+	st *store.Store,
+	v *vault.Vault,
+	prober Prober,
+	in RescanTenantInput,
+) (*protocol.RescanTenantResp, error) {
+	defer wipePool(in.ReadonlyPasswords)
+
+	t, c, err := st.GetTenantByKey(in.ClusterName, in.TenantName)
+	if err != nil {
+		return nil, err
+	}
+	if t == nil || c == nil {
+		return nil, fmt.Errorf("tenant %s/%s not found", in.ClusterName, in.TenantName)
+	}
+	if in.MaxProbeAttempts <= 0 {
+		in.MaxProbeAttempts = 3
+	}
+
+	adminAcc, err := st.GetAccount(t.ID, "admin")
+	if err != nil {
+		return nil, err
+	}
+	if adminAcc == nil || adminAcc.CredentialStatus != "managed" || len(adminAcc.PwdCiphertext) == 0 {
+		return nil, fmt.Errorf("租户 %s/%s 尚未纳管可用管理员凭证，无法重扫内部用户", in.ClusterName, in.TenantName)
+	}
+	pt, err := v.Decrypt(adminAcc.PwdCiphertext, adminAcc.PwdNonce, vault.AccountAAD(c.ClusterName, t.TenantName, adminAcc.Username))
+	if err != nil {
+		return nil, fmt.Errorf("解密管理员凭证失败: %w", err)
+	}
+	adminPwd := string(pt)
+	vault.ZeroBytes(pt)
+
+	users, err := prober.ListUsers(ctx, *c, t.TenantName, t.CompatMode, adminAcc.Username, adminPwd)
+	if err != nil {
+		adminPwd = ""
+		return nil, fmt.Errorf("扫描租户用户失败: %w", err)
+	}
+	th := prober.LockoutThreshold(ctx, *c, t.TenantName, t.CompatMode, adminAcc.Username, adminPwd)
+	adminPwd = ""
+	safeCap := computeSafeProbeCap(th, in.MaxProbeAttempts)
+
+	existingAccs, err := st.ListAccountsByTenant(t.ID)
+	if err != nil {
+		return nil, err
+	}
+	existingByUser := make(map[string]store.AccountRecord, len(existingAccs))
+	for _, a := range existingAccs {
+		existingByUser[a.Username] = a
+	}
+
+	resp := &protocol.RescanTenantResp{
+		ClusterName: c.ClusterName,
+		TenantName:  t.TenantName,
+	}
+
+	for _, du := range users {
+		if ea, exists := existingByUser[du.Username]; exists {
+			if ea.CredentialStatus == "managed" {
+				continue
+			}
+			// Try filling missing password while keeping existing RoleType intact
+			if ea.RoleType == "readonly" && len(in.ReadonlyPasswords) > 0 && safeCap > 0 {
+				if pwd, ok, _ := probeWithCap(ctx, prober, *c, t.TenantName, ea.Username, in.ReadonlyPasswords, safeCap); ok {
+					ct, nonce, err := v.Encrypt([]byte(pwd), vault.AccountAAD(c.ClusterName, t.TenantName, ea.Username))
+					pwd = ""
+					if err == nil {
+						now := time.Now()
+						if _, err := st.UpsertTenantAccount(store.AccountRecord{
+							TenantID: t.ID, RoleType: ea.RoleType, Username: ea.Username, IsDefault: ea.IsDefault,
+							CredentialStatus: "managed", PwdCiphertext: ct, PwdNonce: nonce, LastVerifiedAt: &now,
+						}); err == nil {
+							resp.NewlyManaged++
+						}
+					}
+				}
+			} else if ea.RoleType == "biz" && in.TryUsernameAsBizPwd && safeCap > 0 {
+				if pwd, ok, _ := probeWithCap(ctx, prober, *c, t.TenantName, ea.Username, []string{ea.Username}, 1); ok {
+					ct, nonce, err := v.Encrypt([]byte(pwd), vault.AccountAAD(c.ClusterName, t.TenantName, ea.Username))
+					pwd = ""
+					if err == nil {
+						now := time.Now()
+						if _, err := st.UpsertTenantAccount(store.AccountRecord{
+							TenantID: t.ID, RoleType: ea.RoleType, Username: ea.Username, IsDefault: ea.IsDefault,
+							CredentialStatus: "managed", PwdCiphertext: ct, PwdNonce: nonce, LastVerifiedAt: &now,
+						}); err == nil {
+							resp.NewlyManaged++
+						}
+					}
+				}
+			}
+			continue
+		}
+
+		managed, err := saveOrProbeDiscoveredUser(ctx, st, v, prober, *c, t.TenantName, t.ID, du, in.ReadonlyPasswords, in.TryUsernameAsBizPwd, safeCap)
+		if err == nil {
+			resp.NewAccounts++
+			if managed {
+				resp.NewlyManaged++
+			}
+		}
+	}
+
+	afterAccs, _ := st.ListAccountsByTenant(t.ID)
+	resp.TotalAccounts = len(afterAccs)
+	resp.Message = fmt.Sprintf("重扫完成：新发现 %d 个账号，本次新纳管凭证 %d 个，总账号 %d 个", resp.NewAccounts, resp.NewlyManaged, resp.TotalAccounts)
+	return resp, nil
+}
+
+// Legacy ScanCluster / ApplyPlan retained for CLI compatibility.
 func ScanCluster(
 	ctx context.Context,
 	st *store.Store,
@@ -70,65 +596,9 @@ func ScanCluster(
 ) (*Plan, error) {
 	defer wipePool(adminPool)
 
-	cluster, err := st.GetClusterByName(clusterName)
+	discovered, _, cluster, err := DiscoverClusterTenants(ctx, st, v, clusterName)
 	if err != nil {
 		return nil, err
-	}
-	if cluster == nil {
-		return nil, fmt.Errorf("cluster %q not found", clusterName)
-	}
-
-	var discovered []ob.DiscoveredTenant
-	if cluster.SourceType == "ocp" && cluster.OCPSourceID > 0 && cluster.OCPClusterID > 0 {
-		src, err := st.GetOCPSourceByID(cluster.OCPSourceID)
-		if err != nil {
-			return nil, err
-		}
-		if src == nil {
-			return nil, fmt.Errorf("OCP source id=%d for cluster %q not found", cluster.OCPSourceID, clusterName)
-		}
-		skBytes, err := v.Decrypt(src.SKCiphertext, src.SKNonce, vault.OCPSourceAAD(src.Name))
-		if err != nil {
-			return nil, fmt.Errorf("decrypt OCP credentials: %w", err)
-		}
-		sk := string(skBytes)
-		vault.ZeroBytes(skBytes)
-
-		ocpCli := ocp.NewClient(src.Endpoint, ocp.AuthType(src.AuthType), src.AKOrUser, sk, src.InsecureTLS)
-		sk = ""
-		ocpTenants, err := ocpCli.ListClusterTenants(ctx, cluster.OCPClusterID)
-		if err != nil {
-			return nil, fmt.Errorf("list tenants from OCP for cluster %s: %w", cluster.ClusterName, err)
-		}
-		for _, ot := range ocpTenants {
-			discovered = append(discovered, ob.DiscoveredTenant{
-				TenantName: ot.Name,
-				CompatMode: ot.Mode,
-			})
-		}
-	} else {
-		if len(cluster.SysPwdCiphertext) == 0 {
-			return nil, fmt.Errorf("cluster %q has no sys tenant credentials stored", clusterName)
-		}
-
-		sysPwdBytes, err := v.Decrypt(cluster.SysPwdCiphertext, cluster.SysPwdNonce, vault.ClusterSysAAD(cluster.ClusterName, cluster.SysUser))
-		if err != nil {
-			return nil, fmt.Errorf("decrypt sys pwd: %w", err)
-		}
-		sysPwd := string(sysPwdBytes)
-		vault.ZeroBytes(sysPwdBytes)
-
-		sysDB, err := ob.OpenDB(ctx, cluster.OBProxyHost, cluster.OBProxyPort, cluster.SysUser, "sys", cluster.ClusterName, sysPwd, "")
-		if err != nil {
-			return nil, fmt.Errorf("connect sys tenant of %s: %w", cluster.ClusterName, err)
-		}
-		defer sysDB.Close()
-
-		obMajor := ob.ParseMajorVersion(cluster.OBVersion)
-		discovered, err = ob.ListTenantsFromSys(ctx, sysDB, obMajor)
-		if err != nil {
-			return nil, fmt.Errorf("list tenants from sys: %w", err)
-		}
 	}
 
 	existingTenants, err := st.ListTenantsWithAccounts(0)
@@ -271,7 +741,6 @@ func ApplyPlan(
 		var adminMatchedUser, adminMatchedPwd string
 		var failedAccounts []PlanAccount
 
-		// Check lockout threshold using admin candidate if available
 		lockoutLimit := in.MaxProbeAttempts
 		for _, pa := range pt.Accounts {
 			if pa.Action == "skip" {
