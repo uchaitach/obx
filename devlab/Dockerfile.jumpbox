@@ -13,9 +13,16 @@ COPY bin/obxd /usr/local/sbin/obxd
 COPY bin/obclient /usr/local/bin/obclient
 COPY bin/obuds /usr/local/bin/obuds
 COPY bin/obpty /usr/local/bin/obpty
+COPY bin/obdumper /opt/ob-loader-dumper-5.0.0/bin/obdumper
+COPY bin/obloader /opt/ob-loader-dumper-5.0.0/bin/obloader
+COPY bin/obdumper /opt/ob-loader-dumper-4.2.8/bin/obdumper
+COPY bin/obloader /opt/ob-loader-dumper-4.2.8/bin/obloader
 COPY entrypoint.sh /usr/local/bin/entrypoint.sh
 
-RUN chmod 0755 /usr/local/bin/obx /usr/local/bin/obclient /usr/local/bin/obuds /usr/local/bin/obpty /usr/local/bin/entrypoint.sh \
+RUN mkdir -p /opt/jdk8/bin \
+ && printf '#!/bin/sh\necho "openjdk version 1.8.0_392"\n' > /opt/jdk8/bin/java \
+ && chmod 0755 /usr/local/bin/obx /usr/local/bin/obclient /usr/local/bin/obuds /usr/local/bin/obpty /usr/local/bin/entrypoint.sh \
+    /opt/ob-loader-dumper-5.0.0/bin/* /opt/ob-loader-dumper-4.2.8/bin/* /opt/jdk8/bin/java \
  && chmod 0700 /usr/local/sbin/obxd
 
 ENTRYPOINT ["/usr/local/bin/entrypoint.sh"]

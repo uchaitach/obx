@@ -2,7 +2,7 @@ BINARY_OBX := bin/obx
 BINARY_OBXD := bin/obxd
 LINUX_DIR := bin/linux-amd64
 
-BASE_VERSION := 0.5.0
+BASE_VERSION := 0.6.0
 GIT_TAG := $(shell git describe --tags --exact-match 2>/dev/null || true)
 GIT_COMMIT := $(shell git rev-parse --short HEAD 2>/dev/null || echo nogit)
 GIT_COUNT := $(shell git rev-list --count HEAD 2>/dev/null || echo 0)
@@ -56,6 +56,8 @@ lab-build: build-linux
 	CGO_ENABLED=0 GOOS=linux GOARCH=amd64 go build -trimpath -ldflags="-s -w" -o devlab/bin/obclient ./devlab/cmd/obclient-sim
 	CGO_ENABLED=0 GOOS=linux GOARCH=amd64 go build -trimpath -ldflags="-s -w" -o devlab/bin/obuds ./devlab/cmd/obuds
 	CGO_ENABLED=0 GOOS=linux GOARCH=amd64 go build -trimpath -ldflags="-s -w" -o devlab/bin/obpty ./devlab/cmd/obpty
+	CGO_ENABLED=0 GOOS=linux GOARCH=amd64 go build -trimpath -ldflags="-s -w" -o devlab/bin/obdumper ./devlab/cmd/obdumper-sim
+	cp devlab/bin/obdumper devlab/bin/obloader
 
 lab-up: lab-build
 	docker compose -f devlab/docker-compose.yml up -d --build

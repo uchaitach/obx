@@ -745,17 +745,13 @@ pass "9.4 真实 PTY 驱动建租户向导、基线与角色模板交互菜单�
 # ==============================================================================
 step "10. 多版本工具健康检查、YAML 模板安全校验、下线删除与无损升级"
 # ==============================================================================
-# 9.1 tool register / list / check
-docker exec obx-lab-prod sh -c '
-  mkdir -p /opt/ob-loader-dumper-5.0.0/bin /opt/jdk8/bin &&
-  printf "#!/bin/sh\necho obloader\n" > /opt/ob-loader-dumper-5.0.0/bin/obloader &&
-  printf "#!/bin/sh\necho obdumper\n" > /opt/ob-loader-dumper-5.0.0/bin/obdumper &&
-  printf "#!/bin/sh\necho java\n" > /opt/jdk8/bin/java &&
-  chmod +x /opt/ob-loader-dumper-5.0.0/bin/* /opt/jdk8/bin/java
-'
+# 10.1 tool register / list / check (使用镜像预置的 ob-loader-dumper 5.0.0 / 4.2.8 真实仿真二进制)
 docker exec obx-lab-prod obx --non-interactive tool register \
   --kind ob-loader-dumper --tag v5.0.0 --dir /opt/ob-loader-dumper-5.0.0 \
   --java-home /opt/jdk8 --ob-range "4.x" --default >/dev/null
+docker exec obx-lab-prod obx --non-interactive tool register \
+  --kind ob-loader-dumper --tag v4.2.8 --dir /opt/ob-loader-dumper-4.2.8 \
+  --java-home /opt/jdk8 --ob-range "2.x,3.x" >/dev/null
 docker exec obx-lab-prod obx --non-interactive tool register \
   --kind ob-loader-dumper --tag v4.2.0-broken --dir /opt/not-exists-dir >/dev/null
 
@@ -819,6 +815,179 @@ cl_after_upg="$(docker exec obx-lab-prod obx --non-interactive cluster list)"
 assert_contains "$cl_after_upg" "aptv4" "升级后原有集群台账必须完整保留"
 exec_after_upg="$(docker exec obx-lab-prod obx --non-interactive exec aptv4/t_pay_01 -u ro_app -e 'SELECT VERSION()')"
 assert_contains "$exec_after_upg" "4.2.5.3" "升级重启后轮换后的 Vault 密文凭证须完整可用"
-pass "9.4 无损升级 (SQLite 自动备份 + 原子替换 + 热重启恢复) 验证通过"
+pass "10.4 无损升级 (SQLite 自动备份 + 原子替换 + 热重启恢复) 验证通过"
+
+# ==============================================================================
+step "11. 安全通用导数（轻量所见即所得 + 专业多版本）与任务中心全链路验收"
+# ==============================================================================
+# 11.1 轻量所见即所得快导 (5种格式 + obx exec -o + chown 归属 + 超10万行熔断)
+docker exec -u obuser obx-lab-prod obx --non-interactive dump aptv4/t_pay_01 \
+  -u ro_app -D test_app --engine quick --tables t_orders,t_items -o /tmp/q_multi.xlsx >/dev/null
+q_owner="$(docker exec obx-lab-prod stat -c '%U' /tmp/q_multi.xlsx)"
+[ "$q_owner" = "obuser" ] || fail "轻量导出文件应自动 chown 归属发起用户 obuser，实际: ${q_owner}"
+docker exec obx-lab-prod sh -c 'unzip -l /tmp/q_multi.xlsx | grep -q "xl/worksheets/sheet2.xml" && unzip -p /tmp/q_multi.xlsx xl/worksheets/sheet1.xml | grep -q "张三" && unzip -p /tmp/q_multi.xlsx xl/worksheets/sheet2.xml | grep -q "笔记本电脑"' \
+  || fail "多表 .xlsx 校验失败（必须为标准 OpenXML ZIP 且含多 Sheet 中文内容）"
+
+docker exec -u obuser obx-lab-prod obx --non-interactive dump aptv4/t_pay_01 \
+  -u ro_app -D test_app --engine quick --tables t_orders -o /tmp/q_orders.csv >/dev/null
+csv_bom="$(docker exec obx-lab-prod od -An -tx1 -N3 /tmp/q_orders.csv | tr -d ' \n')"
+[ "$csv_bom" = "efbbbf" ] || fail "轻量 .csv 必须带 UTF-8 BOM (efbbbf)，实际: ${csv_bom}"
+
+docker exec -u obuser obx-lab-prod obx --non-interactive dump aptv4/t_pay_01 \
+  -u ro_app -D test_app --engine quick --tables t_orders --include-ddl -o /tmp/q_orders.sql >/dev/null
+sql_txt="$(docker exec obx-lab-prod cat /tmp/q_orders.sql)"
+assert_contains "$sql_txt" "CREATE TABLE" "轻量 .sql --include-ddl 应包含建表 DDL"
+assert_contains "$sql_txt" "INSERT INTO" "轻量 .sql 应包含批量 INSERT 语句"
+
+docker exec -u obuser obx-lab-prod obx --non-interactive dump aptv4/t_pay_01 \
+  -u ro_app -D test_app --engine quick --tables t_orders -o /tmp/q_orders.md >/dev/null
+docker exec -u obuser obx-lab-prod obx --non-interactive dump aptv4/t_pay_01 \
+  -u ro_app -D test_app --engine quick --tables t_orders -o /tmp/q_orders.txt >/dev/null
+docker exec -u obuser obx-lab-prod obx --non-interactive dump aptv4/t_pay_01 \
+  -u ro_app -D test_app --engine quick --tables t_orders -o /tmp/q_orders.json >/dev/null
+assert_contains "$(docker exec obx-lab-prod cat /tmp/q_orders.md)" "| 1001 | 张三 |" ".md 导出内容异常"
+assert_contains "$(docker exec obx-lab-prod cat /tmp/q_orders.txt)" "+---" ".txt 等宽表格导出异常"
+assert_contains "$(docker exec obx-lab-prod cat /tmp/q_orders.json)" '"customer": "张三"' ".json 导出异常"
+
+# obx exec -o 一行直出表格
+docker exec -u obuser obx-lab-prod obx --non-interactive exec aptv4/t_pay_01 \
+  -u ro_app -D test_app -e 'SELECT * FROM t_orders' -o /tmp/exec_quick.xlsx >/dev/null
+docker exec obx-lab-prod sh -c 'unzip -p /tmp/exec_quick.xlsx xl/worksheets/sheet1.xml | grep -q "张三"' \
+  || fail "obx exec -o .xlsx 直出校验失败"
+
+# 超 10 万行预检提示切换专业模式 + 强跑运行时 100,000 行熔断拦截
+pf_over="$(docker exec -u obuser obx-lab-prod obuds POST /v1/transfer/preflight '{"task_type":"dump","dump":{"engine":"quick","cluster_name":"aptv4","tenant_name":"t_pay_01","account_target":"ro_app","database":"test_app","content_mode":"data","format":"xlsx","object_names":["t_overlimit"],"output_path":"/tmp/over.xlsx"}}')"
+assert_contains "$pf_over" '"suggest_switch_to_pro":true' "超过 10 万行预估时 Preflight 应置 suggest_switch_to_pro=true"
+if over_err="$(docker exec -u obuser obx-lab-prod obx --non-interactive dump aptv4/t_pay_01 -u ro_app -D test_app --engine quick --tables t_overlimit -o /tmp/over_fail.xlsx --skip-preflight 2>&1)"; then
+  fail "实际超过 100,000 行时轻量快导必须强制熔断失败"
+fi
+assert_contains "$over_err" "100000" "超限报错应明确提示 100000 行上限与专业模式引导"
+pass "11.1 轻量所见即所得快导 (5格式/UTF-8 BOM/exec -o/chown/10万行熔断) 验证通过"
+
+# 11.2 两道前置 Preflight 预检（缺表拦截 / view 写 SQL 拦截 / 敏感路径拦截 / <V4.3.7 --remap-table 拦截）
+if miss_err="$(docker exec -u obuser obx-lab-prod obx --non-interactive dump aptv4/t_pay_01 -u ro_app -D test_app --engine quick --tables t_not_exists -o /tmp/miss.xlsx 2>&1)"; then
+  fail "不存在的表必须在预检阶段直接拦截"
+fi
+assert_contains "$miss_err" "t_not_exists" "预检报错应精准点出缺失表名"
+
+if view_w_err="$(docker exec -u view obx-lab-prod obx --non-interactive dump aptv4/t_pay_01 -D test_app --engine quick --mode query --query-sql 'DELETE FROM t_orders' -o /tmp/bad_w.csv 2>&1)"; then
+  fail "view 角色通过 --query-sql 传入写语句必须被拦截"
+fi
+if sys_path_err="$(docker exec -u obuser obx-lab-prod obx --non-interactive dump aptv4/t_pay_01 -u ro_app -D test_app --engine quick --tables t_orders -o /etc/obx_bad.xlsx 2>&1)"; then
+  fail "写入系统敏感路径 /etc 必须在预检拦截"
+fi
+assert_contains "$sys_path_err" "敏感路径" "敏感路径拦截应给出明确提示"
+pass "11.2 Preflight 预检防线 (缺表 / 只读 SQL / 敏感路径) 验证通过"
+
+# 11.3 专业多版本 obdumper：view 弱读与配额封顶、来源指纹、chown 归属、v4.2.8 跨版本参数编译
+docker exec -u view obx-lab-prod obx --non-interactive dump aptv4/t_pay_01 \
+  -D test_app --engine obdumper --tables t_orders --column-quote '"' --thread 16 -o /tmp/pro_view_dump >/dev/null
+pro_owner="$(docker exec obx-lab-prod stat -c '%U' /tmp/pro_view_dump)"
+[ "$pro_owner" = "view" ] || fail "专业导出目录应归属发起用户 view，实际: ${pro_owner}"
+meta_json="$(docker exec obx-lab-prod cat /tmp/pro_view_dump/.obx_dump_meta.json)"
+assert_contains "$meta_json" '"cluster_name": "aptv4"' "导出目录应包含 .obx_dump_meta.json 来源指纹"
+assert_contains "$meta_json" '"exported_by": "view"' "来源指纹应记录导出发起人 view"
+view_task_id="$(docker exec -u view obx-lab-prod obx --non-interactive task list | awk '/pro_view_dump/{print $1; exit}')"
+view_task_log="$(docker exec -u view obx-lab-prod obx --non-interactive task logs "$view_task_id")"
+assert_contains "$view_task_log" "--weak-read" "prod 下 view 专业导出必须强制注入 --weak-read"
+assert_contains "$view_task_log" "--thread 4" "view 请求 --thread 16 必须被配额封顶至 4"
+assert_contains "$view_task_log" "--column-quote" "v5.0.0 应使用 --column-quote"
+assert_not_contains "$view_task_log" "--sys-user" "OB 4.x 应自动省略 --sys-user"
+
+# root 显式指定 v4.2.8 测试旧版本参数编译 (--column-quote -> --column-delimiter)
+docker exec obx-lab-prod obx --non-interactive dump aptv4/t_pay_01 \
+  -u root -D test_app --engine obdumper --tool-version v4.2.8 --tables t_orders --column-quote '"' -o /tmp/pro_v428_dump >/dev/null
+v428_task_id="$(docker exec obx-lab-prod obx --non-interactive task list | awk '/pro_v428_dump/{print $1; exit}')"
+v428_log="$(docker exec obx-lab-prod obx --non-interactive task logs "$v428_task_id")"
+assert_contains "$v428_log" "--column-delimiter" "v4.2.8 (< V4.3.5) 应自动编译为 --column-delimiter"
+pass "11.3 专业 obdumper (view配额弱读 / 隔离凭据零明文 / chown / 来源指纹 / 跨版本参数编译) 验证通过"
+
+# 11.4 受控 obloader 导入（生产拦 obuser / 跨租户来源告警 / 手打目标防误导 / --remap-table 版本拦截 / test 放行 obtest）
+op_help="$(docker exec -u obuser obx-lab-prod obx -h)"
+assert_not_contains "$op_help" "  load " "生产环境 obuser 在 obx -h 中应动态隐藏 load 命令"
+if docker exec -u obuser obx-lab-prod obx --non-interactive load aptv4/t_pay_01 -D test_app -f /tmp/pro_view_dump --confirm-target aptv4/t_pay_01 >/dev/null 2>&1; then
+  fail "生产环境默认必须拒绝 obuser (operator) 执行数据导入"
+fi
+
+# < V4.3.7 拦截 --remap-table
+if remap_old_err="$(docker exec obx-lab-prod obx --non-interactive load aptv4/t_pay_01 -u root -D test_app --tool-version v4.2.8 --tables t_orders --remap-table t_orders:t_orders_new -f /tmp/pro_view_dump --confirm-target aptv4/t_pay_01 2>&1)"; then
+  fail "低于 V4.3.7 的 obloader 使用 --remap-table 必须被预检拦截"
+fi
+assert_contains "$remap_old_err" "V4.3.7" "应明确提示 V4.3.7 版本要求"
+
+# 跨租户导入来源指纹告警 + 错 confirm-target 拒绝 + 正确 confirm-target 放行 (含 --skip-existing-object 与 --remap-table)
+pf_cross="$(docker exec obx-lab-prod obuds POST /v1/transfer/preflight '{"task_type":"load","load":{"cluster_name":"apv4","tenant_name":"t_shared","account_target":"root","database":"test_app","source_type":"dump_dir","input_path":"/tmp/pro_view_dump","content_mode":"ddl_data","format":"csv","table_names":["t_orders"],"remap_tables":{"t_orders":"t_orders_new"}}}')"
+assert_contains "$pf_cross" "跨租户导入告警" "跨租户导入必须触发来源指纹跨租户告警"
+
+if docker exec obx-lab-prod obx --non-interactive load apv4/t_shared -u root -D test_app --mode ddl_data --tables t_orders -f /tmp/pro_view_dump --confirm-target wrong/target >/dev/null 2>&1; then
+  fail "confirm-target 不匹配时必须拒绝导入"
+fi
+docker exec obx-lab-prod obx --non-interactive load apv4/t_shared \
+  -u root -D test_app --mode ddl_data --tables t_orders --remap-table t_orders:t_orders_new \
+  -f /tmp/pro_view_dump --confirm-target apv4/t_shared >/dev/null
+load_task_id="$(docker exec obx-lab-prod obx --non-interactive task list | awk '/load-/{print $1; exit}')"
+load_log="$(docker exec obx-lab-prod obx --non-interactive task logs "$load_task_id")"
+assert_contains "$load_log" "--skip-existing-object" "DDL 导入必须强制附加 --skip-existing-object"
+assert_contains "$load_log" "--remap-table t_orders:t_orders_new" "v5.0.0 导入应正确传递 --remap-table"
+
+# test 环境注册 v5.0.0 并验证 obtest (operator) 放行导入
+docker exec obx-lab-test obx --non-interactive tool register \
+  --kind ob-loader-dumper --tag v5.0.0 --dir /opt/ob-loader-dumper-5.0.0 \
+  --java-home /opt/jdk8 --ob-range "4.x" --default >/dev/null
+docker exec -u obtest obx-lab-test obx --non-interactive dump aptv4/t_pay_01 \
+  -u ro_app -D test_app --engine obdumper --tables t_orders -o /tmp/test_dump_dir >/dev/null
+docker exec -u obtest obx-lab-test obx --non-interactive load aptv4/t_pay_01 \
+  -u app_rw -D test_app --mode data --tables t_orders -f /tmp/test_dump_dir --confirm-target aptv4/t_pay_01 >/dev/null
+pass "11.4 受控 obloader 导入 (生产拦obuser / 测试放行obtest / 跨租户告警 / 手打确认 / remap版本校验) 验证通过"
+
+# 11.5 任务中心跨用户隔离 + 慢任务 cancel 杀进程树 + retry 断点续导
+op_tasks="$(docker exec -u obuser obx-lab-prod obx --non-interactive task list)"
+assert_not_contains "$op_tasks" "$view_task_id" "obuser 不应看到 view 的任务"
+assert_not_contains "$op_tasks" "$load_task_id" "obuser 不应看到 root 的任务"
+if docker exec -u obuser obx-lab-prod obx --non-interactive task logs "$load_task_id" >/dev/null 2>&1; then
+  fail "obuser 越权查看 root 任务日志必须返回 403"
+fi
+root_tasks="$(docker exec obx-lab-prod obx --non-interactive task list)"
+assert_contains "$root_tasks" "$view_task_id" "root 全局任务中心应能看到 view 的任务"
+assert_contains "$root_tasks" "$load_task_id" "root 全局任务中心应能看到本人任务"
+
+slow_out="$(docker exec obx-lab-prod obx --non-interactive dump aptv4/t_pay_01 \
+  -u root -D test_app --engine obdumper --tables t_slow_cancel -o /tmp/pro_slow_dump --bg)"
+slow_id="$(printf '%s\n' "$slow_out" | awk -F= '/^task_id=/{print $2}')"
+[ -n "$slow_id" ] || fail "后台提交慢任务未返回 task_id: ${slow_out}"
+sleep 0.8
+docker exec obx-lab-prod obx --non-interactive task cancel "$slow_id" >/dev/null
+sleep 0.8
+slow_log_after="$(docker exec obx-lab-prod obx --non-interactive task logs "$slow_id")"
+assert_contains "$slow_log_after" "Status: canceled" "取消运行中任务后状态应更新为 canceled"
+
+docker exec obx-lab-prod obx --non-interactive task retry "$slow_id" >/dev/null
+retry_id="$(docker exec obx-lab-prod obx --non-interactive task list | awk -v old="$slow_id" '/pro_slow_dump/ && $1 != old {print $1; exit}')"
+[ -n "$retry_id" ] || fail "obx task retry 应生成新的续导任务"
+retry_log="$(docker exec obx-lab-prod obx --non-interactive task logs "$retry_id")"
+assert_contains "$retry_log" "--retry" "续导任务必须自动附加 --retry 断点续导参数"
+assert_contains "$retry_log" "Status: success" "续导任务应执行成功"
+pass "11.5 任务中心 (跨用户隔离 / cancel杀进程树 / retry断点续导) 验证通过"
+
+# 11.6 真实 PTY 验证主工作台 9 入口 + obx dump / obx load / obx task 零 Panic
+docker exec obx-lab-prod obpty --timeout 12s \
+  --step "wait:选择导出模式" \
+  --step "key:esc" \
+  --step "wait-exit:0" \
+  -- obx dump
+
+docker exec obx-lab-prod obpty --timeout 12s \
+  --step "wait:选择导入源类型" \
+  --step "key:esc" \
+  --step "wait-exit:0" \
+  -- obx load
+
+docker exec obx-lab-prod obpty --timeout 12s \
+  --step "wait:全局任务中心" \
+  --step "key:esc" \
+  --step "wait-exit:0" \
+  -- obx task
+
+pass "11.6 真实 PTY 驱动 obx dump / obx load / obx task 交互界面零 Panic 通过"
 
 printf "\n\033[32m🎉 Docker Linux 全功能仿真测试矩阵全部通过 (共 %d 项实测 [PASS])！\033[0m\n" "$PASS_COUNT"

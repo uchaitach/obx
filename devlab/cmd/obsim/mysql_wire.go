@@ -302,6 +302,59 @@ func (s *SimState) handleQuery(conn net.Conn, seq byte, cluster *SimCluster, ten
 		_ = writeResultSet(conn, seq, []string{fmt.Sprintf("Grants for %s@%%", targetU)}, rows)
 	case strings.HasPrefix(upper, "SHOW DATABASES"):
 		_ = writeResultSet(conn, seq, []string{"Database"}, [][]string{{"oceanbase"}, {"information_schema"}, {"test_app"}})
+	case strings.Contains(upper, "INFORMATION_SCHEMA.TABLES"):
+		_ = writeResultSet(conn, seq, []string{"TABLE_NAME", "TABLE_TYPE", "COALESCE(TABLE_ROWS, 0)"}, [][]string{
+			{"t_orders", "BASE TABLE", "3"},
+			{"t_items", "BASE TABLE", "2"},
+			{"t_orders_new", "BASE TABLE", "0"},
+			{"t_overlimit", "BASE TABLE", "250000"},
+			{"t_slow_cancel", "BASE TABLE", "10"},
+			{"v_order_summary", "VIEW", "3"},
+		})
+	case strings.Contains(upper, "INFORMATION_SCHEMA.ROUTINES"):
+		_ = writeResultSet(conn, seq, []string{"ROUTINE_TYPE", "ROUTINE_NAME"}, [][]string{{"PROCEDURE", "sp_reconcile"}})
+	case strings.Contains(upper, "INFORMATION_SCHEMA.TRIGGERS"):
+		_ = writeResultSet(conn, seq, []string{"TRIGGER_NAME"}, [][]string{{"trg_orders_audit"}})
+	case strings.Contains(upper, "ALL_TABLES"):
+		_ = writeResultSet(conn, seq, []string{"TABLE_NAME", "COALESCE(NUM_ROWS, 0)"}, [][]string{
+			{"T_ORDERS", "3"},
+			{"T_ITEMS", "2"},
+		})
+	case strings.Contains(upper, "ALL_OBJECTS"):
+		_ = writeResultSet(conn, seq, []string{"OBJECT_TYPE", "OBJECT_NAME"}, [][]string{
+			{"VIEW", "V_ORDERS"},
+			{"SEQUENCE", "SEQ_ORDERS"},
+		})
+	case strings.HasPrefix(upper, "SHOW CREATE TABLE"):
+		tbl := "t_orders"
+		if strings.Contains(strings.ToLower(sqlText), "t_items") {
+			tbl = "t_items"
+		}
+		ddl := fmt.Sprintf("CREATE TABLE `%s` (`id` bigint PRIMARY KEY, `customer` varchar(64), `amount` decimal(10,2))", tbl)
+		_ = writeResultSet(conn, seq, []string{"Table", "Create Table"}, [][]string{{tbl, ddl}})
+	case strings.HasPrefix(upper, "EXPLAIN "):
+		if strings.Contains(upper, "BAD_SYNTAX") || strings.Contains(upper, "NO_SUCH_TABLE") {
+			_ = writeMySQLPacket(conn, seq, buildERRPacket(1146, "42S02", "Table does not exist or SQL syntax error"))
+		} else {
+			_ = writeResultSet(conn, seq, []string{"Query Plan"}, [][]string{{"| 0 | TABLE FULL SCAN | t_orders | 3 |"}})
+		}
+	case strings.HasPrefix(upper, "SELECT ") && strings.Contains(strings.ToLower(sqlText), "t_overlimit"):
+		rows := make([][]string, 0, 100005)
+		for i := 1; i <= 100005; i++ {
+			rows = append(rows, []string{strconv.Itoa(i), "bulk_row"})
+		}
+		_ = writeResultSet(conn, seq, []string{"id", "tag"}, rows)
+	case strings.HasPrefix(upper, "SELECT ") && strings.Contains(strings.ToLower(sqlText), "t_orders"):
+		_ = writeResultSet(conn, seq, []string{"id", "customer", "amount", "remark"}, [][]string{
+			{"1001", "张三", "128.50", "正常订单"},
+			{"1002", "李四", "256.00", "大客户"},
+			{"1003", "O'Reilly", "0042", "特殊字符 & <测试>"},
+		})
+	case strings.HasPrefix(upper, "SELECT ") && strings.Contains(strings.ToLower(sqlText), "t_items"):
+		_ = writeResultSet(conn, seq, []string{"item_id", "title", "qty"}, [][]string{
+			{"1", "笔记本电脑", "2"},
+			{"2", "机械键盘", "5"},
+		})
 	case strings.HasPrefix(upper, "SELECT "):
 		_ = writeResultSet(conn, seq, []string{"result"}, [][]string{{"ok"}})
 	case isWriteSQL(upper):
