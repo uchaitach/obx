@@ -268,3 +268,82 @@ func TestDeleteClusterAndTenantCascadeWithTransferTasks(t *testing.T) {
 		t.Fatalf("expected 0 clusters after delete, got %d", len(clsAfter))
 	}
 }
+
+func TestIgnoredAssetsProbePoolsAndAccountMeta(t *testing.T) {
+	dir := t.TempDir()
+	st, err := Open(filepath.Join(dir, "v04.db"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer st.Close()
+
+	// 1. Ignored assets CRUD
+	if err := st.SetIgnoredAsset("cluster", "ocp_meta_cluster", "", "OCP 元库"); err != nil {
+		t.Fatal(err)
+	}
+	if err := st.SetIgnoredAsset("tenant", "aptv4", "tmp_bak", "临时备租户"); err != nil {
+		t.Fatal(err)
+	}
+	ignoredAll, err := st.ListIgnoredAssets("")
+	if err != nil || len(ignoredAll) != 2 {
+		t.Fatalf("expected 2 ignored assets, got %+v err=%v", ignoredAll, err)
+	}
+	if err := st.RemoveIgnoredAsset("tenant", "aptv4", "tmp_bak"); err != nil {
+		t.Fatal(err)
+	}
+	ignoredCl, _ := st.ListIgnoredAssets("cluster")
+	if len(ignoredCl) != 1 || ignoredCl[0].ClusterName != "ocp_meta_cluster" {
+		t.Fatalf("unexpected ignored clusters: %+v", ignoredCl)
+	}
+
+	// 2. Probe pools encryption + RotateMasterKey
+	k1, _ := vault.GenerateMasterKey(filepath.Join(dir, "k1.key"))
+	v1, _ := vault.New(k1)
+	defer v1.Close()
+	ct, nonce, err := v1.Encrypt([]byte("Adm1\nAdm2"), vault.ProbePoolAAD("admin"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := st.UpsertProbePool("admin", 2, ct, nonce); err != nil {
+		t.Fatal(err)
+	}
+	pools, err := st.ListProbePools()
+	if err != nil || len(pools) != 1 || pools[0].ItemCount != 2 {
+		t.Fatalf("ListProbePools mismatch: %+v err=%v", pools, err)
+	}
+
+	k2, _ := vault.GenerateMasterKey(filepath.Join(dir, "k2.key"))
+	v2, _ := vault.New(k2)
+	defer v2.Close()
+	rot, err := st.RotateMasterKey(v1, v2)
+	if err != nil || rot != 1 {
+		t.Fatalf("expected 1 rotated probe pool secret, got %d err=%v", rot, err)
+	}
+	ct2, n2, cnt, found, err := st.GetProbePool("admin")
+	if err != nil || !found || cnt != 2 {
+		t.Fatalf("GetProbePool failed: found=%v cnt=%d err=%v", found, cnt, err)
+	}
+	pt, err := v2.Decrypt(ct2, n2, vault.ProbePoolAAD("admin"))
+	if err != nil || string(pt) != "Adm1\nAdm2" {
+		t.Fatalf("probe pool decrypt after rotation mismatch: %q err=%v", pt, err)
+	}
+
+	// 3. UpdateTenantAccountMeta
+	cid, _ := st.UpsertCluster(ClusterRecord{
+		ClusterName: "aptv4", SourceType: "ocp", OBVersion: "4.2.5.3", OBProxyHost: "10.0.0.1", OBProxyPort: 2883,
+	})
+	tid, _ := st.UpsertTenant(TenantRecord{
+		ClusterID: cid, TenantName: "t1", CompatMode: "mysql", OnboardSource: "onboarded",
+	})
+	_, _ = st.UpsertTenantAccount(AccountRecord{
+		TenantID: tid, RoleType: "biz", Username: "ro_legacy", CredentialStatus: "unmanaged",
+	})
+	isDef := true
+	if err := st.UpdateTenantAccountMeta("aptv4", "t1", "ro_legacy", "readonly", &isDef); err != nil {
+		t.Fatalf("UpdateTenantAccountMeta failed: %v", err)
+	}
+	acc, _ := st.GetAccount(tid, "ro_legacy")
+	if acc == nil || acc.RoleType != "readonly" || !acc.IsDefault {
+		t.Fatalf("expected updated meta readonly/default=true, got %+v", acc)
+	}
+}

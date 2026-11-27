@@ -50,7 +50,12 @@ func Open(dbPath string) (*Store, error) {
 		return nil, fmt.Errorf("migrate schema: %w", err)
 	}
 	_ = os.Chmod(dbPath, 0o600)
-	return &Store{db: db}, nil
+	s := &Store{db: db}
+	if err := s.seedProvisionDefaults(); err != nil {
+		_ = db.Close()
+		return nil, fmt.Errorf("seed provision defaults: %w", err)
+	}
+	return s, nil
 }
 
 // migrateSchema performs idempotent in-place ALTER TABLE upgrades for existing SQLite databases.
@@ -1042,6 +1047,43 @@ func (s *Store) RotateMasterKey(oldVault, newVault *vault.Vault) (int, error) {
 		rotated++
 	}
 
+	// 5. probe_pools.pwd_*
+	type poolRow struct {
+		poolType string
+		ct       []byte
+		nonce    []byte
+	}
+	var poolRows []poolRow
+	r5, err := tx.Query(`SELECT pool_type, pwd_ciphertext, pwd_nonce FROM probe_pools`)
+	if err != nil {
+		return 0, err
+	}
+	for r5.Next() {
+		var pr poolRow
+		if err := r5.Scan(&pr.poolType, &pr.ct, &pr.nonce); err != nil {
+			_ = r5.Close()
+			return 0, err
+		}
+		poolRows = append(poolRows, pr)
+	}
+	_ = r5.Close()
+	for _, pr := range poolRows {
+		aad := vault.ProbePoolAAD(pr.poolType)
+		pt, err := oldVault.Decrypt(pr.ct, pr.nonce, aad)
+		if err != nil {
+			return 0, fmt.Errorf("decrypt probe_pool %s: %w", pr.poolType, err)
+		}
+		newCT, newNonce, err := newVault.Encrypt(pt, aad)
+		vault.ZeroBytes(pt)
+		if err != nil {
+			return 0, err
+		}
+		if _, err := tx.Exec(`UPDATE probe_pools SET pwd_ciphertext = ?, pwd_nonce = ?, updated_at = CURRENT_TIMESTAMP WHERE pool_type = ?`, newCT, newNonce, pr.poolType); err != nil {
+			return 0, err
+		}
+		rotated++
+	}
+
 	if err := tx.Commit(); err != nil {
 		return 0, err
 	}
@@ -1172,4 +1214,165 @@ func (s *Store) ListToolVersions() ([]protocol.ToolVersionInfo, error) {
 		out = append(out, t)
 	}
 	return out, rows.Err()
+}
+
+// SetIgnoredAsset marks a cluster or tenant as ignored in asset gap inspections.
+func (s *Store) SetIgnoredAsset(assetType, clusterName, tenantName, reason string) error {
+	if assetType != "cluster" && assetType != "tenant" {
+		return fmt.Errorf("invalid asset_type %q", assetType)
+	}
+	if assetType == "cluster" {
+		tenantName = ""
+	}
+	_, err := s.db.Exec(`
+		INSERT INTO ignored_assets (asset_type, cluster_name, tenant_name, reason)
+		VALUES (?, ?, ?, ?)
+		ON CONFLICT(asset_type, cluster_name, tenant_name) DO UPDATE SET
+			reason = excluded.reason,
+			created_at = CURRENT_TIMESTAMP
+	`, assetType, clusterName, tenantName, reason)
+	return err
+}
+
+func (s *Store) RemoveIgnoredAsset(assetType, clusterName, tenantName string) error {
+	if assetType == "cluster" {
+		tenantName = ""
+	}
+	res, err := s.db.Exec(`DELETE FROM ignored_assets WHERE asset_type = ? AND cluster_name = ? AND tenant_name = ?`, assetType, clusterName, tenantName)
+	if err != nil {
+		return err
+	}
+	n, _ := res.RowsAffected()
+	if n == 0 {
+		return fmt.Errorf("ignored asset %s %s/%s %w", assetType, clusterName, tenantName, ErrNotFound)
+	}
+	return nil
+}
+
+func (s *Store) ListIgnoredAssets(assetType string) ([]protocol.IgnoredAssetInfo, error) {
+	q := `SELECT asset_type, cluster_name, tenant_name, reason, created_at FROM ignored_assets`
+	var args []any
+	if assetType != "" {
+		q += ` WHERE asset_type = ?`
+		args = append(args, assetType)
+	}
+	q += ` ORDER BY asset_type, cluster_name, tenant_name`
+	rows, err := s.db.Query(q, args...)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+
+	var out []protocol.IgnoredAssetInfo
+	for rows.Next() {
+		var item protocol.IgnoredAssetInfo
+		if err := rows.Scan(&item.AssetType, &item.ClusterName, &item.TenantName, &item.Reason, &item.CreatedAt); err != nil {
+			return nil, err
+		}
+		out = append(out, item)
+	}
+	return out, rows.Err()
+}
+
+func (s *Store) UpsertProbePool(poolType string, itemCount int, ciphertext, nonce []byte) error {
+	if poolType != "admin" && poolType != "readonly" {
+		return fmt.Errorf("invalid pool_type %q", poolType)
+	}
+	_, err := s.db.Exec(`
+		INSERT INTO probe_pools (pool_type, item_count, pwd_ciphertext, pwd_nonce, updated_at)
+		VALUES (?, ?, ?, ?, CURRENT_TIMESTAMP)
+		ON CONFLICT(pool_type) DO UPDATE SET
+			item_count = excluded.item_count,
+			pwd_ciphertext = excluded.pwd_ciphertext,
+			pwd_nonce = excluded.pwd_nonce,
+			updated_at = CURRENT_TIMESTAMP
+	`, poolType, itemCount, ciphertext, nonce)
+	return err
+}
+
+func (s *Store) GetProbePool(poolType string) (ciphertext, nonce []byte, itemCount int, found bool, err error) {
+	err = s.db.QueryRow(`SELECT pwd_ciphertext, pwd_nonce, item_count FROM probe_pools WHERE pool_type = ?`, poolType).Scan(&ciphertext, &nonce, &itemCount)
+	if errors.Is(err, sql.ErrNoRows) {
+		return nil, nil, 0, false, nil
+	}
+	if err != nil {
+		return nil, nil, 0, false, err
+	}
+	return ciphertext, nonce, itemCount, true, nil
+}
+
+func (s *Store) ListProbePools() ([]protocol.ProbePoolInfo, error) {
+	rows, err := s.db.Query(`SELECT pool_type, item_count, updated_at FROM probe_pools ORDER BY pool_type`)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	var out []protocol.ProbePoolInfo
+	for rows.Next() {
+		var p protocol.ProbePoolInfo
+		if err := rows.Scan(&p.PoolType, &p.ItemCount, &p.UpdatedAt); err != nil {
+			return nil, err
+		}
+		out = append(out, p)
+	}
+	return out, rows.Err()
+}
+
+func (s *Store) DeleteProbePool(poolType string) error {
+	res, err := s.db.Exec(`DELETE FROM probe_pools WHERE pool_type = ?`, poolType)
+	if err != nil {
+		return err
+	}
+	n, _ := res.RowsAffected()
+	if n == 0 {
+		return fmt.Errorf("probe pool %q %w", poolType, ErrNotFound)
+	}
+	return nil
+}
+
+// UpdateTenantAccountMeta updates an existing account's role classification and/or default flag without altering credentials.
+func (s *Store) UpdateTenantAccountMeta(clusterName, tenantName, username, roleType string, isDefault *bool) error {
+	t, _, err := s.GetTenantByKey(clusterName, tenantName)
+	if err != nil {
+		return err
+	}
+	if t == nil {
+		return fmt.Errorf("tenant %s/%s %w", clusterName, tenantName, ErrNotFound)
+	}
+	acc, err := s.GetAccount(t.ID, username)
+	if err != nil {
+		return err
+	}
+	if acc == nil || acc.Username != username {
+		return fmt.Errorf("account %s in %s/%s %w", username, clusterName, tenantName, ErrNotFound)
+	}
+	if roleType == "" {
+		roleType = acc.RoleType
+	}
+	defVal := acc.IsDefault
+	if isDefault != nil {
+		defVal = *isDefault
+	}
+
+	tx, err := s.db.Begin()
+	if err != nil {
+		return err
+	}
+	defer tx.Rollback()
+
+	defInt := 0
+	if defVal {
+		defInt = 1
+		if _, err := tx.Exec(`UPDATE tenant_accounts SET is_default = 0 WHERE tenant_id = ? AND role_type = ?`, t.ID, roleType); err != nil {
+			return err
+		}
+	}
+	if _, err := tx.Exec(`
+		UPDATE tenant_accounts
+		SET role_type = ?, is_default = ?, updated_at = CURRENT_TIMESTAMP
+		WHERE id = ?
+	`, roleType, defInt, acc.ID); err != nil {
+		return err
+	}
+	return tx.Commit()
 }

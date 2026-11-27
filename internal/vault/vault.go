@@ -156,6 +156,10 @@ func PresetAAD(name string) string {
 	return fmt.Sprintf("preset:%s", name)
 }
 
+func ProbePoolAAD(poolType string) string {
+	return fmt.Sprintf("probe_pool:%s", poolType)
+}
+
 func ZeroBytes(b []byte) {
 	for i := range b {
 		b[i] = 0

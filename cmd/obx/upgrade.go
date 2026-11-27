@@ -12,6 +12,7 @@ import (
 	"github.com/spf13/cobra"
 
 	"obtool/internal/config"
+	"obtool/internal/version"
 )
 
 const (
@@ -55,7 +56,7 @@ func buildUpgradeCmd() *cobra.Command {
 				return err
 			}
 
-			fmt.Printf("开始无损升级 obx / obxd -> %s\n", version)
+			fmt.Printf("开始无损升级 obx / obxd -> %s\n", version.Full())
 			fmt.Printf("  源目录   : %s\n", srcDir)
 			fmt.Printf("  目标路径 : %s, %s\n", obxDst, obxdDst)
 
@@ -109,7 +110,7 @@ func buildUpgradeCmd() *cobra.Command {
 			}
 
 			rollback.Cleanup()
-			fmt.Printf("\n🎉 无损升级完成（当前版本 %s），已有配置、OCP 数据源与集群/租户数据全部保留！\n", version)
+			fmt.Printf("\n🎉 无损升级完成（当前版本 %s），已有配置、OCP 数据源与集群/租户数据全部保留！\n", version.Full())
 			return nil
 		},
 	}
@@ -118,6 +119,9 @@ func buildUpgradeCmd() *cobra.Command {
 	cmd.Flags().StringVar(&obxDst, "obx-target", defaultObxInstallPath, "obx 目标安装路径")
 	cmd.Flags().StringVar(&obxdDst, "obxd-target", defaultObxdInstallPath, "obxd 目标安装路径")
 	cmd.Flags().BoolVar(&skipRestart, "skip-restart", false, "仅替换二进制，不调用 systemctl 重启")
+	_ = cmd.Flags().MarkHidden("obx-target")
+	_ = cmd.Flags().MarkHidden("obxd-target")
+	_ = cmd.Flags().MarkHidden("skip-restart")
 	return cmd
 }
 

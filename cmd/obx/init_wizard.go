@@ -65,10 +65,13 @@ func buildInitCmd() *cobra.Command {
 	}
 
 	cmd.Flags().StringVar(&envName, "env", "", "环境标识 (prod | test，留空进入交互引导向导)")
-	cmd.Flags().StringVar(&dataDir, "data-dir", "", "自定义数据目录 (默认 /var/lib/obx)")
+	cmd.Flags().StringVar(&dataDir, "data-dir", "", "自定义数据目录")
 	cmd.Flags().StringVar(&sockPath, "socket-path", "", "自定义守护进程 Socket 路径")
 	cmd.Flags().BoolVar(&withRevealPass, "with-reveal-passphrase", false, "启用独立 Vault 查看口令")
-	cmd.Flags().StringVar(&revealPass, "reveal-passphrase", "", "直接传入独立查看口令（自动化测试用）")
+	cmd.Flags().StringVar(&revealPass, "reveal-passphrase", "", "直接传入独立查看口令")
+	_ = cmd.Flags().MarkHidden("data-dir")
+	_ = cmd.Flags().MarkHidden("socket-path")
+	_ = cmd.Flags().MarkHidden("reveal-passphrase")
 	return cmd
 }
 

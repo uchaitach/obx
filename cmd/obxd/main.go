@@ -14,11 +14,18 @@ import (
 	"obtool/internal/daemon"
 	"obtool/internal/store"
 	"obtool/internal/vault"
+	"obtool/internal/version"
 )
 
 func main() {
 	cfgPath := flag.String("config", config.DefaultConfigPath, "path to obx config.yaml")
+	showVersion := flag.Bool("version", false, "print version information and exit")
 	flag.Parse()
+
+	if *showVersion {
+		fmt.Printf("obxd %s\n", version.Full())
+		return
+	}
 
 	cfg, err := config.Load(*cfgPath)
 	if err != nil {
@@ -41,7 +48,7 @@ func main() {
 
 	errCh := make(chan error, 1)
 	go func() {
-		log.Printf("obxd started (env=%s, socket=%s)", cfg.Env, cfg.Daemon.SocketPath)
+		log.Printf("obxd started (version=%s, env=%s, socket=%s)", version.Full(), cfg.Env, cfg.Daemon.SocketPath)
 		errCh <- srv.Start()
 	}()
 

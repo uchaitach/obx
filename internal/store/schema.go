@@ -136,4 +136,75 @@ CREATE TABLE IF NOT EXISTS secret_presets (
     pwd_nonce       BLOB NOT NULL,
     updated_at      DATETIME NOT NULL DEFAULT CURRENT_TIMESTAMP
 );
+
+CREATE TABLE IF NOT EXISTS ignored_assets (
+    asset_type   TEXT NOT NULL CHECK (asset_type IN ('cluster', 'tenant')),
+    cluster_name TEXT NOT NULL,
+    tenant_name  TEXT NOT NULL DEFAULT '',
+    reason       TEXT NOT NULL DEFAULT '',
+    created_at   DATETIME NOT NULL DEFAULT CURRENT_TIMESTAMP,
+    PRIMARY KEY (asset_type, cluster_name, tenant_name)
+);
+
+CREATE TABLE IF NOT EXISTS probe_pools (
+    pool_type      TEXT PRIMARY KEY CHECK (pool_type IN ('admin', 'readonly')),
+    item_count     INTEGER NOT NULL DEFAULT 0,
+    pwd_ciphertext BLOB NOT NULL,
+    pwd_nonce      BLOB NOT NULL,
+    updated_at     DATETIME NOT NULL DEFAULT CURRENT_TIMESTAMP
+);
+
+CREATE TABLE IF NOT EXISTS role_templates (
+    role_key          TEXT PRIMARY KEY,
+    display_name      TEXT NOT NULL,
+    enabled_default   INTEGER NOT NULL DEFAULT 1,
+    username_pattern  TEXT NOT NULL,
+    password_strategy TEXT NOT NULL CHECK (password_strategy IN ('vault_preset', 'random', 'prompt')),
+    password_preset   TEXT NOT NULL DEFAULT '',
+    mysql_spec_json   TEXT NOT NULL DEFAULT '{}',
+    oracle_spec_json  TEXT NOT NULL DEFAULT '{}',
+    description       TEXT NOT NULL DEFAULT '',
+    updated_at        DATETIME NOT NULL DEFAULT CURRENT_TIMESTAMP
+);
+
+CREATE TABLE IF NOT EXISTS baseline_profiles (
+    id                INTEGER PRIMARY KEY AUTOINCREMENT,
+    name              TEXT NOT NULL UNIQUE,
+    scope             TEXT NOT NULL CHECK (scope IN ('cluster', 'tenant')),
+    ob_version        TEXT NOT NULL,
+    compat_mode       TEXT NOT NULL DEFAULT 'common' CHECK (compat_mode IN ('common', 'mysql', 'oracle')),
+    workload_type     TEXT NOT NULL DEFAULT 'common' CHECK (workload_type IN ('common', 'tp', 'ap')),
+    ocp_load_type     TEXT NOT NULL DEFAULT '',
+    is_default        INTEGER NOT NULL DEFAULT 0,
+    description       TEXT NOT NULL DEFAULT '',
+    updated_at        DATETIME NOT NULL DEFAULT CURRENT_TIMESTAMP
+);
+
+CREATE TABLE IF NOT EXISTS baseline_items (
+    id          INTEGER PRIMARY KEY AUTOINCREMENT,
+    profile_id  INTEGER NOT NULL REFERENCES baseline_profiles(id) ON DELETE CASCADE,
+    item_kind   TEXT NOT NULL CHECK (item_kind IN ('cluster_param', 'tenant_param', 'global_var')),
+    param_name  TEXT NOT NULL,
+    param_value TEXT NOT NULL,
+    comment     TEXT NOT NULL DEFAULT '',
+    UNIQUE(profile_id, item_kind, param_name)
+);
+
+CREATE TABLE IF NOT EXISTS provision_jobs (
+    id              TEXT PRIMARY KEY,
+    os_uid          INTEGER NOT NULL,
+    os_user         TEXT NOT NULL,
+    cluster_name    TEXT NOT NULL,
+    tenant_name     TEXT NOT NULL,
+    system_alias    TEXT NOT NULL DEFAULT '',
+    compat_mode     TEXT NOT NULL CHECK (compat_mode IN ('mysql', 'oracle')),
+    workload_type   TEXT NOT NULL CHECK (workload_type IN ('tp', 'ap')),
+    ocp_task_id     INTEGER NOT NULL DEFAULT 0,
+    stage           TEXT NOT NULL CHECK (stage IN ('ocp_creating', 'ocp_ready', 'initializing', 'completed', 'failed')),
+    plan_json       TEXT NOT NULL,
+    steps_json      TEXT NOT NULL DEFAULT '[]',
+    error_message   TEXT NOT NULL DEFAULT '',
+    created_at      DATETIME NOT NULL DEFAULT CURRENT_TIMESTAMP,
+    updated_at      DATETIME NOT NULL DEFAULT CURRENT_TIMESTAMP
+);
 `

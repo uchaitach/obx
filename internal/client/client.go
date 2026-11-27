@@ -47,6 +47,18 @@ func New(socketPath string) *Client {
 }
 
 func (c *Client) doJSON(ctx context.Context, method, path string, reqBody, respOut any) error {
+	return c.doJSONWithClient(ctx, c.httpClient, method, path, reqBody, respOut)
+}
+
+func (c *Client) doJSONWithTimeout(ctx context.Context, timeout time.Duration, method, path string, reqBody, respOut any) error {
+	hc := &http.Client{
+		Transport: c.httpClient.Transport,
+		Timeout:   timeout,
+	}
+	return c.doJSONWithClient(ctx, hc, method, path, reqBody, respOut)
+}
+
+func (c *Client) doJSONWithClient(ctx context.Context, hc *http.Client, method, path string, reqBody, respOut any) error {
 	var bodyReader io.Reader
 	if reqBody != nil {
 		data, err := json.Marshal(reqBody)
@@ -62,7 +74,7 @@ func (c *Client) doJSON(ctx context.Context, method, path string, reqBody, respO
 	if reqBody != nil {
 		req.Header.Set("Content-Type", "application/json")
 	}
-	resp, err := c.httpClient.Do(req)
+	resp, err := hc.Do(req)
 	if err != nil {
 		return fmt.Errorf("connect obxd (%s): %w", c.socketPath, err)
 	}
@@ -126,14 +138,74 @@ func (c *Client) DeleteTenant(ctx context.Context, clusterName, tenantName strin
 
 func (c *Client) OnboardScan(ctx context.Context, req protocol.OnboardScanReq) (*onboard.Plan, error) {
 	var out onboard.Plan
-	err := c.doJSON(ctx, http.MethodPost, "/v1/onboard/scan", req, &out)
+	err := c.doJSONWithTimeout(ctx, 10*time.Minute, http.MethodPost, "/v1/onboard/scan", req, &out)
 	return &out, err
 }
 
 func (c *Client) OnboardApply(ctx context.Context, req protocol.OnboardApplyReq) (*protocol.OnboardApplyResp, error) {
 	var out protocol.OnboardApplyResp
-	err := c.doJSON(ctx, http.MethodPost, "/v1/onboard/apply", req, &out)
+	err := c.doJSONWithTimeout(ctx, 10*time.Minute, http.MethodPost, "/v1/onboard/apply", req, &out)
 	return &out, err
+}
+
+func (c *Client) ListIgnoredAssets(ctx context.Context, assetType string) ([]protocol.IgnoredAssetInfo, error) {
+	path := "/v1/assets/ignored"
+	if assetType != "" {
+		path += "?asset_type=" + url.QueryEscape(assetType)
+	}
+	var out []protocol.IgnoredAssetInfo
+	err := c.doJSON(ctx, http.MethodGet, path, nil, &out)
+	return out, err
+}
+
+func (c *Client) IgnoreAsset(ctx context.Context, req protocol.IgnoreAssetReq) error {
+	return c.doJSON(ctx, http.MethodPost, "/v1/assets/ignored", req, nil)
+}
+
+func (c *Client) UnignoreAsset(ctx context.Context, assetType, clusterName, tenantName string) error {
+	q := url.Values{}
+	q.Set("asset_type", assetType)
+	q.Set("cluster", clusterName)
+	if tenantName != "" {
+		q.Set("tenant", tenantName)
+	}
+	return c.doJSON(ctx, http.MethodDelete, "/v1/assets/ignored?"+q.Encode(), nil, nil)
+}
+
+func (c *Client) ListProbePools(ctx context.Context) ([]protocol.ProbePoolInfo, error) {
+	var out []protocol.ProbePoolInfo
+	err := c.doJSON(ctx, http.MethodGet, "/v1/onboard/pools", nil, &out)
+	return out, err
+}
+
+func (c *Client) SaveProbePool(ctx context.Context, req protocol.ProbePoolSetReq) error {
+	return c.doJSON(ctx, http.MethodPost, "/v1/onboard/pools", req, nil)
+}
+
+func (c *Client) DeleteProbePool(ctx context.Context, poolType string) error {
+	return c.doJSON(ctx, http.MethodDelete, "/v1/onboard/pools?pool_type="+url.QueryEscape(poolType), nil, nil)
+}
+
+func (c *Client) GetClusterCoverage(ctx context.Context, clusterName string) (*protocol.ClusterTenantCoverageResp, error) {
+	var out protocol.ClusterTenantCoverageResp
+	err := c.doJSON(ctx, http.MethodGet, "/v1/onboard/coverage?cluster="+url.QueryEscape(clusterName), nil, &out)
+	return &out, err
+}
+
+func (c *Client) OnboardCluster(ctx context.Context, req protocol.OnboardClusterReq) (*protocol.OnboardClusterResp, error) {
+	var out protocol.OnboardClusterResp
+	err := c.doJSONWithTimeout(ctx, 10*time.Minute, http.MethodPost, "/v1/onboard/cluster", req, &out)
+	return &out, err
+}
+
+func (c *Client) RescanTenant(ctx context.Context, req protocol.RescanTenantReq) (*protocol.RescanTenantResp, error) {
+	var out protocol.RescanTenantResp
+	err := c.doJSONWithTimeout(ctx, 3*time.Minute, http.MethodPost, "/v1/onboard/rescan-tenant", req, &out)
+	return &out, err
+}
+
+func (c *Client) UpdateAccountMeta(ctx context.Context, req protocol.UpdateAccountMetaReq) error {
+	return c.doJSON(ctx, http.MethodPost, "/v1/tenants/account-meta", req, nil)
 }
 
 func (c *Client) AddAccount(ctx context.Context, req protocol.AddAccountReq) error {
@@ -242,6 +314,119 @@ func (c *Client) DiscoverOCPClusters(ctx context.Context, ocpName string) ([]pro
 func (c *Client) SyncOCPClusters(ctx context.Context, ocpName string, req protocol.OCPSyncReq) (*protocol.OCPSyncResp, error) {
 	var out protocol.OCPSyncResp
 	err := c.doJSON(ctx, http.MethodPost, "/v1/ocp/sources/"+url.PathEscape(ocpName)+"/sync", req, &out)
+	return &out, err
+}
+
+func (c *Client) ListRoleTemplates(ctx context.Context) ([]protocol.RoleTemplateInfo, error) {
+	var out []protocol.RoleTemplateInfo
+	err := c.doJSON(ctx, http.MethodGet, "/v1/templates/roles", nil, &out)
+	return out, err
+}
+
+func (c *Client) SaveRoleTemplate(ctx context.Context, req protocol.RoleTemplateInfo) error {
+	return c.doJSON(ctx, http.MethodPost, "/v1/templates/roles", req, nil)
+}
+
+func (c *Client) ListBaselines(ctx context.Context, scope, obVersion, compatMode, workloadType string) ([]protocol.BaselineProfileInfo, error) {
+	q := url.Values{}
+	if scope != "" {
+		q.Set("scope", scope)
+	}
+	if obVersion != "" {
+		q.Set("ob_version", obVersion)
+	}
+	if compatMode != "" {
+		q.Set("compat_mode", compatMode)
+	}
+	if workloadType != "" {
+		q.Set("workload_type", workloadType)
+	}
+	path := "/v1/baselines"
+	if enc := q.Encode(); enc != "" {
+		path += "?" + enc
+	}
+	var out []protocol.BaselineProfileInfo
+	err := c.doJSON(ctx, http.MethodGet, path, nil, &out)
+	return out, err
+}
+
+func (c *Client) GetBaseline(ctx context.Context, name string) (*protocol.BaselineProfileInfo, error) {
+	var out protocol.BaselineProfileInfo
+	err := c.doJSON(ctx, http.MethodGet, "/v1/baselines/"+url.PathEscape(name), nil, &out)
+	return &out, err
+}
+
+func (c *Client) SaveBaseline(ctx context.Context, req protocol.BaselineProfileInfo) (*protocol.BaselineProfileInfo, error) {
+	var out protocol.BaselineProfileInfo
+	err := c.doJSON(ctx, http.MethodPost, "/v1/baselines", req, &out)
+	return &out, err
+}
+
+func (c *Client) DeleteBaseline(ctx context.Context, name string) error {
+	return c.doJSON(ctx, http.MethodDelete, "/v1/baselines/"+url.PathEscape(name), nil, nil)
+}
+
+func (c *Client) CaptureBaseline(ctx context.Context, req protocol.BaselineCaptureReq) (*protocol.BaselineProfileInfo, error) {
+	var out protocol.BaselineProfileInfo
+	err := c.doJSONWithTimeout(ctx, 2*time.Minute, http.MethodPost, "/v1/baselines/capture", req, &out)
+	return &out, err
+}
+
+func (c *Client) ExportTemplateBundle(ctx context.Context) (*protocol.TemplateBundle, error) {
+	var out protocol.TemplateBundle
+	err := c.doJSON(ctx, http.MethodGet, "/v1/templates/bundle", nil, &out)
+	return &out, err
+}
+
+func (c *Client) ImportTemplateBundle(ctx context.Context, req protocol.TemplateBundle) (*protocol.TemplateBundleImportResp, error) {
+	var out protocol.TemplateBundleImportResp
+	err := c.doJSON(ctx, http.MethodPost, "/v1/templates/bundle", req, &out)
+	return &out, err
+}
+
+func (c *Client) GetProvisionMeta(ctx context.Context, clusterName string) (*protocol.ProvisionMetaResp, error) {
+	var out protocol.ProvisionMetaResp
+	err := c.doJSON(ctx, http.MethodGet, "/v1/provision/meta?cluster="+url.QueryEscape(clusterName), nil, &out)
+	return &out, err
+}
+
+func (c *Client) PlanProvision(ctx context.Context, req protocol.ProvisionReq) (*protocol.ProvisionPlanResp, error) {
+	var out protocol.ProvisionPlanResp
+	err := c.doJSON(ctx, http.MethodPost, "/v1/provision/plan", req, &out)
+	return &out, err
+}
+
+func (c *Client) ExecuteProvision(ctx context.Context, req protocol.ProvisionReq) (*protocol.ProvisionExecResp, error) {
+	var out protocol.ProvisionExecResp
+	err := c.doJSONWithTimeout(ctx, 15*time.Minute, http.MethodPost, "/v1/provision/execute", req, &out)
+	return &out, err
+}
+
+func (c *Client) ListProvisionJobs(ctx context.Context, limit int) ([]protocol.ProvisionJobInfo, error) {
+	path := "/v1/provision/jobs"
+	if limit > 0 {
+		path += "?limit=" + strconv.Itoa(limit)
+	}
+	var out []protocol.ProvisionJobInfo
+	err := c.doJSON(ctx, http.MethodGet, path, nil, &out)
+	return out, err
+}
+
+func (c *Client) GetProvisionJob(ctx context.Context, jobID string) (*protocol.ProvisionJobInfo, error) {
+	var out protocol.ProvisionJobInfo
+	err := c.doJSON(ctx, http.MethodGet, "/v1/provision/jobs/"+url.PathEscape(jobID), nil, &out)
+	return &out, err
+}
+
+func (c *Client) ResumeProvisionJob(ctx context.Context, jobID string) (*protocol.ProvisionExecResp, error) {
+	var out protocol.ProvisionExecResp
+	err := c.doJSONWithTimeout(ctx, 10*time.Minute, http.MethodPost, "/v1/provision/jobs/"+url.PathEscape(jobID)+"/resume", nil, &out)
+	return &out, err
+}
+
+func (c *Client) RenderProvisionHandoff(ctx context.Context, jobID string, req protocol.ProvisionHandoffReq) (*protocol.ProvisionHandoffResp, error) {
+	var out protocol.ProvisionHandoffResp
+	err := c.doJSON(ctx, http.MethodPost, "/v1/provision/jobs/"+url.PathEscape(jobID)+"/handoff", req, &out)
 	return &out, err
 }
 

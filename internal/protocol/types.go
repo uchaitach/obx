@@ -318,3 +318,328 @@ type KeyRotateResp struct {
 	RotatedCount int    `json:"rotated_count"`
 	Message      string `json:"message"`
 }
+
+type IgnoredAssetInfo struct {
+	AssetType   string    `json:"asset_type"` // cluster | tenant
+	ClusterName string    `json:"cluster_name"`
+	TenantName  string    `json:"tenant_name,omitempty"`
+	Reason      string    `json:"reason,omitempty"`
+	CreatedAt   time.Time `json:"created_at"`
+}
+
+type IgnoreAssetReq struct {
+	AssetType   string `json:"asset_type"` // cluster | tenant
+	ClusterName string `json:"cluster_name"`
+	TenantName  string `json:"tenant_name,omitempty"`
+	Reason      string `json:"reason,omitempty"`
+}
+
+type ProbePoolInfo struct {
+	PoolType  string    `json:"pool_type"` // admin | readonly
+	ItemCount int       `json:"item_count"`
+	UpdatedAt time.Time `json:"updated_at"`
+}
+
+type ProbePoolSetReq struct {
+	PoolType  string   `json:"pool_type"` // admin | readonly
+	Passwords []string `json:"passwords"`
+	Append    bool     `json:"append,omitempty"`
+}
+
+type ClusterTenantGapItem struct {
+	TenantName     string `json:"tenant_name"`
+	CompatMode     string `json:"compat_mode"`
+	Status         string `json:"status"` // managed | unmanaged | ignored
+	IgnoreReason   string `json:"ignore_reason,omitempty"`
+	AccountCount   int    `json:"account_count"`
+	HasAdmin       bool   `json:"has_admin"`
+	HasReadonly    bool   `json:"has_readonly"`
+	UnmanagedCount int    `json:"unmanaged_count"`
+}
+
+type ClusterTenantCoverageResp struct {
+	ClusterName    string                 `json:"cluster_name"`
+	Source         string                 `json:"source"` // ocp | sys
+	TotalRemote    int                    `json:"total_remote"`
+	ManagedCount   int                    `json:"managed_count"`
+	UnmanagedCount int                    `json:"unmanaged_count"`
+	IgnoredCount   int                    `json:"ignored_count"`
+	Items          []ClusterTenantGapItem `json:"items"`
+}
+
+type OnboardClusterReq struct {
+	ClusterName          string   `json:"cluster_name"`
+	TenantNames          []string `json:"tenant_names,omitempty"` // empty = all unmanaged non-ignored tenants
+	AdminPasswords       []string `json:"admin_passwords,omitempty"`
+	ReadonlyPasswords    []string `json:"readonly_passwords,omitempty"`
+	UseSavedAdminPool    bool     `json:"use_saved_admin_pool,omitempty"`
+	UseSavedReadonlyPool bool     `json:"use_saved_readonly_pool,omitempty"`
+	TryUsernameAsBizPwd  bool     `json:"try_username_as_biz_pwd,omitempty"`
+	Concurrency          int      `json:"concurrency,omitempty"`
+}
+
+type OnboardClusterTenantResult struct {
+	TenantName        string `json:"tenant_name"`
+	CompatMode        string `json:"compat_mode"`
+	Status            string `json:"status"` // onboarded | unmatched_admin | failed
+	AdminUser         string `json:"admin_user,omitempty"`
+	ManagedAccounts   int    `json:"managed_accounts"`
+	UnmanagedAccounts int    `json:"unmanaged_accounts"`
+	Message           string `json:"message,omitempty"`
+}
+
+type OnboardClusterResp struct {
+	ClusterName       string                       `json:"cluster_name"`
+	OnboardedTenants  int                          `json:"onboarded_tenants"`
+	UnmatchedTenants  int                          `json:"unmatched_tenants"`
+	ManagedAccounts   int                          `json:"managed_accounts"`
+	UnmanagedAccounts int                          `json:"unmanaged_accounts"`
+	Results           []OnboardClusterTenantResult `json:"results"`
+}
+
+type UpdateAccountMetaReq struct {
+	ClusterName string `json:"cluster_name"`
+	TenantName  string `json:"tenant_name"`
+	Username    string `json:"username"`
+	RoleType    string `json:"role_type"`
+	IsDefault   *bool  `json:"is_default,omitempty"`
+}
+
+type RescanTenantReq struct {
+	ClusterName          string   `json:"cluster_name"`
+	TenantName           string   `json:"tenant_name"`
+	ReadonlyPasswords    []string `json:"readonly_passwords,omitempty"`
+	UseSavedReadonlyPool bool     `json:"use_saved_readonly_pool,omitempty"`
+	TryUsernameAsBizPwd  bool     `json:"try_username_as_biz_pwd,omitempty"`
+}
+
+type RescanTenantResp struct {
+	ClusterName   string `json:"cluster_name"`
+	TenantName    string `json:"tenant_name"`
+	NewAccounts   int    `json:"new_accounts"`
+	NewlyManaged  int    `json:"newly_managed"`
+	TotalAccounts int    `json:"total_accounts"`
+	Message       string `json:"message,omitempty"`
+}
+
+// --- Database-backed Role Templates & Baselines ---
+
+type RoleDialectSpec struct {
+	DBPrivileges     []string `json:"db_privileges,omitempty" yaml:"db_privileges,omitempty"`
+	GlobalPrivileges []string `json:"global_privileges,omitempty" yaml:"global_privileges,omitempty"`
+	SystemPrivileges []string `json:"system_privileges,omitempty" yaml:"system_privileges,omitempty"`
+	ExtraGrants      []string `json:"extra_grants,omitempty" yaml:"extra_grants,omitempty"`
+}
+
+type RoleTemplateInfo struct {
+	RoleKey          string          `json:"role_key" yaml:"role_key"`
+	DisplayName      string          `json:"display_name" yaml:"display_name"`
+	EnabledDefault   bool            `json:"enabled_default" yaml:"enabled_default"`
+	UsernamePattern  string          `json:"username_pattern" yaml:"username_pattern"`
+	PasswordStrategy string          `json:"password_strategy" yaml:"password_strategy"` // vault_preset | random | prompt
+	PasswordPreset   string          `json:"password_preset,omitempty" yaml:"password_preset,omitempty"`
+	MySQLSpec        RoleDialectSpec `json:"mysql_spec" yaml:"mysql_spec"`
+	OracleSpec       RoleDialectSpec `json:"oracle_spec" yaml:"oracle_spec"`
+	Description      string          `json:"description,omitempty" yaml:"description,omitempty"`
+	UpdatedAt        time.Time       `json:"updated_at,omitempty" yaml:"-"`
+}
+
+type BaselineItemInfo struct {
+	ItemKind   string `json:"item_kind" yaml:"item_kind"` // cluster_param | tenant_param | global_var
+	ParamName  string `json:"param_name" yaml:"param_name"`
+	ParamValue string `json:"param_value" yaml:"param_value"`
+	Comment    string `json:"comment,omitempty" yaml:"comment,omitempty"`
+}
+
+type BaselineProfileInfo struct {
+	ID           int64              `json:"id,omitempty" yaml:"-"`
+	Name         string             `json:"name" yaml:"name"`
+	Scope        string             `json:"scope" yaml:"scope"`                 // cluster | tenant
+	OBVersion    string             `json:"ob_version" yaml:"ob_version"`       // e.g. 4.2, 4.3, 4.4
+	CompatMode   string             `json:"compat_mode" yaml:"compat_mode"`     // common | mysql | oracle
+	WorkloadType string             `json:"workload_type" yaml:"workload_type"` // common | tp | ap
+	OCPLoadType  string             `json:"ocp_load_type,omitempty" yaml:"ocp_load_type,omitempty"`
+	IsDefault    bool               `json:"is_default" yaml:"is_default"`
+	Description  string             `json:"description,omitempty" yaml:"description,omitempty"`
+	Items        []BaselineItemInfo `json:"items,omitempty" yaml:"items,omitempty"`
+	UpdatedAt    time.Time          `json:"updated_at,omitempty" yaml:"-"`
+}
+
+type BaselineCaptureReq struct {
+	ClusterName  string `json:"cluster_name"`
+	TenantName   string `json:"tenant_name"`
+	ProfileName  string `json:"profile_name"`
+	OBVersion    string `json:"ob_version,omitempty"`
+	WorkloadType string `json:"workload_type"` // tp | ap
+	OCPLoadType  string `json:"ocp_load_type,omitempty"`
+	Description  string `json:"description,omitempty"`
+}
+
+type TemplateBundle struct {
+	RoleTemplates []RoleTemplateInfo    `json:"role_templates" yaml:"role_templates"`
+	Baselines     []BaselineProfileInfo `json:"baselines" yaml:"baselines"`
+}
+
+type TemplateBundleImportResp struct {
+	RolesImported     int `json:"roles_imported"`
+	BaselinesImported int `json:"baselines_imported"`
+}
+
+// --- Standardized Tenant Provisioning (OCP API + Idempotent Init + Handoff) ---
+
+type OCPZoneInfo struct {
+	Name        string  `json:"name"`
+	RegionName  string  `json:"region_name,omitempty"`
+	IDCName     string  `json:"idc_name,omitempty"`
+	Status      string  `json:"status,omitempty"`
+	ServerCount int     `json:"server_count,omitempty"`
+	FreeCPU     float64 `json:"free_cpu,omitempty"`
+	FreeMemGB   float64 `json:"free_mem_gb,omitempty"`
+}
+
+type OCPUnitSpecInfo struct {
+	Name      string  `json:"name"`
+	MinCPU    float64 `json:"min_cpu"`
+	MaxCPU    float64 `json:"max_cpu"`
+	MinMemGB  float64 `json:"min_mem_gb"`
+	MaxMemGB  float64 `json:"max_mem_gb"`
+	Type      string  `json:"type,omitempty"`
+	Supported bool    `json:"supported,omitempty"`
+}
+
+type PrimaryZoneOption struct {
+	PrimaryZone string `json:"primary_zone"`
+	Recommended bool   `json:"recommended"`
+	Reason      string `json:"reason"`
+}
+
+type ProvisionMetaResp struct {
+	ClusterName        string                `json:"cluster_name"`
+	OBVersion          string                `json:"ob_version"`
+	SupportsLoadType   bool                  `json:"supports_load_type"` // true when OB >= 4.3
+	OCPClusterID       int64                 `json:"ocp_cluster_id"`
+	Zones              []OCPZoneInfo         `json:"zones"`
+	PrimaryZoneOptions []PrimaryZoneOption   `json:"primary_zone_options"`
+	ZoneTenantCounts   map[string]int        `json:"zone_tenant_counts"`
+	UnitSpecs          []OCPUnitSpecInfo     `json:"unit_specs"`
+	RoleTemplates      []RoleTemplateInfo    `json:"role_templates"`
+	Baselines          []BaselineProfileInfo `json:"baselines"`
+	Presets            []SecretPresetInfo    `json:"presets"`
+}
+
+type ProvisionBizUserSpec struct {
+	Username         string   `json:"username"`
+	Databases        []string `json:"databases,omitempty"`         // MySQL only: bound business databases
+	PasswordStrategy string   `json:"password_strategy,omitempty"` // random | same_as_username | prompt
+	ManualPassword   string   `json:"manual_password,omitempty"`   // never persisted in plan_json
+}
+
+type ProvisionRoleOverride struct {
+	RoleKey          string `json:"role_key"`
+	Enabled          bool   `json:"enabled"`
+	Username         string `json:"username,omitempty"`
+	PasswordStrategy string `json:"password_strategy,omitempty"` // vault_preset | random | prompt
+	PasswordPreset   string `json:"password_preset,omitempty"`
+	ManualPassword   string `json:"manual_password,omitempty"` // never persisted in plan_json
+}
+
+type ProvisionReq struct {
+	ClusterName      string                  `json:"cluster_name"`
+	TenantName       string                  `json:"tenant_name"`
+	SystemAlias      string                  `json:"system_alias"`
+	CompatMode       string                  `json:"compat_mode"`       // mysql | oracle
+	WorkloadType     string                  `json:"workload_type"`     // tp | ap
+	UnitSpecName     string                  `json:"unit_spec_name"`    // selected OCP Unit spec
+	PrimaryZone      string                  `json:"primary_zone"`      // semicolon-separated, e.g. zone2;zone1
+	Charset          string                  `json:"charset,omitempty"` // default utf8mb4
+	Collation        string                  `json:"collation,omitempty"`
+	OCPLoadType      string                  `json:"ocp_load_type,omitempty"` // OB >= 4.3 optional override
+	BaselineName     string                  `json:"baseline_name,omitempty"`
+	BizDatabases     []string                `json:"biz_databases,omitempty"` // MySQL only
+	BizUsers         []ProvisionBizUserSpec  `json:"biz_users"`
+	RoleOverrides    []ProvisionRoleOverride `json:"role_overrides,omitempty"`
+	AdminPwdStrategy string                  `json:"admin_pwd_strategy,omitempty"` // vault_preset | random | prompt
+	AdminPwdPreset   string                  `json:"admin_pwd_preset,omitempty"`
+	AdminManualPwd   string                  `json:"admin_manual_pwd,omitempty"` // never persisted in plan_json
+	Verbose          bool                    `json:"verbose,omitempty"`
+}
+
+type ProvisionPlannedAccount struct {
+	RoleType         string   `json:"role_type"`
+	Username         string   `json:"username"`
+	OBUserThreePart  string   `json:"ob_user_three_part"`
+	PasswordStrategy string   `json:"password_strategy"`
+	PasswordPreset   string   `json:"password_preset,omitempty"`
+	BoundDatabases   []string `json:"bound_databases,omitempty"`
+	GrantSummary     string   `json:"grant_summary"`
+}
+
+type ProvisionPlanResp struct {
+	ClusterName      string                    `json:"cluster_name"`
+	OBVersion        string                    `json:"ob_version"`
+	TenantName       string                    `json:"tenant_name"`
+	SystemAlias      string                    `json:"system_alias"`
+	CompatMode       string                    `json:"compat_mode"`
+	WorkloadType     string                    `json:"workload_type"`
+	UnitSpecName     string                    `json:"unit_spec_name"`
+	UnitCount        int                       `json:"unit_count"`
+	Zones            []string                  `json:"zones"`
+	PrimaryZone      string                    `json:"primary_zone"`
+	Whitelist        string                    `json:"whitelist"`
+	Charset          string                    `json:"charset"`
+	Collation        string                    `json:"collation,omitempty"`
+	OCPLoadType      string                    `json:"ocp_load_type,omitempty"`
+	BaselineName     string                    `json:"baseline_name,omitempty"`
+	BizDatabases     []string                  `json:"biz_databases,omitempty"`
+	Accounts         []ProvisionPlannedAccount `json:"accounts"`
+	TenantParams     []BaselineItemInfo        `json:"tenant_params,omitempty"`
+	GlobalVars       []BaselineItemInfo        `json:"global_vars,omitempty"`
+	DryRunSQLPreview []string                  `json:"dry_run_sql_preview"`
+}
+
+type ProvisionStepStatus struct {
+	StepKey   string `json:"step_key"`
+	Category  string `json:"category"` // ocp | route | database | biz_user | ops_user | tenant_param | global_var
+	Target    string `json:"target"`
+	Status    string `json:"status"` // pending | success | skipped | failed
+	Detail    string `json:"detail,omitempty"`
+	SQLMasked string `json:"sql_masked,omitempty"`
+}
+
+type ProvisionJobInfo struct {
+	ID           string                `json:"id"`
+	OSUser       string                `json:"os_user"`
+	ClusterName  string                `json:"cluster_name"`
+	TenantName   string                `json:"tenant_name"`
+	SystemAlias  string                `json:"system_alias"`
+	CompatMode   string                `json:"compat_mode"`
+	WorkloadType string                `json:"workload_type"`
+	OCPTaskID    int64                 `json:"ocp_task_id"`
+	Stage        string                `json:"stage"` // ocp_creating | ocp_ready | initializing | completed | failed
+	Plan         *ProvisionPlanResp    `json:"plan,omitempty"`
+	Steps        []ProvisionStepStatus `json:"steps,omitempty"`
+	ErrorMessage string                `json:"error_message,omitempty"`
+	CreatedAt    time.Time             `json:"created_at"`
+	UpdatedAt    time.Time             `json:"updated_at"`
+}
+
+type ProvisionHandoffReq struct {
+	VaultPassphrase string `json:"vault_passphrase,omitempty"`
+	IncludeROPass   bool   `json:"include_ro_pass"`
+}
+
+type ProvisionHandoffResp struct {
+	JobID        string `json:"job_id"`
+	ClusterName  string `json:"cluster_name"`
+	TenantName   string `json:"tenant_name"`
+	SystemAlias  string `json:"system_alias"`
+	SecurityText string `json:"security_text"` // ONLY biz users (system name + 3-part user + password)
+	DevText      string `json:"dev_text"`      // biz users (NO password) + readonly users + obx conn commands
+}
+
+type ProvisionExecResp struct {
+	Job          ProvisionJobInfo      `json:"job"`
+	OCPDuration  string                `json:"ocp_duration,omitempty"`
+	InitDuration string                `json:"init_duration,omitempty"`
+	Handoff      *ProvisionHandoffResp `json:"handoff,omitempty"`
+}

@@ -78,13 +78,21 @@ func DetectOBVersion(ctx context.Context, db *sql.DB) (string, error) {
 	if err := db.QueryRowContext(ctx, `SELECT VERSION()`).Scan(&raw); err != nil {
 		return "", err
 	}
-	// OceanBase VERSION() often looks like "5.7.25-OceanBase_CE-v4.3.5.0" or "OceanBase 4.2.5.0 ..."
-	for _, tok := range strings.FieldsFunc(raw, func(r rune) bool {
-		return r == '-' || r == ' ' || r == '_'
-	}) {
-		t := strings.TrimPrefix(tok, "v")
-		if len(t) >= 3 && t[0] >= '2' && t[0] <= '9' && strings.Contains(t, ".") {
-			return t, nil
+	// OceanBase VERSION() looks like "5.7.25-OceanBase_CE-v4.3.5.0-..." or "OceanBase 4.2.5.0".
+	// Skip leading MySQL protocol compat prefix ("5.7.25") by returning the last valid OB version token
+	// (preferring tokens after "OceanBase").
+	afterOB := raw
+	if idx := strings.Index(strings.ToLower(raw), "oceanbase"); idx >= 0 {
+		afterOB = raw[idx:]
+	}
+	for _, segment := range []string{afterOB, raw} {
+		for _, tok := range strings.FieldsFunc(segment, func(r rune) bool {
+			return r == '-' || r == ' ' || r == '_'
+		}) {
+			t := strings.TrimPrefix(tok, "v")
+			if len(t) >= 3 && t[0] >= '2' && t[0] <= '9' && strings.Contains(t, ".") {
+				return t, nil
+			}
 		}
 	}
 	return raw, nil
