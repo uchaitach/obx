@@ -1,0 +1,797 @@
+package provision
+
+import (
+	"context"
+	"database/sql"
+	"fmt"
+	"math"
+	"strconv"
+	"strings"
+	"sync"
+
+	"obtool/internal/config"
+	"obtool/internal/ob"
+	"obtool/internal/protocol"
+	"obtool/internal/store"
+	"obtool/internal/vault"
+)
+
+type liveParamValue struct {
+	Value     string
+	EditLevel string
+	Found     bool
+}
+
+// ValuesEquivalent performs OceanBase semantic normalization before comparing expected vs actual parameter/variable values.
+// Handles: case-insensitivity, booleans (true/on/1 vs false/off/0), byte sizes (1G == 1024M == 1073741824),
+// time durations (10s == 10000ms == 10000000us, 1800s == 1800), and numeric equality.
+func ValuesEquivalent(expected, actual string) bool {
+	e := strings.TrimSpace(expected)
+	a := strings.TrimSpace(actual)
+	if strings.EqualFold(e, a) {
+		return true
+	}
+	// Boolean equivalence
+	if eb, ok1 := parseOBBool(e); ok1 {
+		if ab, ok2 := parseOBBool(a); ok2 {
+			return eb == ab
+		}
+	}
+	// Byte size equivalence (when at least one side has an explicit byte suffix)
+	if eBytes, eHasUnit, ok1 := parseByteSize(e); ok1 {
+		if aBytes, aHasUnit, ok2 := parseByteSize(a); ok2 && (eHasUnit || aHasUnit) {
+			return eBytes == aBytes
+		}
+	}
+	// Duration equivalence (when both sides have time suffix, or one is seconds and the other plain int seconds)
+	if eUS, eUnit, ok1 := parseDurationUS(e); ok1 {
+		if aUS, aUnit, ok2 := parseDurationUS(a); ok2 {
+			if eUnit != "" && aUnit != "" {
+				return eUS == aUS
+			}
+			// If one is explicit seconds (e.g. "1800s") and the other is plain numeric "1800"
+			if (eUnit == "s" && aUnit == "") || (aUnit == "s" && eUnit == "") {
+				eSec := eUS / 1_000_000
+				if eUnit == "" {
+					if f, err := strconv.ParseFloat(e, 64); err == nil {
+						eSec = f
+					}
+				}
+				aSec := aUS / 1_000_000
+				if aUnit == "" {
+					if f, err := strconv.ParseFloat(a, 64); err == nil {
+						aSec = f
+					}
+				}
+				if math.Abs(eSec-aSec) < 1e-6 {
+					return true
+				}
+			}
+			// Also check microsecond direct match (e.g. "10s" vs "10000000" for ob_query_timeout)
+			if eUnit != "" && aUnit == "" {
+				if f, err := strconv.ParseFloat(a, 64); err == nil && math.Abs(eUS-f) < 1e-6 {
+					return true
+				}
+			}
+			if aUnit != "" && eUnit == "" {
+				if f, err := strconv.ParseFloat(e, 64); err == nil && math.Abs(aUS-f) < 1e-6 {
+					return true
+				}
+			}
+		}
+	}
+	// Plain numeric equivalence (e.g. "1.0" == "1")
+	if ef, err1 := strconv.ParseFloat(e, 64); err1 == nil {
+		if af, err2 := strconv.ParseFloat(a, 64); err2 == nil {
+			return math.Abs(ef-af) < 1e-9
+		}
+	}
+	return false
+}
+
+func parseOBBool(s string) (bool, bool) {
+	switch strings.ToLower(strings.TrimSpace(s)) {
+	case "true", "on", "1", "yes":
+		return true, true
+	case "false", "off", "0", "no":
+		return false, true
+	default:
+		return false, false
+	}
+}
+
+func parseByteSize(s string) (int64, bool, bool) {
+	u := strings.ToUpper(strings.TrimSpace(s))
+	if u == "" {
+		return 0, false, false
+	}
+	suffixes := []struct {
+		sfx  string
+		mult float64
+	}{
+		{"TB", 1024 * 1024 * 1024 * 1024},
+		{"GB", 1024 * 1024 * 1024},
+		{"MB", 1024 * 1024},
+		{"KB", 1024},
+		{"T", 1024 * 1024 * 1024 * 1024},
+		{"G", 1024 * 1024 * 1024},
+		{"M", 1024 * 1024},
+		{"K", 1024},
+		{"B", 1},
+	}
+	for _, sf := range suffixes {
+		if strings.HasSuffix(u, sf.sfx) {
+			numStr := strings.TrimSpace(strings.TrimSuffix(u, sf.sfx))
+			if f, err := strconv.ParseFloat(numStr, 64); err == nil {
+				return int64(math.Round(f * sf.mult)), true, true
+			}
+			return 0, false, false
+		}
+	}
+	if n, err := strconv.ParseInt(u, 10, 64); err == nil {
+		return n, false, true
+	}
+	return 0, false, false
+}
+
+func parseDurationUS(s string) (float64, string, bool) {
+	l := strings.ToLower(strings.TrimSpace(s))
+	if l == "" {
+		return 0, "", false
+	}
+	units := []struct {
+		sfx  string
+		mult float64
+	}{
+		{"us", 1},
+		{"ms", 1_000},
+		{"s", 1_000_000},
+		{"m", 60 * 1_000_000},
+		{"h", 3600 * 1_000_000},
+		{"d", 86400 * 1_000_000},
+	}
+	for _, u := range units {
+		if strings.HasSuffix(l, u.sfx) {
+			numStr := strings.TrimSpace(strings.TrimSuffix(l, u.sfx))
+			if f, err := strconv.ParseFloat(numStr, 64); err == nil {
+				return f * u.mult, u.sfx, true
+			}
+			return 0, "", false
+		}
+	}
+	if f, err := strconv.ParseFloat(l, 64); err == nil {
+		return f, "", true
+	}
+	return 0, "", false
+}
+
+// DiffBaseline inspects a single tenant or cluster against a matched (or explicitly specified) baseline profile.
+func DiffBaseline(ctx context.Context, st *store.Store, v *vault.Vault, req protocol.BaselineDiffReq) (*protocol.BaselineDiffResp, error) {
+	scope := strings.ToLower(strings.TrimSpace(req.Scope))
+	if scope == "" {
+		scope = "tenant"
+	}
+	if scope != "tenant" && scope != "cluster" {
+		return nil, fmt.Errorf("invalid scope %q (must be tenant or cluster)", scope)
+	}
+
+	if scope == "cluster" {
+		return diffClusterBaseline(ctx, st, v, req)
+	}
+	return diffTenantBaseline(ctx, st, v, req)
+}
+
+func diffClusterBaseline(ctx context.Context, st *store.Store, v *vault.Vault, req protocol.BaselineDiffReq) (*protocol.BaselineDiffResp, error) {
+	c, err := st.GetClusterByName(req.ClusterName)
+	if err != nil {
+		return nil, err
+	}
+	if c == nil {
+		return nil, fmt.Errorf("集群 %q 不存在", req.ClusterName)
+	}
+
+	var bp *protocol.BaselineProfileInfo
+	if strings.TrimSpace(req.BaselineName) != "" {
+		bp, err = st.GetBaselineProfileByName(req.BaselineName)
+	} else {
+		bp, err = st.MatchClusterBaseline(c.OBVersion)
+	}
+	if err != nil {
+		return nil, err
+	}
+	if bp == nil {
+		return nil, fmt.Errorf("未找到适用于集群 %s (OB %s) 的集群基线", c.ClusterName, c.OBVersion)
+	}
+
+	sysUser, sysPwd, err := decryptSysForBaseline(v, c, false)
+	if err != nil {
+		return nil, err
+	}
+	db, err := ob.OpenDB(ctx, c.OBProxyHost, c.OBProxyPort, sysUser, "sys", c.ClusterName, sysPwd, "")
+	sysPwd = ""
+	if err != nil {
+		return nil, fmt.Errorf("连接集群 %s sys 租户失败: %w", c.ClusterName, err)
+	}
+	defer db.Close()
+
+	obMajor := ob.ParseMajorVersion(c.OBVersion)
+	resp := &protocol.BaselineDiffResp{
+		Scope:        "cluster",
+		ClusterName:  c.ClusterName,
+		OBVersion:    c.OBVersion,
+		BaselineName: bp.Name,
+	}
+
+	var fixLines, rollbackLines []string
+	for _, it := range bp.Items {
+		if it.ItemKind != "cluster_param" {
+			continue
+		}
+		live := queryOBParameter(ctx, db, obMajor, it.ParamName, "CLUSTER")
+		item := evaluateDiffItem(it, live)
+		resp.Items = append(resp.Items, item)
+		accumulateDiffCounters(resp, item, &fixLines, &rollbackLines)
+	}
+	resp.FullFixSQL = formatSQLScript("集群基线修复 SQL", c.ClusterName, "", bp.Name, fixLines)
+	resp.FullRollbackSQL = formatSQLScript("集群基线回滚 SQL", c.ClusterName, "", bp.Name, rollbackLines)
+	return resp, nil
+}
+
+func diffTenantBaseline(ctx context.Context, st *store.Store, v *vault.Vault, req protocol.BaselineDiffReq) (*protocol.BaselineDiffResp, error) {
+	t, c, err := st.GetTenantByKey(req.ClusterName, req.TenantName)
+	if err != nil {
+		return nil, err
+	}
+	if t == nil || c == nil {
+		return nil, fmt.Errorf("租户 %s/%s 不存在", req.ClusterName, req.TenantName)
+	}
+
+	effectiveWL := strings.ToLower(strings.TrimSpace(req.WorkloadType))
+	if effectiveWL == "" {
+		effectiveWL = strings.ToLower(strings.TrimSpace(t.WorkloadType))
+	}
+
+	resp := &protocol.BaselineDiffResp{
+		Scope:        "tenant",
+		ClusterName:  c.ClusterName,
+		TenantName:   t.TenantName,
+		SystemAlias:  t.Alias,
+		OBVersion:    c.OBVersion,
+		CompatMode:   t.CompatMode,
+		WorkloadType: effectiveWL,
+	}
+
+	var bp *protocol.BaselineProfileInfo
+	if strings.TrimSpace(req.BaselineName) != "" {
+		bp, err = st.GetBaselineProfileByName(req.BaselineName)
+		if err != nil {
+			return nil, err
+		}
+	} else {
+		var needsWL bool
+		bp, needsWL, err = st.MatchTenantBaselineForDiff(c.OBVersion, t.CompatMode, effectiveWL)
+		if err != nil {
+			return nil, err
+		}
+		if needsWL {
+			resp.NeedsWorkloadPrompt = true
+			resp.ErrorMessage = fmt.Sprintf("租户 %s/%s 为 OB %s (>= 4.4) 融合版本，尚未标定独立的业务场景 (tp/ap)，请先为该租户标定 workload_type 或显式指定 --baseline", c.ClusterName, t.TenantName, c.OBVersion)
+			return resp, nil
+		}
+	}
+	if bp == nil {
+		return nil, fmt.Errorf("未找到适用于租户 %s/%s (OB %s / %s) 的基线模板", c.ClusterName, t.TenantName, c.OBVersion, t.CompatMode)
+	}
+	resp.BaselineName = bp.Name
+
+	user, pwd, err := decryptTenantUserForBaseline(st, v, c, t, false)
+	if err != nil {
+		return nil, err
+	}
+	db, err := ob.OpenDB(ctx, c.OBProxyHost, c.OBProxyPort, user, t.TenantName, c.ClusterName, pwd, "")
+	pwd = ""
+	if err != nil {
+		return nil, fmt.Errorf("连接租户 %s/%s (%s) 失败: %w", c.ClusterName, t.TenantName, user, err)
+	}
+	defer db.Close()
+
+	obMajor := ob.ParseMajorVersion(c.OBVersion)
+	var fixLines, rollbackLines []string
+	for _, it := range bp.Items {
+		var live liveParamValue
+		switch it.ItemKind {
+		case "tenant_param":
+			live = queryOBParameter(ctx, db, obMajor, it.ParamName, "TENANT")
+		case "global_var":
+			live = queryGlobalVar(ctx, db, it.ParamName)
+		default:
+			continue
+		}
+		item := evaluateDiffItem(it, live)
+		resp.Items = append(resp.Items, item)
+		accumulateDiffCounters(resp, item, &fixLines, &rollbackLines)
+	}
+	resp.FullFixSQL = formatSQLScript("租户基线修复 SQL", c.ClusterName, t.TenantName, bp.Name, fixLines)
+	resp.FullRollbackSQL = formatSQLScript("租户基线回滚 SQL", c.ClusterName, t.TenantName, bp.Name, rollbackLines)
+	return resp, nil
+}
+
+// BatchDiffBaselines runs concurrent read-only drift inspections across a cluster or all managed clusters/tenants.
+func BatchDiffBaselines(ctx context.Context, st *store.Store, v *vault.Vault, req protocol.BaselineBatchDiffReq) (*protocol.BaselineBatchDiffResp, error) {
+	var jobs []protocol.BaselineDiffReq
+
+	if req.IncludeCluster {
+		clusters, err := st.ListClusters()
+		if err != nil {
+			return nil, err
+		}
+		for _, cl := range clusters {
+			if req.ClusterName != "" && cl.ClusterName != req.ClusterName {
+				continue
+			}
+			jobs = append(jobs, protocol.BaselineDiffReq{
+				Scope:       "cluster",
+				ClusterName: cl.ClusterName,
+			})
+		}
+	}
+
+	tenants, err := st.ListTenantsWithAccounts(0)
+	if err != nil {
+		return nil, err
+	}
+	for _, t := range tenants {
+		if t.IsSystem || t.Status != "active" {
+			continue
+		}
+		if req.ClusterName != "" && t.ClusterName != req.ClusterName {
+			continue
+		}
+		jobs = append(jobs, protocol.BaselineDiffReq{
+			Scope:        "tenant",
+			ClusterName:  t.ClusterName,
+			TenantName:   t.TenantName,
+			BaselineName: req.BaselineName,
+		})
+	}
+
+	results := make([]protocol.BaselineDiffResp, len(jobs))
+	const workers = 4
+	sem := make(chan struct{}, workers)
+	var wg sync.WaitGroup
+	for i, job := range jobs {
+		wg.Add(1)
+		go func(idx int, j protocol.BaselineDiffReq) {
+			defer wg.Done()
+			sem <- struct{}{}
+			defer func() { <-sem }()
+			r, derr := DiffBaseline(ctx, st, v, j)
+			if derr != nil {
+				results[idx] = protocol.BaselineDiffResp{
+					Scope:        j.Scope,
+					ClusterName:  j.ClusterName,
+					TenantName:   j.TenantName,
+					ErrorMessage: derr.Error(),
+				}
+				return
+			}
+			results[idx] = *r
+		}(i, job)
+	}
+	wg.Wait()
+
+	out := &protocol.BaselineBatchDiffResp{
+		TotalTargets: len(results),
+		Results:      results,
+	}
+	for _, r := range results {
+		if r.ErrorMessage != "" || r.NeedsWorkloadPrompt {
+			out.ErrorTargets++
+		} else if r.DriftCount > 0 || r.MissingCount > 0 {
+			out.DriftTargets++
+		} else {
+			out.CleanTargets++
+		}
+	}
+	return out, nil
+}
+
+// ExecuteBaselineFix applies user-selected dynamic parameters/variables for a SINGLE cluster or tenant,
+// enforcing strict EDIT_LEVEL safety guards, prod typed-target confirmation, and post-fix verification.
+func ExecuteBaselineFix(ctx context.Context, cfg *config.Config, st *store.Store, v *vault.Vault, req protocol.BaselineFixReq) (*protocol.BaselineFixResp, error) {
+	scope := strings.ToLower(strings.TrimSpace(req.Scope))
+	if scope == "" {
+		scope = "tenant"
+	}
+	if len(req.Items) == 0 {
+		return nil, fmt.Errorf("未选择任何待修复的参数项")
+	}
+
+	expectedConfirm := req.ClusterName
+	if scope == "tenant" {
+		if req.TenantName == "" {
+			return nil, fmt.Errorf("租户级修复必须指定 tenant_name")
+		}
+		expectedConfirm = fmt.Sprintf("%s/%s", req.ClusterName, req.TenantName)
+	}
+	if cfg.Env == config.EnvProd && strings.TrimSpace(req.ConfirmTarget) != expectedConfirm {
+		return nil, fmt.Errorf("生产环境安全拦截：执行在线修复必须精确输入确认目标 %q", expectedConfirm)
+	}
+
+	var db *sql.DB
+	var obMajor int
+	if scope == "cluster" {
+		c, err := st.GetClusterByName(req.ClusterName)
+		if err != nil || c == nil {
+			return nil, fmt.Errorf("集群 %q 不存在", req.ClusterName)
+		}
+		sysUser, sysPwd, err := decryptSysForBaseline(v, c, true)
+		if err != nil {
+			return nil, err
+		}
+		db, err = ob.OpenDB(ctx, c.OBProxyHost, c.OBProxyPort, sysUser, "sys", c.ClusterName, sysPwd, "")
+		sysPwd = ""
+		if err != nil {
+			return nil, fmt.Errorf("连接集群 %s sys 管理员失败: %w", c.ClusterName, err)
+		}
+		obMajor = ob.ParseMajorVersion(c.OBVersion)
+	} else {
+		t, c, err := st.GetTenantByKey(req.ClusterName, req.TenantName)
+		if err != nil || t == nil || c == nil {
+			return nil, fmt.Errorf("租户 %s/%s 不存在", req.ClusterName, req.TenantName)
+		}
+		adminUser, adminPwd, err := decryptTenantUserForBaseline(st, v, c, t, true)
+		if err != nil {
+			return nil, err
+		}
+		db, err = ob.OpenDB(ctx, c.OBProxyHost, c.OBProxyPort, adminUser, t.TenantName, c.ClusterName, adminPwd, "")
+		adminPwd = ""
+		if err != nil {
+			return nil, fmt.Errorf("连接租户 %s/%s 管理员失败: %w", c.ClusterName, t.TenantName, err)
+		}
+		obMajor = ob.ParseMajorVersion(c.OBVersion)
+	}
+	defer db.Close()
+
+	resp := &protocol.BaselineFixResp{
+		Scope:        scope,
+		ClusterName:  req.ClusterName,
+		TenantName:   req.TenantName,
+		BaselineName: req.BaselineName,
+	}
+
+	var rollbackLines []string
+	for _, sel := range req.Items {
+		res := protocol.BaselineFixItemResult{
+			ItemKind:  sel.ItemKind,
+			ParamName: sel.ParamName,
+			NewValue:  sel.ExpectedValue,
+		}
+
+		// Re-inspect live value & EDIT_LEVEL right before modifying (server-side hard guard)
+		var live liveParamValue
+		switch sel.ItemKind {
+		case "cluster_param":
+			if scope != "cluster" {
+				res.Status = "blocked"
+				res.Message = "租户级修复不允许修改 cluster_param"
+				resp.Blocked++
+				resp.Results = append(resp.Results, res)
+				continue
+			}
+			live = queryOBParameter(ctx, db, obMajor, sel.ParamName, "CLUSTER")
+		case "tenant_param":
+			if scope != "tenant" {
+				res.Status = "blocked"
+				res.Message = "集群级修复不允许修改 tenant_param"
+				resp.Blocked++
+				resp.Results = append(resp.Results, res)
+				continue
+			}
+			live = queryOBParameter(ctx, db, obMajor, sel.ParamName, "TENANT")
+		case "global_var":
+			if scope != "tenant" {
+				res.Status = "blocked"
+				res.Message = "集群级修复不允许修改 global_var"
+				resp.Blocked++
+				resp.Results = append(resp.Results, res)
+				continue
+			}
+			live = queryGlobalVar(ctx, db, sel.ParamName)
+			resp.HasGlobalVar = true
+		default:
+			res.Status = "blocked"
+			res.Message = "未知参数类型: " + sel.ItemKind
+			resp.Blocked++
+			resp.Results = append(resp.Results, res)
+			continue
+		}
+
+		res.OldValue = live.Value
+		canFix, blockReason := checkEditLevelFixable(sel.ItemKind, live)
+		if !canFix {
+			res.Status = "blocked"
+			res.Message = blockReason
+			resp.Blocked++
+			resp.Results = append(resp.Results, res)
+			continue
+		}
+
+		fixSQL := buildParamFixSQL(sel.ItemKind, sel.ParamName, sel.ExpectedValue)
+		rbSQL := ""
+		if live.Found {
+			rbSQL = buildParamFixSQL(sel.ItemKind, sel.ParamName, live.Value)
+		}
+		res.FixSQL = fixSQL
+		res.RollbackSQL = rbSQL
+
+		if _, err := db.ExecContext(ctx, fixSQL); err != nil {
+			res.Status = "failed"
+			res.Message = fmt.Sprintf("执行失败: %v", err)
+			resp.Failed++
+			resp.Results = append(resp.Results, res)
+			continue
+		}
+
+		// Re-query to verify effect
+		var after liveParamValue
+		switch sel.ItemKind {
+		case "cluster_param":
+			after = queryOBParameter(ctx, db, obMajor, sel.ParamName, "CLUSTER")
+		case "tenant_param":
+			after = queryOBParameter(ctx, db, obMajor, sel.ParamName, "TENANT")
+		case "global_var":
+			after = queryGlobalVar(ctx, db, sel.ParamName)
+		}
+		res.ActualAfter = after.Value
+		res.Verified = after.Found && ValuesEquivalent(sel.ExpectedValue, after.Value)
+		res.Status = "success"
+		if sel.ItemKind == "global_var" {
+			res.Message = "已生效（SET GLOBAL 仅对新建连接生效）"
+		} else {
+			res.Message = "已动态生效并复查通过"
+		}
+		if !res.Verified {
+			res.Message = fmt.Sprintf("SQL 执行成功但复查值为 %q（请人工核对）", after.Value)
+		}
+		resp.Succeeded++
+		if rbSQL != "" {
+			rollbackLines = append(rollbackLines, fmt.Sprintf("-- %s (%s -> %s)\n%s", sel.ParamName, sel.ExpectedValue, live.Value, rbSQL))
+		}
+		resp.Results = append(resp.Results, res)
+	}
+
+	resp.RollbackScript = formatSQLScript("本次变更回滚 SQL", req.ClusterName, req.TenantName, req.BaselineName, rollbackLines)
+	return resp, nil
+}
+
+func evaluateDiffItem(it protocol.BaselineItemInfo, live liveParamValue) protocol.BaselineDiffItem {
+	item := protocol.BaselineDiffItem{
+		ItemKind:      it.ItemKind,
+		ParamName:     it.ParamName,
+		ExpectedValue: it.ParamValue,
+		ActualValue:   live.Value,
+		EditLevel:     live.EditLevel,
+		Comment:       it.Comment,
+	}
+	if !live.Found {
+		item.Status = "MISSING"
+		item.CanOnlineFix = false
+		item.BlockReason = "目标库未查询到此参数/变量"
+		return item
+	}
+	if ValuesEquivalent(it.ParamValue, live.Value) {
+		item.Status = "MATCH"
+		item.CanOnlineFix = false
+		return item
+	}
+	item.Status = "DRIFT"
+	item.FixSQL = buildParamFixSQL(it.ItemKind, it.ParamName, it.ParamValue)
+	item.RollbackSQL = buildParamFixSQL(it.ItemKind, it.ParamName, live.Value)
+	canFix, reason := checkEditLevelFixable(it.ItemKind, live)
+	item.CanOnlineFix = canFix
+	item.BlockReason = reason
+	return item
+}
+
+func checkEditLevelFixable(itemKind string, live liveParamValue) (bool, string) {
+	if !live.Found {
+		return false, "目标库不存在此参数/变量"
+	}
+	if itemKind == "global_var" {
+		return true, ""
+	}
+	el := strings.ToUpper(strings.TrimSpace(live.EditLevel))
+	switch el {
+	case "READONLY":
+		return false, "READONLY 只读参数，禁止修改"
+	case "STATIC_EFFECTIVE":
+		return false, "STATIC_EFFECTIVE 静态参数（需重启 OBServer 生效），禁止在线勾选执行，请导出 SQL 走变更窗口"
+	default:
+		return true, ""
+	}
+}
+
+func accumulateDiffCounters(resp *protocol.BaselineDiffResp, item protocol.BaselineDiffItem, fixLines, rbLines *[]string) {
+	switch item.Status {
+	case "MATCH":
+		resp.MatchCount++
+	case "MISSING":
+		resp.MissingCount++
+	case "DRIFT":
+		resp.DriftCount++
+		if item.CanOnlineFix {
+			resp.FixableCount++
+		}
+		if item.FixSQL != "" {
+			prefix := fmt.Sprintf("-- [%s] %s: %s -> %s", item.EditLevel, item.ParamName, item.ActualValue, item.ExpectedValue)
+			if item.BlockReason != "" {
+				prefix += " (" + item.BlockReason + ")"
+			}
+			*fixLines = append(*fixLines, prefix+"\n"+item.FixSQL)
+		}
+		if item.RollbackSQL != "" {
+			*rbLines = append(*rbLines, fmt.Sprintf("-- 回滚 %s -> %s\n%s", item.ParamName, item.ActualValue, item.RollbackSQL))
+		}
+	}
+}
+
+func buildParamFixSQL(itemKind, name, val string) string {
+	safeName := strings.ReplaceAll(strings.TrimSpace(name), ";", "")
+	safeVal := strings.ReplaceAll(strings.TrimSpace(val), "'", "''")
+	if itemKind == "global_var" {
+		// Numeric values (non-empty, parseable as int/float without leading +) can be unquoted, otherwise single-quoted
+		if isPlainNumericVar(val) {
+			return fmt.Sprintf("SET GLOBAL %s = %s;", safeName, strings.TrimSpace(val))
+		}
+		return fmt.Sprintf("SET GLOBAL %s = '%s';", safeName, safeVal)
+	}
+	return fmt.Sprintf("ALTER SYSTEM SET %s = '%s';", safeName, safeVal)
+}
+
+func isPlainNumericVar(s string) bool {
+	t := strings.TrimSpace(s)
+	if t == "" || strings.HasPrefix(t, "+") || strings.Contains(t, ":") {
+		return false
+	}
+	_, err := strconv.ParseInt(t, 10, 64)
+	return err == nil
+}
+
+func formatSQLScript(title, cluster, tenant, baseline string, lines []string) string {
+	if len(lines) == 0 {
+		return ""
+	}
+	target := cluster
+	if tenant != "" {
+		target = cluster + "/" + tenant
+	}
+	var sb strings.Builder
+	fmt.Fprintf(&sb, "-- %s\n-- Target: %s | Baseline: %s\n\n", title, target, baseline)
+	for _, l := range lines {
+		sb.WriteString(l)
+		sb.WriteString("\n\n")
+	}
+	return sb.String()
+}
+
+func queryOBParameter(ctx context.Context, db *sql.DB, obMajor int, name, scope string) liveParamValue {
+	safe := strings.ReplaceAll(strings.TrimSpace(name), "'", "''")
+	if obMajor >= 4 {
+		var val, editLevel sql.NullString
+		q := fmt.Sprintf(`SELECT VALUE, EDIT_LEVEL FROM oceanbase.GV$OB_PARAMETERS WHERE NAME = '%s' LIMIT 1`, safe)
+		if scope != "" {
+			q = fmt.Sprintf(`SELECT VALUE, EDIT_LEVEL FROM oceanbase.GV$OB_PARAMETERS WHERE NAME = '%s' AND UPPER(SCOPE) = '%s' LIMIT 1`, safe, strings.ToUpper(scope))
+		}
+		if err := db.QueryRowContext(ctx, q).Scan(&val, &editLevel); err == nil && val.Valid {
+			el := strings.TrimSpace(editLevel.String)
+			if el == "" {
+				el = "DYNAMIC_EFFECTIVE"
+			}
+			return liveParamValue{Value: val.String, EditLevel: el, Found: true}
+		}
+		// Fallback without SCOPE filter or without EDIT_LEVEL column
+		var v2 sql.NullString
+		if err := db.QueryRowContext(ctx, fmt.Sprintf(`SELECT VALUE FROM oceanbase.GV$OB_PARAMETERS WHERE NAME = '%s' LIMIT 1`, safe)).Scan(&v2); err == nil && v2.Valid {
+			return liveParamValue{Value: v2.String, EditLevel: "DYNAMIC_EFFECTIVE", Found: true}
+		}
+	}
+
+	// OB 2.x / 3.x or fallback: SHOW PARAMETERS LIKE '<name>'
+	rows, err := db.QueryContext(ctx, fmt.Sprintf(`SHOW PARAMETERS LIKE '%s'`, safe))
+	if err != nil {
+		return liveParamValue{}
+	}
+	defer rows.Close()
+	cols, err := rows.Columns()
+	if err != nil || len(cols) == 0 {
+		return liveParamValue{}
+	}
+	valIdx, editIdx := -1, -1
+	for i, c := range cols {
+		lc := strings.ToLower(c)
+		if lc == "value" {
+			valIdx = i
+		} else if lc == "edit_level" {
+			editIdx = i
+		}
+	}
+	if valIdx < 0 {
+		return liveParamValue{}
+	}
+	if rows.Next() {
+		raw := make([]sql.NullString, len(cols))
+		ptrs := make([]any, len(cols))
+		for i := range raw {
+			ptrs[i] = &raw[i]
+		}
+		if err := rows.Scan(ptrs...); err == nil && raw[valIdx].Valid {
+			el := "DYNAMIC_EFFECTIVE"
+			if editIdx >= 0 && raw[editIdx].Valid && strings.TrimSpace(raw[editIdx].String) != "" {
+				el = strings.TrimSpace(raw[editIdx].String)
+			}
+			return liveParamValue{Value: raw[valIdx].String, EditLevel: el, Found: true}
+		}
+	}
+	return liveParamValue{}
+}
+
+func queryGlobalVar(ctx context.Context, db *sql.DB, name string) liveParamValue {
+	safe := strings.ReplaceAll(strings.TrimSpace(name), "'", "''")
+	var k, v sql.NullString
+	if err := db.QueryRowContext(ctx, fmt.Sprintf(`SHOW GLOBAL VARIABLES LIKE '%s'`, safe)).Scan(&k, &v); err == nil && v.Valid {
+		return liveParamValue{Value: v.String, EditLevel: "DYNAMIC_GLOBAL_VAR", Found: true}
+	}
+	return liveParamValue{}
+}
+
+func decryptSysForBaseline(v *vault.Vault, c *store.ClusterRecord, requireAdmin bool) (string, string, error) {
+	if !requireAdmin && c.SysROUser != "" && len(c.SysROPwdCiphertext) > 0 {
+		pt, err := v.Decrypt(c.SysROPwdCiphertext, c.SysROPwdNonce, vault.ClusterSysAAD(c.ClusterName, c.SysROUser))
+		if err == nil {
+			p := string(pt)
+			vault.ZeroBytes(pt)
+			return c.SysROUser, p, nil
+		}
+	}
+	u := c.SysUser
+	if u == "" {
+		u = "root"
+	}
+	if len(c.SysPwdCiphertext) == 0 {
+		return "", "", fmt.Errorf("集群 %s 未纳管 sys 管理员凭据，请先执行 obx cluster set-sys %s", c.ClusterName, c.ClusterName)
+	}
+	pt, err := v.Decrypt(c.SysPwdCiphertext, c.SysPwdNonce, vault.ClusterSysAAD(c.ClusterName, u))
+	if err != nil {
+		return "", "", fmt.Errorf("解密集群 %s sys 凭据失败: %w", c.ClusterName, err)
+	}
+	p := string(pt)
+	vault.ZeroBytes(pt)
+	return u, p, nil
+}
+
+func decryptTenantUserForBaseline(st *store.Store, v *vault.Vault, c *store.ClusterRecord, t *store.TenantRecord, requireAdmin bool) (string, string, error) {
+	acc, err := st.GetAccount(t.ID, "admin")
+	if err != nil {
+		return "", "", err
+	}
+	if (acc == nil || acc.CredentialStatus != "managed") && !requireAdmin {
+		acc, err = st.GetAccount(t.ID, "readonly")
+		if err != nil {
+			return "", "", err
+		}
+	}
+	if acc == nil || acc.CredentialStatus != "managed" {
+		if requireAdmin {
+			return "", "", fmt.Errorf("租户 %s/%s 缺少已纳管的管理员(admin)账号，无法执行在线修复", c.ClusterName, t.TenantName)
+		}
+		return "", "", fmt.Errorf("租户 %s/%s 缺少已纳管的管理员或只读账号，无法巡检", c.ClusterName, t.TenantName)
+	}
+	pt, err := v.Decrypt(acc.PwdCiphertext, acc.PwdNonce, vault.AccountAAD(c.ClusterName, t.TenantName, acc.Username))
+	if err != nil {
+		return "", "", fmt.Errorf("解密账号 %s 凭据失败: %w", acc.Username, err)
+	}
+	p := string(pt)
+	vault.ZeroBytes(pt)
+	return acc.Username, p, nil
+}

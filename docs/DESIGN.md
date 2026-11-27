@@ -403,11 +403,20 @@ obtool/
 
 ### 4.6 基线漂移巡检（Diff）与操作审计（仅 `admin`）
 
-#### 4.6.1 基线漂移巡检（`obx baseline diff`）
-- 读取指定租户（或全量/按标签筛选的多个租户）当前实际参数与全局变量：
-  - OB 4.x：`oceanbase.GV$OB_PARAMETERS` + `SHOW GLOBAL VARIABLES`
+#### 4.6.1 基线漂移巡检与受控对齐修复（`obx baseline diff`）
+- **覆盖层级与范围**：同时支持**集群级参数**（通过 `sys` 租户巡检）与**租户级参数 + 全局变量**；支持单目标深查与整集群/全量租户并发批量巡检总览（支持一键导出 `.xlsx` / `.csv` 多 Sheet 巡检报告）。
+  - OB 4.x：`oceanbase.GV$OB_PARAMETERS`（同步读取 `EDIT_LEVEL`）+ `SHOW GLOBAL VARIABLES`
   - OB 2.x/3.x：`SHOW PARAMETERS` + `SHOW GLOBAL VARIABLES`
-- 自动从元库加载该租户对应的 **`OB 版本 × 兼容模式 × 场景（TP / AP）`** 租户基线（不区分 `prod`/`test`），逐项比对输出 `MATCH` / `DRIFT`（当前值 vs 期望值）/ `MISSING`，支持表格高亮与 JSON 输出，用于发布前核查与周期性配置审计（默认只读，不自动修改线上参数）。
+- **版本演进与匹配规则**：
+  - **OB `< 4.4`（2.x / 3.x / 4.2 / 4.3）**：参数与基线不区分 TP/AP，统一按 `OB 版本 × 兼容模式 (mysql/oracle)`（`workload_type = common`）匹配，存量老租户零打标成本；集群级基线按 `OB 版本` 匹配。
+  - **OB `>= 4.4`（融合版）**：以租户自身独立的 `tenants.workload_type`（`tp` / `ap`）为唯一准绳匹配基线（绝不盲目从集群继承掩盖错放）；未标定的 4.4 租户巡检时主动提示选择一次并入库；单次巡检均支持 `--baseline <name>` 临时覆盖。
+- **语义等价比对与透明呈现**：
+  - 内置 OceanBase 语义等价归一（字节单位 `1G == 1024M`、布尔 `ON == 1 == true`、时间单位与大小写不敏感），杜绝格式差异导致假漂移；
+  - 逐项输出 `MATCH` / `DRIFT`（当前值 vs 期望值）/ `MISSING`，原样透明展示全部差异（不做隐藏豁免白名单，由 DBA 自行识别跳过合法例外）。
+- **复选框多选受控修复与严格安全护栏**：
+  - 修复仅限钻取到**单个集群或单个租户**内执行，绝不跨多租户一键盲改；支持 Space 多选勾选 1 项或多项，也支持一键导出「修复 SQL + 回滚 SQL」用于变更单审批；
+  - 自动按 `EDIT_LEVEL` 分级：`DYNAMIC_EFFECTIVE` / `global_var` 允许勾选在线修复（`SET GLOBAL` 注明对新建连接生效）；`STATIC_EFFECTIVE`（需重启 OBServer 生效）标黄禁止直接在线勾选执行（仅写入导出 SQL）；`READONLY` 标灰禁选；
+  - 执行前展示「逐项变更前后值对比 + 修复 SQL + 回滚 SQL」，生产环境强制手工输入目标名（`<cluster/tenant>` 或 `<cluster>`）二次确认；执行后自动回查验证生效并完整写入 `audit_logs`（`baseline.fix`）。
 
 #### 4.6.2 操作审计（`obx audit`）
 - 覆盖全部关键事件：`auth.denied`（越权拦截）、`conn.open` / `conn.close`、`exec.sql`、`transfer.dump` / `transfer.load`、`tenant.create` / `tenant.remediate`、`onboard.scan` / `onboard.apply`、`secret.reveal`、`key.rotate`、`config.change`。

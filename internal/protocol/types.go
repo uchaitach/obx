@@ -165,6 +165,7 @@ type TenantSummary struct {
 	IsSystem      bool             `json:"is_system,omitempty"`
 	OBVersion     string           `json:"ob_version"`
 	CompatMode    string           `json:"compat_mode"`
+	WorkloadType  string           `json:"workload_type,omitempty"`
 	Alias         string           `json:"alias"`
 	Tags          string           `json:"tags"`
 	Status        string           `json:"status"`
@@ -826,4 +827,109 @@ type TransferTaskLogsResp struct {
 	ProgressLine string `json:"progress_line,omitempty"`
 	Content      string `json:"content"`
 	Truncated    bool   `json:"truncated,omitempty"`
+}
+
+// --- Baseline Drift Inspection (Diff) & Controlled Alignment Fix ---
+
+type UpdateTenantWorkloadReq struct {
+	ClusterName  string `json:"cluster_name"`
+	TenantName   string `json:"tenant_name"`
+	WorkloadType string `json:"workload_type"` // tp | ap | common
+}
+
+type BaselineDiffReq struct {
+	Scope        string `json:"scope"`                   // tenant | cluster (default: tenant)
+	ClusterName  string `json:"cluster_name"`
+	TenantName   string `json:"tenant_name,omitempty"`   // required when scope == tenant
+	BaselineName string `json:"baseline_name,omitempty"` // optional explicit override
+	WorkloadType string `json:"workload_type,omitempty"` // optional temporary override for OB >= 4.4
+}
+
+type BaselineDiffItem struct {
+	ItemKind      string `json:"item_kind"`                // cluster_param | tenant_param | global_var
+	ParamName     string `json:"param_name"`
+	ExpectedValue string `json:"expected_value"`
+	ActualValue   string `json:"actual_value"`
+	Status        string `json:"status"`                   // MATCH | DRIFT | MISSING
+	EditLevel     string `json:"edit_level"`               // DYNAMIC_EFFECTIVE | STATIC_EFFECTIVE | READONLY | DYNAMIC_GLOBAL_VAR
+	CanOnlineFix  bool   `json:"can_online_fix"`
+	BlockReason   string `json:"block_reason,omitempty"`
+	FixSQL        string `json:"fix_sql,omitempty"`
+	RollbackSQL   string `json:"rollback_sql,omitempty"`
+	Comment       string `json:"comment,omitempty"`
+}
+
+type BaselineDiffResp struct {
+	Scope               string             `json:"scope"` // tenant | cluster
+	ClusterName         string             `json:"cluster_name"`
+	TenantName          string             `json:"tenant_name,omitempty"`
+	SystemAlias         string             `json:"system_alias,omitempty"`
+	OBVersion           string             `json:"ob_version"`
+	CompatMode          string             `json:"compat_mode,omitempty"`
+	WorkloadType        string             `json:"workload_type,omitempty"`
+	NeedsWorkloadPrompt bool               `json:"needs_workload_prompt,omitempty"`
+	BaselineName        string             `json:"baseline_name"`
+	MatchCount          int                `json:"match_count"`
+	DriftCount          int                `json:"drift_count"`
+	MissingCount        int                `json:"missing_count"`
+	FixableCount        int                `json:"fixable_count"`
+	Items               []BaselineDiffItem `json:"items"`
+	FullFixSQL          string             `json:"full_fix_sql,omitempty"`
+	FullRollbackSQL     string             `json:"full_rollback_sql,omitempty"`
+	ErrorMessage        string             `json:"error_message,omitempty"`
+}
+
+type BaselineBatchDiffReq struct {
+	ClusterName    string `json:"cluster_name,omitempty"` // empty = all managed clusters/tenants
+	IncludeCluster bool   `json:"include_cluster"`        // also inspect cluster-level params
+	BaselineName   string `json:"baseline_name,omitempty"`
+}
+
+type BaselineBatchDiffResp struct {
+	TotalTargets int                `json:"total_targets"`
+	CleanTargets int                `json:"clean_targets"`
+	DriftTargets int                `json:"drift_targets"`
+	ErrorTargets int                `json:"error_targets"`
+	Results      []BaselineDiffResp `json:"results"`
+}
+
+type BaselineFixSelection struct {
+	ItemKind      string `json:"item_kind"`
+	ParamName     string `json:"param_name"`
+	ExpectedValue string `json:"expected_value"`
+}
+
+type BaselineFixReq struct {
+	Scope         string                 `json:"scope"` // tenant | cluster
+	ClusterName   string                 `json:"cluster_name"`
+	TenantName    string                 `json:"tenant_name,omitempty"`
+	BaselineName  string                 `json:"baseline_name,omitempty"`
+	ConfirmTarget string                 `json:"confirm_target"` // required in prod: "<cluster>" or "<cluster>/<tenant>"
+	Items         []BaselineFixSelection `json:"items"`
+}
+
+type BaselineFixItemResult struct {
+	ItemKind    string `json:"item_kind"`
+	ParamName   string `json:"param_name"`
+	OldValue    string `json:"old_value"`
+	NewValue    string `json:"new_value"`
+	ActualAfter string `json:"actual_after,omitempty"`
+	Status      string `json:"status"` // success | blocked | failed
+	Verified    bool   `json:"verified"`
+	FixSQL      string `json:"fix_sql,omitempty"`
+	RollbackSQL string `json:"rollback_sql,omitempty"`
+	Message     string `json:"message,omitempty"`
+}
+
+type BaselineFixResp struct {
+	Scope           string                  `json:"scope"`
+	ClusterName     string                  `json:"cluster_name"`
+	TenantName      string                  `json:"tenant_name,omitempty"`
+	BaselineName    string                  `json:"baseline_name,omitempty"`
+	Succeeded       int                     `json:"succeeded"`
+	Failed          int                     `json:"failed"`
+	Blocked         int                     `json:"blocked"`
+	HasGlobalVar    bool                    `json:"has_global_var,omitempty"`
+	Results         []BaselineFixItemResult `json:"results"`
+	RollbackScript  string                  `json:"rollback_script,omitempty"`
 }

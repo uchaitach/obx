@@ -228,6 +228,31 @@ func defaultBaselineProfiles() []protocol.BaselineProfileInfo {
 			},
 		)
 	}
+	// OB < 4.4 unified (version x compat_mode) common baselines for drift inspection (no TP/AP split required)
+	for _, ver := range []string{"4.2", "4.3"} {
+		out = append(out,
+			protocol.BaselineProfileInfo{
+				Name:         fmt.Sprintf("ob%s-mysql", ver),
+				Scope:        "tenant",
+				OBVersion:    ver,
+				CompatMode:   "mysql",
+				WorkloadType: "common",
+				IsDefault:    true,
+				Description:  fmt.Sprintf("OB %s MySQL 模式通用租户基线（< 4.4 不区分 TP/AP）", ver),
+				Items:        tpMySQLParams,
+			},
+			protocol.BaselineProfileInfo{
+				Name:         fmt.Sprintf("ob%s-oracle", ver),
+				Scope:        "tenant",
+				OBVersion:    ver,
+				CompatMode:   "oracle",
+				WorkloadType: "common",
+				IsDefault:    true,
+				Description:  fmt.Sprintf("OB %s Oracle 模式通用租户基线（< 4.4 不区分 TP/AP）", ver),
+				Items:        tpOracleParams,
+			},
+		)
+	}
 	return out
 }
 
@@ -568,6 +593,75 @@ func (s *Store) MatchTenantBaseline(obVersion, compatMode, workloadType string) 
 		return &all[0], nil
 	}
 	return nil, nil
+}
+
+// IsVersionAtLeast44 reports whether obVersion is OceanBase 4.4 or higher (unified TP/AP engine).
+func IsVersionAtLeast44(obVersion string) bool {
+	v := strings.TrimPrefix(strings.TrimSpace(obVersion), "v")
+	parts := strings.Split(v, ".")
+	if len(parts) < 2 {
+		return false
+	}
+	var maj, min int
+	_, _ = fmt.Sscanf(parts[0], "%d", &maj)
+	_, _ = fmt.Sscanf(parts[1], "%d", &min)
+	if maj != 4 {
+		return maj > 4
+	}
+	return min >= 4
+}
+
+// MatchClusterBaseline matches a cluster-scope baseline by OB major.minor version, falling back to default cluster baseline.
+func (s *Store) MatchClusterBaseline(obVersion string) (*protocol.BaselineProfileInfo, error) {
+	mm := extractMajorMinor(obVersion)
+	list, err := s.ListBaselineProfiles("cluster", mm, "", "")
+	if err != nil {
+		return nil, err
+	}
+	if len(list) > 0 {
+		return &list[0], nil
+	}
+	all, err := s.ListBaselineProfiles("cluster", "", "", "")
+	if err != nil {
+		return nil, err
+	}
+	if len(all) > 0 {
+		return &all[0], nil
+	}
+	return nil, nil
+}
+
+// MatchTenantBaselineForDiff follows production version rules:
+// - OB < 4.4: matches by (version x compat_mode) with workload_type='common' (no TP/AP split).
+// - OB >= 4.4: requires the tenant's own explicit workload_type ('tp' or 'ap'); if unset, returns needsWorkload=true.
+func (s *Store) MatchTenantBaselineForDiff(obVersion, compatMode, tenantWorkload string) (bp *protocol.BaselineProfileInfo, needsWorkload bool, err error) {
+	mm := extractMajorMinor(obVersion)
+	if IsVersionAtLeast44(obVersion) {
+		wl := strings.ToLower(strings.TrimSpace(tenantWorkload))
+		if wl != "tp" && wl != "ap" {
+			return nil, true, nil
+		}
+		bp, err = s.MatchTenantBaseline(obVersion, compatMode, wl)
+		return bp, false, err
+	}
+
+	if list, lerr := s.ListBaselineProfiles("tenant", mm, compatMode, "common"); lerr != nil {
+		return nil, false, lerr
+	} else if len(list) > 0 {
+		return &list[0], false, nil
+	}
+	if list, lerr := s.ListBaselineProfiles("tenant", "", compatMode, "common"); lerr != nil {
+		return nil, false, lerr
+	} else if len(list) > 0 {
+		return &list[0], false, nil
+	}
+	if list, lerr := s.ListBaselineProfiles("tenant", mm, compatMode, ""); lerr != nil {
+		return nil, false, lerr
+	} else if len(list) > 0 {
+		return &list[0], false, nil
+	}
+	bp, err = s.MatchTenantBaseline(obVersion, compatMode, "tp")
+	return bp, false, err
 }
 
 func extractMajorMinor(ver string) string {

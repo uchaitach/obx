@@ -475,6 +475,7 @@ func persistTenantAndAdmin(st *store.Store, v *vault.Vault, cluster store.Cluste
 		ClusterID:     cluster.ID,
 		TenantName:    plan.TenantName,
 		CompatMode:    plan.CompatMode,
+		WorkloadType:  plan.WorkloadType,
 		Alias:         plan.SystemAlias,
 		Tags:          plan.WorkloadType,
 		Status:        "active",

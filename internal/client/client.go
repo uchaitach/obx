@@ -372,6 +372,28 @@ func (c *Client) CaptureBaseline(ctx context.Context, req protocol.BaselineCaptu
 	return &out, err
 }
 
+func (c *Client) DiffBaseline(ctx context.Context, req protocol.BaselineDiffReq) (*protocol.BaselineDiffResp, error) {
+	var out protocol.BaselineDiffResp
+	err := c.doJSONWithTimeout(ctx, 2*time.Minute, http.MethodPost, "/v1/baselines/diff", req, &out)
+	return &out, err
+}
+
+func (c *Client) BatchDiffBaseline(ctx context.Context, req protocol.BaselineBatchDiffReq) (*protocol.BaselineBatchDiffResp, error) {
+	var out protocol.BaselineBatchDiffResp
+	err := c.doJSONWithTimeout(ctx, 5*time.Minute, http.MethodPost, "/v1/baselines/diff-batch", req, &out)
+	return &out, err
+}
+
+func (c *Client) FixBaseline(ctx context.Context, req protocol.BaselineFixReq) (*protocol.BaselineFixResp, error) {
+	var out protocol.BaselineFixResp
+	err := c.doJSONWithTimeout(ctx, 3*time.Minute, http.MethodPost, "/v1/baselines/fix", req, &out)
+	return &out, err
+}
+
+func (c *Client) UpdateTenantWorkload(ctx context.Context, req protocol.UpdateTenantWorkloadReq) error {
+	return c.doJSON(ctx, http.MethodPost, "/v1/tenants/workload", req, nil)
+}
+
 func (c *Client) ExportTemplateBundle(ctx context.Context) (*protocol.TemplateBundle, error) {
 	var out protocol.TemplateBundle
 	err := c.doJSON(ctx, http.MethodGet, "/v1/templates/bundle", nil, &out)

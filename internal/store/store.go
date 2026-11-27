@@ -79,6 +79,15 @@ func migrateSchema(db *sql.DB) error {
 			}
 		}
 	}
+	tCols, err := tableColumns(db, "tenants")
+	if err != nil {
+		return err
+	}
+	if !tCols["workload_type"] {
+		if _, err := db.Exec(`ALTER TABLE tenants ADD COLUMN workload_type TEXT NOT NULL DEFAULT ''`); err != nil {
+			return fmt.Errorf("add column tenants.workload_type: %w", err)
+		}
+	}
 	return nil
 }
 
@@ -522,6 +531,7 @@ type TenantRecord struct {
 	ClusterName   string
 	TenantName    string
 	CompatMode    string
+	WorkloadType  string // "" | common | tp | ap (independent per tenant, required for OB >= 4.4)
 	Alias         string
 	Tags          string
 	Status        string
@@ -536,15 +546,16 @@ func (s *Store) UpsertTenant(t TenantRecord) (int64, error) {
 		t.OnboardSource = "onboarded"
 	}
 	_, err := s.db.Exec(`
-		INSERT INTO tenants (cluster_id, tenant_name, compat_mode, alias, tags, status, onboard_source, updated_at)
-		VALUES (?, ?, ?, ?, ?, ?, ?, CURRENT_TIMESTAMP)
+		INSERT INTO tenants (cluster_id, tenant_name, compat_mode, workload_type, alias, tags, status, onboard_source, updated_at)
+		VALUES (?, ?, ?, ?, ?, ?, ?, ?, CURRENT_TIMESTAMP)
 		ON CONFLICT(cluster_id, tenant_name) DO UPDATE SET
 			compat_mode = excluded.compat_mode,
+			workload_type = CASE WHEN excluded.workload_type != '' THEN excluded.workload_type ELSE tenants.workload_type END,
 			alias = CASE WHEN excluded.alias != '' THEN excluded.alias ELSE tenants.alias END,
 			tags = CASE WHEN excluded.tags != '' THEN excluded.tags ELSE tenants.tags END,
 			status = excluded.status,
 			updated_at = CURRENT_TIMESTAMP
-	`, t.ClusterID, t.TenantName, strings.ToLower(t.CompatMode), t.Alias, t.Tags, t.Status, t.OnboardSource)
+	`, t.ClusterID, t.TenantName, strings.ToLower(t.CompatMode), strings.ToLower(strings.TrimSpace(t.WorkloadType)), t.Alias, t.Tags, t.Status, t.OnboardSource)
 	if err != nil {
 		return 0, err
 	}
@@ -553,18 +564,39 @@ func (s *Store) UpsertTenant(t TenantRecord) (int64, error) {
 	return id, err
 }
 
+func (s *Store) UpdateTenantWorkloadType(clusterName, tenantName, workloadType string) error {
+	wl := strings.ToLower(strings.TrimSpace(workloadType))
+	if wl != "" && wl != "common" && wl != "tp" && wl != "ap" {
+		return fmt.Errorf("invalid workload_type %q (must be tp, ap, or common)", workloadType)
+	}
+	res, err := s.db.Exec(`
+		UPDATE tenants SET workload_type = ?, updated_at = CURRENT_TIMESTAMP
+		WHERE tenant_name = ? AND cluster_id = (SELECT id FROM clusters WHERE cluster_name = ?)
+	`, wl, tenantName, clusterName)
+	if err != nil {
+		return err
+	}
+	n, _ := res.RowsAffected()
+	if n == 0 {
+		return fmt.Errorf("tenant %s/%s not found", clusterName, tenantName)
+	}
+	return nil
+}
+
 func (s *Store) GetTenantByKey(clusterName, tenantName string) (*TenantRecord, *ClusterRecord, error) {
 	var t TenantRecord
 	var c ClusterRecord
 	err := s.db.QueryRow(`
-		SELECT t.id, t.cluster_id, c.cluster_name, t.tenant_name, t.compat_mode, t.alias, t.tags, t.status, t.onboard_source,
-		       c.id, c.cluster_name, c.source_type, c.ob_version, c.obproxy_host, c.obproxy_port, c.sys_user, c.sys_pwd_ciphertext, c.sys_pwd_nonce, c.bound_tool_version
+		SELECT t.id, t.cluster_id, c.cluster_name, t.tenant_name, t.compat_mode, t.workload_type, t.alias, t.tags, t.status, t.onboard_source,
+		       c.id, c.cluster_name, c.source_type, c.ob_version, c.obproxy_host, c.obproxy_port, c.sys_user, c.sys_pwd_ciphertext, c.sys_pwd_nonce,
+		       c.sys_ro_user, c.sys_ro_pwd_ciphertext, c.sys_ro_pwd_nonce, c.bound_tool_version
 		FROM tenants t
 		JOIN clusters c ON t.cluster_id = c.id
 		WHERE c.cluster_name = ? AND t.tenant_name = ?
 	`, clusterName, tenantName).Scan(
-		&t.ID, &t.ClusterID, &t.ClusterName, &t.TenantName, &t.CompatMode, &t.Alias, &t.Tags, &t.Status, &t.OnboardSource,
-		&c.ID, &c.ClusterName, &c.SourceType, &c.OBVersion, &c.OBProxyHost, &c.OBProxyPort, &c.SysUser, &c.SysPwdCiphertext, &c.SysPwdNonce, &c.BoundToolVersion,
+		&t.ID, &t.ClusterID, &t.ClusterName, &t.TenantName, &t.CompatMode, &t.WorkloadType, &t.Alias, &t.Tags, &t.Status, &t.OnboardSource,
+		&c.ID, &c.ClusterName, &c.SourceType, &c.OBVersion, &c.OBProxyHost, &c.OBProxyPort, &c.SysUser, &c.SysPwdCiphertext, &c.SysPwdNonce,
+		&c.SysROUser, &c.SysROPwdCiphertext, &c.SysROPwdNonce, &c.BoundToolVersion,
 	)
 	if errors.Is(err, sql.ErrNoRows) {
 		return nil, nil, nil
@@ -716,7 +748,7 @@ func normalizeRoleShortcut(in string) string {
 
 func (s *Store) ListTenantsWithAccounts(osUID uint32) ([]protocol.TenantSummary, error) {
 	rows, err := s.db.Query(`
-		SELECT t.id, t.cluster_id, c.cluster_name, t.tenant_name, c.ob_version, t.compat_mode,
+		SELECT t.id, t.cluster_id, c.cluster_name, t.tenant_name, c.ob_version, t.compat_mode, t.workload_type,
 		       t.alias, t.tags, t.status, t.onboard_source,
 		       COALESCE(u.use_count, 0), u.last_used
 		FROM tenants t
@@ -735,7 +767,7 @@ func (s *Store) ListTenantsWithAccounts(osUID uint32) ([]protocol.TenantSummary,
 		var ts protocol.TenantSummary
 		var lastUsed sql.NullTime
 		if err := rows.Scan(
-			&ts.ID, &ts.ClusterID, &ts.ClusterName, &ts.TenantName, &ts.OBVersion, &ts.CompatMode,
+			&ts.ID, &ts.ClusterID, &ts.ClusterName, &ts.TenantName, &ts.OBVersion, &ts.CompatMode, &ts.WorkloadType,
 			&ts.Alias, &ts.Tags, &ts.Status, &ts.OnboardSource, &ts.UseCount, &lastUsed,
 		); err != nil {
 			return nil, err

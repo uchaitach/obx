@@ -40,13 +40,13 @@ func TestProvisionStoreTemplatesBaselinesAndJobs(t *testing.T) {
 		t.Fatalf("role template update mismatch: %+v err=%v", gotRO, err)
 	}
 
-	// 2. Seeded baselines (3 versions x 5 profiles = 15)
+	// 2. Seeded baselines (3 versions x 5 profiles + 4 common baselines for 4.2/4.3 = 19)
 	allBase, err := st.ListBaselineProfiles("", "", "", "")
 	if err != nil {
 		t.Fatalf("list baselines: %v", err)
 	}
-	if len(allBase) != 15 {
-		t.Fatalf("expected 15 seeded baselines (4.2/4.3/4.4 x cluster+4 tenant), got %d", len(allBase))
+	if len(allBase) != 19 {
+		t.Fatalf("expected 19 seeded baselines, got %d", len(allBase))
 	}
 
 	matched43TP, err := st.MatchTenantBaseline("4.3.5.3", "mysql", "tp")

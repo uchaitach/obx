@@ -46,6 +46,7 @@ CREATE TABLE IF NOT EXISTS tenants (
     cluster_id      INTEGER NOT NULL REFERENCES clusters(id) ON DELETE CASCADE,
     tenant_name     TEXT NOT NULL,
     compat_mode     TEXT NOT NULL CHECK (compat_mode IN ('mysql', 'oracle')),
+    workload_type   TEXT NOT NULL DEFAULT '',
     alias           TEXT NOT NULL DEFAULT '',
     tags            TEXT NOT NULL DEFAULT '',
     status          TEXT NOT NULL DEFAULT 'active' CHECK (status IN ('active', 'disabled')),
