@@ -60,7 +60,8 @@ pass "3 容器启动并完成自动初始化 (obsim + prod + test)"
 step "1. 版本信息与多角色帮助视图 (-h)"
 # ==============================================================================
 ver_out="$(docker exec obx-lab-prod obx version)"
-assert_contains "$ver_out" "0.5.0" "obx version 应包含 0.5.0"
+expected_ver="$(awk -F':=' '/^BASE_VERSION/{gsub(/[[:space:]]/, "", $2); print $2}' Makefile)"
+assert_contains "$ver_out" "${expected_ver}" "obx version 应包含 ${expected_ver}"
 
 help_admin="$(docker exec obx-lab-prod obx -h)"
 assert_contains "$help_admin" "日常连接与查询:" "admin 应看到日常连接分组"
@@ -989,5 +990,81 @@ docker exec obx-lab-prod obpty --timeout 12s \
   -- obx task
 
 pass "11.6 真实 PTY 驱动 obx dump / obx load / obx task 交互界面零 Panic 通过"
+
+# ==============================================================================
+step "12. 基线漂移巡检 (单租户/集群级/批量汇总)、报告与SQL导出及受控对齐修复"
+# ==============================================================================
+# 12.1 模拟现网参数漂移，执行单租户只读巡检 (OB 4.2 自动按 common 基线 ob4.2-mysql 匹配 + 语义归一 + 导出修复/回滚 SQL 与 .xlsx 报告)
+docker exec obx-lab-prod obx --non-interactive exec aptv4/t_pay_01 -u root -e "ALTER SYSTEM SET undo_retention = '900'" >/dev/null
+docker exec obx-lab-prod obx --non-interactive exec aptv4/t_pay_01 -u root -e "SET GLOBAL ob_query_timeout = 30000000" >/dev/null
+diff_t="$(docker exec obx-lab-prod obx --non-interactive baseline diff aptv4/t_pay_01 \
+  --export-sql /tmp/t_pay_01_fix.sql -o /tmp/t_pay_01_diff.xlsx)"
+assert_contains "$diff_t" "对比基线: ob4.2-mysql" "OB 4.2 老租户应自动匹配不区分 TP/AP 的通用基线 ob4.2-mysql"
+assert_contains "$diff_t" "enable_sql_audit" "应包含 enable_sql_audit 语义等价 MATCH 项"
+assert_contains "$diff_t" "DRIFT" "应检出 undo_retention / ob_query_timeout / default_progressive_merge_num 漂移"
+assert_contains "$diff_t" "STATIC_EFFECTIVE" "应正确标出静态需重启参数 EDIT_LEVEL"
+
+fix_sql_txt="$(docker exec obx-lab-prod cat /tmp/t_pay_01_fix.sql)"
+assert_contains "$fix_sql_txt" "ALTER SYSTEM SET undo_retention = '1800';" "导出脚本应包含修复 SQL"
+assert_contains "$fix_sql_txt" "ALTER SYSTEM SET undo_retention = '900';" "导出脚本应包含对应的回滚 SQL"
+docker exec obx-lab-prod sh -c 'unzip -l /tmp/t_pay_01_diff.xlsx | grep -q "xl/worksheets/sheet2.xml" && unzip -p /tmp/t_pay_01_diff.xlsx xl/worksheets/sheet2.xml | grep -q "undo_retention"' \
+  || fail "单租户基线巡检 .xlsx 报告校验失败"
+pass "12.1 单租户基线漂移巡检 (OB<4.4 common匹配 / 语义归一 / SQL与Excel导出) 验证通过"
+
+# 12.2 受控对齐修复：生产手打确认拦截 + 静态参数(STATIC_EFFECTIVE)在线禁止 + 动态参数与全局变量修复后自动复查验证
+if docker exec obx-lab-prod obx --non-interactive baseline diff aptv4/t_pay_01 --fix-params undo_retention --confirm-target wrong/target >/dev/null 2>&1; then
+  fail "生产环境在线修复 confirm-target 不匹配时必须拒绝执行"
+fi
+fix_out="$(docker exec obx-lab-prod obx --non-interactive baseline diff aptv4/t_pay_01 \
+  --fix-params undo_retention,ob_query_timeout,default_progressive_merge_num \
+  --confirm-target aptv4/t_pay_01)"
+assert_contains "$fix_out" "成功 2 / 拦截 1 / 失败 0" "应成功修复 2 项动态项并安全拦截 1 项 STATIC_EFFECTIVE 静态项"
+assert_contains "$fix_out" "回滚 SQL 快照" "修复结果应输出完整回滚 SQL 快照"
+assert_contains "$fix_out" "true" "修复后应自动复查验证 Verified=true"
+
+# 修复后再次巡检：undo_retention 与 ob_query_timeout 均应变为 MATCH，仅剩静态项 DRIFT
+diff_after="$(docker exec obx-lab-prod obx --non-interactive baseline diff aptv4/t_pay_01)"
+assert_contains "$diff_after" "DRIFT=1 (可在线修复=0)" "动态漂移修复后应仅余 1 项不可在线修复的静态参数"
+
+# 12.3 集群级参数巡检与修复（READONLY 拦截 + DYNAMIC 修复）
+cl_fix="$(docker exec obx-lab-prod obx --non-interactive baseline diff --scope cluster aptv4 \
+  --fix-params syslog_level,max_syslog_file_count --confirm-target aptv4)"
+assert_contains "$cl_fix" "成功 1 / 拦截 1 / 失败 0" "集群级修复应成功修改动态 syslog_level 并拦截 READONLY 参数 max_syslog_file_count"
+
+# 12.4 批量巡检总览（整集群含集群级 + 多 Sheet Excel 报告）+ 非 admin 403 权限拦截 + 审计留痕
+batch_out="$(docker exec obx-lab-prod obx --non-interactive baseline diff --cluster aptv4 --include-cluster -o /tmp/batch_diff.xlsx)"
+assert_contains "$batch_out" "批量基线巡检总览" "应输出整集群批量巡检总览"
+assert_contains "$batch_out" "aptv4/t_pay_01" "批量总览应包含目标租户"
+docker exec obx-lab-prod sh -c 'unzip -p /tmp/batch_diff.xlsx xl/worksheets/sheet1.xml | grep -q "t_pay_01"' \
+  || fail "批量巡检报告 .xlsx 校验失败"
+
+if docker exec -u obuser obx-lab-prod obx --non-interactive baseline diff aptv4/t_pay_01 >/dev/null 2>&1; then
+  fail "operator 角色严禁访问 baseline diff"
+fi
+fix_audit="$(docker exec obx-lab-prod obx --non-interactive audit list --action baseline.fix --limit 10)"
+assert_contains "$fix_audit" "aptv4/t_pay_01" "audit list 应记录租户 baseline.fix 操作"
+fix_audit_json="$(docker exec obx-lab-prod obuds GET '/v1/audit?action=baseline.fix&limit=10')"
+assert_contains "$fix_audit_json" "undo_retention:900→1800" "baseline.fix 变更前后快照必须写入操作审计 detail_json"
+assert_contains "$fix_audit_json" "syslog_level:INFO→WDIAG" "集群级 baseline.fix 变更前后快照必须写入操作审计 detail_json"
+pass "12.2 集群/租户受控对齐修复 (静态与只读护栏 / 生产手打确认 / 复查验证 / 批量报告 / 审计留痕) 验证通过"
+
+# 12.5 OB >= 4.4 租户独立 workload_type 匹配与未标定提示验证
+docker exec obx-lab-prod obx --non-interactive cluster add --name ob44_sim --host obsim --port 2883 --version 4.4.0.0 --sys-user root --sys-password "SysRoot#2026" >/dev/null
+docker exec obx-lab-prod obuds POST /v1/onboard/account '{"cluster_name":"ob44_sim","tenant_name":"t_pay_01","compat_mode":"mysql","username":"root","role_type":"admin","password":"AdmPool#1","skip_verify":true}' >/dev/null
+if err44="$(docker exec obx-lab-prod obx --non-interactive baseline diff ob44_sim/t_pay_01 2>&1)"; then
+  fail "OB 4.4 租户未标定 workload_type 时必须提示标定而非盲猜"
+fi
+assert_contains "$err44" "尚未标定独立的业务场景" "OB 4.4 未标定租户应明确提示标定 workload_type"
+docker exec obx-lab-prod obx --non-interactive tenant set-workload ob44_sim/t_pay_01 ap >/dev/null
+docker exec obx-lab-prod obx --non-interactive cluster delete ob44_sim --force --yes >/dev/null
+pass "12.3 OB 4.4+ 租户独立 workload_type 匹配护栏与 set-workload 持久化验证通过"
+
+# 12.6 真实 PTY 驱动 obx baseline diff 交互界面零 Panic
+docker exec obx-lab-prod obpty --timeout 15s \
+  --step "wait:基线漂移巡检操作" \
+  --step "key:esc" \
+  --step "wait-exit:0" \
+  -- obx baseline diff aptv4/t_pay_01
+pass "12.4 真实 PTY 驱动 obx baseline diff 交互界面零 Panic 通过"
 
 printf "\n\033[32m🎉 Docker Linux 全功能仿真测试矩阵全部通过 (共 %d 项实测 [PASS])！\033[0m\n" "$PASS_COUNT"

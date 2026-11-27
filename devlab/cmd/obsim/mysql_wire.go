@@ -209,6 +209,24 @@ func (s *SimState) handleQuery(conn net.Conn, seq byte, cluster *SimCluster, ten
 			val = tenant.GlobalVars[vn]
 		}
 		s.mu.RUnlock()
+		if val == "" {
+			switch strings.ToLower(vn) {
+			case "time_zone":
+				val = "+08:00"
+			case "ob_query_timeout":
+				val = "30000000" // deliberate drift vs 10000000 baseline
+			case "ob_trx_timeout":
+				val = "86400000000"
+			case "ob_trx_idle_timeout":
+				val = "86400000000"
+			case "wait_timeout":
+				val = "28800"
+			case "nls_date_format":
+				val = "YYYY-MM-DD HH24:MI:SS"
+			case "nls_timestamp_format":
+				val = "YYYY-MM-DD HH24:MI:SS.FF6"
+			}
+		}
 		if val != "" {
 			_ = writeResultSet(conn, seq, []string{"Variable_name", "Value"}, [][]string{{vn, val}})
 		} else {
@@ -222,10 +240,68 @@ func (s *SimState) handleQuery(conn net.Conn, seq byte, cluster *SimCluster, ten
 			val = tenant.Params[pn]
 		}
 		s.mu.RUnlock()
-		if val != "" {
+		editLevel := "DYNAMIC_EFFECTIVE"
+		switch strings.ToLower(pn) {
+		case "enable_sql_audit":
+			if val == "" {
+				val = "ON" // semantically equivalent to true
+			}
+		case "undo_retention":
+			if val == "" {
+				val = "900" // deliberate dynamic drift vs 1800
+			}
+		case "default_progressive_merge_num":
+			if val == "" {
+				val = "2" // deliberate static drift vs 0
+			}
+			editLevel = "STATIC_EFFECTIVE"
+		case "enable_syslog_recycle":
+			if val == "" {
+				val = "True"
+			}
+		case "syslog_level":
+			if val == "" {
+				val = "INFO" // deliberate dynamic cluster drift vs WDIAG
+			}
+		case "max_syslog_file_count":
+			if val == "" {
+				val = "50" // deliberate readonly cluster drift vs 100
+			}
+			editLevel = "READONLY"
+		}
+		if strings.Contains(upper, "EDIT_LEVEL") {
+			if val != "" {
+				_ = writeResultSet(conn, seq, []string{"VALUE", "EDIT_LEVEL"}, [][]string{{val, editLevel}})
+			} else {
+				_ = writeResultSet(conn, seq, []string{"VALUE", "EDIT_LEVEL"}, nil)
+			}
+		} else if val != "" {
 			_ = writeResultSet(conn, seq, []string{"VALUE"}, [][]string{{val}})
 		} else {
 			_ = writeResultSet(conn, seq, []string{"VALUE"}, nil)
+		}
+	case strings.HasPrefix(upper, "SHOW PARAMETERS LIKE"):
+		pn := extractFirstSingleQuoted(sqlText)
+		s.mu.RLock()
+		val := ""
+		if tenant.Params != nil {
+			val = tenant.Params[pn]
+		}
+		s.mu.RUnlock()
+		if val == "" {
+			switch strings.ToLower(pn) {
+			case "enable_sql_audit":
+				val = "true"
+			case "undo_retention":
+				val = "900"
+			case "default_progressive_merge_num":
+				val = "0"
+			}
+		}
+		if val != "" {
+			_ = writeResultSet(conn, seq, []string{"name", "value", "edit_level"}, [][]string{{pn, val, "DYNAMIC_EFFECTIVE"}})
+		} else {
+			_ = writeResultSet(conn, seq, []string{"name", "value", "edit_level"}, nil)
 		}
 	case strings.Contains(upper, "VERSION()"):
 		_ = writeResultSet(conn, seq, []string{"VERSION()"}, [][]string{{fmt.Sprintf("5.7.25-OceanBase_CE-v%s", cluster.OBVersion)}})
