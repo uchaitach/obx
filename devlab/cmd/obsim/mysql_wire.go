@@ -1,0 +1,663 @@
+package main
+
+import (
+	"bytes"
+	"crypto/rand"
+	"crypto/sha1"
+	"encoding/binary"
+	"fmt"
+	"io"
+	"net"
+	"sort"
+	"strconv"
+	"strings"
+)
+
+const (
+	capLongPassword            uint32 = 0x00000001
+	capFoundRows               uint32 = 0x00000002
+	capLongFlag                uint32 = 0x00000004
+	capConnectWithDB           uint32 = 0x00000008
+	capProtocol41              uint32 = 0x00000200
+	capTransactions            uint32 = 0x00002000
+	capSecureConnection        uint32 = 0x00008000
+	capMultiStatements         uint32 = 0x00010000
+	capMultiResults            uint32 = 0x00020000
+	capPluginAuth              uint32 = 0x00080000
+	capPluginAuthLenencClient  uint32 = 0x00200000
+
+	comQuit   byte = 0x01
+	comInitDB byte = 0x02
+	comQuery  byte = 0x03
+	comPing   byte = 0x0e
+)
+
+func (s *SimState) ServeMySQLConn(conn net.Conn, connID uint32) {
+	defer conn.Close()
+
+	var salt [20]byte
+	_, _ = io.ReadFull(rand.Reader, salt[:])
+	// Ensure no NUL bytes in salt so part1/part2 NUL terminators never confuse parsers.
+	for i := range salt {
+		if salt[i] == 0 {
+			salt[i] = 0x2a
+		}
+	}
+
+	seq := byte(0)
+	if err := writeMySQLPacket(conn, seq, buildHandshakeV10(connID, salt)); err != nil {
+		return
+	}
+	seq++
+
+	pktSeq, payload, err := readMySQLPacket(conn)
+	if err != nil {
+		return
+	}
+	seq = pktSeq + 1
+
+	fullUser, authResp, err := parseHandshakeResponse(payload)
+	if err != nil {
+		_ = writeMySQLPacket(conn, seq, buildERRPacket(1043, "HY000", "bad handshake response"))
+		return
+	}
+
+	clusterName, tenantName, username := parseOBUser(fullUser)
+	cluster, tenant, errCode, sqlState, errMsg := s.authenticate(clusterName, tenantName, username, authResp, salt)
+	if errMsg != "" {
+		_ = writeMySQLPacket(conn, seq, buildERRPacket(errCode, sqlState, errMsg))
+		return
+	}
+	if err := writeMySQLPacket(conn, seq, buildOKPacket(0, 0)); err != nil {
+		return
+	}
+
+	readOnlySession := false
+	for {
+		cSeq, req, err := readMySQLPacket(conn)
+		if err != nil || len(req) == 0 {
+			return
+		}
+		seq = cSeq + 1
+		cmd := req[0]
+		switch cmd {
+		case comQuit:
+			return
+		case comPing, comInitDB:
+			_ = writeMySQLPacket(conn, seq, buildOKPacket(0, 0))
+		case comQuery:
+			sqlText := strings.TrimSpace(string(req[1:]))
+			s.handleQuery(conn, seq, cluster, tenant, username, sqlText, &readOnlySession)
+		default:
+			_ = writeMySQLPacket(conn, seq, buildOKPacket(0, 0))
+		}
+	}
+}
+
+func (s *SimState) authenticate(clusterName, tenantName, username string, authResp []byte, salt [20]byte) (*SimCluster, *SimTenant, uint16, string, string) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+
+	if clusterName == "" && len(s.Clusters) == 1 {
+		for _, c := range s.Clusters {
+			clusterName = c.ClusterName
+		}
+	}
+	cluster, ok := s.Clusters[clusterName]
+	if !ok {
+		return nil, nil, 1045, "28000", fmt.Sprintf("Access denied: unknown cluster %q", clusterName)
+	}
+	if tenantName == "" {
+		tenantName = "sys"
+	}
+	tenant, ok := cluster.Tenants[tenantName]
+	if !ok {
+		return nil, nil, 1045, "28000", fmt.Sprintf("Access denied: unknown tenant %q in cluster %q", tenantName, clusterName)
+	}
+	user, ok := tenant.Users[username]
+	if !ok {
+		return nil, nil, 1045, "28000", fmt.Sprintf("Access denied for user '%s@%s' (using password: YES)", username, tenantName)
+	}
+	if user.Locked {
+		return nil, nil, 3118, "HY000", fmt.Sprintf("Access denied for user '%s@%s'. Account is locked.", username, tenantName)
+	}
+	if !verifyNativePassword(user.Password, authResp, salt) {
+		user.FailCount++
+		if tenant.LockoutThreshold > 0 && user.FailCount >= tenant.LockoutThreshold {
+			user.Locked = true
+			return nil, nil, 3118, "HY000", fmt.Sprintf("Access denied for user '%s@%s'. Account is locked.", username, tenantName)
+		}
+		return nil, nil, 1045, "28000", fmt.Sprintf("Access denied for user '%s@%s' (using password: YES)", username, tenantName)
+	}
+	user.FailCount = 0
+	return cluster, tenant, 0, "", ""
+}
+
+func verifyNativePassword(password string, clientResp []byte, salt [20]byte) bool {
+	if password == "" {
+		return len(clientResp) == 0
+	}
+	h1 := sha1.Sum([]byte(password))
+	h2 := sha1.Sum(h1[:])
+
+	h := sha1.New()
+	_, _ = h.Write(salt[:])
+	_, _ = h.Write(h2[:])
+	scramble := h.Sum(nil)
+
+	expected := make([]byte, sha1.Size)
+	for i := 0; i < sha1.Size; i++ {
+		expected[i] = h1[i] ^ scramble[i]
+	}
+	return bytes.Equal(expected, clientResp)
+}
+
+func parseOBUser(full string) (clusterName, tenantName, username string) {
+	// Format: username@tenant#cluster (or username@tenant)
+	at := strings.IndexByte(full, '@')
+	if at == -1 {
+		return "", "", full
+	}
+	username = full[:at]
+	rest := full[at+1:]
+	hash := strings.IndexByte(rest, '#')
+	if hash == -1 {
+		return "", rest, username
+	}
+	return rest[hash+1:], rest[:hash], username
+}
+
+func (s *SimState) handleQuery(conn net.Conn, seq byte, cluster *SimCluster, tenant *SimTenant, username, sqlText string, readOnly *bool) {
+	upper := strings.ToUpper(strings.TrimSpace(sqlText))
+	upper = strings.TrimRight(upper, "; \t\r\n")
+
+	if strings.Contains(upper, "SET SESSION TRANSACTION_READ_ONLY = 1") || strings.Contains(upper, "SET SESSION TRANSACTION READ ONLY") {
+		*readOnly = true
+		_ = writeMySQLPacket(conn, seq, buildOKPacket(0, 0))
+		return
+	}
+	if strings.HasPrefix(upper, "SET GLOBAL ") {
+		s.handleSetGlobalVar(tenant, sqlText)
+		_ = writeMySQLPacket(conn, seq, buildOKPacket(0, 0))
+		return
+	}
+	if strings.HasPrefix(upper, "SET ") || strings.HasPrefix(upper, "USE ") {
+		_ = writeMySQLPacket(conn, seq, buildOKPacket(0, 0))
+		return
+	}
+
+	if *readOnly && isWriteSQL(upper) {
+		_ = writeMySQLPacket(conn, seq, buildERRPacket(1792, "25006", "Cannot execute statement in a READ ONLY transaction."))
+		return
+	}
+
+	switch {
+	case strings.HasPrefix(upper, "CREATE USER "):
+		s.handleCreateUserSQL(tenant, sqlText)
+		_ = writeMySQLPacket(conn, seq, buildOKPacket(0, 0))
+	case strings.HasPrefix(upper, "ALTER SYSTEM SET "):
+		if errMsg := s.handleAlterSystemSet(tenant, sqlText); errMsg != "" {
+			_ = writeMySQLPacket(conn, seq, buildERRPacket(1210, "HY000", errMsg))
+		} else {
+			_ = writeMySQLPacket(conn, seq, buildOKPacket(0, 0))
+		}
+	case strings.HasPrefix(upper, "SHOW GLOBAL VARIABLES LIKE"):
+		vn := extractFirstSingleQuoted(sqlText)
+		s.mu.RLock()
+		val := ""
+		if tenant.GlobalVars != nil {
+			val = tenant.GlobalVars[vn]
+		}
+		s.mu.RUnlock()
+		if val != "" {
+			_ = writeResultSet(conn, seq, []string{"Variable_name", "Value"}, [][]string{{vn, val}})
+		} else {
+			_ = writeResultSet(conn, seq, []string{"Variable_name", "Value"}, nil)
+		}
+	case strings.Contains(upper, "GV$OB_PARAMETERS"):
+		pn := extractFirstSingleQuoted(sqlText)
+		s.mu.RLock()
+		val := ""
+		if tenant.Params != nil {
+			val = tenant.Params[pn]
+		}
+		s.mu.RUnlock()
+		if val != "" {
+			_ = writeResultSet(conn, seq, []string{"VALUE"}, [][]string{{val}})
+		} else {
+			_ = writeResultSet(conn, seq, []string{"VALUE"}, nil)
+		}
+	case strings.Contains(upper, "VERSION()"):
+		_ = writeResultSet(conn, seq, []string{"VERSION()"}, [][]string{{fmt.Sprintf("5.7.25-OceanBase_CE-v%s", cluster.OBVersion)}})
+	case upper == "SELECT 1" || strings.HasPrefix(upper, "SELECT 1 "):
+		_ = writeResultSet(conn, seq, []string{"1"}, [][]string{{"1"}})
+	case strings.Contains(upper, "SELECT USER()"):
+		_ = writeResultSet(conn, seq, []string{"USER()"}, [][]string{{fmt.Sprintf("%s@%s#%s", username, tenant.TenantName, cluster.ClusterName)}})
+	case strings.Contains(upper, "DBA_OB_TENANTS"):
+		s.mu.RLock()
+		var rows [][]string
+		for _, tn := range sortedTenantNames(cluster) {
+			if tn == "sys" {
+				continue
+			}
+			t := cluster.Tenants[tn]
+			rows = append(rows, []string{t.TenantName, t.CompatMode})
+		}
+		s.mu.RUnlock()
+		_ = writeResultSet(conn, seq, []string{"TENANT_NAME", "COMPATIBILITY_MODE"}, rows)
+	case strings.Contains(upper, "__ALL_TENANT"):
+		s.mu.RLock()
+		var rows [][]string
+		for _, tn := range sortedTenantNames(cluster) {
+			if tn == "sys" {
+				continue
+			}
+			t := cluster.Tenants[tn]
+			rows = append(rows, []string{t.TenantName, t.CompatMode})
+		}
+		s.mu.RUnlock()
+		_ = writeResultSet(conn, seq, []string{"tenant_name", "compat_mode"}, rows)
+	case strings.Contains(upper, "CONNECTION_CONTROL_FAILED_CONNECTIONS_THRESHOLD"):
+		_ = writeResultSet(conn, seq, []string{"Variable_name", "Value"}, [][]string{
+			{"connection_control_failed_connections_threshold", strconv.Itoa(tenant.LockoutThreshold)},
+		})
+	case strings.Contains(upper, "DBA_PROFILES"):
+		_ = writeResultSet(conn, seq, []string{"LIMIT"}, [][]string{{strconv.Itoa(tenant.LockoutThreshold)}})
+	case strings.Contains(upper, "MYSQL.USER"):
+		s.mu.RLock()
+		var rows [][]string
+		for _, uname := range sortedUserNames(tenant) {
+			if uname == "root" || uname == "oceanbase" || uname == "OBProxy" || uname == "" {
+				continue
+			}
+			rows = append(rows, []string{uname})
+		}
+		s.mu.RUnlock()
+		_ = writeResultSet(conn, seq, []string{"User"}, rows)
+	case strings.Contains(upper, "ALL_USERS"):
+		s.mu.RLock()
+		var rows [][]string
+		for _, uname := range sortedUserNames(tenant) {
+			if uname == "SYS" || uname == "PUBLIC" {
+				continue
+			}
+			rows = append(rows, []string{uname})
+		}
+		s.mu.RUnlock()
+		_ = writeResultSet(conn, seq, []string{"USERNAME"}, rows)
+	case strings.HasPrefix(upper, "SHOW GRANTS FOR"):
+		targetU := extractQuotedUser(sqlText)
+		s.mu.RLock()
+		var grants []string
+		if u, ok := tenant.Users[targetU]; ok && u.PrivilegeSummary != "" {
+			grants = append(grants, u.PrivilegeSummary)
+		} else {
+			grants = append(grants, fmt.Sprintf("GRANT USAGE ON *.* TO '%s'@'%%'", targetU))
+		}
+		s.mu.RUnlock()
+		rows := make([][]string, 0, len(grants))
+		for _, g := range grants {
+			rows = append(rows, []string{g})
+		}
+		_ = writeResultSet(conn, seq, []string{fmt.Sprintf("Grants for %s@%%", targetU)}, rows)
+	case strings.HasPrefix(upper, "SHOW DATABASES"):
+		_ = writeResultSet(conn, seq, []string{"Database"}, [][]string{{"oceanbase"}, {"information_schema"}, {"test_app"}})
+	case strings.HasPrefix(upper, "SELECT "):
+		_ = writeResultSet(conn, seq, []string{"result"}, [][]string{{"ok"}})
+	case isWriteSQL(upper):
+		_ = writeMySQLPacket(conn, seq, buildOKPacket(1, 0))
+	default:
+		_ = writeMySQLPacket(conn, seq, buildOKPacket(0, 0))
+	}
+}
+
+func isWriteSQL(upper string) bool {
+	for _, kw := range []string{"INSERT ", "UPDATE ", "DELETE ", "CREATE ", "DROP ", "ALTER ", "TRUNCATE ", "REPLACE ", "GRANT ", "REVOKE "} {
+		if strings.HasPrefix(upper, kw) {
+			return true
+		}
+	}
+	return false
+}
+
+func (s *SimState) handleCreateUserSQL(tenant *SimTenant, sqlText string) {
+	// Parse MySQL: CREATE USER [IF NOT EXISTS] 'user'@'%' IDENTIFIED BY 'pwd'
+	// Or Oracle:   CREATE USER "USER" IDENTIFIED BY "pwd"
+	upper := strings.ToUpper(sqlText)
+	idx := strings.Index(upper, "IDENTIFIED BY")
+	if idx < 0 {
+		return
+	}
+	left := strings.TrimSpace(sqlText[:idx])
+	right := strings.TrimSpace(sqlText[idx+len("IDENTIFIED BY"):])
+	right = strings.TrimRight(right, "; \t\r\n")
+
+	var uname, pwd string
+	if strings.Contains(left, "'") {
+		uname = extractFirstSingleQuoted(left)
+		pwd = extractFirstSingleQuoted(right)
+		pwd = strings.ReplaceAll(pwd, "''", "'")
+	} else if strings.Contains(left, `"`) {
+		uname = extractFirstDoubleQuoted(left)
+		pwd = extractFirstDoubleQuoted(right)
+		pwd = strings.ReplaceAll(pwd, `""`, `"`)
+	}
+	if uname == "" {
+		return
+	}
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if _, exists := tenant.Users[uname]; !exists {
+		tenant.Users[uname] = &SimUser{
+			Username: uname,
+			Password: pwd,
+			Role:     "biz",
+		}
+	}
+}
+
+func (s *SimState) handleAlterSystemSet(tenant *SimTenant, sqlText string) string {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if s.FailNextParamSub != "" && strings.Contains(strings.ToLower(sqlText), strings.ToLower(s.FailNextParamSub)) {
+		msg := fmt.Sprintf("injected transient failure on parameter %s", s.FailNextParamSub)
+		s.FailNextParamSub = ""
+		return msg
+	}
+	rest := strings.TrimSpace(sqlText[len("ALTER SYSTEM SET "):])
+	rest = strings.TrimRight(rest, "; \t\r\n")
+	parts := strings.SplitN(rest, "=", 2)
+	if len(parts) == 2 {
+		k := strings.TrimSpace(parts[0])
+		v := strings.Trim(strings.TrimSpace(parts[1]), "'\"")
+		if tenant.Params == nil {
+			tenant.Params = make(map[string]string)
+		}
+		tenant.Params[k] = v
+	}
+	return ""
+}
+
+func (s *SimState) handleSetGlobalVar(tenant *SimTenant, sqlText string) {
+	rest := strings.TrimSpace(sqlText[len("SET GLOBAL "):])
+	rest = strings.TrimRight(rest, "; \t\r\n")
+	parts := strings.SplitN(rest, "=", 2)
+	if len(parts) != 2 {
+		return
+	}
+	k := strings.TrimSpace(parts[0])
+	v := strings.Trim(strings.TrimSpace(parts[1]), "'\"")
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if tenant.GlobalVars == nil {
+		tenant.GlobalVars = make(map[string]string)
+	}
+	tenant.GlobalVars[k] = v
+}
+
+func extractFirstSingleQuoted(s string) string {
+	i := strings.IndexByte(s, '\'')
+	if i < 0 {
+		return ""
+	}
+	rest := s[i+1:]
+	j := strings.IndexByte(rest, '\'')
+	if j < 0 {
+		return ""
+	}
+	return rest[:j]
+}
+
+func extractFirstDoubleQuoted(s string) string {
+	i := strings.IndexByte(s, '"')
+	if i < 0 {
+		return ""
+	}
+	rest := s[i+1:]
+	j := strings.IndexByte(rest, '"')
+	if j < 0 {
+		return ""
+	}
+	return rest[:j]
+}
+
+func extractQuotedUser(sql string) string {
+	i := strings.IndexByte(sql, '\'')
+	if i == -1 {
+		return ""
+	}
+	rest := sql[i+1:]
+	j := strings.IndexByte(rest, '\'')
+	if j == -1 {
+		return ""
+	}
+	return rest[:j]
+}
+
+func sortedTenantNames(c *SimCluster) []string {
+	out := make([]string, 0, len(c.Tenants))
+	for n := range c.Tenants {
+		out = append(out, n)
+	}
+	sort.Strings(out)
+	return out
+}
+
+func sortedUserNames(t *SimTenant) []string {
+	out := make([]string, 0, len(t.Users))
+	for n := range t.Users {
+		out = append(out, n)
+	}
+	sort.Strings(out)
+	return out
+}
+
+func buildHandshakeV10(connID uint32, salt [20]byte) []byte {
+	caps := capLongPassword | capFoundRows | capLongFlag | capConnectWithDB |
+		capProtocol41 | capTransactions | capSecureConnection | capMultiStatements | capMultiResults | capPluginAuth
+
+	var buf bytes.Buffer
+	buf.WriteByte(0x0a)
+	buf.WriteString("5.7.25-OceanBase-v4.2.5.3")
+	buf.WriteByte(0x00)
+	_ = binary.Write(&buf, binary.LittleEndian, connID)
+	buf.Write(salt[0:8])
+	buf.WriteByte(0x00)
+	_ = binary.Write(&buf, binary.LittleEndian, uint16(caps&0xffff))
+	buf.WriteByte(0x2d) // utf8mb4
+	_ = binary.Write(&buf, binary.LittleEndian, uint16(0x0002))
+	_ = binary.Write(&buf, binary.LittleEndian, uint16(caps>>16))
+	buf.WriteByte(21)
+	buf.Write(make([]byte, 10))
+	buf.Write(salt[8:20])
+	buf.WriteByte(0x00)
+	buf.WriteString("mysql_native_password")
+	buf.WriteByte(0x00)
+	return buf.Bytes()
+}
+
+func parseHandshakeResponse(payload []byte) (username string, authResp []byte, err error) {
+	if len(payload) < 34 {
+		return "", nil, fmt.Errorf("short handshake packet (%d)", len(payload))
+	}
+	flags := binary.LittleEndian.Uint32(payload[0:4])
+	pos := 32
+
+	nul := bytes.IndexByte(payload[pos:], 0x00)
+	if nul == -1 {
+		return "", nil, fmt.Errorf("missing username terminator")
+	}
+	username = string(payload[pos : pos+nul])
+	pos += nul + 1
+
+	if flags&capPluginAuthLenencClient != 0 {
+		l, n := readLenEncInt(payload[pos:])
+		pos += n
+		if pos+int(l) <= len(payload) {
+			authResp = payload[pos : pos+int(l)]
+		}
+	} else if flags&capSecureConnection != 0 {
+		if pos < len(payload) {
+			l := int(payload[pos])
+			pos++
+			if pos+l <= len(payload) {
+				authResp = payload[pos : pos+l]
+			}
+		}
+	}
+	return username, authResp, nil
+}
+
+func buildOKPacket(affected, lastInsert uint64) []byte {
+	var buf bytes.Buffer
+	buf.WriteByte(0x00)
+	writeLenEncInt(&buf, affected)
+	writeLenEncInt(&buf, lastInsert)
+	_ = binary.Write(&buf, binary.LittleEndian, uint16(0x0002))
+	_ = binary.Write(&buf, binary.LittleEndian, uint16(0))
+	return buf.Bytes()
+}
+
+func buildEOFPacket() []byte {
+	var buf bytes.Buffer
+	buf.WriteByte(0xfe)
+	_ = binary.Write(&buf, binary.LittleEndian, uint16(0))
+	_ = binary.Write(&buf, binary.LittleEndian, uint16(0x0002))
+	return buf.Bytes()
+}
+
+func buildERRPacket(code uint16, sqlState, msg string) []byte {
+	var buf bytes.Buffer
+	buf.WriteByte(0xff)
+	_ = binary.Write(&buf, binary.LittleEndian, code)
+	buf.WriteByte('#')
+	if len(sqlState) != 5 {
+		sqlState = "HY000"
+	}
+	buf.WriteString(sqlState)
+	buf.WriteString(msg)
+	return buf.Bytes()
+}
+
+func writeResultSet(conn net.Conn, seq byte, cols []string, rows [][]string) error {
+	var hdr bytes.Buffer
+	writeLenEncInt(&hdr, uint64(len(cols)))
+	if err := writeMySQLPacket(conn, seq, hdr.Bytes()); err != nil {
+		return err
+	}
+	seq++
+
+	for _, col := range cols {
+		if err := writeMySQLPacket(conn, seq, buildColumnDefPacket(col)); err != nil {
+			return err
+		}
+		seq++
+	}
+	if err := writeMySQLPacket(conn, seq, buildEOFPacket()); err != nil {
+		return err
+	}
+	seq++
+
+	for _, row := range rows {
+		var rbuf bytes.Buffer
+		for _, cell := range row {
+			writeLenEncString(&rbuf, cell)
+		}
+		if err := writeMySQLPacket(conn, seq, rbuf.Bytes()); err != nil {
+			return err
+		}
+		seq++
+	}
+	return writeMySQLPacket(conn, seq, buildEOFPacket())
+}
+
+func buildColumnDefPacket(name string) []byte {
+	var buf bytes.Buffer
+	writeLenEncString(&buf, "def")
+	writeLenEncString(&buf, "")
+	writeLenEncString(&buf, "")
+	writeLenEncString(&buf, "")
+	writeLenEncString(&buf, name)
+	writeLenEncString(&buf, name)
+	buf.WriteByte(0x0c)
+	_ = binary.Write(&buf, binary.LittleEndian, uint16(0x21))
+	_ = binary.Write(&buf, binary.LittleEndian, uint32(1024))
+	buf.WriteByte(0xfd) // MYSQL_TYPE_VAR_STRING
+	_ = binary.Write(&buf, binary.LittleEndian, uint16(0))
+	buf.WriteByte(0x00)
+	buf.Write([]byte{0x00, 0x00})
+	return buf.Bytes()
+}
+
+func writeMySQLPacket(w io.Writer, seq byte, payload []byte) error {
+	l := len(payload)
+	hdr := [4]byte{byte(l), byte(l >> 8), byte(l >> 16), seq}
+	if _, err := w.Write(hdr[:]); err != nil {
+		return err
+	}
+	_, err := w.Write(payload)
+	return err
+}
+
+func readMySQLPacket(r io.Reader) (byte, []byte, error) {
+	var hdr [4]byte
+	if _, err := io.ReadFull(r, hdr[:]); err != nil {
+		return 0, nil, err
+	}
+	l := int(hdr[0]) | int(hdr[1])<<8 | int(hdr[2])<<16
+	payload := make([]byte, l)
+	if l > 0 {
+		if _, err := io.ReadFull(r, payload); err != nil {
+			return 0, nil, err
+		}
+	}
+	return hdr[3], payload, nil
+}
+
+func writeLenEncInt(buf *bytes.Buffer, n uint64) {
+	switch {
+	case n < 251:
+		buf.WriteByte(byte(n))
+	case n < 1<<16:
+		buf.WriteByte(0xfc)
+		_ = binary.Write(buf, binary.LittleEndian, uint16(n))
+	case n < 1<<24:
+		buf.WriteByte(0xfd)
+		buf.WriteByte(byte(n))
+		buf.WriteByte(byte(n >> 8))
+		buf.WriteByte(byte(n >> 16))
+	default:
+		buf.WriteByte(0xfe)
+		_ = binary.Write(buf, binary.LittleEndian, n)
+	}
+}
+
+func readLenEncInt(b []byte) (uint64, int) {
+	if len(b) == 0 {
+		return 0, 0
+	}
+	switch b[0] {
+	case 0xfc:
+		if len(b) < 3 {
+			return 0, 1
+		}
+		return uint64(binary.LittleEndian.Uint16(b[1:3])), 3
+	case 0xfd:
+		if len(b) < 4 {
+			return 0, 1
+		}
+		return uint64(b[1]) | uint64(b[2])<<8 | uint64(b[3])<<16, 4
+	case 0xfe:
+		if len(b) < 9 {
+			return 0, 1
+		}
+		return binary.LittleEndian.Uint64(b[1:9]), 9
+	default:
+		return uint64(b[0]), 1
+	}
+}
+
+func writeLenEncString(buf *bytes.Buffer, s string) {
+	writeLenEncInt(buf, uint64(len(s)))
+	buf.WriteString(s)
+}

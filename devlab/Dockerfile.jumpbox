@@ -1,0 +1,21 @@
+FROM alpine:latest
+
+RUN adduser -D -s /sbin/nologin _obxrunner \
+ && adduser -D -s /bin/sh obuser \
+ && adduser -D -s /bin/sh obtest \
+ && adduser -D -s /bin/sh view \
+ && mkdir -p /run/obx /etc/obx /var/lib/obx/jobs \
+ && chmod 0755 /run/obx \
+ && chmod 0700 /etc/obx /var/lib/obx
+
+COPY bin/obx /usr/local/bin/obx
+COPY bin/obxd /usr/local/sbin/obxd
+COPY bin/obclient /usr/local/bin/obclient
+COPY bin/obuds /usr/local/bin/obuds
+COPY bin/obpty /usr/local/bin/obpty
+COPY entrypoint.sh /usr/local/bin/entrypoint.sh
+
+RUN chmod 0755 /usr/local/bin/obx /usr/local/bin/obclient /usr/local/bin/obuds /usr/local/bin/obpty /usr/local/bin/entrypoint.sh \
+ && chmod 0700 /usr/local/sbin/obxd
+
+ENTRYPOINT ["/usr/local/bin/entrypoint.sh"]

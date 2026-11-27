@@ -1,0 +1,8 @@
+FROM alpine:latest
+
+COPY bin/obsim /usr/local/bin/obsim
+RUN chmod 0755 /usr/local/bin/obsim
+
+EXPOSE 8080 2883
+
+ENTRYPOINT ["/usr/local/bin/obsim"]

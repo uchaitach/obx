@@ -1,0 +1,42 @@
+services:
+  obsim:
+    build:
+      context: .
+      dockerfile: Dockerfile.sim
+    container_name: obx-lab-sim
+    hostname: obsim
+    ports:
+      - "18080:8080"
+      - "12883:2883"
+    networks:
+      - obx-lab-net
+
+  jumpbox-test:
+    build:
+      context: .
+      dockerfile: Dockerfile.jumpbox
+    container_name: obx-lab-test
+    hostname: obx-lab-test
+    environment:
+      OBX_LAB_ENV: test
+    depends_on:
+      - obsim
+    networks:
+      - obx-lab-net
+
+  jumpbox-prod:
+    build:
+      context: .
+      dockerfile: Dockerfile.jumpbox
+    container_name: obx-lab-prod
+    hostname: obx-lab-prod
+    environment:
+      OBX_LAB_ENV: prod
+    depends_on:
+      - obsim
+    networks:
+      - obx-lab-net
+
+networks:
+  obx-lab-net:
+    driver: bridge
