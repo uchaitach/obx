@@ -1,7 +1,6 @@
 package main
 
 import (
-	"bufio"
 	"context"
 	"fmt"
 	"os"
@@ -36,15 +35,6 @@ func promptLineValidated(title, subtitle, placeholder, defVal string, validate f
 		return defVal, true
 	}
 	return val, false
-}
-
-func validateNonEmpty(msg string) func(string) error {
-	return func(s string) error {
-		if strings.TrimSpace(s) == "" {
-			return fmt.Errorf("%s", msg)
-		}
-		return nil
-	}
 }
 
 func validateOptionalInt(minVal int, label string) func(string) error {
@@ -560,7 +550,7 @@ func wizardDumpStepFormatAndPath(req *protocol.TransferDumpReq, prof *protocol.S
 	if req.OutputPath == "" {
 		req.OutputPath = defaultDumpOutputPath(*req)
 	}
-	outPath, back := promptLineValidated("请输入导出保存路径", crumb, "输入导出文件或目录路径", req.OutputPath, validateNonEmpty("导出保存路径不能为空"))
+	outPath, back := promptLineValidated("请输入导出保存路径", crumb, "输入导出文件或目录路径", req.OutputPath, validateNonEmpty("导出保存路径"))
 	if back {
 		return false, nil
 	}
@@ -978,10 +968,9 @@ func runLoadWizard(ctx context.Context, cli *client.Client, prof *protocol.Sessi
 				continue
 			case "run_fg", "run_bg":
 				expected := fmt.Sprintf("%s/%s", req.ClusterName, req.TenantName)
-				fmt.Fprintf(os.Stderr, "\n请输入导入目标 %q 完成最终确认（直接回车取消）: ", expected)
-				typed, _ := bufio.NewReader(os.Stdin).ReadString('\n')
-				if strings.TrimSpace(typed) != expected {
-					fmt.Fprintln(os.Stderr, "输入不匹配，已取消导入。")
+				ok, cerr := tui.PromptTypedConfirm("数据导入最终确认", "即将向目标租户写入数据，请核对上方预检结论。", expected)
+				if cerr != nil || !ok {
+					fmt.Fprintln(os.Stderr, "已取消导入。")
 					pauseBeforeMenu()
 					continue
 				}

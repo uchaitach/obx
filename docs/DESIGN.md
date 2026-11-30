@@ -368,7 +368,7 @@ obtool/
    - **双入口融合**：在 `obx dump` 首页提供「轻量快导」与「专业大导数」二选一；同时 `obx exec` 支持 `-o/--out <file.xlsx|csv|sql|md|txt|json>` 一键把查询结果另存为文件。
 
 2. **专业大导数引擎（多版本 `ob-loader-dumper` 注册表与三级路由）**：
-   - 复用 `tool_versions` 注册表（支持独立 `JAVA_HOME`、`GC_OPTS`、`ob_version_range`）按 **单次显式指定（仅 `admin`） > 集群强绑定 > OB 版本区间自动匹配 > 默认版本** 自动路由。
+   - 复用 `tool_versions` 注册表（支持独立 `JAVA_HOME`、`GC_OPTS`、`ob_version_range`）按 **单次显式指定（仅 `admin`） > 集群强绑定 > OB 版本区间自动匹配 > 默认版本** 自动路由；注册/编辑面板优先填写安装根目录并自动从目录名或 `lib/*ob-loader-dumper*.jar` 提取版本预填 `VersionTag`，`ob_version_range` 提供常用区间预设（`*`、`4.x`、`2.x,3.x` 等）与英文逗号语法校验，保存前实时检测本地二进制与 `JAVA_HOME` 就绪度（缺失高亮告警并需二次确认）。
    - **跨版本能力感知参数编译**：
      - `< V4.3.5`：将 CSV 包围符 `--column-quote` 自动映射为 `--column-delimiter`；
      - `< V4.3.7`：若请求 `--remap-table` 等高版本特性，预检阶段即拦截提示；
@@ -709,7 +709,7 @@ CREATE TABLE IF NOT EXISTS account_role_rules (
 ### 6.1 交互、半交互与命令模式规则（CLI + 交互双栖）
 - **双栖入口与资源列表优先**：在交互式 TTY 下裸敲 `obx` 或任意子命令组（`obx cluster`、`obx tenant`、`obx ocp`、`obx onboard`、`obx secret`、`obx audit`、`obx tool`），不吐帮助文本而是直接进入该模块的交互式驻留菜单（`cluster`/`tenant`/`ocp` 采用资源列表优先，底部附 `[+ 新增/同步]` 动作，选中资源后进入上下文动作菜单，按 `Esc`/`q` 逐级返回）；执行后自动输出脱敏的等效 CLI 提示。仅 `obx conn` 退出 `obclient` 后直接回到 Shell。
 - **双渲染后端（Inline 原地刷新 TUI + 纯 Shell 分页兜底）**：
-  - 默认 **Inline 内联 TUI**（Bubble Tea 非全屏模式，不切 Alternate Screen）：所有单选菜单、租户模糊搜索、多选组件与单行文本输入框（`PromptInput`，支持 `Ctrl+U` 清空与格式校验）在确认前进或 `Esc` 后退时自动清屏并由下一视图**原地重绘**，顶部面包屑实时汇总已选上下文，临时状态提示查完即擦除，避免失效菜单不断向下堆叠；而 SQL 查询结果、基线报告、导数汇总与报错提示仍完整留存在终端正常滚屏中，方便堡垒机划词复制。
+  - 默认 **Inline 内联 TUI**（Bubble Tea 非全屏模式，不切 Alternate Screen）：所有单选菜单、租户模糊搜索、多选组件及统一输入原语（单行文本 `PromptInput`、掩码密码 `PromptPassword`、确认框 `PromptConfirm` 与危险操作目标名确认 `PromptTypedConfirm`）全仓均支持 `Esc` 原地清屏返回与 `Ctrl+U` 清空；多字段管理表单（工具注册/编辑、集群注册/编辑接入点/`sys` 凭证、手录账号、新建基线、导数/导回高级参数）统一采用**原地刷新配置面板**，支持任选字段点选编辑与即时提交。顶部面包屑与状态提示实时汇总上下文并查完即擦，而 SQL 查询结果、基线报告、导数汇总与报错提示仍完整留存在终端正常滚屏中，方便堡垒机划词复制。
   - **动态视口与大列表多选器**：按终端高度自适应计算单页可见行数并支持 `PgUp`/`PgDn` 翻页；导数选表与批量对象多选支持**常驻实时模糊搜索 + 跨搜索保留勾选**（`Tab` 勾选、`Ctrl+A` 全选当前筛选结果、`Ctrl+O` 切换仅看已选、`Esc` 清空搜索或返回）。
   - 通过 `--ui shell`、`OBX_UI=shell` 或 `TERM=dumb` 自动降级为**纯 Shell 编号/分页问答菜单**（大列表默认每页 20 条，支持 `/词` 过滤与 `n`/`p` 翻页），0 风险兼容任意老旧 SSH 与网页堡垒机。
   - `obx secret reveal`（管理员查看明文密码）始终强制独立全屏 30 秒阅后即焚，绝不留痕于终端滚屏。

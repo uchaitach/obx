@@ -1,8 +1,8 @@
 package main
 
 import (
-	"bufio"
 	"context"
+	"errors"
 	"fmt"
 	"os"
 	"strings"
@@ -86,8 +86,6 @@ func runProvisionHubMenu(ctx context.Context, cli *client.Client) error {
 
 // runProvisionWizard implements the 6-step select-first wizard with confirmation-page partial edits.
 func runProvisionWizard(ctx context.Context, cli *client.Client, prof *protocol.SessionProfile, preCluster string) error {
-	reader := bufio.NewReader(os.Stdin)
-
 	// Step [1/6]: Select OCP-backed cluster
 	clusterName := strings.TrimSpace(preCluster)
 	if clusterName == "" {
@@ -144,12 +142,12 @@ func runProvisionWizard(ctx context.Context, cli *client.Client, prof *protocol.
 	}
 
 	// Step [4/6]: Tenant name, system alias, business DBs & business users (fast path for 1-to-1)
-	if ok, err := wizardStepBizIdentity(reader, prof, &req); err != nil || !ok {
+	if ok, err := wizardStepBizIdentity(prof, &req); err != nil || !ok {
 		return err
 	}
 
 	// Step [5/6]: Ops role selection & password strategy (vault_preset vs random)
-	if ok, err := wizardStepRolesAndPasswords(reader, meta, &req); err != nil || !ok {
+	if ok, err := wizardStepRolesAndPasswords(meta, &req); err != nil || !ok {
 		return err
 	}
 
@@ -182,13 +180,25 @@ func runProvisionWizard(ctx context.Context, cli *client.Client, prof *protocol.
 
 		switch act.ID {
 		case "edit_res":
-			_, _ = wizardStepResources(meta, &req)
+			draft := req
+			if ok, _ := wizardStepResources(meta, &draft); ok {
+				req = draft
+			}
 		case "edit_biz":
-			_, _ = wizardStepBizIdentity(reader, prof, &req)
+			draft := req
+			if ok, _ := wizardStepBizIdentity(prof, &draft); ok {
+				req = draft
+			}
 		case "edit_roles":
-			_, _ = wizardStepRolesAndPasswords(reader, meta, &req)
+			draft := req
+			if ok, _ := wizardStepRolesAndPasswords(meta, &draft); ok {
+				req = draft
+			}
 		case "edit_base":
-			_, _ = wizardStepBaseline(meta, &req)
+			draft := req
+			if ok, _ := wizardStepBaseline(meta, &draft); ok {
+				req = draft
+			}
 		case "exec", "exec_verbose":
 			if err != nil {
 				pauseBeforeMenu()
@@ -324,11 +334,10 @@ func wizardStepResources(meta *protocol.ProvisionMetaResp, req *protocol.Provisi
 	return true, nil
 }
 
-func wizardStepBizIdentity(reader *bufio.Reader, prof *protocol.SessionProfile, req *protocol.ProvisionReq) (bool, error) {
-	fmt.Fprintf(os.Stderr, "\n[4/6] 填写租户标识与业务对象（回车采用建议默认值）\n")
-	tname := promptLine(reader, "租户名称 (如 t_pay)", req.TenantName)
-	if tname == "" {
-		return false, fmt.Errorf("租户名称不能为空")
+func wizardStepBizIdentity(prof *protocol.SessionProfile, req *protocol.ProvisionReq) (bool, error) {
+	tname, cancelled, err := askInput("[4/6] 输入租户名称", "例如: t_pay（Esc 取消）", "例如: t_pay", req.TenantName, validateNonEmpty("租户名称"))
+	if err != nil || cancelled {
+		return false, err
 	}
 	req.TenantName = tname
 
@@ -336,7 +345,11 @@ func wizardStepBizIdentity(reader *bufio.Reader, prof *protocol.SessionProfile, 
 	if defAlias == "" {
 		defAlias = tname
 	}
-	req.SystemAlias = promptLine(reader, "业务系统名称 (存入别名并用于给安全部门的交付单)", defAlias)
+	alias, cancelled, err := askInput("[4/6] 输入业务系统名称", "存入别名并用于给安全部门的交付单", "例如: 支付核心系统", defAlias, nil)
+	if err != nil || cancelled {
+		return false, err
+	}
+	req.SystemAlias = alias
 
 	pwdStratOpts := []tui.Option{
 		{ID: "random", Label: "自动生成 18 位强随机密码 (推荐)", Detail: "自动避开 @#'\"$`\\ 高危字符，加密存入 Vault"},
@@ -351,7 +364,10 @@ func wizardStepBizIdentity(reader *bufio.Reader, prof *protocol.SessionProfile, 
 		if len(req.BizDatabases) > 0 {
 			defDB = strings.Join(req.BizDatabases, ",")
 		}
-		rawDBs := promptLine(reader, "业务数据库名 (多个用逗号分隔，回车默认同名)", defDB)
+		rawDBs, cancelled, err := askInput("[4/6] 输入业务数据库名", "多个用逗号分隔，默认与租户同名", "例如: app_db1,app_db2", defDB, validateNonEmpty("业务数据库名"))
+		if err != nil || cancelled {
+			return false, err
+		}
 		req.BizDatabases = splitCSVNonEmpty(rawDBs)
 		if len(req.BizDatabases) == 0 {
 			req.BizDatabases = []string{tname}
@@ -365,7 +381,10 @@ func wizardStepBizIdentity(reader *bufio.Reader, prof *protocol.SessionProfile, 
 			}
 			defUsers = strings.Join(us, ",")
 		}
-		rawUsers := promptLine(reader, "业务用户名 (多个用逗号分隔，均默认附带全租户只读 SELECT ON *.*)", defUsers)
+		rawUsers, cancelled, err := askInput("[4/6] 输入业务用户名", "多个用逗号分隔，均默认附带全租户只读 SELECT ON *.*", "例如: app_rw", defUsers, validateNonEmpty("业务用户名"))
+		if err != nil || cancelled {
+			return false, err
+		}
 		usernames := splitCSVNonEmpty(rawUsers)
 		if len(usernames) == 0 {
 			usernames = []string{tname}
@@ -398,9 +417,9 @@ func wizardStepBizIdentity(reader *bufio.Reader, prof *protocol.SessionProfile, 
 			}
 			manualPwd := ""
 			if stratSel.ID == "prompt" {
-				p, err := promptHidden(fmt.Sprintf("输入业务用户 %s 的密码: ", u))
-				if err != nil {
-					return false, err
+				p, cancelled, perr := askPassword(fmt.Sprintf("输入业务用户 %s 的密码", u), "必填；按 Esc 返回")
+				if perr != nil || cancelled {
+					return false, perr
 				}
 				manualPwd = p
 			}
@@ -422,7 +441,10 @@ func wizardStepBizIdentity(reader *bufio.Reader, prof *protocol.SessionProfile, 
 			}
 			defUsers = strings.Join(us, ",")
 		}
-		rawUsers := promptLine(reader, "Oracle 业务用户/Schema 名 (多个用逗号分隔，默认大写，附带全租户只读)", defUsers)
+		rawUsers, cancelled, err := askInput("[4/6] 输入 Oracle 业务用户/Schema 名", "多个用逗号分隔，默认大写，附带全租户只读", "例如: APP_CORE", defUsers, validateNonEmpty("业务用户"))
+		if err != nil || cancelled {
+			return false, err
+		}
 		usernames := splitCSVNonEmpty(rawUsers)
 		if len(usernames) == 0 {
 			usernames = []string{strings.ToUpper(tname)}
@@ -436,9 +458,9 @@ func wizardStepBizIdentity(reader *bufio.Reader, prof *protocol.SessionProfile, 
 			u = strings.ToUpper(u)
 			manualPwd := ""
 			if stratSel.ID == "prompt" {
-				p, err := promptHidden(fmt.Sprintf("输入业务用户 %s 的密码: ", u))
-				if err != nil {
-					return false, err
+				p, cancelled, perr := askPassword(fmt.Sprintf("输入业务用户 %s 的密码", u), "必填；按 Esc 返回")
+				if perr != nil || cancelled {
+					return false, perr
 				}
 				manualPwd = p
 			}
@@ -454,7 +476,7 @@ func wizardStepBizIdentity(reader *bufio.Reader, prof *protocol.SessionProfile, 
 	return true, nil
 }
 
-func wizardStepRolesAndPasswords(reader *bufio.Reader, meta *protocol.ProvisionMetaResp, req *protocol.ProvisionReq) (bool, error) {
+func wizardStepRolesAndPasswords(meta *protocol.ProvisionMetaResp, req *protocol.ProvisionReq) (bool, error) {
 	presetSet := make(map[string]bool, len(meta.Presets))
 	for _, p := range meta.Presets {
 		presetSet[p.Name] = true
@@ -525,9 +547,9 @@ func wizardStepRolesAndPasswords(reader *bufio.Reader, meta *protocol.ProvisionM
 		req.AdminPwdPreset = strings.TrimPrefix(admSel.ID, "preset:")
 		req.AdminManualPwd = ""
 	case admSel.ID == "prompt":
-		p, err := promptHidden("输入租户管理员密码: ")
-		if err != nil {
-			return false, err
+		p, cancelled, perr := askPassword("输入租户管理员密码", "按 Esc 返回")
+		if perr != nil || cancelled {
+			return false, perr
 		}
 		req.AdminPwdStrategy = "prompt"
 		req.AdminPwdPreset = ""
@@ -564,16 +586,15 @@ func wizardStepRolesAndPasswords(reader *bufio.Reader, meta *protocol.ProvisionM
 			ov.PasswordStrategy = "random"
 		}
 		if ov.Enabled && ov.PasswordStrategy == "prompt" {
-			p, err := promptHidden(fmt.Sprintf("输入运维账号 (%s) 密码: ", rt.RoleKey))
-			if err != nil {
-				return false, err
+			p, cancelled, perr := askPassword(fmt.Sprintf("输入运维账号 (%s) 密码", rt.RoleKey), "按 Esc 返回")
+			if perr != nil || cancelled {
+				return false, perr
 			}
 			ov.ManualPassword = p
 		}
 		overrides = append(overrides, ov)
 	}
 	req.RoleOverrides = overrides
-	_ = reader
 	return true, nil
 }
 
@@ -793,6 +814,9 @@ func runProvisionJobsHistoryMenu(ctx context.Context, cli *client.Client, prof *
 		if prof.RequireRevealPassword {
 			pass, err = promptHidden("请输入 Vault 独立查看口令: ")
 			if err != nil {
+				if errors.Is(err, tui.ErrCancelled) {
+					return nil
+				}
 				return err
 			}
 		}
@@ -823,7 +847,6 @@ func runProvisionJobsHistoryMenu(ctx context.Context, cli *client.Client, prof *
 // --- Database-backed Role Template Manager ---
 
 func runRoleTemplateManagerMenu(ctx context.Context, cli *client.Client) error {
-	reader := bufio.NewReader(os.Stdin)
 	for {
 		roles, err := cli.ListRoleTemplates(ctx)
 		if err != nil {
@@ -885,7 +908,14 @@ func runRoleTemplateManagerMenu(ctx context.Context, cli *client.Client) error {
 				pauseBeforeMenu()
 				continue
 			}
-			cur.UsernamePattern = promptLine(reader, "新用户名规则 (固定名或含 {tenant})", cur.UsernamePattern)
+			pat, cancelled, err := askInput("输入新用户名规则", "固定名（如 ro_user）或含 {tenant} 占位符（如 ro_{tenant}）", "例如: ro_{tenant}", cur.UsernamePattern, validateNonEmpty("用户名规则"))
+			if err != nil {
+				return err
+			}
+			if cancelled {
+				continue
+			}
+			cur.UsernamePattern = pat
 		case "password":
 			var pOpts []tui.Option
 			for _, p := range presets {
@@ -902,10 +932,16 @@ func runRoleTemplateManagerMenu(ctx context.Context, cli *client.Client) error {
 			}
 			switch {
 			case ps.ID == "new_preset":
-				pname := promptLine(reader, "预存密码名称", cur.RoleKey+"_default")
-				pdesc := promptLine(reader, "说明", cur.DisplayName+"统一固定密码")
-				pwd, err := promptHidden("输入预存密码: ")
-				if err != nil || pwd == "" {
+				pname, cancelled, perr := askInput("输入预存密码名称", "用于角色模板引用的唯一标识", "例如: monitor_default", cur.RoleKey+"_default", validateNonEmpty("预存密码名称"))
+				if perr != nil || cancelled {
+					continue
+				}
+				pdesc, cancelled, derr := askInput("输入说明", "可选描述", "例如: 统一固定密码", cur.DisplayName+"统一固定密码", nil)
+				if derr != nil || cancelled {
+					continue
+				}
+				pwd, cancelled, werr := askPassword("输入预存密码", "必填；按 Esc 取消")
+				if werr != nil || cancelled || pwd == "" {
 					continue
 				}
 				if err := cli.SetPreset(ctx, protocol.SecretPresetReq{Name: pname, Description: pdesc, Password: pwd}); err != nil {
@@ -913,6 +949,7 @@ func runRoleTemplateManagerMenu(ctx context.Context, cli *client.Client) error {
 					pauseBeforeMenu()
 					continue
 				}
+				pwd = ""
 				cur.PasswordStrategy = "vault_preset"
 				cur.PasswordPreset = pname
 			case strings.HasPrefix(ps.ID, "preset:"):
@@ -937,7 +974,6 @@ func runRoleTemplateManagerMenu(ctx context.Context, cli *client.Client) error {
 // --- Database-backed Baseline Manager (Cluster & Tenant TP/AP) ---
 
 func runBaselineManagerMenu(ctx context.Context, cli *client.Client) error {
-	reader := bufio.NewReader(os.Stdin)
 	for {
 		list, err := cli.ListBaselines(ctx, "", "", "", "")
 		if err != nil {
@@ -1040,47 +1076,13 @@ func runBaselineManagerMenu(ctx context.Context, cli *client.Client) error {
 			}
 
 		case sel.ID == "action:new":
-			scopeSel, err := tui.SelectOne("选择基线作用域", "", []tui.Option{
-				{ID: "tenant", Label: "租户参数与全局变量基线 (tenant)", Detail: "按 OB版本 × 模式(mysql/oracle) × 场景(TP/AP)"},
-				{ID: "cluster", Label: "集群参数基线 (cluster)", Detail: "按 OB版本 维护集群级参数，用于集群漂移巡检与对齐修复"},
-			}, false)
-			if err != nil || scopeSel == nil {
-				continue
-			}
-			obVer := promptLine(reader, "适用 OB 版本 (如 4.2 / 4.3 / 4.4)", "4.3")
-			mode, wl, lt := "common", "common", ""
-			if scopeSel.ID == "tenant" {
-				mSel, _ := tui.SelectOne("兼容模式", "", []tui.Option{{ID: "mysql", Label: "mysql"}, {ID: "oracle", Label: "oracle"}}, false)
-				if mSel == nil {
-					continue
-				}
-				wSel, _ := tui.SelectOne("负载场景", "", []tui.Option{{ID: "tp", Label: "TP"}, {ID: "ap", Label: "AP"}}, false)
-				if wSel == nil {
-					continue
-				}
-				mode, wl = mSel.ID, wSel.ID
-				if obVer >= "4.3" {
-					defLT := "EXPRESS_OLTP"
-					if wl == "ap" {
-						defLT = "OLAP"
-					}
-					lt = promptLine(reader, "OB >= 4.3 默认 OCP loadType (EXPRESS_OLTP/COMPLEX_OLTP/OLAP/HTAP)", defLT)
-				}
-			}
-			defName := fmt.Sprintf("ob%s-%s", obVer, scopeSel.ID)
-			if scopeSel.ID == "tenant" {
-				defName = fmt.Sprintf("ob%s-%s-%s-custom", obVer, mode, wl)
-			}
-			name := promptLine(reader, "基线唯一名称", defName)
-			desc := promptLine(reader, "说明", "")
-			if _, err := cli.SaveBaseline(ctx, protocol.BaselineProfileInfo{
-				Name: name, Scope: scopeSel.ID, OBVersion: obVer, CompatMode: mode, WorkloadType: wl, OCPLoadType: lt, Description: desc,
-			}); err != nil {
+			created, err := interactiveCreateBaselinePanel(ctx, cli)
+			if err != nil {
 				fmt.Fprintf(os.Stderr, "创建失败: %v\n", err)
-			} else {
-				fmt.Printf("✓ 基线 %s 已创建，请在列表中进入添加参数条目。\n", name)
+				pauseBeforeMenu()
+			} else if created {
+				pauseBeforeMenu()
 			}
-			pauseBeforeMenu()
 
 		case sel.ID == "action:capture":
 			tenants, err := cli.ListTenants(ctx)
@@ -1095,7 +1097,10 @@ func runBaselineManagerMenu(ctx context.Context, cli *client.Client) error {
 			if wSel == nil {
 				continue
 			}
-			pname := promptLine(reader, "保存的基线名称", fmt.Sprintf("cap-%s-%s", t.TenantName, wSel.ID))
+			pname, cancelled, perr := askInput("输入保存的基线名称", "将抓取现网参数与变量存入元库", "例如: cap-t_pay-tp", fmt.Sprintf("cap-%s-%s", t.TenantName, wSel.ID), validateNonEmpty("基线名称"))
+			if perr != nil || cancelled {
+				continue
+			}
 			saved, err := cli.CaptureBaseline(ctx, protocol.BaselineCaptureReq{
 				ClusterName: t.ClusterName, TenantName: t.TenantName, ProfileName: pname, WorkloadType: wSel.ID,
 			})
@@ -1107,7 +1112,10 @@ func runBaselineManagerMenu(ctx context.Context, cli *client.Client) error {
 			pauseBeforeMenu()
 
 		case sel.ID == "action:export":
-			outPath := promptLine(reader, "导出 YAML 文件路径", "obx_templates_bundle.yaml")
+			outPath, cancelled, oerr := askInput("输入导出 YAML 文件路径", "零明文导出全部角色模板与基线", "例如: obx_templates_bundle.yaml", "obx_templates_bundle.yaml", validateNonEmpty("导出文件路径"))
+			if oerr != nil || cancelled {
+				continue
+			}
 			if err := exportBundleToFile(ctx, cli, outPath); err != nil {
 				fmt.Fprintf(os.Stderr, "导出失败: %v\n", err)
 			} else {
@@ -1116,7 +1124,10 @@ func runBaselineManagerMenu(ctx context.Context, cli *client.Client) error {
 			pauseBeforeMenu()
 
 		case sel.ID == "action:import":
-			inPath := promptLine(reader, "导入 YAML 文件路径", "obx_templates_bundle.yaml")
+			inPath, cancelled, ierr := askInput("输入导入 YAML 文件路径", "导入前自动执行零明文安全校验", "例如: obx_templates_bundle.yaml", "obx_templates_bundle.yaml", validateNonEmpty("导入文件路径"))
+			if ierr != nil || cancelled {
+				continue
+			}
 			resp, err := importBundleFromFile(ctx, cli, inPath)
 			if err != nil {
 				fmt.Fprintf(os.Stderr, "导入失败: %v\n", err)
@@ -1127,7 +1138,7 @@ func runBaselineManagerMenu(ctx context.Context, cli *client.Client) error {
 
 		case strings.HasPrefix(sel.ID, "bp:"):
 			bname := strings.TrimPrefix(sel.ID, "bp:")
-			if err := runBaselineDetailMenu(ctx, cli, reader, bname); err != nil {
+			if err := runBaselineDetailMenu(ctx, cli, bname); err != nil {
 				fmt.Fprintf(os.Stderr, "操作失败: %v\n", err)
 				pauseBeforeMenu()
 			}
@@ -1135,7 +1146,156 @@ func runBaselineManagerMenu(ctx context.Context, cli *client.Client) error {
 	}
 }
 
-func runBaselineDetailMenu(ctx context.Context, cli *client.Client, reader *bufio.Reader, name string) error {
+func interactiveCreateBaselinePanel(ctx context.Context, cli *client.Client) (bool, error) {
+	scopeSel, err := tui.SelectOne("新建基线模板 — 选择作用域", "选择是租户级还是集群级参数基线（Esc 返回）", []tui.Option{
+		{ID: "tenant", Label: "租户参数与全局变量基线 (tenant)", Detail: "按 OB版本 × 模式(mysql/oracle) × 场景(TP/AP)"},
+		{ID: "cluster", Label: "集群参数基线 (cluster)", Detail: "按 OB版本 维护集群级参数，用于集群漂移巡检与对齐修复"},
+	}, false)
+	if err != nil || scopeSel == nil {
+		return false, err
+	}
+	bp := protocol.BaselineProfileInfo{
+		Scope:        scopeSel.ID,
+		OBVersion:    "4.3",
+		CompatMode:   "common",
+		WorkloadType: "common",
+	}
+	if bp.Scope == "tenant" {
+		bp.CompatMode = "mysql"
+		bp.WorkloadType = "tp"
+		bp.OCPLoadType = "EXPRESS_OLTP"
+	}
+	suggestName := func() string {
+		if bp.Scope == "tenant" {
+			return fmt.Sprintf("ob%s-%s-%s-custom", bp.OBVersion, bp.CompatMode, bp.WorkloadType)
+		}
+		return fmt.Sprintf("ob%s-%s", bp.OBVersion, bp.Scope)
+	}
+	nameCustom := false
+	bp.Name = suggestName()
+	notice := ""
+
+	for {
+		var opts []tui.Option
+		opts = append(opts, tui.Option{ID: "ob_ver", Label: "适用 OB 版本: " + bp.OBVersion, Detail: "如 4.2 / 4.3 / 4.4"})
+		if bp.Scope == "tenant" {
+			opts = append(opts,
+				tui.Option{ID: "mode", Label: "兼容模式: " + bp.CompatMode, Detail: "mysql 或 oracle"},
+				tui.Option{ID: "wl", Label: "负载场景: " + strings.ToUpper(bp.WorkloadType), Detail: "TP (交易型) 或 AP (分析型)"},
+			)
+			if bp.OBVersion >= "4.3" {
+				opts = append(opts, tui.Option{
+					ID:     "load_type",
+					Label:  "OCP loadType (OB >= 4.3): " + firstNonEmptyStr(bp.OCPLoadType, "(不设置)"),
+					Detail: "EXPRESS_OLTP / COMPLEX_OLTP / OLAP / HTAP",
+				})
+			}
+		}
+		opts = append(opts,
+			tui.Option{ID: "name", Label: "基线唯一名称: " + firstNonEmptyStr(bp.Name, "<必填>"), Detail: "支持自动生成或自定义"},
+			tui.Option{ID: "desc", Label: "说明: " + firstNonEmptyStr(bp.Description, "(可选)"), Detail: "补充基线适用业务或规范来源"},
+			tui.Option{ID: "save", Label: "[✓ 确认创建基线]", Detail: "创建后可在列表进入添加具体参数/变量条目", IsAction: true},
+		)
+
+		sub := fmt.Sprintf("作用域: %s（点选字段修改，Esc 放弃返回）", bp.Scope)
+		if notice != "" {
+			sub = "[!] " + notice + "\n" + sub
+		}
+		sel, err := tui.SelectOne("新建参数与变量基线", sub, opts, false)
+		if err != nil || sel == nil {
+			return false, err
+		}
+		notice = ""
+		switch sel.ID {
+		case "ob_ver":
+			v, cancelled, err := askInput("输入适用 OB 版本", "如 4.2 / 4.3 / 4.4", "例如: 4.3", bp.OBVersion, validateNonEmpty("适用 OB 版本"))
+			if err != nil {
+				return false, err
+			}
+			if !cancelled {
+				bp.OBVersion = v
+				if !nameCustom {
+					bp.Name = suggestName()
+				}
+			}
+		case "mode":
+			mSel, err := tui.SelectOne("选择兼容模式", "", []tui.Option{{ID: "mysql", Label: "mysql"}, {ID: "oracle", Label: "oracle"}}, false)
+			if err != nil {
+				return false, err
+			}
+			if mSel != nil {
+				bp.CompatMode = mSel.ID
+				if !nameCustom {
+					bp.Name = suggestName()
+				}
+			}
+		case "wl":
+			wSel, err := tui.SelectOne("选择负载场景", "", []tui.Option{{ID: "tp", Label: "TP"}, {ID: "ap", Label: "AP"}}, false)
+			if err != nil {
+				return false, err
+			}
+			if wSel != nil {
+				bp.WorkloadType = wSel.ID
+				if bp.OBVersion >= "4.3" && bp.OCPLoadType == "" {
+					if bp.WorkloadType == "ap" {
+						bp.OCPLoadType = "OLAP"
+					} else {
+						bp.OCPLoadType = "EXPRESS_OLTP"
+					}
+				}
+				if !nameCustom {
+					bp.Name = suggestName()
+				}
+			}
+		case "load_type":
+			ltSel, err := tui.SelectOne("选择默认 OCP loadType (OB >= 4.3)", "", []tui.Option{
+				{ID: "EXPRESS_OLTP", Label: "EXPRESS_OLTP", Detail: "高吞吐核心交易型"},
+				{ID: "COMPLEX_OLTP", Label: "COMPLEX_OLTP", Detail: "复杂事务 / 联表交易型"},
+				{ID: "OLAP", Label: "OLAP", Detail: "纯分析 / 数仓型"},
+				{ID: "HTAP", Label: "HTAP", Detail: "混合交易与分析型"},
+				{ID: "", Label: "(不设置)", Detail: "留空清除 loadType 映射"},
+			}, false)
+			if err != nil {
+				return false, err
+			}
+			if ltSel != nil {
+				bp.OCPLoadType = ltSel.ID
+			}
+		case "name":
+			v, cancelled, err := askInput("输入基线唯一名称", "", "例如: ob4.3-mysql-tp-custom", bp.Name, validateNonEmpty("基线名称"))
+			if err != nil {
+				return false, err
+			}
+			if !cancelled {
+				bp.Name = v
+				nameCustom = true
+			}
+		case "desc":
+			v, cancelled, err := askInput("输入基线说明", "可选，直接回车跳过", "例如: 核心交易标准规范", bp.Description, nil)
+			if err != nil {
+				return false, err
+			}
+			if !cancelled {
+				bp.Description = v
+			}
+		case "save":
+			if strings.TrimSpace(bp.Name) == "" {
+				notice = "基线唯一名称不能为空"
+				continue
+			}
+			if bp.Scope != "tenant" || bp.OBVersion < "4.3" {
+				bp.OCPLoadType = ""
+			}
+			if _, err := cli.SaveBaseline(ctx, bp); err != nil {
+				return false, err
+			}
+			fmt.Printf("✓ 基线 %s 已创建，请在列表中进入添加参数条目。\n", bp.Name)
+			return true, nil
+		}
+	}
+}
+
+func runBaselineDetailMenu(ctx context.Context, cli *client.Client, name string) error {
 	for {
 		bp, err := cli.GetBaseline(ctx, name)
 		if err != nil || bp == nil {
@@ -1173,10 +1333,16 @@ func runBaselineDetailMenu(ctx context.Context, cli *client.Client, reader *bufi
 				}
 				kind = kSel.ID
 			}
-			pn := promptLine(reader, "参数/变量名", "")
-			pv := promptLine(reader, "目标值", "")
-			cm := promptLine(reader, "备注说明 (可选)", "")
-			if pn == "" {
+			pn, cancelled, perr := askInput("输入参数/变量名", "例如: ob_query_timeout", "必填，Esc 取消", "", validateNonEmpty("参数/变量名"))
+			if perr != nil || cancelled {
+				continue
+			}
+			pv, cancelled, verr := askInput("输入目标值", fmt.Sprintf("参数 %s 的目标设定值", pn), "目标值", "", validateNonEmpty("目标值"))
+			if verr != nil || cancelled {
+				continue
+			}
+			cm, cancelled, cerr := askInput("输入备注说明", "可选，直接回车跳过", "备注说明", "", nil)
+			if cerr != nil || cancelled {
 				continue
 			}
 			replaced := false
@@ -1221,7 +1387,17 @@ func runBaselineDetailMenu(ctx context.Context, cli *client.Client, reader *bufi
 			fmt.Println("✓ 条目已删除")
 
 		case "set_lt":
-			bp.OCPLoadType = strings.ToUpper(promptLine(reader, "默认 loadType (EXPRESS_OLTP / COMPLEX_OLTP / OLAP / HTAP，留空清除)", bp.OCPLoadType))
+			ltSel, lerr := tui.SelectOne("选择默认 OCP loadType 映射 (OB >= 4.3)", fmt.Sprintf("当前值: %s（Esc 返回）", firstNonEmptyStr(bp.OCPLoadType, "(未设置)")), []tui.Option{
+				{ID: "EXPRESS_OLTP", Label: "EXPRESS_OLTP", Detail: "高吞吐核心交易型"},
+				{ID: "COMPLEX_OLTP", Label: "COMPLEX_OLTP", Detail: "复杂事务 / 联表交易型"},
+				{ID: "OLAP", Label: "OLAP", Detail: "纯分析 / 数仓型"},
+				{ID: "HTAP", Label: "HTAP", Detail: "混合交易与分析型"},
+				{ID: "", Label: "(清空不设置)", Detail: "清除 loadType 映射"},
+			}, false)
+			if lerr != nil || ltSel == nil {
+				continue
+			}
+			bp.OCPLoadType = ltSel.ID
 			if _, err := cli.SaveBaseline(ctx, *bp); err != nil {
 				return err
 			}

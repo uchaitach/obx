@@ -1,8 +1,8 @@
 package main
 
 import (
-	"bufio"
 	"context"
+	"errors"
 	"fmt"
 	"io"
 	"os"
@@ -153,7 +153,6 @@ func runNonInteractiveInit(envName, cfgFile, dataDir, sockPath string, withRevea
 }
 
 func runInitWizard() error {
-	reader := bufio.NewReader(os.Stdin)
 	fmt.Println("\n╔══════════════════════════════════════════════════════════════╗")
 	fmt.Println("║      obx / obxd — OceanBase 跳板机轻量运维工作台初始化向导     ║")
 	fmt.Println("╚══════════════════════════════════════════════════════════════╝")
@@ -165,25 +164,40 @@ func runInitWizard() error {
 	if !isRoot {
 		fmt.Println("\n[!] 当前非 root 用户。")
 		fmt.Println("    生产/测试跳板机正式部署建议以 root 运行，以便创建 _obxrunner、安装到 /usr/local 并托管 systemd。")
-		cont := promptYesNo(reader, "是否改用自定义本地目录进行单机测试初始化? [y/N]: ", false)
-		if !cont {
+		cont, cancelled, err := askConfirm("是否改用自定义本地目录进行单机测试初始化?", "非 root 调试模式仅写入本地目录", false)
+		if err != nil {
+			return err
+		}
+		if cancelled || !cont {
 			fmt.Println("已取消。请使用 root 执行: sudo ./obx init")
 			return nil
 		}
 		home, _ := os.UserHomeDir()
-		customDir = promptLine(reader, "本地部署目录", filepath.Join(home, ".obx-local"))
+		dirVal, cancelled, err := askInput("输入本地部署目录", "", "例如: "+filepath.Join(home, ".obx-local"), filepath.Join(home, ".obx-local"), validateNonEmpty("本地部署目录"))
+		if err != nil {
+			return err
+		}
+		if cancelled {
+			fmt.Println("已取消初始化。")
+			return nil
+		}
+		customDir = dirVal
 		cfgFile = filepath.Join(customDir, "etc", "config.yaml")
 	}
 
 	// Step 1: Environment selection
-	fmt.Println("\n[1/8] 选择跳板机所属环境:")
-	fmt.Println("  1) test (测试环境：默认 root->admin, obtest->operator)")
-	fmt.Println("  2) prod (生产环境：默认 root->admin, obuser->operator, view->viewer)")
-	envChoice := promptLine(reader, "请输入编号 (1/2)", "1")
-	envName := config.EnvTest
-	if envChoice == "2" || strings.EqualFold(envChoice, "prod") {
-		envName = config.EnvProd
+	envSel, err := tui.SelectOne("[1/8] 选择跳板机所属环境", "prod 禁用测试便捷策略；按 Esc 取消初始化", []tui.Option{
+		{ID: config.EnvTest, Label: "test — 测试环境", Detail: "默认 OS 映射: root->admin, obtest->operator"},
+		{ID: config.EnvProd, Label: "prod — 生产环境", Detail: "默认 OS 映射: root->admin, obuser->operator, view->viewer"},
+	}, false)
+	if err != nil {
+		return err
 	}
+	if envSel == nil {
+		fmt.Println("已取消初始化。")
+		return nil
+	}
+	envName := envSel.ID
 
 	cfg, err := config.DefaultConfig(envName)
 	if err != nil {
@@ -204,7 +218,15 @@ func runInitWizard() error {
 		exePath, _ := os.Executable()
 		exeDir := filepath.Dir(exePath)
 		if exePath != "/usr/local/bin/obx" {
-			if promptYesNo(reader, fmt.Sprintf("检测到当前运行于 %s，是否自动安装 obx -> /usr/local/bin/obx 并安装 obxd -> /usr/local/sbin/obxd? [Y/n]: ", exePath), true) {
+			yes, cancelled, err := askConfirm("检测到当前运行于 "+exePath+"，是否自动安装到系统目录?", "将安装 obx -> /usr/local/bin/obx 与 obxd -> /usr/local/sbin/obxd", true)
+			if err != nil {
+				return err
+			}
+			if cancelled {
+				fmt.Println("已取消初始化。")
+				return nil
+			}
+			if yes {
 				if err := copyBinaryFile(exePath, "/usr/local/bin/obx", 0o755); err != nil {
 					return fmt.Errorf("安装 obx 失败: %w", err)
 				}
@@ -226,7 +248,15 @@ func runInitWizard() error {
 
 		runner := cfg.Daemon.RunnerUser
 		if _, err := user.Lookup(runner); err != nil {
-			if promptYesNo(reader, fmt.Sprintf("未检测到低权隔离用户 %s（用于防 obclient \\! 提权），是否自动创建? [Y/n]: ", runner), true) {
+			yes, cancelled, err := askConfirm(fmt.Sprintf("未检测到低权隔离用户 %s（用于防 obclient \\! 提权），是否自动创建?", runner), "", true)
+			if err != nil {
+				return err
+			}
+			if cancelled {
+				fmt.Println("已取消初始化。")
+				return nil
+			}
+			if yes {
 				out, cerr := exec.Command("useradd", "-r", "-s", "/sbin/nologin", runner).CombinedOutput()
 				if cerr != nil {
 					return fmt.Errorf("创建系统用户 %s 失败: %v (%s)", runner, cerr, strings.TrimSpace(string(out)))
@@ -242,9 +272,30 @@ func runInitWizard() error {
 
 	// Step 3: OS Role Mapping confirmation
 	fmt.Println("\n[3/8] 确认跳板机 OS 账号角色映射 (多个用户名用逗号分隔):")
-	adminUsers := promptLine(reader, "  admin 角色 OS 用户", strings.Join(cfg.OSRoleMapping.Admin.Users, ","))
-	opUsers := promptLine(reader, "  operator 角色 OS 用户", strings.Join(cfg.OSRoleMapping.Operator.Users, ","))
-	viewUsers := promptLine(reader, "  viewer 角色 OS 用户 (可留空)", strings.Join(cfg.OSRoleMapping.Viewer.Users, ","))
+	adminUsers, cancelled, err := askInput("admin 角色 OS 用户", "多个用户名用英文逗号分隔", "例如: root", strings.Join(cfg.OSRoleMapping.Admin.Users, ","), validateNonEmpty("admin 角色 OS 用户"))
+	if err != nil {
+		return err
+	}
+	if cancelled {
+		fmt.Println("已取消初始化。")
+		return nil
+	}
+	opUsers, cancelled, err := askInput("operator 角色 OS 用户", "多个用户名用英文逗号分隔，可留空", "例如: obuser", strings.Join(cfg.OSRoleMapping.Operator.Users, ","), nil)
+	if err != nil {
+		return err
+	}
+	if cancelled {
+		fmt.Println("已取消初始化。")
+		return nil
+	}
+	viewUsers, cancelled, err := askInput("viewer 角色 OS 用户 (可留空)", "多个用户名用英文逗号分隔，可留空", "例如: view，可留空", strings.Join(cfg.OSRoleMapping.Viewer.Users, ","), nil)
+	if err != nil {
+		return err
+	}
+	if cancelled {
+		fmt.Println("已取消初始化。")
+		return nil
+	}
 	cfg.OSRoleMapping.Admin.Users = splitCSVNonEmpty(adminUsers)
 	cfg.OSRoleMapping.Operator.Users = splitCSVNonEmpty(opUsers)
 	cfg.OSRoleMapping.Viewer.Users = splitCSVNonEmpty(viewUsers)
@@ -252,15 +303,31 @@ func runInitWizard() error {
 	// Step 4: Optional Vault reveal passphrase
 	fmt.Println("\n[4/8] DBA 密码解密（secret reveal）独立口令设置:")
 	var revealPass string
-	if promptYesNo(reader, "是否启用「独立 Vault 查看口令」（仅 DBA 查看明文密码时校验，日常免密连库无感）? [y/N]: ", false) {
+	enableReveal, cancelled, err := askConfirm("是否启用「独立 Vault 查看口令」?", "仅 DBA 查看明文密码时校验，日常免密连库无感", false)
+	if err != nil {
+		return err
+	}
+	if cancelled {
+		fmt.Println("已取消初始化。")
+		return nil
+	}
+	if enableReveal {
 		for {
-			p1, err := promptHidden("  设置 Vault 查看口令: ")
+			p1, cancelled, err := askPassword("设置 Vault 查看口令", "按 Esc 取消初始化")
 			if err != nil {
 				return err
 			}
-			p2, err := promptHidden("  再次确认 Vault 查看口令: ")
+			if cancelled {
+				fmt.Println("已取消初始化。")
+				return nil
+			}
+			p2, cancelled, err := askPassword("再次确认 Vault 查看口令", "请保持两次输入一致；Esc 取消")
 			if err != nil {
 				return err
+			}
+			if cancelled {
+				fmt.Println("已取消初始化。")
+				return nil
 			}
 			if p1 == "" {
 				fmt.Println("  口令不能为空，请重新输入。")
@@ -325,8 +392,8 @@ func runInitWizard() error {
 			ToolKind: "obclient", VersionTag: "system-path", InstallDir: "PATH", OBVersionRange: "*", IsDefault: true, Enabled: true,
 		})
 	} else {
-		customOBC := promptLine(reader, "  未在 PATH 找到 obclient，请输入安装目录 (可回车跳过)", "")
-		if customOBC != "" {
+		customOBC, cancelled, err := askInput("未在 PATH 找到 obclient，请输入安装目录", "可选，直接回车跳过", "例如: /usr/local/obclient，可留空", "", nil)
+		if err == nil && !cancelled && customOBC != "" {
 			_ = st.UpsertToolVersion(protocol.ToolVersionInfo{
 				ToolKind: "obclient", VersionTag: "custom", InstallDir: customOBC, OBVersionRange: "*", IsDefault: true, Enabled: true,
 			})
@@ -373,9 +440,10 @@ func runInitWizard() error {
 
 	// Step 8: Optional OCP 4.x setup & interactive cluster sync
 	fmt.Println("\n[8/8] OCP 4.x 平台接入与集群同步")
-	if promptYesNo(reader, "是否立即接入 OCP 4.x 并同步集群清单? [Y/n]: ", true) {
+	setupOCP, cancelled, err := askConfirm("是否立即接入 OCP 4.x 并同步集群清单?", "可稍后执行 obx ocp add 重新配置", true)
+	if err == nil && !cancelled && setupOCP {
 		cli := client.New(cfg.Daemon.SocketPath)
-		if err := interactiveOCPSetupAndSync(context.Background(), reader, cli); err != nil {
+		if err := interactiveOCPSetupAndSync(context.Background(), cli); err != nil && !errors.Is(err, tui.ErrCancelled) {
 			fmt.Printf("  ! OCP 接入提示: %v\n  可稍后随时执行 obx ocp add 重新配置。\n", err)
 		}
 	}
@@ -384,29 +452,62 @@ func runInitWizard() error {
 	return nil
 }
 
-func interactiveOCPSetupAndSync(ctx context.Context, reader *bufio.Reader, cli *client.Client) error {
-	ocpName := promptLine(reader, "  OCP 数据源名称", "default-ocp")
-	endpoint := promptLine(reader, "  OCP 访问地址 (如 http://10.0.0.10:8080)", "")
-	if endpoint == "" {
-		return fmt.Errorf("OCP 地址为空，已跳过")
-	}
-	authChoice := promptLine(reader, "  鉴权方式 [1=AK/SK(推荐), 2=HTTP Basic]", "1")
-	authType := "ak_sk"
-	akLabel := "  AccessKey (AK)"
-	skLabel := "  SecretKey (SK): "
-	if authChoice == "2" || strings.EqualFold(authChoice, "basic") {
-		authType = "basic"
-		akLabel = "  OCP 用户名"
-		skLabel = "  OCP 密码: "
-	}
-	akOrUser := promptLine(reader, akLabel, "")
-	skOrPass, err := promptHidden(skLabel)
+func interactiveOCPSetupAndSync(ctx context.Context, cli *client.Client) error {
+	ocpName, cancelled, err := askInput("输入 OCP 数据源名称", "", "例如: default-ocp", "default-ocp", validateNonEmpty("OCP 数据源名称"))
 	if err != nil {
 		return err
 	}
+	if cancelled {
+		return tui.ErrCancelled
+	}
+	endpoint, cancelled, err := askInput("输入 OCP 访问地址", "例如 http://10.0.0.10:8080", "http://10.0.0.10:8080", "", validateNonEmpty("OCP 访问地址"))
+	if err != nil {
+		return err
+	}
+	if cancelled {
+		return tui.ErrCancelled
+	}
+	authSel, err := tui.SelectOne("选择 OCP 鉴权方式", "", []tui.Option{
+		{ID: "ak_sk", Label: "AK/SK 签名鉴权 (推荐)", Detail: "使用 AccessKey 与 SecretKey"},
+		{ID: "basic", Label: "HTTP Basic 账号密码", Detail: "使用 OCP 平台用户名与密码"},
+	}, false)
+	if err != nil {
+		return err
+	}
+	if authSel == nil {
+		return tui.ErrCancelled
+	}
+	authType := authSel.ID
+	akTitle := "输入 AccessKey (AK)"
+	skTitle := "输入 SecretKey (SK)"
+	if authType == "basic" {
+		akTitle = "输入 OCP 用户名"
+		skTitle = "输入 OCP 密码"
+	}
+	akOrUser, cancelled, err := askInput(akTitle, "", "必填，Esc 取消", "", validateNonEmpty("账号/AK"))
+	if err != nil {
+		return err
+	}
+	if cancelled {
+		return tui.ErrCancelled
+	}
+	skOrPass, cancelled, err := askPassword(skTitle, "必填，Esc 取消")
+	if err != nil {
+		return err
+	}
+	if cancelled {
+		return tui.ErrCancelled
+	}
 	insecureTLS := false
 	if strings.HasPrefix(strings.ToLower(endpoint), "https://") {
-		insecureTLS = promptYesNo(reader, "  是否跳过 HTTPS 证书校验? [Y/n]: ", true)
+		yes, cancelled, cerr := askConfirm("是否跳过 HTTPS 证书校验?", "使用自签证书时建议开启", true)
+		if cerr != nil {
+			return cerr
+		}
+		if cancelled {
+			return tui.ErrCancelled
+		}
+		insecureTLS = yes
 	}
 
 	fmt.Println("  正在校验 OCP 连通性...")
@@ -458,9 +559,9 @@ func interactiveSyncOCPClusters(ctx context.Context, cli *client.Client, ocpName
 	}
 	fmt.Printf("✓ 已同步 %d 个集群: %s\n", resp.SyncedCount, strings.Join(resp.Clusters, ", "))
 	if resp.SyncedCount > 0 && term.IsTerminal(int(os.Stdin.Fd())) && !flagNonInteractive {
-		reader := bufio.NewReader(os.Stdin)
-		if promptYesNo(reader, "是否立即为已同步的集群批量纳管 sys 租户密码（供 DBA 免密直连及老版本导数）? [Y/n]: ", true) {
-			if perr := interactiveProbeClusterSys(ctx, reader, cli, resp.Clusters, "root", ""); perr != nil {
+		yes, cancelled, cerr := askConfirm("是否立即为已同步的集群批量纳管 sys 租户密码?", "供 DBA 免密直连及老版本导数使用", true)
+		if cerr == nil && !cancelled && yes {
+			if perr := interactiveProbeClusterSys(ctx, cli, resp.Clusters, "root", ""); perr != nil && !errors.Is(perr, tui.ErrCancelled) {
 				fmt.Printf("  ! sys 密码探测提示: %v\n", perr)
 			}
 		}
@@ -469,7 +570,7 @@ func interactiveSyncOCPClusters(ctx context.Context, cli *client.Client, ocpName
 	return nil
 }
 
-func interactiveProbeClusterSys(ctx context.Context, reader *bufio.Reader, cli *client.Client, clusterNames []string, sysUser, sysROUser string) error {
+func interactiveProbeClusterSys(ctx context.Context, cli *client.Client, clusterNames []string, sysUser, sysROUser string) error {
 	if sysUser == "" {
 		sysUser = "root"
 	}
@@ -480,7 +581,14 @@ func interactiveProbeClusterSys(ctx context.Context, reader *bufio.Reader, cli *
 	adminPool := splitCSVNonEmpty(adminRaw)
 
 	if sysROUser == "" {
-		sysROUser = promptLine(reader, "  可选：sys 租户自定义只读账号名 (如 view，回车跳过)", "")
+		roU, cancelled, ierr := askInput("可选：sys 租户自定义只读账号名", "如 view，直接回车跳过", "如 view，回车跳过", "", nil)
+		if ierr != nil {
+			return ierr
+		}
+		if cancelled {
+			return tui.ErrCancelled
+		}
+		sysROUser = roU
 	}
 	var roPool []string
 	if sysROUser != "" {
@@ -562,28 +670,4 @@ func copyBinaryFile(src, dst string, mode os.FileMode) error {
 		return err
 	}
 	return os.Rename(tmp, dst)
-}
-
-func promptLine(reader *bufio.Reader, label, def string) string {
-	if def != "" {
-		fmt.Fprintf(os.Stderr, "%s [%s]: ", label, def)
-	} else {
-		fmt.Fprintf(os.Stderr, "%s: ", label)
-	}
-	line, _ := reader.ReadString('\n')
-	trimmed := strings.TrimSpace(line)
-	if trimmed == "" {
-		return def
-	}
-	return trimmed
-}
-
-func promptYesNo(reader *bufio.Reader, prompt string, defYes bool) bool {
-	fmt.Fprint(os.Stderr, prompt)
-	line, _ := reader.ReadString('\n')
-	ans := strings.ToLower(strings.TrimSpace(line))
-	if ans == "" {
-		return defYes
-	}
-	return ans == "y" || ans == "yes"
 }

@@ -3,6 +3,7 @@ package main
 import (
 	"bufio"
 	"context"
+	"errors"
 	"fmt"
 	"os"
 	"strconv"
@@ -34,12 +35,10 @@ func pauseBeforeMenu() {
 
 // confirmTypedName enforces explicit typing of the target resource name for destructive local offboarding.
 func confirmTypedName(warning, expected string) bool {
-	fmt.Fprintf(os.Stderr, "\n[!] %s\n", warning)
-	fmt.Fprintf(os.Stderr, "    此操作仅清理跳板机本地 SQLite 纳管记录与 Vault 密文，绝不会操作远端 OceanBase 集群或 OCP。\n")
-	fmt.Fprintf(os.Stderr, "    请输入目标名称 %q 确认删除 (直接回车取消): ", expected)
-	line, _ := bufio.NewReader(os.Stdin).ReadString('\n')
-	if strings.TrimSpace(line) != expected {
-		fmt.Fprintln(os.Stderr, "已取消删除。")
+	fullWarning := warning + "\n此操作仅清理跳板机本地 SQLite 纳管记录与 Vault 密文，绝不会操作远端 OceanBase 集群或 OCP。"
+	ok, err := tui.PromptTypedConfirm("危险操作确认", fullWarning, expected)
+	if err != nil || !ok {
+		fmt.Fprintln(os.Stderr, "已取消操作。")
 		return false
 	}
 	return true
@@ -174,18 +173,23 @@ func runClusterInteractiveMenu(ctx context.Context, cli *client.Client) error {
 
 		switch {
 		case sel.ID == "action:add":
-			if err := interactiveAddCluster(ctx, cli); err != nil {
+			saved, err := interactiveAddCluster(ctx, cli)
+			if err != nil {
 				fmt.Fprintf(os.Stderr, "操作失败: %v\n", err)
+				pauseBeforeMenu()
+			} else if saved {
+				pauseBeforeMenu()
 			}
-			pauseBeforeMenu()
 		case sel.ID == "action:ocp_sync":
-			if err := interactivePickOCPAndSync(ctx, cli, false); err != nil {
+			if err := interactivePickOCPAndSync(ctx, cli, false); err != nil && !errors.Is(err, tui.ErrCancelled) {
 				fmt.Fprintf(os.Stderr, "操作失败: %v\n", err)
+				pauseBeforeMenu()
+			} else if err == nil {
+				pauseBeforeMenu()
 			}
-			pauseBeforeMenu()
 		case sel.ID == "action:probe_sys":
 			printCLITip("obx cluster probe-sys")
-			if err := interactiveProbeClusterSys(ctx, bufio.NewReader(os.Stdin), cli, nil, "root", ""); err != nil {
+			if err := interactiveProbeClusterSys(ctx, cli, nil, "root", ""); err != nil && !errors.Is(err, tui.ErrCancelled) {
 				fmt.Fprintf(os.Stderr, "探测失败: %v\n", err)
 			}
 			pauseBeforeMenu()
@@ -248,7 +252,6 @@ func runClusterDetailMenu(ctx context.Context, cli *client.Client, prof *protoco
 			return nil
 		}
 
-		reader := bufio.NewReader(os.Stdin)
 		switch sel.ID {
 		case "conn_sys":
 			if !current.HasSysPwd && !current.HasSysROPwd {
@@ -257,44 +260,40 @@ func runClusterDetailMenu(ctx context.Context, cli *client.Client, prof *protoco
 				continue
 			}
 			printCLITip(fmt.Sprintf("obx conn %s/sys", clusterName))
-			if err := doConnectInteractive(ctx, cli, prof, clusterName+"/sys", ""); err != nil {
+			if err := doConnectInteractive(ctx, cli, prof, clusterName+"/sys", ""); err != nil && !errors.Is(err, tui.ErrCancelled) {
 				fmt.Fprintf(os.Stderr, "连接结束: %v\n", err)
 				pauseBeforeMenu()
 			}
 		case "set_sys":
-			if err := interactiveSetClusterSys(ctx, reader, cli, clusterName, current.SysUser); err != nil {
+			saved, err := interactiveSetClusterSys(ctx, cli, clusterName, current.SysUser)
+			if err != nil {
 				fmt.Fprintf(os.Stderr, "保存失败: %v\n", err)
+				pauseBeforeMenu()
+			} else if saved {
+				pauseBeforeMenu()
 			}
-			pauseBeforeMenu()
 		case "probe_sys":
 			printCLITip(fmt.Sprintf("obx cluster probe-sys --clusters %s", clusterName))
-			if err := interactiveProbeClusterSys(ctx, reader, cli, []string{clusterName}, current.SysUser, current.SysROUser); err != nil {
+			if err := interactiveProbeClusterSys(ctx, cli, []string{clusterName}, current.SysUser, current.SysROUser); err != nil && !errors.Is(err, tui.ErrCancelled) {
 				fmt.Fprintf(os.Stderr, "探测失败: %v\n", err)
 			}
 			pauseBeforeMenu()
 		case "set_ep":
-			host := promptLine(reader, "新的 OBProxy VIP / 域名", current.OBProxyHost)
-			portStr := promptLine(reader, "OBProxy SQL 端口", strconv.Itoa(current.OBProxyPort))
-			port, _ := strconv.Atoi(portStr)
-			if port <= 0 {
-				port = 2883
+			saved, err := interactiveSetClusterEndpoint(ctx, cli, clusterName, current.OBProxyHost, current.OBProxyPort)
+			if err != nil {
+				fmt.Fprintf(os.Stderr, "更新失败: %v\n", err)
+				pauseBeforeMenu()
+			} else if saved {
+				pauseBeforeMenu()
 			}
-			if host != "" {
-				if err := cli.SetClusterEndpoint(ctx, protocol.ClusterEndpointReq{
-					ClusterName: clusterName, OBProxyHost: host, OBProxyPort: port,
-				}); err != nil {
-					fmt.Fprintf(os.Stderr, "更新失败: %v\n", err)
-				} else {
-					fmt.Printf("✓ 集群 %s 接入地址已更新为 %s:%d\n", clusterName, host, port)
-					printCLITip(fmt.Sprintf("obx cluster set-endpoint %s --host %s --port %d", clusterName, host, port))
-				}
-			}
-			pauseBeforeMenu()
 		case "scan_tenants":
-			if err := doOnboardScanInteractive(ctx, reader, cli, clusterName); err != nil {
+			scanned, err := doOnboardScanInteractive(ctx, cli, clusterName)
+			if err != nil {
 				fmt.Fprintf(os.Stderr, "扫描失败: %v\n", err)
+				pauseBeforeMenu()
+			} else if scanned {
+				pauseBeforeMenu()
 			}
-			pauseBeforeMenu()
 		case "list_tenants":
 			tenants, err := cli.ListTenants(ctx)
 			if err != nil {
@@ -334,88 +333,293 @@ func runClusterDetailMenu(ctx context.Context, cli *client.Client, prof *protoco
 	}
 }
 
-func interactiveAddCluster(ctx context.Context, cli *client.Client) error {
-	reader := bufio.NewReader(os.Stdin)
-	name := promptLine(reader, "集群名称", "")
-	if name == "" {
-		return fmt.Errorf("集群名称不能为空")
-	}
-	host := promptLine(reader, "OBProxy VIP / 地址", "")
-	if host == "" {
-		return fmt.Errorf("OBProxy 地址不能为空")
-	}
-	portStr := promptLine(reader, "OBProxy 端口", "2883")
-	port, _ := strconv.Atoi(portStr)
+func interactiveSetClusterEndpoint(ctx context.Context, cli *client.Client, clusterName, curHost string, curPort int) (bool, error) {
+	host := strings.TrimSpace(curHost)
+	port := curPort
 	if port <= 0 {
 		port = 2883
 	}
-	ver := promptLine(reader, "OB 版本", "4.3.5.0")
-	sysUser := promptLine(reader, "sys 租户管理员用户名", "root")
-	sysPwd, err := promptHidden(fmt.Sprintf("输入 %s@sys 密码 (可回车留空稍后补录): ", sysUser))
-	if err != nil {
-		return err
+	notice := ""
+	for {
+		opts := []tui.Option{
+			{ID: "host", Label: "1. OBProxy VIP / 域名: " + firstNonEmptyStr(host, "<必填>"), Detail: "新的 OBProxy 接入地址"},
+			{ID: "port", Label: fmt.Sprintf("2. OBProxy SQL 端口: %d", port), Detail: "默认 2883"},
+			{ID: "save", Label: "[✓ 确认保存接入地址]", Detail: fmt.Sprintf("将更新为 %s:%d", firstNonEmptyStr(host, "?"), port), IsAction: true},
+		}
+		sub := "选择要修改的字段（Esc 取消返回）"
+		if notice != "" {
+			sub = "[!] " + notice + "\n" + sub
+		}
+		sel, err := tui.SelectOne("修改 OBProxy 接入地址 — "+clusterName, sub, opts, false)
+		if err != nil || sel == nil {
+			return false, err
+		}
+		notice = ""
+		switch sel.ID {
+		case "host":
+			v, cancelled, err := askInput("输入 OBProxy VIP / 域名", "", "例如: 10.0.0.10 或 obproxy.example.com", host, validateNonEmpty("OBProxy 地址"))
+			if err != nil {
+				return false, err
+			}
+			if !cancelled {
+				host = v
+			}
+		case "port":
+			v, cancelled, err := askInput("输入 OBProxy SQL 端口", "1 - 65535", "例如: 2883", strconv.Itoa(port), validatePort)
+			if err != nil {
+				return false, err
+			}
+			if !cancelled {
+				if p, perr := strconv.Atoi(v); perr == nil && p > 0 {
+					port = p
+				}
+			}
+		case "save":
+			if strings.TrimSpace(host) == "" {
+				notice = "OBProxy 地址不能为空"
+				continue
+			}
+			if err := cli.SetClusterEndpoint(ctx, protocol.ClusterEndpointReq{
+				ClusterName: clusterName, OBProxyHost: host, OBProxyPort: port,
+			}); err != nil {
+				return false, err
+			}
+			fmt.Printf("✓ 集群 %s 接入地址已更新为 %s:%d\n", clusterName, host, port)
+			printCLITip(fmt.Sprintf("obx cluster set-endpoint %s --host %s --port %d", clusterName, host, port))
+			return true, nil
+		}
 	}
-	err = cli.UpsertCluster(ctx, protocol.ClusterUpsertReq{
-		ClusterName: name, SourceType: "direct", OBVersion: ver,
-		OBProxyHost: host, OBProxyPort: port, SysUser: sysUser, SysPassword: sysPwd,
-	})
-	sysPwd = ""
-	if err != nil {
-		return err
-	}
-	fmt.Printf("✓ 集群 %s (%s:%d) 注册成功\n", name, host, port)
-	printCLITip(fmt.Sprintf("obx cluster add --name %s --host %s --port %d --version %s", name, host, port, ver))
-	return nil
 }
 
-func interactiveSetClusterSys(ctx context.Context, reader *bufio.Reader, cli *client.Client, clusterName, defaultSysUser string) error {
+func interactiveAddCluster(ctx context.Context, cli *client.Client) (bool, error) {
+	req := protocol.ClusterUpsertReq{
+		SourceType:  "direct",
+		OBProxyPort: 2883,
+		OBVersion:   "4.3.5.0",
+		SysUser:     "root",
+	}
+	notice := ""
+	for {
+		pwdState := "留空稍后补录"
+		if req.SysPassword != "" {
+			pwdState = fmt.Sprintf("已输入 (%d 位掩码)", len(req.SysPassword))
+		}
+		opts := []tui.Option{
+			{ID: "name", Label: "1. 集群名称: " + firstNonEmptyStr(req.ClusterName, "<必填>"), Detail: "跳板机本地全局唯一集群标识"},
+			{ID: "host", Label: "2. OBProxy VIP / 地址: " + firstNonEmptyStr(req.OBProxyHost, "<必填>"), Detail: "连接该集群的 OBProxy IP 或域名"},
+			{ID: "port", Label: fmt.Sprintf("3. OBProxy 端口: %d", req.OBProxyPort), Detail: "默认 2883"},
+			{ID: "version", Label: "4. OB 版本: " + req.OBVersion, Detail: "用于导数工具路由匹配（如 4.3.5.0 / 3.2.4.4）"},
+			{ID: "sys_user", Label: "5. sys 租户管理员用户名: " + req.SysUser, Detail: "默认 root"},
+			{ID: "sys_pwd", Label: "6. sys 管理员密码: " + pwdState, Detail: "加密存入 Vault，可留空稍后通过 set-sys 补录"},
+			{ID: "save", Label: "[✓ 确认注册集群]", Detail: "提交并写入本地元库", IsAction: true},
+		}
+		sub := "点选字段逐项填写或修改（Esc 放弃返回）"
+		if notice != "" {
+			sub = "[!] " + notice + "\n" + sub
+		}
+		sel, err := tui.SelectOne("手动注册 OceanBase 集群", sub, opts, false)
+		if err != nil || sel == nil {
+			req.SysPassword = ""
+			return false, err
+		}
+		notice = ""
+		switch sel.ID {
+		case "name":
+			v, cancelled, err := askInput("输入集群名称", "跳板机本地唯一标识", "例如: ob_prod_pay", req.ClusterName, validateNonEmpty("集群名称"))
+			if err != nil {
+				req.SysPassword = ""
+				return false, err
+			}
+			if !cancelled {
+				req.ClusterName = v
+			}
+		case "host":
+			v, cancelled, err := askInput("输入 OBProxy VIP / 地址", "", "例如: 10.0.0.10", req.OBProxyHost, validateNonEmpty("OBProxy 地址"))
+			if err != nil {
+				req.SysPassword = ""
+				return false, err
+			}
+			if !cancelled {
+				req.OBProxyHost = v
+			}
+		case "port":
+			v, cancelled, err := askInput("输入 OBProxy 端口", "1 - 65535", "例如: 2883", strconv.Itoa(req.OBProxyPort), validatePort)
+			if err != nil {
+				req.SysPassword = ""
+				return false, err
+			}
+			if !cancelled {
+				if p, perr := strconv.Atoi(v); perr == nil && p > 0 {
+					req.OBProxyPort = p
+				}
+			}
+		case "version":
+			v, cancelled, err := askInput("输入 OB 版本", "用于导数工具路由与特性判断", "例如: 4.3.5.0", req.OBVersion, validateNonEmpty("OB 版本"))
+			if err != nil {
+				req.SysPassword = ""
+				return false, err
+			}
+			if !cancelled {
+				req.OBVersion = v
+			}
+		case "sys_user":
+			v, cancelled, err := askInput("输入 sys 租户管理员用户名", "默认 root", "例如: root", req.SysUser, validateNonEmpty("sys 用户名"))
+			if err != nil {
+				req.SysPassword = ""
+				return false, err
+			}
+			if !cancelled {
+				req.SysUser = v
+			}
+		case "sys_pwd":
+			p, cancelled, err := askPassword(fmt.Sprintf("输入 %s@sys 密码", req.SysUser), "可留空回车稍后补录；按 Esc 保留当前设置")
+			if err != nil {
+				req.SysPassword = ""
+				return false, err
+			}
+			if !cancelled {
+				req.SysPassword = p
+			}
+		case "save":
+			if strings.TrimSpace(req.ClusterName) == "" {
+				notice = "请先填写集群名称"
+				continue
+			}
+			if strings.TrimSpace(req.OBProxyHost) == "" {
+				notice = "请先填写 OBProxy 地址"
+				continue
+			}
+			err = cli.UpsertCluster(ctx, req)
+			req.SysPassword = ""
+			if err != nil {
+				return false, err
+			}
+			fmt.Printf("✓ 集群 %s (%s:%d) 注册成功\n", req.ClusterName, req.OBProxyHost, req.OBProxyPort)
+			printCLITip(fmt.Sprintf("obx cluster add --name %s --host %s --port %d --version %s", req.ClusterName, req.OBProxyHost, req.OBProxyPort, req.OBVersion))
+			return true, nil
+		}
+	}
+}
+
+func interactiveSetClusterSys(ctx context.Context, cli *client.Client, clusterName, defaultSysUser string) (bool, error) {
 	if defaultSysUser == "" {
 		defaultSysUser = "root"
 	}
-	sysUser := promptLine(reader, "sys 管理员用户名", defaultSysUser)
-	sysPwd, err := promptHidden(fmt.Sprintf("输入 %s/%s@sys 密码 (回车跳过管理员更新): ", clusterName, sysUser))
-	if err != nil {
-		return err
-	}
-	roUser := promptLine(reader, "可选：sys 自定义只读账号名 (如 view，回车跳过)", "")
-	var roPwd string
-	if roUser != "" {
-		roPwd, err = promptHidden(fmt.Sprintf("输入 %s/%s@sys 密码 (回车跳过): ", clusterName, roUser))
-		if err != nil {
-			return err
+	sysUser := defaultSysUser
+	var sysPwd, roUser, roPwd string
+	verifyConn := true
+	notice := ""
+
+	for {
+		sysPwdState := "未修改（留空跳过）"
+		if sysPwd != "" {
+			sysPwdState = fmt.Sprintf("已输入 (%d 位掩码)", len(sysPwd))
+		}
+		roUserLabel := firstNonEmptyStr(roUser, "未设置（可选，如 view）")
+		roPwdState := "留空跳过"
+		if roPwd != "" {
+			roPwdState = fmt.Sprintf("已输入 (%d 位掩码)", len(roPwd))
+		}
+		verifyLabel := "是（保存前立即连库校验）"
+		if !verifyConn {
+			verifyLabel = "否（跳过校验离线保存）"
+		}
+		opts := []tui.Option{
+			{ID: "sys_user", Label: "1. sys 管理员用户名: " + sysUser, Detail: "默认 root"},
+			{ID: "sys_pwd", Label: "2. sys 管理员密码: " + sysPwdState, Detail: "留空则不更新管理员密码"},
+			{ID: "ro_user", Label: "3. sys 自定义只读账号名: " + roUserLabel, Detail: "可选，如 view"},
+			{ID: "ro_pwd", Label: "4. sys 只读账号密码: " + roPwdState, Detail: "填写只读账号名后生效"},
+			{ID: "verify", Label: "5. 保存前连库校验: " + verifyLabel, Detail: "按 Enter 原地切换 是 / 否"},
+			{ID: "save", Label: "[✓ 确认保存 sys 凭证]", Detail: "写入本地 Vault 密文", IsAction: true},
+		}
+		sub := "可仅更新管理员或只读账号（Esc 放弃返回）"
+		if notice != "" {
+			sub = "[!] " + notice + "\n" + sub
+		}
+		sel, err := tui.SelectOne("配置 sys 租户凭证 — "+clusterName, sub, opts, false)
+		if err != nil || sel == nil {
+			sysPwd, roPwd = "", ""
+			return false, err
+		}
+		notice = ""
+		switch sel.ID {
+		case "sys_user":
+			v, cancelled, err := askInput("输入 sys 管理员用户名", "", "例如: root", sysUser, validateNonEmpty("sys 管理员用户名"))
+			if err != nil {
+				sysPwd, roPwd = "", ""
+				return false, err
+			}
+			if !cancelled {
+				sysUser = v
+			}
+		case "sys_pwd":
+			p, cancelled, err := askPassword(fmt.Sprintf("输入 %s/%s@sys 密码", clusterName, sysUser), "直接回车清空（跳过更新），按 Esc 取消")
+			if err != nil {
+				sysPwd, roPwd = "", ""
+				return false, err
+			}
+			if !cancelled {
+				sysPwd = p
+			}
+		case "ro_user":
+			v, cancelled, err := askInput("输入 sys 自定义只读账号名", "可选（如 view），清空回车表示跳过", "例如: view", roUser, nil)
+			if err != nil {
+				sysPwd, roPwd = "", ""
+				return false, err
+			}
+			if !cancelled {
+				roUser = v
+			}
+		case "ro_pwd":
+			if strings.TrimSpace(roUser) == "" {
+				notice = "请先填写 sys 只读账号名"
+				continue
+			}
+			p, cancelled, err := askPassword(fmt.Sprintf("输入 %s/%s@sys 密码", clusterName, roUser), "直接回车清空（跳过更新），按 Esc 取消")
+			if err != nil {
+				sysPwd, roPwd = "", ""
+				return false, err
+			}
+			if !cancelled {
+				roPwd = p
+			}
+		case "verify":
+			verifyConn = !verifyConn
+		case "save":
+			if sysPwd == "" && (strings.TrimSpace(roUser) == "" || roPwd == "") {
+				notice = "请至少输入管理员密码或完整的只读账号凭证"
+				continue
+			}
+			skipVerify := !verifyConn
+			updated := 0
+			if sysPwd != "" {
+				if err := cli.SetClusterSys(ctx, protocol.ClusterSetSysReq{
+					ClusterName: clusterName, Username: sysUser, Password: sysPwd, IsReadOnly: false, SkipVerify: skipVerify,
+				}); err != nil {
+					sysPwd, roPwd = "", ""
+					return false, err
+				}
+				sysPwd = ""
+				fmt.Printf("✓ 已纳管 %s/sys 管理员账号 %s\n", clusterName, sysUser)
+				updated++
+			}
+			if roUser != "" && roPwd != "" {
+				if err := cli.SetClusterSys(ctx, protocol.ClusterSetSysReq{
+					ClusterName: clusterName, Username: roUser, Password: roPwd, IsReadOnly: true, SkipVerify: skipVerify,
+				}); err != nil {
+					roPwd = ""
+					return false, err
+				}
+				roPwd = ""
+				fmt.Printf("✓ 已纳管 %s/sys 只读账号 %s\n", clusterName, roUser)
+				updated++
+			}
+			if updated > 0 {
+				printCLITip(fmt.Sprintf("obx cluster set-sys %s", clusterName))
+			}
+			return true, nil
 		}
 	}
-	skipVerify := false
-	if sysPwd != "" || (roUser != "" && roPwd != "") {
-		skipVerify = !promptYesNo(reader, "是否立即连库校验凭证有效性? [Y/n]: ", true)
-	}
-	updated := 0
-	if sysPwd != "" {
-		if err := cli.SetClusterSys(ctx, protocol.ClusterSetSysReq{
-			ClusterName: clusterName, Username: sysUser, Password: sysPwd, IsReadOnly: false, SkipVerify: skipVerify,
-		}); err != nil {
-			return err
-		}
-		sysPwd = ""
-		fmt.Printf("✓ 已纳管 %s/sys 管理员账号 %s\n", clusterName, sysUser)
-		updated++
-	}
-	if roUser != "" && roPwd != "" {
-		if err := cli.SetClusterSys(ctx, protocol.ClusterSetSysReq{
-			ClusterName: clusterName, Username: roUser, Password: roPwd, IsReadOnly: true, SkipVerify: skipVerify,
-		}); err != nil {
-			return err
-		}
-		roPwd = ""
-		fmt.Printf("✓ 已纳管 %s/sys 只读账号 %s\n", clusterName, roUser)
-		updated++
-	}
-	if updated == 0 {
-		fmt.Println("未输入任何密码，未做变更。")
-	} else {
-		printCLITip(fmt.Sprintf("obx cluster set-sys %s", clusterName))
-	}
-	return nil
 }
 
 // runTenantInteractiveMenu implements the resource-list-first interactive menu for `obx tenant`.
@@ -488,10 +692,13 @@ func runTenantInteractiveMenu(ctx context.Context, cli *client.Client, prof *pro
 			}
 			pauseBeforeMenu()
 		case sel.ID == "action:add_acc":
-			if err := interactiveAddAccount(ctx, cli, "", ""); err != nil {
+			saved, err := interactiveAddAccount(ctx, cli, "", "")
+			if err != nil {
 				fmt.Fprintf(os.Stderr, "登记失败: %v\n", err)
+				pauseBeforeMenu()
+			} else if saved {
+				pauseBeforeMenu()
 			}
-			pauseBeforeMenu()
 		case strings.HasPrefix(sel.ID, "idx:"):
 			idx, _ := strconv.Atoi(strings.TrimPrefix(sel.ID, "idx:"))
 			if idx >= 0 && idx < len(tenants) {
@@ -533,32 +740,45 @@ func runTenantDetailMenu(ctx context.Context, cli *client.Client, prof *protocol
 			return nil
 		}
 
-		reader := bufio.NewReader(os.Stdin)
 		switch sel.ID {
 		case "connect":
 			printCLITip("obx conn " + targetKey)
-			if err := doConnectInteractive(ctx, cli, prof, targetKey, ""); err != nil {
+			if err := doConnectInteractive(ctx, cli, prof, targetKey, ""); err != nil && !errors.Is(err, tui.ErrCancelled) {
 				fmt.Fprintf(os.Stderr, "连接结束: %v\n", err)
 				pauseBeforeMenu()
 			}
 		case "exec":
-			dbName := promptLine(reader, "默认数据库 (可回车留空)", "")
-			sqlText := promptLine(reader, "要执行的 SQL 语句", "SELECT 1")
-			if sqlText != "" {
-				accUser := ""
-				if acc, aerr := tui.PickAccountInteractive(t, prof.AllowedAccountRoles); aerr == nil && acc != nil {
-					accUser = acc.Username
-				}
-				resp, err := cli.ExecSQL(ctx, protocol.ExecReq{
-					ClusterName: t.ClusterName, TenantName: t.TenantName,
-					AccountTarget: accUser, Database: dbName, SQL: sqlText,
-				})
-				if err != nil {
-					fmt.Fprintf(os.Stderr, "执行失败: %v\n", err)
-				} else {
-					printExecResp(resp)
-					printCLITip(fmt.Sprintf("obx exec %s -e %q", targetKey, sqlText))
-				}
+			dbName, cancelled, derr := askInput("默认数据库", "可选，直接回车跳过", "可回车留空", "", nil)
+			if derr != nil {
+				fmt.Fprintf(os.Stderr, "输入失败: %v\n", derr)
+				pauseBeforeMenu()
+				continue
+			}
+			if cancelled {
+				continue
+			}
+			sqlText, cancelled, serr := askInput("输入要执行的 SQL 语句", "Esc 返回上一级菜单", "例如: SELECT 1", "SELECT 1", validateNonEmpty("SQL 语句"))
+			if serr != nil {
+				fmt.Fprintf(os.Stderr, "输入失败: %v\n", serr)
+				pauseBeforeMenu()
+				continue
+			}
+			if cancelled {
+				continue
+			}
+			accUser := ""
+			if acc, aerr := tui.PickAccountInteractive(t, prof.AllowedAccountRoles); aerr == nil && acc != nil {
+				accUser = acc.Username
+			}
+			resp, err := cli.ExecSQL(ctx, protocol.ExecReq{
+				ClusterName: t.ClusterName, TenantName: t.TenantName,
+				AccountTarget: accUser, Database: dbName, SQL: sqlText,
+			})
+			if err != nil {
+				fmt.Fprintf(os.Stderr, "执行失败: %v\n", err)
+			} else {
+				printExecResp(resp)
+				printCLITip(fmt.Sprintf("obx exec %s -e %q", targetKey, sqlText))
 			}
 			pauseBeforeMenu()
 		case "accounts":
@@ -574,20 +794,36 @@ func runTenantDetailMenu(ctx context.Context, cli *client.Client, prof *protocol
 			_ = w.Flush()
 			pauseBeforeMenu()
 		case "reveal":
-			if err := doRevealForTenant(ctx, cli, prof, t); err != nil {
+			if err := doRevealForTenant(ctx, cli, prof, t); err != nil && !errors.Is(err, tui.ErrCancelled) {
 				fmt.Fprintf(os.Stderr, "解密失败: %v\n", err)
 				pauseBeforeMenu()
 			}
 		case "rescan":
 			pools, _ := cli.ListProbePools(ctx)
 			useSavedRO := false
+			cancelledFlow := false
 			for _, p := range pools {
 				if p.PoolType == "readonly" && p.ItemCount > 0 {
-					useSavedRO = promptYesNo(reader, fmt.Sprintf("是否使用 Vault 只读候选池 (%d 条) 补探? [Y/n]: ", p.ItemCount), true)
+					yes, cancelled, cerr := askConfirm("是否使用 Vault 只读候选池补探?", fmt.Sprintf("检测到只读候选池共有 %d 条密码", p.ItemCount), true)
+					if cerr != nil || cancelled {
+						cancelledFlow = true
+						break
+					}
+					useSavedRO = yes
 					break
 				}
 			}
-			tryBiz := prof.Env == config.EnvTest && promptYesNo(reader, "TEST 环境: 新增业务账号是否尝试同名密码? [Y/n]: ", true)
+			if cancelledFlow {
+				continue
+			}
+			tryBiz := false
+			if prof.Env == config.EnvTest {
+				yes, cancelled, cerr := askConfirm("TEST 环境: 新增业务账号是否尝试同名密码?", "仅在测试环境开放", true)
+				if cerr != nil || cancelled {
+					continue
+				}
+				tryBiz = yes
+			}
 			resp, rerr := cli.RescanTenant(ctx, protocol.RescanTenantReq{
 				ClusterName: t.ClusterName, TenantName: t.TenantName, UseSavedReadonlyPool: useSavedRO, TryUsernameAsBizPwd: tryBiz,
 			})
@@ -608,32 +844,38 @@ func runTenantDetailMenu(ctx context.Context, cli *client.Client, prof *protocol
 				aOpts = append(aOpts, tui.Option{ID: a.Username, Label: a.Username, Detail: fmt.Sprintf("%s (%s)", a.RoleType, a.CredentialStatus)})
 			}
 			pickedAcc, perr := tui.SelectOne("选择要修改角色归属的账号", "", aOpts, false)
-			if perr == nil && pickedAcc != nil {
-				roleOpt, rerr := tui.SelectOne("选择准确的角色归属", "", []tui.Option{
-					{ID: "biz", Label: "biz (业务读写)"},
-					{ID: "readonly", Label: "readonly (只读)"},
-					{ID: "admin", Label: "admin (管理员)"},
-					{ID: "sync", Label: "sync (同步)"},
-					{ID: "monitor", Label: "monitor (监控)"},
-					{ID: "archive", Label: "archive (归档)"},
-				}, false)
-				if rerr == nil && roleOpt != nil {
-					isDef := promptYesNo(reader, "是否同时设为该角色默认连接账号? [y/N]: ", false)
-					if err := cli.UpdateAccountMeta(ctx, protocol.UpdateAccountMetaReq{
-						ClusterName: t.ClusterName, TenantName: t.TenantName, Username: pickedAcc.ID, RoleType: roleOpt.ID, IsDefault: &isDef,
-					}); err != nil {
-						fmt.Fprintf(os.Stderr, "修改失败: %v\n", err)
-					} else {
-						fmt.Printf("✓ 已更新 %s 为 %s\n", pickedAcc.ID, roleOpt.ID)
-					}
-				}
+			if perr != nil || pickedAcc == nil {
+				continue
+			}
+			roleOpt, rerr := tui.SelectOne("选择准确的角色归属", "", []tui.Option{
+				{ID: "biz", Label: "biz (业务读写)"},
+				{ID: "readonly", Label: "readonly (只读)"},
+				{ID: "admin", Label: "admin (管理员)"},
+				{ID: "sync", Label: "sync (同步)"},
+				{ID: "monitor", Label: "monitor (监控)"},
+				{ID: "archive", Label: "archive (归档)"},
+			}, false)
+			if rerr != nil || roleOpt == nil {
+				continue
+			}
+			isDef, cancelled, cerr := askConfirm("是否同时设为该角色默认连接账号?", fmt.Sprintf("账号 %s 将作为 %s 角色默认账号", pickedAcc.ID, roleOpt.ID), false)
+			if cerr != nil || cancelled {
+				continue
+			}
+			if err := cli.UpdateAccountMeta(ctx, protocol.UpdateAccountMetaReq{
+				ClusterName: t.ClusterName, TenantName: t.TenantName, Username: pickedAcc.ID, RoleType: roleOpt.ID, IsDefault: &isDef,
+			}); err != nil {
+				fmt.Fprintf(os.Stderr, "修改失败: %v\n", err)
+			} else {
+				fmt.Printf("✓ 已更新 %s 为 %s\n", pickedAcc.ID, roleOpt.ID)
 			}
 			pauseBeforeMenu()
 		case "add_acc":
-			if err := interactiveAddAccount(ctx, cli, t.ClusterName, t.TenantName); err != nil {
+			saved, err := interactiveAddAccount(ctx, cli, t.ClusterName, t.TenantName)
+			if err != nil {
 				fmt.Fprintf(os.Stderr, "登记失败: %v\n", err)
-			} else {
-				// Refresh tenant info
+				pauseBeforeMenu()
+			} else if saved {
 				if all, lerr := cli.ListTenants(ctx); lerr == nil {
 					for _, nt := range all {
 						if nt.ClusterName == t.ClusterName && nt.TenantName == t.TenantName {
@@ -642,8 +884,8 @@ func runTenantDetailMenu(ctx context.Context, cli *client.Client, prof *protocol
 						}
 					}
 				}
+				pauseBeforeMenu()
 			}
-			pauseBeforeMenu()
 		case "delete":
 			warn := fmt.Sprintf("即将从本地台账下线租户 %q（连带清理 %d 个本地账号密文）。", targetKey, len(t.Accounts))
 			if confirmTypedName(warn, t.TenantName) {
@@ -707,10 +949,12 @@ func runOCPInteractiveMenu(ctx context.Context, cli *client.Client) error {
 		}
 
 		if sel.ID == "action:add" {
-			if err := interactiveOCPSetupAndSync(ctx, bufio.NewReader(os.Stdin), cli); err != nil {
+			if err := interactiveOCPSetupAndSync(ctx, cli); err != nil && !errors.Is(err, tui.ErrCancelled) {
 				fmt.Fprintf(os.Stderr, "操作失败: %v\n", err)
+				pauseBeforeMenu()
+			} else if err == nil {
+				pauseBeforeMenu()
 			}
-			pauseBeforeMenu()
 			continue
 		}
 		ocpName := strings.TrimPrefix(sel.ID, "ocp:")
@@ -798,7 +1042,7 @@ func interactivePickOCPAndSync(ctx context.Context, cli *client.Client, overwrit
 	}
 	if len(sources) == 0 {
 		fmt.Println("当前尚未配置任何 OCP 数据源，直接进入接入引导...")
-		return interactiveOCPSetupAndSync(ctx, bufio.NewReader(os.Stdin), cli)
+		return interactiveOCPSetupAndSync(ctx, cli)
 	}
 	if len(sources) == 1 {
 		return interactiveSyncOCPClusters(ctx, cli, sources[0].Name, overwriteEP)
@@ -830,17 +1074,24 @@ func interactivePickClusterAndScan(ctx context.Context, cli *client.Client) erro
 	if err != nil || sel == nil {
 		return err
 	}
-	return doOnboardScanInteractive(ctx, bufio.NewReader(os.Stdin), cli, sel.ID)
+	_, err = doOnboardScanInteractive(ctx, cli, sel.ID)
+	return err
 }
 
-func doOnboardScanInteractive(ctx context.Context, reader *bufio.Reader, cli *client.Client, clusterName string) error {
-	outFile := promptLine(reader, "输出纳管清单文件路径", "onboard_plan.yaml")
-	scanUsers := promptYesNo(reader, "是否尝试用管理员密码扫描租户内非标准账号? [Y/n]: ", true)
+func doOnboardScanInteractive(ctx context.Context, cli *client.Client, clusterName string) (bool, error) {
+	outFile, cancelled, err := askInput("输入纳管清单输出路径", "生成无明文密码的 YAML 清单", "例如: onboard_plan.yaml", "onboard_plan.yaml", validateNonEmpty("输出文件路径"))
+	if err != nil || cancelled {
+		return false, err
+	}
+	scanUsers, cancelled, err := askConfirm("是否尝试用管理员密码扫描租户内非标准账号?", "如关闭则仅按角色规范探测标准命名账号", true)
+	if err != nil || cancelled {
+		return false, err
+	}
 	var adminPool []string
 	if scanUsers {
-		raw, err := promptHidden("输入管理员候选密码 (多个用逗号分隔，可回车跳过): ")
-		if err != nil {
-			return err
+		raw, cancelled, perr := askPassword("输入管理员候选密码", "多个用逗号分隔，可回车跳过；按 Esc 取消")
+		if perr != nil || cancelled {
+			return false, perr
 		}
 		adminPool = splitCSVNonEmpty(raw)
 	}
@@ -848,46 +1099,60 @@ func doOnboardScanInteractive(ctx context.Context, reader *bufio.Reader, cli *cl
 		ClusterName: clusterName, AdminPasswords: adminPool, ScanUsers: scanUsers,
 	})
 	if err != nil {
-		return err
+		return false, err
 	}
 	outBytes, err := yaml.Marshal(plan)
 	if err != nil {
-		return err
+		return false, err
 	}
 	if err := os.WriteFile(outFile, outBytes, 0o600); err != nil {
-		return err
+		return false, err
 	}
 	fmt.Printf("✓ 已扫描 %d 个未纳管租户并写入清单: %s (不含明文密码)\n", len(plan.Tenants), outFile)
 	printCLITip(fmt.Sprintf("obx onboard scan --cluster %s -o %s", clusterName, outFile))
-	if len(plan.Tenants) > 0 && promptYesNo(reader, "是否立即使用内存密码池执行该纳管清单 (onboard apply)? [y/N]: ", false) {
-		return interactiveOnboardApplyFile(ctx, reader, cli, outFile)
+	if len(plan.Tenants) > 0 {
+		runNow, cancelled, cerr := askConfirm("是否立即使用内存密码池执行该纳管清单 (onboard apply)?", "", false)
+		if cerr != nil || cancelled {
+			return true, cerr
+		}
+		if runNow {
+			if err := interactiveOnboardApplyFile(ctx, cli, outFile); err != nil {
+				return true, err
+			}
+		}
 	}
-	return nil
+	return true, nil
 }
 
-func interactiveOnboardApply(ctx context.Context, reader *bufio.Reader, cli *client.Client) error {
-	planFile := promptLine(reader, "纳管清单 YAML 路径", "onboard_plan.yaml")
-	return interactiveOnboardApplyFile(ctx, reader, cli, planFile)
+func interactiveOnboardApply(ctx context.Context, cli *client.Client) error {
+	planFile, cancelled, err := askInput("输入纳管清单 YAML 路径", "", "例如: onboard_plan.yaml", "onboard_plan.yaml", validateNonEmpty("清单文件路径"))
+	if err != nil || cancelled {
+		return err
+	}
+	return interactiveOnboardApplyFile(ctx, cli, planFile)
 }
 
-func interactiveOnboardApplyFile(ctx context.Context, reader *bufio.Reader, cli *client.Client, planFile string) error {
+func interactiveOnboardApplyFile(ctx context.Context, cli *client.Client, planFile string) error {
 	data, err := os.ReadFile(planFile)
 	if err != nil {
 		return err
 	}
-	aRaw, err := promptHidden("输入管理员候选密码池 (逗号分隔，仅存内存，回车跳过): ")
-	if err != nil {
+	aRaw, cancelled, err := askPassword("输入管理员候选密码池", "多个用逗号分隔，仅存内存，回车跳过，Esc 取消")
+	if err != nil || cancelled {
 		return err
 	}
-	rRaw, err := promptHidden("输入只读候选密码池 (逗号分隔，回车跳过): ")
-	if err != nil {
+	rRaw, cancelled, err := askPassword("输入只读候选密码池", "多个用逗号分隔，回车跳过，Esc 取消")
+	if err != nil || cancelled {
 		return err
 	}
-	bRaw, err := promptHidden("输入业务候选密码池 (逗号分隔，回车跳过): ")
-	if err != nil {
+	bRaw, cancelled, err := askPassword("输入业务候选密码池", "多个用逗号分隔，回车跳过，Esc 取消")
+	if err != nil || cancelled {
 		return err
 	}
-	skipVerify := promptYesNo(reader, "无匹配密码时是否记为 unmanaged（跳过失败）? [y/N]: ", false)
+	skipVerify, cancelled, err := askConfirm("无匹配密码时是否记为 unmanaged（跳过失败）?", "", false)
+	if err != nil || cancelled {
+		return err
+	}
 	resp, err := cli.OnboardApply(ctx, protocol.OnboardApplyReq{
 		PlanYAML:          string(data),
 		AdminPasswords:    splitCSVNonEmpty(aRaw),
@@ -907,15 +1172,14 @@ func interactiveOnboardApplyFile(ctx context.Context, reader *bufio.Reader, cli 
 	return nil
 }
 
-func interactiveAddAccount(ctx context.Context, cli *client.Client, clusterName, tenantName string) error {
-	reader := bufio.NewReader(os.Stdin)
+func interactiveAddAccount(ctx context.Context, cli *client.Client, clusterName, tenantName string) (bool, error) {
 	if clusterName == "" {
 		clusters, err := cli.ListClusters(ctx)
 		if err != nil {
-			return err
+			return false, err
 		}
 		if len(clusters) == 0 {
-			return fmt.Errorf("尚未注册任何集群")
+			return false, fmt.Errorf("尚未注册任何集群")
 		}
 		var opts []tui.Option
 		for _, c := range clusters {
@@ -923,53 +1187,147 @@ func interactiveAddAccount(ctx context.Context, cli *client.Client, clusterName,
 		}
 		sel, err := tui.SelectOne("选择目标集群", "", opts, len(opts) > 5)
 		if err != nil || sel == nil {
-			return err
+			return false, err
 		}
 		clusterName = sel.ID
 	}
-	if tenantName == "" {
-		tenantName = promptLine(reader, "租户名称", "")
+
+	req := protocol.AddAccountReq{
+		ClusterName: clusterName,
+		TenantName:  tenantName,
+		CompatMode:  "mysql",
+		RoleType:    "biz",
+		IsDefault:   true,
+	}
+	notice := ""
+	for {
+		pwdState := "留空将标记为 unmanaged"
+		if req.Password != "" {
+			pwdState = fmt.Sprintf("已输入 (%d 位掩码)", len(req.Password))
+		}
+		defLabel := "否"
+		if req.IsDefault {
+			defLabel = "是（设为该角色默认连接账号）"
+		}
+		verifyLabel := "是（保存前连库校验密码）"
+		if req.SkipVerify {
+			verifyLabel = "否（跳过连库校验离线登记）"
+		}
+		var opts []tui.Option
 		if tenantName == "" {
-			return fmt.Errorf("租户名称不能为空")
+			opts = append(opts, tui.Option{ID: "tenant", Label: "租户名称: " + firstNonEmptyStr(req.TenantName, "<必填>"), Detail: "目标集群下的租户名"})
+			opts = append(opts, tui.Option{ID: "mode", Label: "租户兼容模式: " + req.CompatMode, Detail: "仅首次登记租户时生效（mysql / oracle）"})
+		}
+		opts = append(opts,
+			tui.Option{ID: "role", Label: "账号角色类型: " + req.RoleType, Detail: "支持 biz / readonly / admin / sync / monitor / archive"},
+			tui.Option{ID: "user", Label: "数据库用户名: " + firstNonEmptyStr(req.Username, "<必填>"), Detail: "填写库内实际用户名"},
+			tui.Option{ID: "pwd", Label: "账号密码: " + pwdState, Detail: "留空仅纳管账号元数据，不存密码"},
+			tui.Option{ID: "is_default", Label: "设为该角色默认连接账号: " + defLabel, Detail: "按 Enter 原地切换 是 / 否"},
+		)
+		if req.Password != "" {
+			opts = append(opts, tui.Option{ID: "verify", Label: "保存前连库校验密码: " + verifyLabel, Detail: "按 Enter 原地切换 是 / 否"})
+		}
+		opts = append(opts, tui.Option{ID: "save", Label: "[✓ 确认登记账号]", Detail: fmt.Sprintf("目标: %s/%s", clusterName, firstNonEmptyStr(req.TenantName, "?")), IsAction: true})
+
+		sub := fmt.Sprintf("目标集群: %s（点选字段修改，Esc 放弃返回）", clusterName)
+		if tenantName != "" {
+			sub = fmt.Sprintf("目标租户: %s/%s（点选字段修改，Esc 放弃返回）", clusterName, tenantName)
+		}
+		if notice != "" {
+			sub = "[!] " + notice + "\n" + sub
+		}
+		sel, err := tui.SelectOne("手工登记 / 更新租户账号", sub, opts, false)
+		if err != nil || sel == nil {
+			req.Password = ""
+			return false, err
+		}
+		notice = ""
+		switch sel.ID {
+		case "tenant":
+			v, cancelled, err := askInput("输入租户名称", "", "例如: t_pay", req.TenantName, validateNonEmpty("租户名称"))
+			if err != nil {
+				req.Password = ""
+				return false, err
+			}
+			if !cancelled {
+				req.TenantName = v
+			}
+		case "mode":
+			mOpt, err := tui.SelectOne("选择租户兼容模式", "", []tui.Option{
+				{ID: "mysql", Label: "mysql (MySQL 兼容模式)"},
+				{ID: "oracle", Label: "oracle (Oracle 兼容模式)"},
+			}, false)
+			if err != nil {
+				req.Password = ""
+				return false, err
+			}
+			if mOpt != nil {
+				req.CompatMode = mOpt.ID
+			}
+		case "role":
+			roleOpt, err := tui.SelectOne("选择账号角色类型", "", []tui.Option{
+				{ID: "biz", Label: "biz (业务读写账号)"},
+				{ID: "readonly", Label: "readonly (只读查询账号)"},
+				{ID: "admin", Label: "admin (租户管理员账号)"},
+				{ID: "sync", Label: "sync (数据同步账号)"},
+				{ID: "monitor", Label: "monitor (监控只读账号)"},
+				{ID: "archive", Label: "archive (归档运维账号)"},
+			}, false)
+			if err != nil {
+				req.Password = ""
+				return false, err
+			}
+			if roleOpt != nil {
+				req.RoleType = roleOpt.ID
+			}
+		case "user":
+			v, cancelled, err := askInput("输入数据库用户名", "", "例如: app_rw", req.Username, validateNonEmpty("数据库用户名"))
+			if err != nil {
+				req.Password = ""
+				return false, err
+			}
+			if !cancelled {
+				req.Username = v
+			}
+		case "pwd":
+			targetT := firstNonEmptyStr(req.TenantName, "<待填租户>")
+			targetU := firstNonEmptyStr(req.Username, "<待填用户>")
+			p, cancelled, err := askPassword(fmt.Sprintf("输入 %s/%s 用户 %s 密码", clusterName, targetT, targetU), "直接回车清空（标记为 unmanaged），按 Esc 取消")
+			if err != nil {
+				req.Password = ""
+				return false, err
+			}
+			if !cancelled {
+				req.Password = p
+			}
+		case "is_default":
+			req.IsDefault = !req.IsDefault
+		case "verify":
+			req.SkipVerify = !req.SkipVerify
+		case "save":
+			if strings.TrimSpace(req.TenantName) == "" {
+				notice = "请先填写租户名称"
+				continue
+			}
+			if strings.TrimSpace(req.Username) == "" {
+				notice = "请先填写数据库用户名"
+				continue
+			}
+			if req.Password == "" {
+				req.SkipVerify = false
+			}
+			err = cli.AddAccount(ctx, req)
+			savedUser := req.Username
+			savedTenant := req.TenantName
+			req.Password = ""
+			if err != nil {
+				return false, err
+			}
+			fmt.Printf("✓ 账号 %s (%s) 已登记至 %s/%s\n", savedUser, req.RoleType, clusterName, savedTenant)
+			printCLITip(fmt.Sprintf("obx onboard add-account %s/%s --role %s -u %s", clusterName, savedTenant, req.RoleType, savedUser))
+			return true, nil
 		}
 	}
-	mode := promptLine(reader, "租户兼容模式 (mysql | oracle)", "mysql")
-	roleOpt, err := tui.SelectOne("选择账号角色类型", "", []tui.Option{
-		{ID: "biz", Label: "biz (业务读写账号)"},
-		{ID: "readonly", Label: "readonly (只读查询账号)"},
-		{ID: "admin", Label: "admin (租户管理员账号)"},
-		{ID: "sync", Label: "sync (数据同步账号)"},
-		{ID: "monitor", Label: "monitor (监控只读账号)"},
-		{ID: "archive", Label: "archive (归档运维账号)"},
-	}, false)
-	if err != nil || roleOpt == nil {
-		return err
-	}
-	username := promptLine(reader, "数据库用户名", "")
-	if username == "" {
-		return fmt.Errorf("用户名不能为空")
-	}
-	pwd, err := promptHidden(fmt.Sprintf("输入 %s/%s 用户 %s 密码 (回车记为 unmanaged): ", clusterName, tenantName, username))
-	if err != nil {
-		return err
-	}
-	isDef := promptYesNo(reader, "是否设为该角色的默认连接账号? [Y/n]: ", true)
-	skipVerify := false
-	if pwd != "" {
-		skipVerify = !promptYesNo(reader, "是否立即连库校验密码? [Y/n]: ", true)
-	}
-	err = cli.AddAccount(ctx, protocol.AddAccountReq{
-		ClusterName: clusterName, TenantName: tenantName, CompatMode: mode,
-		RoleType: roleOpt.ID, Username: username, Password: pwd,
-		IsDefault: isDef, SkipVerify: skipVerify,
-	})
-	pwd = ""
-	if err != nil {
-		return err
-	}
-	fmt.Printf("✓ 账号 %s (%s) 已登记至 %s/%s\n", username, roleOpt.ID, clusterName, tenantName)
-	printCLITip(fmt.Sprintf("obx onboard add-account %s/%s --role %s -u %s", clusterName, tenantName, roleOpt.ID, username))
-	return nil
 }
 
 // runSecretInteractiveMenu implements the interactive menu for `obx secret`.
@@ -1031,16 +1389,27 @@ func runPresetInteractiveMenu(ctx context.Context, cli *client.Client) error {
 		if sel == nil {
 			return nil
 		}
-		reader := bufio.NewReader(os.Stdin)
 		if sel.ID == "action:set" {
-			name := promptLine(reader, "预设名称 (如 monitor_default)", "")
-			if name == "" {
-				continue
-			}
-			desc := promptLine(reader, "说明", "")
-			pwd, err := promptHidden(fmt.Sprintf("输入预设 %s 的密码: ", name))
+			name, cancelled, err := askInput("输入预设名称", "供 YAML vault_preset 策略引用", "例如: monitor_default", "", validateNonEmpty("预设名称"))
 			if err != nil {
 				return err
+			}
+			if cancelled {
+				continue
+			}
+			desc, cancelled, err := askInput("输入预设说明", "可选，直接回车跳过", "例如: 监控账号统一固定密码", "", nil)
+			if err != nil {
+				return err
+			}
+			if cancelled {
+				continue
+			}
+			pwd, cancelled, err := askPassword(fmt.Sprintf("输入预设 %s 的密码", name), "必填；按 Esc 取消返回")
+			if err != nil {
+				return err
+			}
+			if cancelled {
+				continue
 			}
 			if pwd != "" {
 				if err := cli.SetPreset(ctx, protocol.SecretPresetReq{Name: name, Description: desc, Password: pwd}); err != nil {
@@ -1064,10 +1433,19 @@ func runPresetInteractiveMenu(ctx context.Context, cli *client.Client) error {
 		}
 		switch act.ID {
 		case "update":
-			desc := promptLine(reader, "更新说明", "")
-			pwd, err := promptHidden(fmt.Sprintf("输入预设 %s 的新密码: ", pName))
+			desc, cancelled, err := askInput("输入更新说明", "可选，直接回车跳过", "更新说明", "", nil)
 			if err != nil {
 				return err
+			}
+			if cancelled {
+				continue
+			}
+			pwd, cancelled, err := askPassword(fmt.Sprintf("输入预设 %s 的新密码", pName), "按 Esc 取消返回")
+			if err != nil {
+				return err
+			}
+			if cancelled {
+				continue
 			}
 			if pwd != "" {
 				if err := cli.SetPreset(ctx, protocol.SecretPresetReq{Name: pName, Description: desc, Password: pwd}); err != nil {
@@ -1138,10 +1516,16 @@ func runAuditInteractiveMenu(ctx context.Context, cli *client.Client) error {
 		switch sel.ID {
 		case "all":
 		case "custom":
-			reader := bufio.NewReader(os.Stdin)
-			action = promptLine(reader, "动作名筛选 (如 ocp.sync，留空查全部)", "")
-			limStr := promptLine(reader, "返回条数", "50")
-			if n, err := strconv.Atoi(limStr); err == nil && n > 0 {
+			actVal, cancelled, aerr := askInput("动作名筛选", "如 ocp.sync，留空查全部", "例如: ocp.sync，可留空", "", nil)
+			if aerr != nil || cancelled {
+				continue
+			}
+			limStr, cancelled, lerr := askInput("返回条数", "输入正整数", "例如: 50", "50", validatePositiveInt("返回条数"))
+			if lerr != nil || cancelled {
+				continue
+			}
+			action = actVal
+			if n, perr := strconv.Atoi(limStr); perr == nil && n > 0 {
 				limit = n
 			}
 		default:
@@ -1214,49 +1598,66 @@ func runToolInteractiveMenu(ctx context.Context, cli *client.Client) error {
 			}
 			pauseBeforeMenu()
 		case "action:register":
-			reader := bufio.NewReader(os.Stdin)
-			kindOpt, err := tui.SelectOne("选择工具类型", "", []tui.Option{
-				{ID: "ob-loader-dumper", Label: "ob-loader-dumper (导数工具 V5.0.0 / 老版本)"},
-				{ID: "obclient", Label: "obclient (命令行客户端)"},
-			}, false)
-			if err != nil || kindOpt == nil {
-				continue
-			}
-			tag := promptLine(reader, "版本标签 (如 v5.0.0)", "")
-			dir := promptLine(reader, "安装根目录 (或 obclient 填 PATH)", "")
-			if tag == "" || dir == "" {
-				fmt.Println("版本标签与目录不能为空。")
-				pauseBeforeMenu()
-				continue
-			}
-			javaHome := ""
-			if kindOpt.ID == "ob-loader-dumper" {
-				javaHome = promptLine(reader, "专用 JAVA_HOME (可回车留空使用系统默认)", "")
-			}
-			obRange := promptLine(reader, "适用 OB 版本区间", "*")
-			isDef := promptYesNo(reader, "设为默认版本? [y/N]: ", false)
-			if err := cli.RegisterTool(ctx, protocol.ToolVersionInfo{
-				ToolKind: kindOpt.ID, VersionTag: tag, InstallDir: dir,
-				JavaHome: javaHome, OBVersionRange: obRange, IsDefault: isDef, Enabled: true,
-			}); err != nil {
+			saved, err := runToolFormPanel(ctx, cli, nil)
+			if err != nil {
 				fmt.Fprintf(os.Stderr, "注册失败: %v\n", err)
-			} else {
-				fmt.Printf("✓ 工具 %s (%s) 注册成功\n", kindOpt.ID, tag)
-				printCLITip(fmt.Sprintf("obx tool register --kind %s --tag %s --dir %s", kindOpt.ID, tag, dir))
+				pauseBeforeMenu()
+			} else if saved {
+				pauseBeforeMenu()
 			}
-			pauseBeforeMenu()
 		default:
-			// Selected an existing tool entry — run check directly
-			res, err := cli.CheckTools(ctx)
-			if err == nil {
-				w := tabwriter.NewWriter(os.Stdout, 0, 2, 2, ' ', 0)
-				fmt.Fprintln(w, "KIND\tTAG\tHEALTHY\tDETAIL")
-				for _, r := range res {
-					fmt.Fprintf(w, "%s\t%s\t%v\t%s\n", r.ToolKind, r.VersionTag, r.Healthy, r.Detail)
+			var selected *protocol.ToolVersionInfo
+			for i := range tools {
+				if "tool:"+tools[i].ToolKind+":"+tools[i].VersionTag == sel.ID {
+					tvCopy := tools[i]
+					selected = &tvCopy
+					break
 				}
-				_ = w.Flush()
 			}
-			pauseBeforeMenu()
+			if selected == nil {
+				continue
+			}
+			act, aerr := tui.SelectOne(fmt.Sprintf("工具操作 — %s (%s)", selected.ToolKind, selected.VersionTag),
+				fmt.Sprintf("安装目录: %s | 适用 OB: %s", selected.InstallDir, selected.OBVersionRange), []tui.Option{
+					{ID: "edit", Label: "编辑工具配置", Detail: "修改安装目录、JAVA_HOME、适用 OB 版本区间或默认状态"},
+					{ID: "set_default", Label: "设为默认版本", Detail: fmt.Sprintf("将该版本设为 %s 默认首选", selected.ToolKind)},
+					{ID: "check", Label: "执行健康检查", Detail: "校验二进制文件与 JAVA_HOME 是否就绪"},
+				}, false)
+			if aerr != nil || act == nil {
+				continue
+			}
+			switch act.ID {
+			case "edit":
+				saved, err := runToolFormPanel(ctx, cli, selected)
+				if err != nil {
+					fmt.Fprintf(os.Stderr, "更新失败: %v\n", err)
+					pauseBeforeMenu()
+				} else if saved {
+					pauseBeforeMenu()
+				}
+			case "set_default":
+				selected.IsDefault = true
+				if err := cli.RegisterTool(ctx, *selected); err != nil {
+					fmt.Fprintf(os.Stderr, "设置默认失败: %v\n", err)
+				} else {
+					fmt.Printf("✓ 已将 %s (%s) 设为默认版本\n", selected.ToolKind, selected.VersionTag)
+				}
+				pauseBeforeMenu()
+			case "check":
+				res, err := cli.CheckTools(ctx)
+				if err != nil {
+					fmt.Fprintf(os.Stderr, "检查失败: %v\n", err)
+				} else {
+					w := tabwriter.NewWriter(os.Stdout, 0, 2, 2, ' ', 0)
+					fmt.Fprintln(w, "KIND\tTAG\tHEALTHY\tDETAIL")
+					for _, r := range res {
+						fmt.Fprintf(w, "%s\t%s\t%v\t%s\n", r.ToolKind, r.VersionTag, r.Healthy, r.Detail)
+					}
+					_ = w.Flush()
+					printCLITip("obx tool check")
+				}
+				pauseBeforeMenu()
+			}
 		}
 	}
 }

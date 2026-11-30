@@ -1,8 +1,8 @@
 package main
 
 import (
-	"bufio"
 	"context"
+	"errors"
 	"fmt"
 	"os"
 	"strconv"
@@ -74,10 +74,13 @@ func runOnboardInteractiveMenu(ctx context.Context, cli *client.Client) error {
 				pauseBeforeMenu()
 			}
 		case "add_acc":
-			if err := interactiveAddAccount(ctx, cli, "", ""); err != nil {
+			saved, err := interactiveAddAccount(ctx, cli, "", "")
+			if err != nil {
 				fmt.Fprintf(os.Stderr, "账号登记失败: %v\n", err)
+				pauseBeforeMenu()
+			} else if saved {
+				pauseBeforeMenu()
 			}
-			pauseBeforeMenu()
 		case "filters":
 			if err := runGovernanceRulesMenu(ctx, cli); err != nil {
 				fmt.Fprintf(os.Stderr, "规则治理操作提示: %v\n", err)
@@ -101,7 +104,10 @@ func runLayer1ClusterGapMenu(ctx context.Context, cli *client.Client) error {
 	}
 	if len(sources) == 0 {
 		fmt.Println("当前尚未配置 OCP 数据源，先进入 OCP 接入引导...")
-		if err := interactiveOCPSetupAndSync(ctx, bufio.NewReader(os.Stdin), cli); err != nil {
+		if err := interactiveOCPSetupAndSync(ctx, cli); err != nil {
+			if errors.Is(err, tui.ErrCancelled) {
+				return nil
+			}
 			return err
 		}
 		pauseBeforeMenu()
@@ -209,7 +215,6 @@ func runLayer1ClusterGapMenu(ctx context.Context, cli *client.Client) error {
 			return nil
 		}
 
-		reader := bufio.NewReader(os.Stdin)
 		switch {
 		case sel.ID == "action:sync_all_gaps":
 			selected, err := tui.PickClustersMulti("勾选要导入 obx 的未纳管集群", unmanagedDiscovered)
@@ -263,8 +268,12 @@ func runLayer1ClusterGapMenu(ctx context.Context, cli *client.Client) error {
 				}
 				pauseBeforeMenu()
 			} else if act.ID == "ignore" {
-				reason := promptLine(reader, "忽略原因 (如 OCP元库 / 备集群，可回车留空)", "非业务纳管集群")
-				if err := cli.IgnoreAsset(ctx, protocol.IgnoreAssetReq{AssetType: "cluster", ClusterName: cname, Reason: reason}); err != nil {
+				reason, cancelled, rerr := askInput("输入忽略原因", "如 OCP元库 / 备集群，直接回车用默认值", "例如: 非业务纳管集群", "非业务纳管集群", nil)
+				if rerr != nil {
+					fmt.Fprintf(os.Stderr, "输入失败: %v\n", rerr)
+				} else if cancelled {
+					continue
+				} else if err := cli.IgnoreAsset(ctx, protocol.IgnoreAssetReq{AssetType: "cluster", ClusterName: cname, Reason: reason}); err != nil {
 					fmt.Fprintf(os.Stderr, "标记失败: %v\n", err)
 				} else {
 					fmt.Printf("✓ 已将集群 %s 标记为忽略\n", cname)
@@ -309,7 +318,11 @@ func runIgnoredClustersSubMenu(ctx context.Context, cli *client.Client) error {
 		if err != nil || sel == nil {
 			return err
 		}
-		if promptYesNo(bufio.NewReader(os.Stdin), fmt.Sprintf("确定取消忽略集群 %s? [Y/n]: ", sel.ID), true) {
+		ok, cancelled, cerr := askConfirm(fmt.Sprintf("确定取消忽略集群 %s?", sel.ID), "恢复后将在资产缺口巡检中重新显示", true)
+		if cerr != nil {
+			return cerr
+		}
+		if !cancelled && ok {
 			if err := cli.UnignoreAsset(ctx, "cluster", sel.ID, ""); err != nil {
 				fmt.Fprintf(os.Stderr, "取消失败: %v\n", err)
 			} else {
@@ -430,10 +443,12 @@ func runLayer2ClusterTenantGapMenu(ctx context.Context, cli *client.Client, prof
 			return nil
 		}
 
-		reader := bufio.NewReader(os.Stdin)
 		switch {
 		case sel.ID == "action:onboard_all":
-			if err := interactiveOnboardCluster(ctx, reader, cli, prof, clusterName, nil); err != nil {
+			if err := interactiveOnboardCluster(ctx, cli, prof, clusterName, nil); err != nil {
+				if errors.Is(err, tui.ErrCancelled) {
+					continue
+				}
 				fmt.Fprintf(os.Stderr, "批量纳管失败: %v\n", err)
 			}
 			pauseBeforeMenu()
@@ -461,7 +476,10 @@ func runLayer2ClusterTenantGapMenu(ctx context.Context, cli *client.Client, prof
 				for _, c := range chosen {
 					selectedNames = append(selectedNames, c.ID)
 				}
-				if err := interactiveOnboardCluster(ctx, reader, cli, prof, clusterName, selectedNames); err != nil {
+				if err := interactiveOnboardCluster(ctx, cli, prof, clusterName, selectedNames); err != nil {
+					if errors.Is(err, tui.ErrCancelled) {
+						continue
+					}
 					fmt.Fprintf(os.Stderr, "批量纳管失败: %v\n", err)
 				}
 				pauseBeforeMenu()
@@ -483,13 +501,20 @@ func runLayer2ClusterTenantGapMenu(ctx context.Context, cli *client.Client, prof
 				continue
 			}
 			if act.ID == "onboard_one" {
-				if err := interactiveOnboardCluster(ctx, reader, cli, prof, clusterName, []string{tname}); err != nil {
+				if err := interactiveOnboardCluster(ctx, cli, prof, clusterName, []string{tname}); err != nil {
+					if errors.Is(err, tui.ErrCancelled) {
+						continue
+					}
 					fmt.Fprintf(os.Stderr, "纳管失败: %v\n", err)
 				}
 				pauseBeforeMenu()
 			} else if act.ID == "ignore" {
-				reason := promptLine(reader, "忽略原因 (可回车留空)", "无需纳管")
-				if err := cli.IgnoreAsset(ctx, protocol.IgnoreAssetReq{
+				reason, cancelled, rerr := askInput("输入忽略原因", "可回车使用默认原因", "无需纳管", "无需纳管", nil)
+				if rerr != nil {
+					fmt.Fprintf(os.Stderr, "输入失败: %v\n", rerr)
+				} else if cancelled {
+					continue
+				} else if err := cli.IgnoreAsset(ctx, protocol.IgnoreAssetReq{
 					AssetType: "tenant", ClusterName: clusterName, TenantName: tname, Reason: reason,
 				}); err != nil {
 					fmt.Fprintf(os.Stderr, "标记失败: %v\n", err)
@@ -542,7 +567,11 @@ func runIgnoredTenantsSubMenu(ctx context.Context, cli *client.Client, clusterNa
 		if err != nil || sel == nil {
 			return err
 		}
-		if promptYesNo(bufio.NewReader(os.Stdin), fmt.Sprintf("确定恢复租户 %s/%s? [Y/n]: ", clusterName, sel.ID), true) {
+		ok, cancelled, cerr := askConfirm(fmt.Sprintf("确定恢复租户 %s/%s?", clusterName, sel.ID), "恢复后将在租户缺口列表中重新显示", true)
+		if cerr != nil {
+			return cerr
+		}
+		if !cancelled && ok {
 			if err := cli.UnignoreAsset(ctx, "tenant", clusterName, sel.ID); err != nil {
 				fmt.Fprintf(os.Stderr, "操作失败: %v\n", err)
 			} else {
@@ -555,7 +584,6 @@ func runIgnoredTenantsSubMenu(ctx context.Context, cli *client.Client, clusterNa
 
 func interactiveOnboardCluster(
 	ctx context.Context,
-	reader *bufio.Reader,
 	cli *client.Client,
 	prof *protocol.SessionProfile,
 	clusterName string,
@@ -572,25 +600,40 @@ func interactiveOnboardCluster(
 
 	// 1. Admin candidate pool (no duplicate prompts!)
 	if poolCount["admin"] > 0 {
-		useSavedAdmin = promptYesNo(reader, fmt.Sprintf("检测到 Vault 已保存管理员候选池 (%d 条)，是否直接复用? [Y/n]: ", poolCount["admin"]), true)
-		if promptYesNo(reader, "是否额外追加本次临时管理员候选密码? [y/N]: ", false) {
-			raw, err := promptHidden("输入追加的管理员候选密码 (逗号分隔): ")
-			if err != nil {
-				return err
+		yes, cancelled, err := askConfirm(fmt.Sprintf("检测到 Vault 已保存管理员候选池 (%d 条)，是否直接复用?", poolCount["admin"]), "", true)
+		if err != nil || cancelled {
+			return tui.ErrCancelled
+		}
+		useSavedAdmin = yes
+
+		appendAdm, cancelled, err := askConfirm("是否额外追加本次临时管理员候选密码?", "", false)
+		if err != nil || cancelled {
+			return tui.ErrCancelled
+		}
+		if appendAdm {
+			raw, cancelled, err := askPassword("输入追加的管理员候选密码", "多个用逗号分隔；Esc 取消")
+			if err != nil || cancelled {
+				return tui.ErrCancelled
 			}
 			extraAdmin = splitCSVNonEmpty(raw)
 		}
 	} else {
-		raw, err := promptHidden("输入管理员候选密码池 (多个用逗号分隔，仅本次使用，可保存到 Vault): ")
-		if err != nil {
-			return err
+		raw, cancelled, err := askPassword("输入管理员候选密码池", "多个用逗号分隔，仅本次使用，可保存到 Vault；Esc 取消")
+		if err != nil || cancelled {
+			return tui.ErrCancelled
 		}
 		extraAdmin = splitCSVNonEmpty(raw)
-		if len(extraAdmin) > 0 && promptYesNo(reader, "是否将该管理员候选池加密存入 Vault 以便后续其余集群一键复用? [Y/n]: ", true) {
-			if serr := cli.SaveProbePool(ctx, protocol.ProbePoolSetReq{PoolType: "admin", Passwords: extraAdmin}); serr != nil {
-				fmt.Fprintf(os.Stderr, "  ! 保存 Vault 管理员池提示: %v\n", serr)
-			} else {
-				fmt.Printf("  ✓ 已保存 %d 条管理员候选密码到 Vault\n", len(extraAdmin))
+		if len(extraAdmin) > 0 {
+			savePool, cancelled, err := askConfirm("是否将该管理员候选池加密存入 Vault 以便后续其余集群一键复用?", "", true)
+			if err != nil || cancelled {
+				return tui.ErrCancelled
+			}
+			if savePool {
+				if serr := cli.SaveProbePool(ctx, protocol.ProbePoolSetReq{PoolType: "admin", Passwords: extraAdmin}); serr != nil {
+					fmt.Fprintf(os.Stderr, "  ! 保存 Vault 管理员池提示: %v\n", serr)
+				} else {
+					fmt.Printf("  ✓ 已保存 %d 条管理员候选密码到 Vault\n", len(extraAdmin))
+				}
 			}
 		}
 	}
@@ -601,25 +644,40 @@ func interactiveOnboardCluster(
 
 	// 2. Readonly candidate pool
 	if poolCount["readonly"] > 0 {
-		useSavedRO = promptYesNo(reader, fmt.Sprintf("检测到 Vault 已保存只读候选池 (%d 条)，是否直接复用? [Y/n]: ", poolCount["readonly"]), true)
-		if promptYesNo(reader, "是否额外追加本次临时只读候选密码? [y/N]: ", false) {
-			raw, err := promptHidden("输入追加的只读候选密码 (逗号分隔): ")
-			if err != nil {
-				return err
+		yes, cancelled, err := askConfirm(fmt.Sprintf("检测到 Vault 已保存只读候选池 (%d 条)，是否直接复用?", poolCount["readonly"]), "", true)
+		if err != nil || cancelled {
+			return tui.ErrCancelled
+		}
+		useSavedRO = yes
+
+		appendRO, cancelled, err := askConfirm("是否额外追加本次临时只读候选密码?", "", false)
+		if err != nil || cancelled {
+			return tui.ErrCancelled
+		}
+		if appendRO {
+			raw, cancelled, err := askPassword("输入追加的只读候选密码", "多个用逗号分隔；Esc 取消")
+			if err != nil || cancelled {
+				return tui.ErrCancelled
 			}
 			extraRO = splitCSVNonEmpty(raw)
 		}
 	} else {
-		raw, err := promptHidden("输入只读账号候选密码池 (逗号分隔，未知可回车跳过，不影响纳管): ")
-		if err != nil {
-			return err
+		raw, cancelled, err := askPassword("输入只读账号候选密码池", "逗号分隔，未知可回车跳过，不影响纳管；Esc 取消")
+		if err != nil || cancelled {
+			return tui.ErrCancelled
 		}
 		extraRO = splitCSVNonEmpty(raw)
-		if len(extraRO) > 0 && promptYesNo(reader, "是否将该只读候选池加密存入 Vault 以便后续复用? [Y/n]: ", true) {
-			if serr := cli.SaveProbePool(ctx, protocol.ProbePoolSetReq{PoolType: "readonly", Passwords: extraRO}); serr != nil {
-				fmt.Fprintf(os.Stderr, "  ! 保存 Vault 只读池提示: %v\n", serr)
-			} else {
-				fmt.Printf("  ✓ 已保存 %d 条只读候选密码到 Vault\n", len(extraRO))
+		if len(extraRO) > 0 {
+			savePool, cancelled, err := askConfirm("是否将该只读候选池加密存入 Vault 以便后续复用?", "", true)
+			if err != nil || cancelled {
+				return tui.ErrCancelled
+			}
+			if savePool {
+				if serr := cli.SaveProbePool(ctx, protocol.ProbePoolSetReq{PoolType: "readonly", Passwords: extraRO}); serr != nil {
+					fmt.Fprintf(os.Stderr, "  ! 保存 Vault 只读池提示: %v\n", serr)
+				} else {
+					fmt.Printf("  ✓ 已保存 %d 条只读候选密码到 Vault\n", len(extraRO))
+				}
 			}
 		}
 	}
@@ -627,7 +685,11 @@ func interactiveOnboardCluster(
 	// 3. Environment-aware biz account strategy
 	tryBizSameName := false
 	if prof != nil && prof.Env == config.EnvTest {
-		tryBizSameName = promptYesNo(reader, "当前为 TEST 环境：业务账号是否自动尝试「与用户名同名的密码」? [Y/n]: ", true)
+		yes, cancelled, err := askConfirm("当前为 TEST 环境：业务账号是否自动尝试「与用户名同名的密码」?", "仅测试环境开放", true)
+		if err != nil || cancelled {
+			return tui.ErrCancelled
+		}
+		tryBizSameName = yes
 	} else {
 		fmt.Println("当前为 PROD 环境：已自动跳过业务密码批量探测（业务账号仅登记用户名并标为 unmanaged，后续按需补录）。")
 	}
@@ -807,23 +869,41 @@ func runLayer3SingleTenantGovMenu(ctx context.Context, cli *client.Client, prof 
 			return err
 		}
 
-		reader := bufio.NewReader(os.Stdin)
 		switch {
 		case sel.ID == "action:rescan":
 			pools, _ := cli.ListProbePools(ctx)
 			useSavedRO := false
 			var extraRO []string
+			cancelledFlow := false
 			for _, p := range pools {
 				if p.PoolType == "readonly" && p.ItemCount > 0 {
-					useSavedRO = promptYesNo(reader, fmt.Sprintf("是否使用 Vault 只读候选池 (%d 条) 尝试补探? [Y/n]: ", p.ItemCount), true)
+					yes, cancelled, cerr := askConfirm(fmt.Sprintf("是否使用 Vault 只读候选池 (%d 条) 尝试补探?", p.ItemCount), "", true)
+					if cerr != nil || cancelled {
+						cancelledFlow = true
+						break
+					}
+					useSavedRO = yes
 					break
 				}
 			}
+			if cancelledFlow {
+				continue
+			}
 			if !useSavedRO {
-				raw, _ := promptHidden("输入只读候选密码池 (逗号分隔，仅探测只读账号，可回车跳过): ")
+				raw, cancelled, rerr := askPassword("输入只读候选密码池", "逗号分隔，仅探测只读账号，可回车跳过；Esc 取消")
+				if rerr != nil || cancelled {
+					continue
+				}
 				extraRO = splitCSVNonEmpty(raw)
 			}
-			tryBiz := prof != nil && prof.Env == config.EnvTest && promptYesNo(reader, "TEST 环境: 新增业务账号是否尝试同名密码? [Y/n]: ", true)
+			tryBiz := false
+			if prof != nil && prof.Env == config.EnvTest {
+				yes, cancelled, cerr := askConfirm("TEST 环境: 新增业务账号是否尝试同名密码?", "仅测试环境开放", true)
+				if cerr != nil || cancelled {
+					continue
+				}
+				tryBiz = yes
+			}
 			resp, err := cli.RescanTenant(ctx, protocol.RescanTenantReq{
 				ClusterName: t.ClusterName, TenantName: t.TenantName,
 				ReadonlyPasswords: extraRO, UseSavedReadonlyPool: useSavedRO, TryUsernameAsBizPwd: tryBiz,
@@ -837,10 +917,13 @@ func runLayer3SingleTenantGovMenu(ctx context.Context, cli *client.Client, prof 
 			pauseBeforeMenu()
 
 		case sel.ID == "action:add_acc":
-			if err := interactiveAddAccount(ctx, cli, t.ClusterName, t.TenantName); err != nil {
+			saved, err := interactiveAddAccount(ctx, cli, t.ClusterName, t.TenantName)
+			if err != nil {
 				fmt.Fprintf(os.Stderr, "登记失败: %v\n", err)
+				pauseBeforeMenu()
+			} else if saved {
+				pauseBeforeMenu()
 			}
-			pauseBeforeMenu()
 
 		case strings.HasPrefix(sel.ID, "acc:"):
 			uname := strings.TrimPrefix(sel.ID, "acc:")
@@ -864,11 +947,18 @@ func runLayer3SingleTenantGovMenu(ctx context.Context, cli *client.Client, prof 
 			}
 			switch act.ID {
 			case "set_pwd":
-				pwd, perr := promptHidden(fmt.Sprintf("输入 %s 用户 %s 的新密码: ", key, uname))
+				pwd, cancelled, perr := askPassword(fmt.Sprintf("输入 %s 用户 %s 的新密码", key, uname), "按 Esc 取消")
 				if perr != nil {
 					fmt.Fprintf(os.Stderr, "输入失败: %v\n", perr)
+				} else if cancelled {
+					continue
 				} else if pwd != "" {
-					skipV := !promptYesNo(reader, "是否立即连库校验密码? [Y/n]: ", true)
+					verifyConn, cancelled, cerr := askConfirm("是否立即连库校验密码?", "建议校验密码正确性后再保存", true)
+					if cerr != nil || cancelled {
+						pwd = ""
+						continue
+					}
+					skipV := !verifyConn
 					err := cli.AddAccount(ctx, protocol.AddAccountReq{
 						ClusterName: t.ClusterName, TenantName: t.TenantName, CompatMode: t.CompatMode,
 						RoleType: curAcc.RoleType, Username: uname, Password: pwd, IsDefault: curAcc.IsDefault, SkipVerify: skipV,
@@ -937,7 +1027,6 @@ func runProbePoolManagerMenu(ctx context.Context, cli *client.Client) error {
 		if err != nil || sel == nil {
 			return err
 		}
-		reader := bufio.NewReader(os.Stdin)
 		switch sel.ID {
 		case "set_admin", "set_ro":
 			pt := "admin"
@@ -946,11 +1035,18 @@ func runProbePoolManagerMenu(ctx context.Context, cli *client.Client) error {
 			}
 			appendMode := false
 			if info[pt] != "未配置" {
-				appendMode = promptYesNo(reader, "是否追加到现有候选池? (选 N 则覆盖替换) [Y/n]: ", true)
+				yes, cancelled, cerr := askConfirm("是否追加到现有候选池?", "选择「否」将覆盖替换现有候选池", true)
+				if cerr != nil || cancelled {
+					continue
+				}
+				appendMode = yes
 			}
-			raw, err := promptHidden(fmt.Sprintf("输入 %s 候选密码 (逗号分隔): ", pt))
-			if err != nil {
-				return err
+			raw, cancelled, rerr := askPassword(fmt.Sprintf("输入 %s 候选密码", pt), "多个用逗号分隔；Esc 取消")
+			if rerr != nil {
+				return rerr
+			}
+			if cancelled {
+				continue
 			}
 			list := splitCSVNonEmpty(raw)
 			if len(list) > 0 {
@@ -968,14 +1064,16 @@ func runProbePoolManagerMenu(ctx context.Context, cli *client.Client) error {
 			if sel.ID == "del_ro" {
 				pt = "readonly"
 			}
-			if promptYesNo(reader, fmt.Sprintf("确定清空 Vault 中的 %s 候选密码池? [y/N]: ", pt), false) {
-				if err := cli.DeleteProbePool(ctx, pt); err != nil {
-					fmt.Fprintf(os.Stderr, "清空提示: %v\n", err)
-				} else {
-					fmt.Printf("✓ 已清空 %s 候选密码池\n", pt)
-				}
-				pauseBeforeMenu()
+			yes, cancelled, cerr := askConfirm(fmt.Sprintf("确定清空 Vault 中的 %s 候选密码池?", pt), "清空后将无法再跨集群复用该池", false)
+			if cerr != nil || cancelled || !yes {
+				continue
 			}
+			if err := cli.DeleteProbePool(ctx, pt); err != nil {
+				fmt.Fprintf(os.Stderr, "清空提示: %v\n", err)
+			} else {
+				fmt.Printf("✓ 已清空 %s 候选密码池\n", pt)
+			}
+			pauseBeforeMenu()
 		}
 	}
 }
@@ -990,15 +1088,14 @@ func runLegacyYAMLOnboardMenu(ctx context.Context, cli *client.Client) error {
 		if err != nil || sel == nil {
 			return err
 		}
-		reader := bufio.NewReader(os.Stdin)
 		switch sel.ID {
 		case "scan":
-			if err := interactivePickClusterAndScan(ctx, cli); err != nil {
+			if err := interactivePickClusterAndScan(ctx, cli); err != nil && !errors.Is(err, tui.ErrCancelled) {
 				fmt.Fprintf(os.Stderr, "扫描失败: %v\n", err)
 			}
 			pauseBeforeMenu()
 		case "apply":
-			if err := interactiveOnboardApply(ctx, reader, cli); err != nil {
+			if err := interactiveOnboardApply(ctx, cli); err != nil && !errors.Is(err, tui.ErrCancelled) {
 				fmt.Fprintf(os.Stderr, "纳管执行失败: %v\n", err)
 			}
 			pauseBeforeMenu()

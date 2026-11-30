@@ -1,7 +1,6 @@
 package main
 
 import (
-	"bufio"
 	"context"
 	"encoding/json"
 	"fmt"
@@ -244,17 +243,16 @@ func runInteractiveBaselineFix(ctx context.Context, cli *client.Client, prof *pr
 
 	confirmTarget := target
 	if prof.Env == config.EnvProd {
-		fmt.Fprintf(os.Stderr, "\n\033[1;31m[生产环境强确认]\033[0m 请输入目标名称 %q 确认在线执行修复（直接回车取消）: ", target)
-		line, _ := bufio.NewReader(os.Stdin).ReadString('\n')
-		if strings.TrimSpace(line) != target {
-			fmt.Fprintln(os.Stderr, "输入不匹配，已取消在线修复。")
+		ok, cerr := tui.PromptTypedConfirm("[生产环境强确认] 在线执行参数修复",
+			"将对生产环境在线变更参数/变量（上方已展示对应回滚 SQL）。", target)
+		if cerr != nil || !ok {
+			fmt.Fprintln(os.Stderr, "已取消在线修复。")
 			pauseBeforeMenu()
 			return nil
 		}
 	} else {
-		fmt.Fprintf(os.Stderr, "\n确认在测试环境对 %s 执行以上 %d 项修复？(y/N): ", target, len(selections))
-		line, _ := bufio.NewReader(os.Stdin).ReadString('\n')
-		if !strings.EqualFold(strings.TrimSpace(line), "y") && !strings.EqualFold(strings.TrimSpace(line), "yes") {
+		yes, cancelled, cerr := askConfirm(fmt.Sprintf("确认在测试环境对 %s 执行以上 %d 项修复？", target, len(selections)), "", false)
+		if cerr != nil || cancelled || !yes {
 			fmt.Fprintln(os.Stderr, "已取消在线修复。")
 			pauseBeforeMenu()
 			return nil

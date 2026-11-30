@@ -2,7 +2,9 @@ package tui
 
 import (
 	"bufio"
+	"errors"
 	"fmt"
+	"io"
 	"os"
 	"strings"
 
@@ -12,43 +14,69 @@ import (
 	"golang.org/x/term"
 )
 
+// ErrCancelled is returned when a user cancels an interactive prompt via Esc or Ctrl+C.
+var ErrCancelled = errors.New("cancelled")
+
 type inputModel struct {
-	title     string
-	subtitle  string
-	input     textinput.Model
-	validate  func(string) error
-	errMsg    string
-	width     int
-	confirmed bool
-	cancelled bool
-	quitting  bool
+	title      string
+	subtitle   string
+	input      textinput.Model
+	validate   func(string) error
+	isPassword bool
+	errMsg     string
+	width      int
+	confirmed  bool
+	cancelled  bool
+	quitting   bool
 }
 
 func newInputModel(title, subtitle, placeholder, initialVal string, validate func(string) error) inputModel {
+	return newInputModelWithMode(title, subtitle, placeholder, initialVal, false, validate)
+}
+
+func newPasswordModel(title, subtitle, placeholder string) inputModel {
+	return newInputModelWithMode(title, subtitle, placeholder, "", true, nil)
+}
+
+func newInputModelWithMode(title, subtitle, placeholder, initialVal string, isPassword bool, validate func(string) error) inputModel {
 	ti := textinput.New()
 	if placeholder != "" {
 		ti.Placeholder = placeholder
+	} else if isPassword {
+		ti.Placeholder = "输入密码后按 Enter 确认，Ctrl+U 清空，Esc 返回..."
 	} else {
 		ti.Placeholder = "输入内容后按 Enter 确认，Ctrl+U 清空，Esc 返回..."
 	}
+	if isPassword {
+		ti.EchoMode = textinput.EchoPassword
+		ti.EchoCharacter = '*'
+	}
 	// Leave ti.Width = 0 to avoid bubbles v0.20.0 placeholderView slice panic with multi-cell CJK text.
-	if initialVal != "" {
+	if initialVal != "" && !isPassword {
 		ti.SetValue(initialVal)
 		ti.CursorEnd()
 	}
 	ti.Focus()
 
 	return inputModel{
-		title:    title,
-		subtitle: subtitle,
-		input:    ti,
-		validate: validate,
-		width:    TerminalWidth(),
+		title:      title,
+		subtitle:   subtitle,
+		input:      ti,
+		validate:   validate,
+		isPassword: isPassword,
+		width:      TerminalWidth(),
 	}
 }
 
 func (m inputModel) Init() tea.Cmd {
 	return textinput.Blink
+}
+
+func (m inputModel) rawValue() string {
+	if m.isPassword {
+		return strings.TrimRight(m.input.Value(), "\r\n")
+	}
+	return strings.TrimSpace(m.input.Value())
 }
 
 func (m inputModel) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
@@ -69,7 +97,7 @@ func (m inputModel) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 			m.errMsg = ""
 			return m, nil
 		case "enter":
-			val := strings.TrimSpace(m.input.Value())
+			val := m.rawValue()
 			if m.validate != nil {
 				if err := m.validate(val); err != nil {
 					m.errMsg = err.Error()
@@ -108,7 +136,9 @@ func (m inputModel) View() string {
 	var sb strings.Builder
 	sb.WriteString("\n" + titleStyle.Render(TruncateWidth(m.title, termW-2)) + "\n")
 	if m.subtitle != "" {
-		sb.WriteString(subStyle.Render(TruncateWidth(m.subtitle, termW-2)) + "\n")
+		for _, line := range strings.Split(m.subtitle, "\n") {
+			sb.WriteString(subStyle.Render(TruncateWidth(line, termW-2)) + "\n")
+		}
 	}
 	sb.WriteString(dimStyle.Render(FormatDivider(termW)) + "\n")
 	sb.WriteString("> " + m.input.View() + "\n")
@@ -124,7 +154,7 @@ func (m inputModel) View() string {
 // Returns (value, cancelled, error).
 func PromptInput(title, subtitle, placeholder, initialVal string, validate func(string) error) (string, bool, error) {
 	if IsShellMode() || !term.IsTerminal(int(os.Stdin.Fd())) {
-		return promptInputShell(title, subtitle, initialVal, validate)
+		return promptInputShell(os.Stdin, os.Stderr, title, subtitle, initialVal, validate)
 	}
 	m := newInputModel(title, subtitle, placeholder, initialVal, validate)
 	fm, err := tea.NewProgram(m).Run()
@@ -135,19 +165,19 @@ func PromptInput(title, subtitle, placeholder, initialVal string, validate func(
 	if res.cancelled || !res.confirmed {
 		return initialVal, true, nil
 	}
-	return strings.TrimSpace(res.input.Value()), false, nil
+	return res.rawValue(), false, nil
 }
 
-func promptInputShell(title, subtitle, initialVal string, validate func(string) error) (string, bool, error) {
-	reader := bufio.NewReader(os.Stdin)
+func promptInputShell(r io.Reader, w io.Writer, title, subtitle, initialVal string, validate func(string) error) (string, bool, error) {
+	reader := bufio.NewReader(r)
 	for {
 		if subtitle != "" {
-			fmt.Fprintf(os.Stderr, "\n%s (%s)\n", title, subtitle)
+			fmt.Fprintf(w, "\n%s (%s)\n", title, subtitle)
 		}
 		if initialVal != "" {
-			fmt.Fprintf(os.Stderr, "%s [默认: %s] (输入 - 清空 | < 返回): ", title, initialVal)
+			fmt.Fprintf(w, "%s [默认: %s] (输入 - 清空 | < 返回): ", title, initialVal)
 		} else {
-			fmt.Fprintf(os.Stderr, "%s (输入 < 返回): ", title)
+			fmt.Fprintf(w, "%s (输入 < 返回): ", title)
 		}
 		line, err := reader.ReadString('\n')
 		if err != nil && len(line) == 0 {
@@ -164,10 +194,236 @@ func promptInputShell(title, subtitle, initialVal string, validate func(string) 
 		}
 		if validate != nil {
 			if verr := validate(val); verr != nil {
-				fmt.Fprintf(os.Stderr, "[!] 输入无效: %v\n", verr)
+				fmt.Fprintf(w, "[!] 输入无效: %v\n", verr)
 				continue
 			}
 		}
 		return val, false, nil
 	}
+}
+
+// PromptPassword displays a masked Inline TUI password prompt with Esc cancellation,
+// Ctrl+U clear, and automatic viewport cleanup. Does not trim leading/trailing spaces
+// in the submitted password. Falls back to term.ReadPassword / stdin in shell or non-TTY mode.
+func PromptPassword(title, subtitle, placeholder string) (string, bool, error) {
+	if IsShellMode() || !term.IsTerminal(int(os.Stdin.Fd())) {
+		return promptPasswordFallback(title, subtitle)
+	}
+	m := newPasswordModel(title, subtitle, placeholder)
+	fm, err := tea.NewProgram(m).Run()
+	if err != nil {
+		return "", false, err
+	}
+	res := fm.(inputModel)
+	if res.cancelled || !res.confirmed {
+		return "", true, nil
+	}
+	return res.rawValue(), false, nil
+}
+
+func promptPasswordFallback(title, subtitle string) (string, bool, error) {
+	if subtitle != "" {
+		fmt.Fprintf(os.Stderr, "\n%s (%s)\n", title, subtitle)
+	}
+	trimmed := strings.TrimRight(title, " ")
+	if strings.HasSuffix(trimmed, ":") || strings.HasSuffix(trimmed, "：") {
+		fmt.Fprintf(os.Stderr, "%s ", trimmed)
+	} else {
+		fmt.Fprintf(os.Stderr, "%s: ", trimmed)
+	}
+	fd := int(os.Stdin.Fd())
+	if term.IsTerminal(fd) {
+		b, err := term.ReadPassword(fd)
+		fmt.Fprintln(os.Stderr)
+		if err != nil {
+			return "", true, err
+		}
+		return string(b), false, nil
+	}
+	line, err := bufio.NewReader(os.Stdin).ReadString('\n')
+	if err != nil && len(line) == 0 {
+		return "", true, err
+	}
+	return strings.TrimRight(line, "\r\n"), false, nil
+}
+
+type confirmModel struct {
+	title     string
+	subtitle  string
+	cursorYes bool
+	width     int
+	confirmed bool
+	cancelled bool
+	quitting  bool
+}
+
+func newConfirmModel(title, subtitle string, defaultYes bool) confirmModel {
+	return confirmModel{
+		title:     title,
+		subtitle:  subtitle,
+		cursorYes: defaultYes,
+		width:     TerminalWidth(),
+	}
+}
+
+func (m confirmModel) Init() tea.Cmd {
+	return nil
+}
+
+func (m confirmModel) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
+	switch msg := msg.(type) {
+	case tea.WindowSizeMsg:
+		if msg.Width > 0 {
+			m.width = msg.Width
+		}
+		return m, nil
+	case tea.KeyMsg:
+		switch msg.String() {
+		case "ctrl+c", "esc", "q":
+			m.cancelled = true
+			m.quitting = true
+			return m, tea.Quit
+		case "up", "down", "left", "right", "j", "k", "h", "l", "tab":
+			m.cursorYes = !m.cursorYes
+			return m, nil
+		case "y", "Y":
+			m.cursorYes = true
+			m.confirmed = true
+			m.quitting = true
+			return m, tea.Quit
+		case "n", "N":
+			m.cursorYes = false
+			m.confirmed = true
+			m.quitting = true
+			return m, tea.Quit
+		case "enter":
+			m.confirmed = true
+			m.quitting = true
+			return m, tea.Quit
+		}
+	}
+	return m, nil
+}
+
+func (m confirmModel) View() string {
+	if m.quitting {
+		return ""
+	}
+	termW := m.width
+	if termW <= 0 {
+		termW = 100
+	}
+
+	titleStyle := lipgloss.NewStyle().Bold(true).Foreground(lipgloss.Color("39"))
+	subStyle := lipgloss.NewStyle().Foreground(lipgloss.Color("244"))
+	dimStyle := lipgloss.NewStyle().Foreground(lipgloss.Color("244"))
+	selectedStyle := lipgloss.NewStyle().Bold(true).Foreground(lipgloss.Color("229")).Background(lipgloss.Color("27")).Padding(0, 1)
+	normalStyle := lipgloss.NewStyle().Foreground(lipgloss.Color("252")).Padding(0, 1)
+
+	var sb strings.Builder
+	sb.WriteString("\n" + titleStyle.Render(TruncateWidth(m.title, termW-2)) + "\n")
+	if m.subtitle != "" {
+		for _, line := range strings.Split(m.subtitle, "\n") {
+			sb.WriteString(subStyle.Render(TruncateWidth(line, termW-2)) + "\n")
+		}
+	}
+	sb.WriteString(dimStyle.Render(FormatDivider(termW)) + "\n")
+
+	yesLabel := "是 (y)"
+	noLabel := "否 (n)"
+	if m.cursorYes {
+		sb.WriteString("  " + selectedStyle.Render("▸ "+yesLabel) + "\n")
+		sb.WriteString("  " + normalStyle.Render("  "+noLabel) + "\n")
+	} else {
+		sb.WriteString("  " + normalStyle.Render("  "+yesLabel) + "\n")
+		sb.WriteString("  " + selectedStyle.Render("▸ "+noLabel) + "\n")
+	}
+	sb.WriteString("\n" + dimStyle.Render("方向键/Tab 切换 | y/n 快捷确认 | Enter 确认 | Esc 取消") + "\n")
+	return sb.String()
+}
+
+// PromptConfirm renders an inline confirmation dialog supporting arrow keys, y/n shortcuts,
+// Enter to accept default, and Esc to cancel. Returns (yes, cancelled, error).
+func PromptConfirm(title, subtitle string, defaultYes bool) (bool, bool, error) {
+	if IsShellMode() || !term.IsTerminal(int(os.Stdin.Fd())) {
+		return promptConfirmShell(os.Stdin, os.Stderr, title, subtitle, defaultYes)
+	}
+	m := newConfirmModel(title, subtitle, defaultYes)
+	fm, err := tea.NewProgram(m).Run()
+	if err != nil {
+		return false, false, err
+	}
+	res := fm.(confirmModel)
+	if res.cancelled || !res.confirmed {
+		return false, true, nil
+	}
+	return res.cursorYes, false, nil
+}
+
+func promptConfirmShell(r io.Reader, w io.Writer, title, subtitle string, defaultYes bool) (bool, bool, error) {
+	if subtitle != "" {
+		fmt.Fprintf(w, "\n%s\n", subtitle)
+	}
+	defHint := "[y/N]"
+	if defaultYes {
+		defHint = "[Y/n]"
+	}
+	fmt.Fprintf(w, "%s %s (输入 < 返回): ", title, defHint)
+	line, err := bufio.NewReader(r).ReadString('\n')
+	if err != nil && len(line) == 0 {
+		return false, true, nil
+	}
+	ans := strings.ToLower(strings.TrimSpace(line))
+	if ans == "<" {
+		return false, true, nil
+	}
+	if ans == "" {
+		return defaultYes, false, nil
+	}
+	return ans == "y" || ans == "yes", false, nil
+}
+
+// PromptTypedConfirm enforces typing an exact target string to confirm a destructive action.
+// Empty Enter or Esc cancels cleanly and returns (false, nil).
+func PromptTypedConfirm(title, warning, expected string) (bool, error) {
+	if IsShellMode() || !term.IsTerminal(int(os.Stdin.Fd())) {
+		return promptTypedConfirmShell(os.Stdin, os.Stderr, title, warning, expected)
+	}
+	subtitle := warning
+	if subtitle != "" {
+		subtitle += "\n"
+	}
+	subtitle += fmt.Sprintf("请输入 %q 确认（直接回车或按 Esc 取消）", expected)
+	val, cancelled, err := PromptInput(title, subtitle, fmt.Sprintf("输入 %s 确认，或 Esc 取消", expected), "", func(v string) error {
+		if v == "" || v == expected {
+			return nil
+		}
+		return fmt.Errorf("输入不匹配，请准确输入 %q 或按 Esc 取消", expected)
+	})
+	if err != nil {
+		return false, err
+	}
+	if cancelled || val != expected {
+		return false, nil
+	}
+	return true, nil
+}
+
+func promptTypedConfirmShell(r io.Reader, w io.Writer, title, warning, expected string) (bool, error) {
+	fmt.Fprintf(w, "\n[!] %s\n", title)
+	if warning != "" {
+		for _, line := range strings.Split(warning, "\n") {
+			fmt.Fprintf(w, "    %s\n", line)
+		}
+	}
+	fmt.Fprintf(w, "    请输入 %q 确认（回车或 < 取消）: ", expected)
+	line, err := bufio.NewReader(r).ReadString('\n')
+	if err != nil && len(line) == 0 {
+		return false, nil
+	}
+	val := strings.TrimSpace(line)
+	if val == "<" || val != expected {
+		return false, nil
+	}
+	return true, nil
 }

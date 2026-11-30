@@ -1,7 +1,6 @@
 package main
 
 import (
-	"bufio"
 	"context"
 	"fmt"
 	"os"
@@ -611,9 +610,8 @@ func runInteractiveReconcile(ctx context.Context, cli *client.Client) error {
 		return nil
 	}
 
-	fmt.Fprint(os.Stderr, "\n确认按上述预览执行存量清理与角色修正？输入 yes 确认（直接回车取消）: ")
-	line, _ := bufio.NewReader(os.Stdin).ReadString('\n')
-	if !strings.EqualFold(strings.TrimSpace(line), "yes") {
+	ok, err := tui.PromptTypedConfirm("存量台账清理与重算确认", "将按上方预览结果清理与重算本地台账记录（绝不操作远端 OB）。", "yes")
+	if err != nil || !ok {
 		fmt.Println("已取消执行。")
 		return nil
 	}

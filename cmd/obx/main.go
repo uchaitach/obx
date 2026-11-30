@@ -3,6 +3,7 @@ package main
 import (
 	"bufio"
 	"context"
+	"errors"
 	"fmt"
 	"os"
 	"path/filepath"
@@ -33,6 +34,9 @@ var (
 func main() {
 	rootCmd := buildRootCmd()
 	if err := rootCmd.Execute(); err != nil {
+		if errors.Is(err, tui.ErrCancelled) {
+			return
+		}
 		fmt.Fprintln(os.Stderr, "Error:", err)
 		os.Exit(1)
 	}
@@ -1156,7 +1160,14 @@ func buildClusterCmd() *cobra.Command {
 				}
 				setSysPwd = p
 				if setSysROUser == "" {
-					setSysROUser = promptLine(bufio.NewReader(os.Stdin), "可选：sys 租户只读账号名 (如 view，回车跳过)", "")
+					roU, cancelled, ierr := askInput("可选：sys 租户只读账号名", "如 view，直接回车跳过", "如 view，回车跳过", "", nil)
+					if ierr != nil {
+						return ierr
+					}
+					if cancelled {
+						return nil
+					}
+					setSysROUser = roU
 				}
 				if setSysROUser != "" {
 					rp, err := promptHidden(fmt.Sprintf("输入集群 %s 的 %s@sys 密码 (回车跳过): ", clusterName, setSysROUser))
@@ -1207,7 +1218,7 @@ func buildClusterCmd() *cobra.Command {
 		Use:   "probe-sys",
 		Short: "使用内存候选密码池批量探测并纳管已注册集群的 sys 租户密码",
 		RunE: func(cmd *cobra.Command, args []string) error {
-			return interactiveProbeClusterSys(context.Background(), bufio.NewReader(os.Stdin), newClient(), splitCSVNonEmpty(probeClusters), probeSysUser, probeSysROUser)
+			return interactiveProbeClusterSys(context.Background(), newClient(), splitCSVNonEmpty(probeClusters), probeSysUser, probeSysROUser)
 		},
 	}
 	probeSysCmd.Flags().StringVar(&probeClusters, "clusters", "", "指定集群名列表（逗号分隔，留空默认探测所有未纳管 sys 密码的集群）")
@@ -1284,7 +1295,7 @@ func buildOCPCmd() *cobra.Command {
 			ctx := context.Background()
 			cli := newClient()
 			if endpoint == "" && term.IsTerminal(int(os.Stdin.Fd())) && !flagNonInteractive {
-				return interactiveOCPSetupAndSync(ctx, bufio.NewReader(os.Stdin), cli)
+				return interactiveOCPSetupAndSync(ctx, cli)
 			}
 			if name == "" || endpoint == "" || akOrUser == "" {
 				return fmt.Errorf("--name, --endpoint, --ak-or-user 必填（或无参运行进入交互引导）")
@@ -1585,7 +1596,7 @@ func buildOnboardCmd() *cobra.Command {
 				return err
 			}
 			if !runUseSaved && isInteractiveTTY() {
-				return interactiveOnboardCluster(ctx, bufio.NewReader(os.Stdin), cli, prof, runCluster, nil)
+				return interactiveOnboardCluster(ctx, cli, prof, runCluster, nil)
 			}
 			var extraAdm, extraRO []string
 			if isInteractiveTTY() && !runUseSaved {
@@ -2282,21 +2293,15 @@ func buildTemplateCmd() *cobra.Command {
 // init command is defined in init_wizard.go
 
 func promptHidden(prompt string) (string, error) {
-	fmt.Fprint(os.Stderr, prompt)
-	fd := int(os.Stdin.Fd())
-	if term.IsTerminal(fd) {
-		b, err := term.ReadPassword(fd)
-		fmt.Fprintln(os.Stderr)
-		if err != nil {
-			return "", err
-		}
-		return string(b), nil
-	}
-	line, err := bufio.NewReader(os.Stdin).ReadString('\n')
-	if err != nil && len(line) == 0 {
+	title := strings.TrimRight(strings.TrimSpace(prompt), ":：")
+	val, cancelled, err := tui.PromptPassword(title, "", "输入密码后按 Enter 确认，Ctrl+U 清空，Esc 取消")
+	if err != nil {
 		return "", err
 	}
-	return strings.TrimRight(line, "\r\n"), nil
+	if cancelled {
+		return "", tui.ErrCancelled
+	}
+	return val, nil
 }
 
 func splitCSVNonEmpty(raw string) []string {
