@@ -23,20 +23,56 @@ import (
 )
 
 func promptLineDefault(prompt, defVal string) (string, bool) {
-	if defVal != "" {
-		fmt.Fprintf(os.Stderr, "%s [默认: %s] (输入 < 返回上一步): ", prompt, defVal)
-	} else {
-		fmt.Fprintf(os.Stderr, "%s (输入 < 返回上一步): ", prompt)
-	}
-	line, _ := bufio.NewReader(os.Stdin).ReadString('\n')
-	val := strings.TrimSpace(line)
-	if val == "<" {
+	val, cancelled, err := tui.PromptInput(prompt, "", "", defVal, nil)
+	if err != nil || cancelled {
 		return defVal, true
 	}
-	if val == "" {
-		return defVal, false
+	return val, false
+}
+
+func promptLineValidated(title, subtitle, placeholder, defVal string, validate func(string) error) (string, bool) {
+	val, cancelled, err := tui.PromptInput(title, subtitle, placeholder, defVal, validate)
+	if err != nil || cancelled {
+		return defVal, true
 	}
 	return val, false
+}
+
+func validateNonEmpty(msg string) func(string) error {
+	return func(s string) error {
+		if strings.TrimSpace(s) == "" {
+			return fmt.Errorf("%s", msg)
+		}
+		return nil
+	}
+}
+
+func validateOptionalInt(minVal int, label string) func(string) error {
+	return func(s string) error {
+		if s == "" {
+			return nil
+		}
+		n, err := strconv.Atoi(s)
+		if err != nil || n < minVal {
+			return fmt.Errorf("%s 需为 >= %d 的整数（或 Ctrl+U 清空恢复默认）", label, minVal)
+		}
+		return nil
+	}
+}
+
+func validateOptionalMem(s string) error {
+	if s == "" {
+		return nil
+	}
+	u := strings.ToUpper(strings.TrimSpace(s))
+	if len(u) < 2 || (u[len(u)-1] != 'G' && u[len(u)-1] != 'M') {
+		return fmt.Errorf("格式应类似 2G 或 512M（Ctrl+U 清空可恢复默认）")
+	}
+	n, err := strconv.Atoi(u[:len(u)-1])
+	if err != nil || n <= 0 {
+		return fmt.Errorf("内存数值无效，格式应类似 2G 或 512M")
+	}
+	return nil
 }
 
 // runDumpWizard provides a stateful, back-navigable multi-step wizard for both Quick Export and Pro obdumper.
@@ -202,11 +238,12 @@ func runDumpWizard(ctx context.Context, cli *client.Client, prof *protocol.Sessi
 			step = 5
 
 		case 5: // Step 6: Preflight Check & Confirmation Card (with in-place edit)
-			fmt.Fprintln(os.Stderr, "\n正在执行一站式前置预检（对象权限 / 磁盘空间 / 工具链 / 行数估算）...")
+			tui.InlineStatus("正在执行一站式前置预检（对象权限 / 磁盘空间 / 工具链 / 行数估算）...")
 			pf, err := cli.TransferPreflight(ctx, protocol.TransferPreflightReq{
 				TaskType: "dump",
 				Dump:     &req,
 			})
+			tui.ClearInlineStatus()
 			if err != nil {
 				fmt.Fprintf(os.Stderr, "\n[!] 预检接口调用失败: %v\n", err)
 				pauseBeforeMenu()
@@ -467,14 +504,6 @@ func wizardDumpStepContentAndObjects(ctx context.Context, cli *client.Client, re
 			break
 		}
 	}
-
-	if req.ContentMode == "data" || req.ContentMode == "ddl_data" {
-		w, back := promptLineDefault("WHERE 过滤条件 (可选，不带 WHERE 关键字，回车跳过)", req.Where)
-		if back {
-			return false, nil
-		}
-		req.Where = w
-	}
 	return true, nil
 }
 
@@ -531,7 +560,7 @@ func wizardDumpStepFormatAndPath(req *protocol.TransferDumpReq, prof *protocol.S
 	if req.OutputPath == "" {
 		req.OutputPath = defaultDumpOutputPath(*req)
 	}
-	outPath, back := promptLineDefault("请输入导出保存路径", req.OutputPath)
+	outPath, back := promptLineValidated("请输入导出保存路径", crumb, "输入导出文件或目录路径", req.OutputPath, validateNonEmpty("导出保存路径不能为空"))
 	if back {
 		return false, nil
 	}
@@ -541,39 +570,167 @@ func wizardDumpStepFormatAndPath(req *protocol.TransferDumpReq, prof *protocol.S
 	}
 	req.OutputPath = outPath
 
-	// Collapsed advanced options
-	if req.Engine != "quick" {
-		advOpts := []tui.Option{
-			{ID: "default", Label: "使用默认安全参数进入预检 [推荐]", Detail: "保守并发/内存配额、UTF-8 编码"},
-			{ID: "advanced", Label: "展开高级参数配置", Detail: "并发 --thread / 内存 / 弱读 / 压缩 / 分隔符 / 编码"},
-		}
-		selAdv, _ := tui.SelectOne("高级参数（默认折叠）", crumb, advOpts, false)
-		if selAdv == nil {
-			return false, nil
-		}
-		if selAdv.ID == "advanced" {
-			if tStr, b := promptLineDefault("并发线程数 --thread (留空用角色安全默认)", intStrOrEmpty(req.Thread)); !b && tStr != "" {
-				if n, err := strconv.Atoi(tStr); err == nil && n > 0 {
-					req.Thread = n
-				}
+	// Collapsed advanced options (applicable to both quick and obdumper)
+	hasWhere := req.ContentMode == "data" || req.ContentMode == "ddl_data"
+	hasAdvanced := req.Engine != "quick" || hasWhere || prof.Role != auth.RoleViewer
+	if hasAdvanced {
+		for {
+			advDetail := "WHERE 条件 / 弱读"
+			if req.Engine != "quick" {
+				advDetail = "WHERE 条件 / 并发 --thread / 内存 / 编码 / 弱读 / 压缩 / 分隔符"
 			}
-			if mStr, b := promptLineDefault("JVM 内存上限 --mem (如 2G / 4G)", req.Mem); !b {
-				req.Mem = mStr
+			advOpts := []tui.Option{
+				{ID: "default", Label: "使用当前安全参数直接进入预检 [推荐]", Detail: dumpAdvancedSummary(*req, prof.Role)},
+				{ID: "advanced", Label: "展开高级参数配置面板", Detail: advDetail},
 			}
-			if enc, b := promptLineDefault("文件编码 (UTF-8 / GBK)", req.FileEncoding); !b && enc != "" {
-				req.FileEncoding = enc
+			selAdv, err := tui.SelectOne("高级参数配置（默认折叠）", crumb+" | Esc 返回上一步", advOpts, false)
+			if err != nil {
+				return false, err
 			}
-			if prof.Role != auth.RoleViewer {
-				if wr, b := promptLineDefault("是否开启弱一致性读 --weak-read (y/N)", boolYN(req.WeakRead)); !b {
-					req.WeakRead = strings.EqualFold(wr, "y") || strings.EqualFold(wr, "yes")
-				}
+			if selAdv == nil {
+				return false, nil
 			}
-			if cmp, b := promptLineDefault("是否启用 GZIP 压缩 --compress (y/N)", boolYN(req.Compress)); !b {
-				req.Compress = strings.EqualFold(cmp, "y") || strings.EqualFold(cmp, "yes")
+			if selAdv.ID == "default" {
+				break
+			}
+			done, err := editDumpAdvancedOptions(req, prof, crumb)
+			if err != nil {
+				return false, err
+			}
+			if done {
+				break
 			}
 		}
 	}
 	return true, nil
+}
+
+func dumpAdvancedSummary(req protocol.TransferDumpReq, role auth.Role) string {
+	var parts []string
+	if req.Where != "" {
+		parts = append(parts, "WHERE已设")
+	}
+	if req.Engine != "quick" {
+		if req.Thread > 0 {
+			parts = append(parts, fmt.Sprintf("thread=%d", req.Thread))
+		} else {
+			parts = append(parts, "thread=默认")
+		}
+		if req.Mem != "" {
+			parts = append(parts, "mem="+req.Mem)
+		}
+		enc := req.FileEncoding
+		if enc == "" {
+			enc = "UTF-8"
+		}
+		parts = append(parts, enc)
+		if req.Compress {
+			parts = append(parts, "gzip")
+		}
+	}
+	if role != auth.RoleViewer && req.WeakRead {
+		parts = append(parts, "weak-read")
+	}
+	if len(parts) == 0 {
+		return "保守并发/内存配额、UTF-8 编码"
+	}
+	return strings.Join(parts, " · ")
+}
+
+func displayValOrDefault(val, def string) string {
+	if strings.TrimSpace(val) == "" {
+		return def
+	}
+	return val
+}
+
+func onOffLabel(b bool) string {
+	if b {
+		return "开启"
+	}
+	return "关闭"
+}
+
+func editDumpAdvancedOptions(req *protocol.TransferDumpReq, prof *protocol.SessionProfile, crumb string) (bool, error) {
+	for {
+		var opts []tui.Option
+		opts = append(opts, tui.Option{ID: "__done__", Label: "[✓ 完成高级配置，进入预检]", IsAction: true})
+
+		if req.ContentMode == "data" || req.ContentMode == "ddl_data" {
+			opts = append(opts, tui.Option{
+				ID:     "where",
+				Label:  "WHERE 过滤条件",
+				Detail: displayValOrDefault(req.Where, "(未设置，Ctrl+U 可清空)"),
+			})
+		}
+		if prof.Role != auth.RoleViewer {
+			opts = append(opts, tui.Option{
+				ID:     "weak_read",
+				Label:  "弱一致性读 (--weak-read)",
+				Detail: onOffLabel(req.WeakRead) + " (按 Enter 一键切换)",
+			})
+		}
+		if req.Engine != "quick" {
+			opts = append(opts,
+				tui.Option{ID: "thread", Label: "并发线程数 (--thread)", Detail: displayValOrDefault(intStrOrEmpty(req.Thread), "角色安全默认")},
+				tui.Option{ID: "mem", Label: "JVM 内存上限 (--mem)", Detail: displayValOrDefault(req.Mem, "角色安全默认")},
+				tui.Option{ID: "encoding", Label: "文件编码 (--file-encoding)", Detail: displayValOrDefault(req.FileEncoding, "UTF-8") + " (按 Enter 切换 UTF-8 / GBK)"},
+				tui.Option{ID: "compress", Label: "GZIP 压缩 (--compress)", Detail: onOffLabel(req.Compress) + " (按 Enter 一键切换)"},
+			)
+			if req.Format == "csv" || req.Format == "cut" {
+				opts = append(opts,
+					tui.Option{ID: "splitter", Label: "列分隔符 (--column-splitter)", Detail: displayValOrDefault(req.ColumnSplitter, "工具默认")},
+					tui.Option{ID: "quote", Label: "列包围符 (--column-quote)", Detail: displayValOrDefault(req.ColumnQuote, "工具默认")},
+				)
+			}
+		}
+
+		sel, err := tui.SelectOne("导出高级参数配置", crumb+" | 选择参数修改/切换，Esc 返回", opts, false)
+		if err != nil {
+			return false, err
+		}
+		if sel == nil {
+			return false, nil
+		}
+		switch sel.ID {
+		case "__done__":
+			return true, nil
+		case "where":
+			if w, b := promptLineValidated("WHERE 过滤条件", "不带 WHERE 关键字；Ctrl+U 清空后回车可取消过滤", "如: created_at >= '2026-01-01'", req.Where, nil); !b {
+				req.Where = w
+			}
+		case "weak_read":
+			req.WeakRead = !req.WeakRead
+		case "thread":
+			if tStr, b := promptLineValidated("并发线程数 --thread", "Ctrl+U 清空恢复角色安全默认配额", "输入正整数，如 4", intStrOrEmpty(req.Thread), validateOptionalInt(1, "并发线程数")); !b {
+				if tStr == "" {
+					req.Thread = 0
+				} else if n, err := strconv.Atoi(tStr); err == nil {
+					req.Thread = n
+				}
+			}
+		case "mem":
+			if mStr, b := promptLineValidated("JVM 内存上限 --mem", "如 2G / 4G / 512M；Ctrl+U 清空恢复默认", "如: 2G", req.Mem, validateOptionalMem); !b {
+				req.Mem = strings.ToUpper(mStr)
+			}
+		case "encoding":
+			if strings.EqualFold(req.FileEncoding, "GBK") {
+				req.FileEncoding = "UTF-8"
+			} else {
+				req.FileEncoding = "GBK"
+			}
+		case "compress":
+			req.Compress = !req.Compress
+		case "splitter":
+			if sp, b := promptLineValidated("列分隔符 --column-splitter", "Ctrl+U 清空恢复默认", "如: , 或 |", req.ColumnSplitter, nil); !b {
+				req.ColumnSplitter = sp
+			}
+		case "quote":
+			if qt, b := promptLineValidated("列包围符 --column-quote", "Ctrl+U 清空恢复默认", `如: " 或 '`, req.ColumnQuote, nil); !b {
+				req.ColumnQuote = qt
+			}
+		}
+	}
 }
 
 func defaultDumpOutputPath(req protocol.TransferDumpReq) string {
@@ -738,48 +895,44 @@ func runLoadWizard(ctx context.Context, cli *client.Client, prof *protocol.Sessi
 			}
 			req.TableNames = splitCSVNonEmpty(tblStr)
 
-			advOpts := []tui.Option{
-				{ID: "default", Label: "使用默认安全参数进入预检 [推荐]"},
-				{ID: "advanced", Label: "展开高级导入参数", Detail: "表名映射 --remap-table / 跳表头 / 编码 / 容错与限流 / 并发"},
+			goBack := false
+			for {
+				advOpts := []tui.Option{
+					{ID: "default", Label: "使用当前安全参数直接进入预检 [推荐]", Detail: loadAdvancedSummary(req)},
+					{ID: "advanced", Label: "展开高级导入参数配置面板", Detail: "表名映射 --remap-table / 跳表头 / 编码 / 容错与限流 / 并发"},
+				}
+				selAdv, err := tui.SelectOne("高级导入参数（默认折叠）", "[3/4] | Esc 返回上一步", advOpts, false)
+				if err != nil {
+					return err
+				}
+				if selAdv == nil {
+					goBack = true
+					break
+				}
+				if selAdv.ID == "default" {
+					break
+				}
+				done, err := editLoadAdvancedOptions(&req)
+				if err != nil {
+					return err
+				}
+				if done {
+					break
+				}
 			}
-			selAdv, _ := tui.SelectOne("高级导入参数（默认折叠）", "[3/4]", advOpts, false)
-			if selAdv == nil {
+			if goBack {
 				step = 1
 				continue
-			}
-			if selAdv.ID == "advanced" {
-				if rm, b := promptLineDefault("表名映射 --remap-table (格式 old1:new1,old2:new2，需 V4.3.7+)", formatRemapPairs(req.RemapTables)); !b {
-					req.RemapTables = parseRemapPairs(rm)
-				}
-				if sh, b := promptLineDefault("跳过表头行数 --skip-header", intStrOrEmpty(req.SkipHeader)); !b && sh != "" {
-					if n, err := strconv.Atoi(sh); err == nil && n >= 0 {
-						req.SkipHeader = n
-					}
-				}
-				if me, b := promptLineDefault("最大允许错误行 --max-errors", intStrOrEmpty(req.MaxErrors)); !b && me != "" {
-					if n, err := strconv.Atoi(me); err == nil && n >= 0 {
-						req.MaxErrors = n
-					}
-				}
-				if tps, b := promptLineDefault("写入限流 --max-tps", intStrOrEmpty(req.MaxTPS)); !b && tps != "" {
-					if n, err := strconv.Atoi(tps); err == nil && n > 0 {
-						req.MaxTPS = n
-					}
-				}
-				if tStr, b := promptLineDefault("并发线程数 --thread", intStrOrEmpty(req.Thread)); !b && tStr != "" {
-					if n, err := strconv.Atoi(tStr); err == nil && n > 0 {
-						req.Thread = n
-					}
-				}
 			}
 			step = 3
 
 		case 3: // Preflight + Red Banner + Mandatory Typed Confirmation
-			fmt.Fprintln(os.Stderr, "\n正在执行导入前一站式预检...")
+			tui.InlineStatus("正在执行导入前一站式预检...")
 			pf, err := cli.TransferPreflight(ctx, protocol.TransferPreflightReq{
 				TaskType: "load",
 				Load:     &req,
 			})
+			tui.ClearInlineStatus()
 			if err != nil {
 				fmt.Fprintf(os.Stderr, "\n[!] 预检调用失败: %v\n", err)
 				pauseBeforeMenu()
@@ -1186,6 +1339,108 @@ func formatRemapPairs(m map[string]string) string {
 		parts = append(parts, k+":"+v)
 	}
 	return strings.Join(parts, ",")
+}
+
+func loadAdvancedSummary(req protocol.TransferLoadReq) string {
+	var parts []string
+	if len(req.RemapTables) > 0 {
+		parts = append(parts, fmt.Sprintf("remap=%d", len(req.RemapTables)))
+	}
+	if req.SkipHeader > 0 {
+		parts = append(parts, fmt.Sprintf("skip-header=%d", req.SkipHeader))
+	}
+	if req.MaxErrors > 0 {
+		parts = append(parts, fmt.Sprintf("max-errors=%d", req.MaxErrors))
+	}
+	if req.MaxTPS > 0 {
+		parts = append(parts, fmt.Sprintf("max-tps=%d", req.MaxTPS))
+	}
+	if req.Thread > 0 {
+		parts = append(parts, fmt.Sprintf("thread=%d", req.Thread))
+	}
+	enc := req.FileEncoding
+	if enc == "" {
+		enc = "UTF-8"
+	}
+	parts = append(parts, enc)
+	return strings.Join(parts, " · ")
+}
+
+func editLoadAdvancedOptions(req *protocol.TransferLoadReq) (bool, error) {
+	for {
+		opts := []tui.Option{
+			{ID: "__done__", Label: "[✓ 完成高级配置，进入预检]", IsAction: true},
+			{ID: "remap", Label: "表名映射 (--remap-table)", Detail: displayValOrDefault(formatRemapPairs(req.RemapTables), "(未设置，需 V4.3.7+)")},
+			{ID: "skip_header", Label: "跳过表头行数 (--skip-header)", Detail: displayValOrDefault(intStrOrEmpty(req.SkipHeader), "0")},
+			{ID: "encoding", Label: "文件编码 (--file-encoding)", Detail: displayValOrDefault(req.FileEncoding, "UTF-8") + " (按 Enter 切换 UTF-8 / GBK)"},
+			{ID: "max_errors", Label: "最大允许错误行 (--max-errors)", Detail: displayValOrDefault(intStrOrEmpty(req.MaxErrors), "工具默认")},
+			{ID: "max_tps", Label: "写入限流 (--max-tps)", Detail: displayValOrDefault(intStrOrEmpty(req.MaxTPS), "不限")},
+			{ID: "thread", Label: "并发线程数 (--thread)", Detail: displayValOrDefault(intStrOrEmpty(req.Thread), "角色安全默认")},
+			{ID: "splitter", Label: "列分隔符 (--column-splitter)", Detail: displayValOrDefault(req.ColumnSplitter, "工具默认")},
+			{ID: "quote", Label: "列包围符 (--column-quote)", Detail: displayValOrDefault(req.ColumnQuote, "工具默认")},
+		}
+		sel, err := tui.SelectOne("导入高级参数配置", "[3/4] 选择参数修改/切换，Esc 返回", opts, false)
+		if err != nil {
+			return false, err
+		}
+		if sel == nil {
+			return false, nil
+		}
+		switch sel.ID {
+		case "__done__":
+			return true, nil
+		case "remap":
+			if rm, b := promptLineValidated("表名映射 --remap-table", "格式 old1:new1,old2:new2（需 V4.3.7+）；Ctrl+U 清空", "old_tbl:new_tbl", formatRemapPairs(req.RemapTables), nil); !b {
+				req.RemapTables = parseRemapPairs(rm)
+			}
+		case "skip_header":
+			if sh, b := promptLineValidated("跳过表头行数 --skip-header", "Ctrl+U 清空恢复 0", "输入 >= 0 整数", intStrOrEmpty(req.SkipHeader), validateOptionalInt(0, "跳过表头行数")); !b {
+				if sh == "" {
+					req.SkipHeader = 0
+				} else if n, err := strconv.Atoi(sh); err == nil {
+					req.SkipHeader = n
+				}
+			}
+		case "encoding":
+			if strings.EqualFold(req.FileEncoding, "GBK") {
+				req.FileEncoding = "UTF-8"
+			} else {
+				req.FileEncoding = "GBK"
+			}
+		case "max_errors":
+			if me, b := promptLineValidated("最大允许错误行 --max-errors", "Ctrl+U 清空恢复默认", "输入 >= 0 整数", intStrOrEmpty(req.MaxErrors), validateOptionalInt(0, "最大允许错误行")); !b {
+				if me == "" {
+					req.MaxErrors = 0
+				} else if n, err := strconv.Atoi(me); err == nil {
+					req.MaxErrors = n
+				}
+			}
+		case "max_tps":
+			if tps, b := promptLineValidated("写入限流 --max-tps", "Ctrl+U 清空不限制", "输入正整数", intStrOrEmpty(req.MaxTPS), validateOptionalInt(1, "写入限流")); !b {
+				if tps == "" {
+					req.MaxTPS = 0
+				} else if n, err := strconv.Atoi(tps); err == nil {
+					req.MaxTPS = n
+				}
+			}
+		case "thread":
+			if tStr, b := promptLineValidated("并发线程数 --thread", "Ctrl+U 清空恢复角色安全默认", "输入正整数，如 4", intStrOrEmpty(req.Thread), validateOptionalInt(1, "并发线程数")); !b {
+				if tStr == "" {
+					req.Thread = 0
+				} else if n, err := strconv.Atoi(tStr); err == nil {
+					req.Thread = n
+				}
+			}
+		case "splitter":
+			if sp, b := promptLineValidated("列分隔符 --column-splitter", "Ctrl+U 清空恢复默认", "如: , 或 |", req.ColumnSplitter, nil); !b {
+				req.ColumnSplitter = sp
+			}
+		case "quote":
+			if qt, b := promptLineValidated("列包围符 --column-quote", "Ctrl+U 清空恢复默认", `如: " 或 '`, req.ColumnQuote, nil); !b {
+				req.ColumnQuote = qt
+			}
+		}
+	}
 }
 
 func inferQuickFormatOrError(outPath, explicitFormat string) (string, error) {

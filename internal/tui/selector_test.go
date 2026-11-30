@@ -306,3 +306,55 @@ func TestMultiSelectPaginationCrossSearchAndInlineClear(t *testing.T) {
 		t.Fatalf("ClusterMultiModel exit view should be empty")
 	}
 }
+
+func TestPromptInputEditClearValidateAndQuitClear(t *testing.T) {
+	validatePositive := func(s string) error {
+		if s == "" {
+			return nil
+		}
+		if s == "bad" {
+			return fmt.Errorf("必须为正整数")
+		}
+		return nil
+	}
+
+	m := newInputModel("并发线程数 --thread", "留空恢复安全默认", "", "4", validatePositive)
+	if !strings.Contains(m.View(), "4") {
+		t.Fatalf("expected initial value '4' rendered in input view:\n%s", m.View())
+	}
+
+	// Ctrl+U clears the prefilled default
+	nextM, _ := m.Update(tea.KeyMsg{Type: tea.KeyCtrlU})
+	m = nextM.(inputModel)
+	if m.input.Value() != "" {
+		t.Fatalf("expected Ctrl+U to clear input, got %q", m.input.Value())
+	}
+
+	// Validation failure keeps prompt open and shows error message
+	for _, r := range "bad" {
+		nextM, _ = m.Update(tea.KeyMsg{Type: tea.KeyRunes, Runes: []rune{r}})
+		m = nextM.(inputModel)
+	}
+	nextM, cmd := m.Update(tea.KeyMsg{Type: tea.KeyEnter})
+	m = nextM.(inputModel)
+	if m.confirmed || cmd != nil || !strings.Contains(m.View(), "必须为正整数") {
+		t.Fatalf("expected validation failure to stay open with error, confirmed=%v view=%s", m.confirmed, m.View())
+	}
+
+	// Clear then confirm empty value (reset to default) -> exits cleanly with empty View()
+	nextM, _ = m.Update(tea.KeyMsg{Type: tea.KeyCtrlU})
+	m = nextM.(inputModel)
+	nextM, cmd = m.Update(tea.KeyMsg{Type: tea.KeyEnter})
+	m = nextM.(inputModel)
+	if !m.confirmed || !m.quitting || cmd == nil || m.View() != "" {
+		t.Fatalf("expected clean empty exit view on confirm, confirmed=%v quitting=%v view=%q", m.confirmed, m.quitting, m.View())
+	}
+
+	// Esc cancels cleanly with empty View()
+	mEsc := newInputModel("标题", "", "", "val", nil)
+	nextEsc, cmdEsc := mEsc.Update(tea.KeyMsg{Type: tea.KeyEsc})
+	mEscRes := nextEsc.(inputModel)
+	if !mEscRes.cancelled || !mEscRes.quitting || cmdEsc == nil || mEscRes.View() != "" {
+		t.Fatalf("expected clean empty exit view on Esc")
+	}
+}
