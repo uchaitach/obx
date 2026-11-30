@@ -31,7 +31,7 @@ func runSingleBaselineDiffFlow(ctx context.Context, cli *client.Client, prof *pr
 		if scope == "tenant" {
 			targetLabel = clusterName + "/" + tenantName
 		}
-		fmt.Fprintf(os.Stderr, "\n正在连库巡检 %s (%s) 参数与全局变量...\n", targetLabel, scope)
+		tui.InlineStatus(fmt.Sprintf("正在连库巡检 %s (%s) 参数与全局变量...", targetLabel, scope))
 		resp, err := cli.DiffBaseline(ctx, protocol.BaselineDiffReq{
 			Scope:        scope,
 			ClusterName:  clusterName,
@@ -39,6 +39,7 @@ func runSingleBaselineDiffFlow(ctx context.Context, cli *client.Client, prof *pr
 			BaselineName: curBaseline,
 			WorkloadType: curWorkload,
 		})
+		tui.ClearInlineStatus()
 		if err != nil {
 			return err
 		}
@@ -190,8 +191,8 @@ func runInteractiveBaselineFix(ctx context.Context, cli *client.Client, prof *pr
 		return nil
 	}
 
-	chosen, canceled, err := tui.SelectMulti(
-		"勾选要执行在线对齐修复的漂移项（Space 多选，a 全选，Enter 下一步，Esc 取消）",
+	chosen, canceled, err := tui.SelectMultiRequired(
+		"勾选要执行在线对齐修复的漂移项",
 		"提示：请跳过业务刻意调过的合法例外参数",
 		fixOpts,
 		nil,

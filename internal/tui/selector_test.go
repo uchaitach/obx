@@ -2,8 +2,11 @@ package tui
 
 import (
 	"bytes"
+	"fmt"
 	"strings"
 	"testing"
+
+	tea "github.com/charmbracelet/bubbletea"
 
 	"obtool/internal/auth"
 	"obtool/internal/protocol"
@@ -196,5 +199,110 @@ func TestSelectTableTopPinnedActionsRenderOrder(t *testing.T) {
 	sRow := strings.Index(shellOut, "t_pay_01")
 	if !(sAct >= 0 && sAct < sHdr && sHdr < sRow) {
 		t.Fatalf("expected pinned actions before headers and data rows in shell mode:\n%s", shellOut)
+	}
+}
+
+func TestMultiSelectPaginationCrossSearchAndInlineClear(t *testing.T) {
+	// 1. Build 300 tables to simulate large schema export
+	opts := make([]Option, 0, 300)
+	for i := 1; i <= 100; i++ {
+		name := fmt.Sprintf("t_order_%03d", i)
+		opts = append(opts, Option{ID: name, Label: name, Detail: "TABLE"})
+	}
+	for i := 1; i <= 100; i++ {
+		name := fmt.Sprintf("t_pay_%03d", i)
+		opts = append(opts, Option{ID: name, Label: name, Detail: "TABLE"})
+	}
+	for i := 1; i <= 100; i++ {
+		name := fmt.Sprintf("t_log_%03d", i)
+		opts = append(opts, Option{ID: name, Label: name, Detail: "TABLE"})
+	}
+
+	m := newOptionMultiModel("勾选需要导出的表", "[3/5] 库: test_app", opts, nil, true)
+	m.width = 100
+	m.height = 24
+	view := m.View()
+	if lineCnt := strings.Count(view, "\n"); lineCnt >= 24 {
+		t.Fatalf("expected viewport height < 24 rows, got %d lines:\n%s", lineCnt, view)
+	}
+
+	// 2. Enter with 0 selected under requireAtLeastOne must stay open with hint
+	nextM, cmd := m.Update(tea.KeyMsg{Type: tea.KeyEnter})
+	m = nextM.(optionMultiModel)
+	if m.confirmed || cmd != nil || !strings.Contains(m.View(), "请先按 Tab 勾选至少 1 项") {
+		t.Fatalf("expected empty required selection to stay open with hint, confirmed=%v", m.confirmed)
+	}
+
+	// 3. Search "order" -> Tab select first two -> Esc clears search without quitting
+	for _, r := range "order" {
+		nextM, _ = m.Update(tea.KeyMsg{Type: tea.KeyRunes, Runes: []rune{r}})
+		m = nextM.(optionMultiModel)
+	}
+	if len(m.filtered) != 100 {
+		t.Fatalf("expected 100 filtered matches for 'order', got %d", len(m.filtered))
+	}
+	nextM, _ = m.Update(tea.KeyMsg{Type: tea.KeyTab})
+	m = nextM.(optionMultiModel)
+	nextM, _ = m.Update(tea.KeyMsg{Type: tea.KeyDown})
+	m = nextM.(optionMultiModel)
+	nextM, _ = m.Update(tea.KeyMsg{Type: tea.KeyTab})
+	m = nextM.(optionMultiModel)
+
+	nextM, cmd = m.Update(tea.KeyMsg{Type: tea.KeyEsc})
+	m = nextM.(optionMultiModel)
+	if m.cancelled || cmd != nil || m.input.Value() != "" {
+		t.Fatalf("first Esc with non-empty query should only clear search, cancelled=%v q=%q", m.cancelled, m.input.Value())
+	}
+
+	// 4. Search "pay" -> Tab select 1 -> Ctrl+O shows only selected (3 total)
+	for _, r := range "pay" {
+		nextM, _ = m.Update(tea.KeyMsg{Type: tea.KeyRunes, Runes: []rune{r}})
+		m = nextM.(optionMultiModel)
+	}
+	nextM, _ = m.Update(tea.KeyMsg{Type: tea.KeyTab})
+	m = nextM.(optionMultiModel)
+	if len(m.selected) != 3 {
+		t.Fatalf("expected 3 selected across searches, got %d (%+v)", len(m.selected), m.selected)
+	}
+
+	// Clear query via Esc, then Ctrl+O only-selected toggle
+	nextM, _ = m.Update(tea.KeyMsg{Type: tea.KeyEsc})
+	m = nextM.(optionMultiModel)
+	nextM, _ = m.Update(tea.KeyMsg{Type: tea.KeyCtrlO})
+	m = nextM.(optionMultiModel)
+	if !m.onlySelected || len(m.filtered) != 3 {
+		t.Fatalf("expected Ctrl+O only-selected mode with 3 items, got onlySelected=%v len=%d", m.onlySelected, len(m.filtered))
+	}
+
+	// 5. Enter confirms and renders empty view for inline screen clearing
+	nextM, cmd = m.Update(tea.KeyMsg{Type: tea.KeyEnter})
+	m = nextM.(optionMultiModel)
+	if !m.confirmed || !m.quitting || m.View() != "" {
+		t.Fatalf("expected clean empty exit view on confirm, confirmed=%v quitting=%v view=%q", m.confirmed, m.quitting, m.View())
+	}
+
+	// 6. Verify all other inline models render empty View() on quit (inplace refresh)
+	sm := newSelectorModel("标题", "副标题", nil, []Option{{ID: "a", Label: "A"}}, false)
+	smNext, _ := sm.Update(tea.KeyMsg{Type: tea.KeyEsc})
+	if smRes := smNext.(selectorModel); !smRes.quitting || smRes.View() != "" {
+		t.Fatalf("selectorModel exit view should be empty")
+	}
+
+	pm := NewPickerModel("租户", []protocol.TenantSummary{{ClusterName: "c1", TenantName: "t1"}}, "")
+	pmNext, _ := pm.Update(tea.KeyMsg{Type: tea.KeyEsc})
+	if pmRes := pmNext.(PickerModel); !pmRes.quitting || pmRes.View() != "" {
+		t.Fatalf("PickerModel exit view should be empty")
+	}
+
+	dm := NewDashboardModel(protocol.SessionProfile{Menus: auth.VisibleMenus(auth.RoleAdmin)})
+	dmNext, _ := dm.Update(tea.KeyMsg{Type: tea.KeyEsc})
+	if dmRes := dmNext.(DashboardModel); !dmRes.quitting || dmRes.View() != "" {
+		t.Fatalf("DashboardModel exit view should be empty")
+	}
+
+	cm := NewClusterMultiModel("集群", []protocol.OCPDiscoveredCluster{{ClusterName: "c1", Status: "RUNNING"}})
+	cmNext, _ := cm.Update(tea.KeyMsg{Type: tea.KeyEsc})
+	if cmRes := cmNext.(ClusterMultiModel); !cmRes.quitting || cmRes.View() != "" {
+		t.Fatalf("ClusterMultiModel exit view should be empty")
 	}
 }

@@ -447,9 +447,9 @@ func runLayer2ClusterTenantGapMenu(ctx context.Context, cli *client.Client, prof
 					Detail: it.CompatMode + " | 未纳管",
 				})
 			}
-			chosen, canceled, merr := tui.SelectMulti(
+			chosen, canceled, merr := tui.SelectMultiRequired(
 				"勾选要批量纳管的未纳管租户 — "+clusterName,
-				"Space 勾选/取消 | a 全选/反选 | Enter 开始并发纳管 | Esc 返回",
+				"打字过滤 | Tab 勾选 | Ctrl+A 全选当前 | Enter 开始并发纳管 | Esc 返回",
 				multiOpts,
 				nil,
 			)

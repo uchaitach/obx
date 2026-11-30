@@ -82,6 +82,11 @@ func runDumpWizard(ctx context.Context, cli *client.Client, prof *protocol.Sessi
 		if req.Database != "" {
 			parts = append(parts, "库: "+req.Database)
 		}
+		if req.AllObjects {
+			parts = append(parts, "对象: 整库")
+		} else if len(req.ObjectNames) > 0 {
+			parts = append(parts, fmt.Sprintf("表: %d张", len(req.ObjectNames)))
+		}
 		return strings.Join(parts, " · ")
 	}
 
@@ -353,7 +358,7 @@ func wizardDumpStepContentAndObjects(ctx context.Context, cli *client.Client, re
 	case "list_multi":
 		req.AllObjects = false
 		if len(*cachedObjs) == 0 {
-			fmt.Fprintf(os.Stderr, "\n正在连库查询 %s 中的可见对象...\n", req.Database)
+			tui.InlineStatus(fmt.Sprintf("正在连库查询 %s 中的可见对象...", req.Database))
 			resp, err := cli.InspectObjects(ctx, protocol.InspectObjectsReq{
 				ClusterName:   req.ClusterName,
 				TenantName:    req.TenantName,
@@ -361,6 +366,7 @@ func wizardDumpStepContentAndObjects(ctx context.Context, cli *client.Client, re
 				Database:      req.Database,
 				ObjectTypes:   []string{"TABLE"},
 			})
+			tui.ClearInlineStatus()
 			if err != nil {
 				fmt.Fprintf(os.Stderr, "[!] 拉取对象列表失败: %v，将转手工输入\n", err)
 			} else {
@@ -383,7 +389,7 @@ func wizardDumpStepContentAndObjects(ctx context.Context, cli *client.Client, re
 			}
 			opts = append(opts, tui.Option{ID: o.ObjectName, Label: o.ObjectName, Detail: detail})
 		}
-		chosen, canceled, err := tui.SelectMulti("勾选需要导出的表（Space 勾选，a 全选，Enter 确认）", crumb, opts, initSel)
+		chosen, canceled, err := tui.SelectMultiRequired("勾选需要导出的表", crumb, opts, initSel)
 		if err != nil {
 			return false, err
 		}
@@ -409,7 +415,7 @@ func wizardDumpStepContentAndObjects(ctx context.Context, cli *client.Client, re
 				fmt.Fprintln(os.Stderr, "至少输入一张表名。")
 				continue
 			}
-			fmt.Fprintln(os.Stderr, "正在连库校验表是否存在及有访问权限...")
+			tui.InlineStatus("正在连库校验表是否存在及有访问权限...")
 			vResp, err := cli.ValidateObjects(ctx, protocol.ValidateObjectsReq{
 				ClusterName:   req.ClusterName,
 				TenantName:    req.TenantName,
@@ -418,6 +424,7 @@ func wizardDumpStepContentAndObjects(ctx context.Context, cli *client.Client, re
 				ObjectType:    "TABLE",
 				ObjectNames:   names,
 			})
+			tui.ClearInlineStatus()
 			if err != nil {
 				fmt.Fprintf(os.Stderr, "[!] 实时校验失败: %v\n", err)
 				req.ObjectNames = names
@@ -1195,13 +1202,14 @@ func inferQuickFormatOrError(outPath, explicitFormat string) (string, error) {
 func pickDatabaseInteractive(ctx context.Context, cli *client.Client, title, subtitle, clusterName, tenantName, accountTarget, currentDB string) (string, bool, error) {
 	includeFiltered := false
 	for {
-		fmt.Fprintf(os.Stderr, "\n正在连库检索 %s/%s (%s) 可见数据库...\n", clusterName, tenantName, accountTarget)
+		tui.InlineStatus(fmt.Sprintf("正在连库检索 %s/%s (%s) 可见数据库...", clusterName, tenantName, accountTarget))
 		dbResp, err := cli.InspectDatabases(ctx, protocol.InspectDatabasesReq{
 			ClusterName:     clusterName,
 			TenantName:      tenantName,
 			AccountTarget:   accountTarget,
 			IncludeFiltered: includeFiltered,
 		})
+		tui.ClearInlineStatus()
 		if err != nil || (len(dbResp.Databases) == 0 && dbResp.FilteredCount == 0) {
 			v, back := promptLineDefault("未能自动列出库名，请手工输入目标库名/Schema", currentDB)
 			if back {

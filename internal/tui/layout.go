@@ -1,6 +1,7 @@
 package tui
 
 import (
+	"fmt"
 	"os"
 	"strings"
 
@@ -21,6 +22,47 @@ func TerminalWidth() int {
 		}
 	}
 	return 100
+}
+
+// TerminalHeight returns the current terminal row height, falling back to 24.
+func TerminalHeight() int {
+	for _, f := range []*os.File{os.Stdout, os.Stderr, os.Stdin} {
+		if _, h, err := term.GetSize(int(f.Fd())); err == nil && h > 0 {
+			return h
+		}
+	}
+	return 24
+}
+
+// ComputePageSize computes a safe visible row count that fits strictly inside termH.
+func ComputePageSize(termH, overhead, minRows, maxRows int) int {
+	if termH <= 0 {
+		termH = 24
+	}
+	avail := termH - overhead
+	if avail < minRows {
+		avail = minRows
+	}
+	if maxRows > 0 && avail > maxRows {
+		avail = maxRows
+	}
+	return avail
+}
+
+// InlineStatus prints a transient single-line status hint on stderr that can be wiped by ClearInlineStatus.
+func InlineStatus(msg string) {
+	if !IsShellMode() && term.IsTerminal(int(os.Stderr.Fd())) {
+		fmt.Fprintf(os.Stderr, "\r\033[2K%s", msg)
+		return
+	}
+	fmt.Fprintf(os.Stderr, "%s\n", msg)
+}
+
+// ClearInlineStatus erases the transient status line written by InlineStatus in TTY mode.
+func ClearInlineStatus() {
+	if !IsShellMode() && term.IsTerminal(int(os.Stderr.Fd())) {
+		fmt.Fprint(os.Stderr, "\r\033[2K")
+	}
 }
 
 // TruncateWidth truncates s to fit within maxWidth terminal cells using pure ASCII "..."

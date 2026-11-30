@@ -18,11 +18,12 @@ type ActionResult struct {
 }
 
 type DashboardModel struct {
-	profile protocol.SessionProfile
-	cursor  int
-	width   int
-	chosen  string
-	status  string
+	profile  protocol.SessionProfile
+	cursor   int
+	width    int
+	chosen   string
+	status   string
+	quitting bool
 }
 
 func NewDashboardModel(profile protocol.SessionProfile) DashboardModel {
@@ -47,6 +48,7 @@ func (m DashboardModel) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 		switch msg.String() {
 		case "ctrl+c", "q", "esc":
 			m.chosen = ""
+			m.quitting = true
 			return m, tea.Quit
 		case "up", "k":
 			if m.cursor > 0 {
@@ -59,6 +61,7 @@ func (m DashboardModel) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 		case "enter":
 			if len(m.profile.Menus) > 0 && m.cursor < len(m.profile.Menus) {
 				m.chosen = m.profile.Menus[m.cursor].ID
+				m.quitting = true
 				return m, tea.Quit
 			}
 		default:
@@ -67,6 +70,7 @@ func (m DashboardModel) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 				idx := int(k[0] - '1')
 				if idx < len(m.profile.Menus) {
 					m.chosen = m.profile.Menus[idx].ID
+					m.quitting = true
 					return m, tea.Quit
 				}
 			}
@@ -76,6 +80,9 @@ func (m DashboardModel) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 }
 
 func (m DashboardModel) View() string {
+	if m.quitting {
+		return ""
+	}
 	termW := m.width
 	if termW <= 0 {
 		termW = 100

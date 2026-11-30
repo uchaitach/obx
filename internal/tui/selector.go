@@ -83,6 +83,19 @@ func (o Option) matchText() string {
 	return strings.ToLower(strings.Join(parts, " "))
 }
 
+func optionMatchesTokens(o Option, tokens []string) bool {
+	if len(tokens) == 0 {
+		return true
+	}
+	hay := o.matchText()
+	for _, tok := range tokens {
+		if !strings.Contains(hay, tok) {
+			return false
+		}
+	}
+	return true
+}
+
 func filterOptions(opts []Option, query string) []Option {
 	q := strings.TrimSpace(strings.ToLower(query))
 	if q == "" {
@@ -91,15 +104,7 @@ func filterOptions(opts []Option, query string) []Option {
 	tokens := strings.Fields(q)
 	var out []Option
 	for _, o := range opts {
-		hay := o.matchText()
-		matched := true
-		for _, tok := range tokens {
-			if !strings.Contains(hay, tok) {
-				matched = false
-				break
-			}
-		}
-		if matched {
+		if optionMatchesTokens(o, tokens) {
 			out = append(out, o)
 		}
 	}
@@ -279,8 +284,10 @@ type selectorModel struct {
 	cursor     int
 	offset     int
 	width      int
+	height     int
 	selected   *Option
 	cancelled  bool
+	quitting   bool
 }
 
 func newSelectorModel(title, subtitle string, headers []string, opts []Option, searchable bool) selectorModel {
@@ -299,7 +306,12 @@ func newSelectorModel(title, subtitle string, headers []string, opts []Option, s
 		searchable: searchable,
 		input:      ti,
 		width:      TerminalWidth(),
+		height:     TerminalHeight(),
 	}
+}
+
+func (m selectorModel) pageSize() int {
+	return ComputePageSize(m.height, 10, 4, 16)
 }
 
 func (m *selectorModel) applyFilter() {
@@ -311,6 +323,9 @@ func (m *selectorModel) applyFilter() {
 }
 
 func (m *selectorModel) ensureVisible(maxShow int) {
+	if maxShow <= 0 {
+		maxShow = 1
+	}
 	if m.cursor < m.offset {
 		m.offset = m.cursor
 	}
@@ -330,11 +345,15 @@ func (m selectorModel) Init() tea.Cmd {
 }
 
 func (m selectorModel) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
-	const maxShow = 14
+	ps := m.pageSize()
 	switch msg := msg.(type) {
 	case tea.WindowSizeMsg:
 		if msg.Width > 0 {
 			m.width = msg.Width
+		}
+		if msg.Height > 0 {
+			m.height = msg.Height
+			m.ensureVisible(m.pageSize())
 		}
 		return m, nil
 	case tea.KeyMsg:
@@ -342,29 +361,49 @@ func (m selectorModel) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 		switch k {
 		case "ctrl+c", "esc":
 			m.cancelled = true
+			m.quitting = true
 			return m, tea.Quit
 		case "q":
 			if !m.searchable {
 				m.cancelled = true
+				m.quitting = true
 				return m, tea.Quit
 			}
 		case "up", "ctrl+p":
 			if m.cursor > 0 {
 				m.cursor--
-				m.ensureVisible(maxShow)
+				m.ensureVisible(ps)
 			}
 			return m, nil
 		case "down", "ctrl+n":
 			if m.cursor+1 < len(m.filtered) {
 				m.cursor++
-				m.ensureVisible(maxShow)
+				m.ensureVisible(ps)
+			}
+			return m, nil
+		case "pgup":
+			if len(m.filtered) > 0 {
+				m.cursor -= ps
+				if m.cursor < 0 {
+					m.cursor = 0
+				}
+				m.ensureVisible(ps)
+			}
+			return m, nil
+		case "pgdown":
+			if len(m.filtered) > 0 {
+				m.cursor += ps
+				if m.cursor >= len(m.filtered) {
+					m.cursor = len(m.filtered) - 1
+				}
+				m.ensureVisible(ps)
 			}
 			return m, nil
 		case "k":
 			if !m.searchable {
 				if m.cursor > 0 {
 					m.cursor--
-					m.ensureVisible(maxShow)
+					m.ensureVisible(ps)
 				}
 				return m, nil
 			}
@@ -372,7 +411,7 @@ func (m selectorModel) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 			if !m.searchable {
 				if m.cursor+1 < len(m.filtered) {
 					m.cursor++
-					m.ensureVisible(maxShow)
+					m.ensureVisible(ps)
 				}
 				return m, nil
 			}
@@ -381,6 +420,7 @@ func (m selectorModel) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 				c := m.filtered[m.cursor]
 				m.selected = &c
 			}
+			m.quitting = true
 			return m, tea.Quit
 		}
 		// Quick number keys 1-9 when not in searchable input mode
@@ -389,6 +429,7 @@ func (m selectorModel) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 			if idx < len(m.filtered) {
 				c := m.filtered[idx]
 				m.selected = &c
+				m.quitting = true
 				return m, tea.Quit
 			}
 		}
@@ -407,7 +448,10 @@ func (m selectorModel) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 }
 
 func (m selectorModel) View() string {
-	const maxShow = 14
+	if m.quitting {
+		return ""
+	}
+	maxShow := m.pageSize()
 	termW := m.width
 	if termW <= 0 {
 		termW = 100
@@ -521,7 +565,7 @@ func (m selectorModel) View() string {
 			}
 		}
 		if len(m.filtered) > maxShow {
-			sb.WriteString(dimStyle.Render(fmt.Sprintf("  ... 显示 %d-%d / 共 %d 项", m.offset+1, end, len(m.filtered))) + "\n")
+			sb.WriteString(dimStyle.Render(fmt.Sprintf("  ... 显示 %d-%d / 共 %d 项 (PgUp/PgDn 翻页)", m.offset+1, end, len(m.filtered))) + "\n")
 		}
 	}
 

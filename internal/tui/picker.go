@@ -21,8 +21,10 @@ type PickerModel struct {
 	cursor    int
 	offset    int
 	width     int
+	height    int
 	Selected  *protocol.TenantSummary
 	Cancelled bool
+	quitting  bool
 }
 
 func NewPickerModel(title string, items []protocol.TenantSummary, initialQuery string) PickerModel {
@@ -33,13 +35,18 @@ func NewPickerModel(title string, items []protocol.TenantSummary, initialQuery s
 	// Leave ti.Width = 0 to avoid bubbles v0.20.0 placeholderView slice panic with multi-cell CJK placeholders.
 
 	m := PickerModel{
-		title: title,
-		items: items,
-		input: ti,
-		width: TerminalWidth(),
+		title:  title,
+		items:  items,
+		input:  ti,
+		width:  TerminalWidth(),
+		height: TerminalHeight(),
 	}
 	m.refreshFilter()
 	return m
+}
+
+func (m PickerModel) pageSize() int {
+	return ComputePageSize(m.height, 10, 4, 14)
 }
 
 func (m *PickerModel) refreshFilter() {
@@ -67,34 +74,58 @@ func (m PickerModel) Init() tea.Cmd {
 }
 
 func (m PickerModel) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
-	const maxShow = 12
+	ps := m.pageSize()
 	switch msg := msg.(type) {
 	case tea.WindowSizeMsg:
 		if msg.Width > 0 {
 			m.width = msg.Width
+		}
+		if msg.Height > 0 {
+			m.height = msg.Height
+			m.ensureVisible(m.pageSize())
 		}
 		return m, nil
 	case tea.KeyMsg:
 		switch msg.String() {
 		case "ctrl+c", "esc":
 			m.Cancelled = true
+			m.quitting = true
 			return m, tea.Quit
 		case "enter":
 			if len(m.filtered) > 0 && m.cursor < len(m.filtered) {
 				sel := m.filtered[m.cursor].Tenant
 				m.Selected = &sel
 			}
+			m.quitting = true
 			return m, tea.Quit
 		case "up", "ctrl+p":
 			if m.cursor > 0 {
 				m.cursor--
-				m.ensureVisible(maxShow)
+				m.ensureVisible(ps)
 			}
 			return m, nil
 		case "down", "ctrl+n":
 			if m.cursor+1 < len(m.filtered) {
 				m.cursor++
-				m.ensureVisible(maxShow)
+				m.ensureVisible(ps)
+			}
+			return m, nil
+		case "pgup":
+			if len(m.filtered) > 0 {
+				m.cursor -= ps
+				if m.cursor < 0 {
+					m.cursor = 0
+				}
+				m.ensureVisible(ps)
+			}
+			return m, nil
+		case "pgdown":
+			if len(m.filtered) > 0 {
+				m.cursor += ps
+				if m.cursor >= len(m.filtered) {
+					m.cursor = len(m.filtered) - 1
+				}
+				m.ensureVisible(ps)
 			}
 			return m, nil
 		}
@@ -128,7 +159,10 @@ func tenantRowCells(t protocol.TenantSummary) []string {
 }
 
 func (m PickerModel) View() string {
-	const maxShow = 12
+	if m.quitting {
+		return ""
+	}
+	maxShow := m.pageSize()
 	termW := m.width
 	if termW <= 0 {
 		termW = 100
@@ -174,7 +208,7 @@ func (m PickerModel) View() string {
 			}
 		}
 		if len(m.filtered) > maxShow {
-			sb.WriteString(dimStyle.Render(fmt.Sprintf("  ... 显示 %d-%d / 共 %d 个租户", m.offset+1, end, len(m.filtered))) + "\n")
+			sb.WriteString(dimStyle.Render(fmt.Sprintf("  ... 显示 %d-%d / 共 %d 个租户 (PgUp/PgDn 翻页)", m.offset+1, end, len(m.filtered))) + "\n")
 		}
 	}
 
