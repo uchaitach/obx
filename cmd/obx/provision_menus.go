@@ -40,11 +40,11 @@ func runProvisionHubMenu(ctx context.Context, cli *client.Client) error {
 		}
 
 		opts := []tui.Option{
-			{ID: "create", Label: "1. 新建标准化租户 (OCP API 向导)", Detail: "拉取 OCP 规格/拓扑、双主 Zone 均衡推荐、自动建库建号刷基线与双交付单"},
-			{ID: "resume", Label: "2. 断点续跑未完成部署任务", Detail: resumeDetail},
-			{ID: "jobs", Label: "3. 历史部署记录与重打交付单", Detail: fmt.Sprintf("共 %d 条部署记录，可重新打印安全/研发交付单", len(jobs))},
-			{ID: "roles", Label: "4. 角色模板管理 (含按类预存密码绑定)", Detail: "工具内定制 admin/readonly/sync/monitor/archive 命名、权限与预存密码"},
-			{ID: "baselines", Label: "5. 参数与变量基线管理 (集群 / 租户 TP-AP)", Detail: "按 OB版本 × 模式 × TP/AP 维护基线，支持现网标杆抓取与 YAML 导入导出"},
+			{ID: "create", Label: "新建标准化租户 (OCP API 向导)", Detail: "拉取 OCP 规格/拓扑、双主 Zone 均衡推荐、自动建库建号刷基线与双交付单"},
+			{ID: "resume", Label: "断点续跑未完成部署任务", Detail: resumeDetail},
+			{ID: "jobs", Label: "历史部署记录与重打交付单", Detail: fmt.Sprintf("共 %d 条部署记录，可重新打印安全/研发交付单", len(jobs))},
+			{ID: "roles", Label: "角色模板管理 (含按类预存密码绑定)", Detail: "工具内定制 admin/readonly/sync/monitor/archive 命名、权限与预存密码"},
+			{ID: "baselines", Label: "参数与变量基线管理 (集群 / 租户 TP-AP)", Detail: "按 OB版本 × 模式 × TP/AP 维护基线，支持现网标杆抓取与 YAML 导入导出"},
 		}
 		sel, err := tui.SelectOne("租户标准化部署中心 (obx tenant create)", "基于 OCP 4.x API · 数据库化模板 · 两阶段幂等容错（Esc 返回）", opts, false)
 		if err != nil {

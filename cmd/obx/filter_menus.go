@@ -365,10 +365,10 @@ func printReconcileReport(resp *protocol.ReconcileAccountsResp) {
 func runGovernanceRulesMenu(ctx context.Context, cli *client.Client) error {
 	for {
 		opts := []tui.Option{
-			{ID: "filter_user", Label: "1. 系统用户全局过滤规则 (system_user)", Detail: "过滤 ORAAUDITOR/proxyro 等非业务账号（Oracle 选 Schema 自动叠加）"},
-			{ID: "filter_db", Label: "2. 系统库 / Schema 过滤规则 (system_db)", Detail: "导数/浏览时默认隐藏系统库及 test 库，支持启用/禁用与通配符 *"},
-			{ID: "role_rules", Label: "3. 账号角色匹配规则 (account_role_rules)", Detail: "定制 sync/monitor/archive/readonly 通配符规则（如 oms*/dlm*/*dbmon*）"},
-			{ID: "reconcile", Label: "4. 预览并清理/重算存量账号台账", Detail: "先预览，确认后清理命中过滤的未纳管系统账号并按新规则重算角色"},
+			{ID: "filter_user", Label: "系统用户全局过滤规则 (system_user)", Detail: "过滤 ORAAUDITOR/proxyro 等非业务账号（Oracle 选 Schema 自动叠加）"},
+			{ID: "filter_db", Label: "系统库 / Schema 过滤规则 (system_db)", Detail: "导数/浏览时默认隐藏系统库及 test 库，支持启用/禁用与通配符 *"},
+			{ID: "role_rules", Label: "账号角色匹配规则 (account_role_rules)", Detail: "定制 sync/monitor/archive/readonly 通配符规则（如 oms*/dlm*/*dbmon*）"},
+			{ID: "reconcile", Label: "预览并清理/重算存量账号台账", Detail: "先预览，确认后清理命中过滤的未纳管系统账号并按新规则重算角色"},
 		}
 		sel, err := tui.SelectOne("全局过滤与角色分类规则管理 (obx filter)", "规则修改即时生效并记录审计日志 | 按 Esc 返回", opts, false)
 		if err != nil {
