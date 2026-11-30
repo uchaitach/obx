@@ -157,3 +157,44 @@ func TestAllTUIViewsRenderWithoutPanic(t *testing.T) {
 	cm.width = 80
 	_ = cm.View()
 }
+
+func TestSelectTableTopPinnedActionsRenderOrder(t *testing.T) {
+	opts := []Option{
+		{ID: "all", Label: "[▶ 一键并发纳管全部未纳管租户 (2 个)]", Detail: "置顶批量操作", IsAction: true},
+		{ID: "pick", Label: "[▶ 勾选部分未纳管租户批量纳管]", Detail: "多选并发", IsAction: true},
+		{ID: "t1", Label: "t_pay_01", Columns: []string{"t_pay_01", "mysql", "未纳管"}},
+		{ID: "t2", Label: "t_pay_02", Columns: []string{"t_pay_02", "oracle", "未纳管"}},
+	}
+	headers := []string{"租户名", "模式", "状态"}
+
+	// Inline TUI mode: pinned actions must render BEFORE table headers and data rows
+	sm := newSelectorModel("第 2 层: 集群租户缺口", "副标题", headers, opts, true)
+	sm.width = 100
+	view := sm.View()
+	idxAct := strings.Index(view, "一键并发纳管全部未纳管租户")
+	idxPick := strings.Index(view, "勾选部分未纳管租户批量纳管")
+	idxHdr := strings.Index(view, "租户名")
+	idxRow := strings.Index(view, "t_pay_01")
+	if idxAct < 0 || idxPick < 0 || idxHdr < 0 || idxRow < 0 {
+		t.Fatalf("missing expected text in TUI view:\n%s", view)
+	}
+	if !(idxAct < idxPick && idxPick < idxHdr && idxHdr < idxRow) {
+		t.Fatalf("expected pinned actions before headers and data rows (act=%d, pick=%d, hdr=%d, row=%d)\n%s",
+			idxAct, idxPick, idxHdr, idxRow, view)
+	}
+
+	// Shell fallback mode: same ordering + selects item 1 cleanly
+	in := strings.NewReader("1\n")
+	var out bytes.Buffer
+	chosen, err := selectTableShell(in, &out, "第 2 层", "", headers, opts, true)
+	if err != nil || chosen == nil || chosen.ID != "all" {
+		t.Fatalf("selectTableShell failed: chosen=%+v err=%v", chosen, err)
+	}
+	shellOut := out.String()
+	sAct := strings.Index(shellOut, "一键并发纳管全部未纳管租户")
+	sHdr := strings.Index(shellOut, "租户名")
+	sRow := strings.Index(shellOut, "t_pay_01")
+	if !(sAct >= 0 && sAct < sHdr && sHdr < sRow) {
+		t.Fatalf("expected pinned actions before headers and data rows in shell mode:\n%s", shellOut)
+	}
+}

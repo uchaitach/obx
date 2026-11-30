@@ -197,7 +197,9 @@ func selectTableShell(in io.Reader, out io.Writer, title, subtitle string, heade
 			maxRowWidth = 50
 		}
 		isTable, colWidths, actionLblW := computeSelectorLayout(headers, visible, maxRowWidth, false)
-		if isTable && len(headers) > 0 {
+		startsWithAction := len(visible) > 0 && visible[0].IsAction
+		headerPrinted := !startsWithAction
+		if !startsWithAction && isTable && len(headers) > 0 {
 			fmt.Fprintf(out, "      %s\n", FormatRow(headers, colWidths, 2))
 			fmt.Fprintf(out, "      %s\n", FormatDivider(maxRowWidth))
 		}
@@ -207,6 +209,12 @@ func selectTableShell(in io.Reader, out io.Writer, title, subtitle string, heade
 		} else {
 			prevAction := false
 			for i, o := range visible {
+				if isTable && !o.IsAction && !headerPrinted && len(headers) > 0 {
+					fmt.Fprintf(out, "      %s\n", FormatDivider(maxRowWidth))
+					fmt.Fprintf(out, "      %s\n", FormatRow(headers, colWidths, 2))
+					fmt.Fprintf(out, "      %s\n", FormatDivider(maxRowWidth))
+					headerPrinted = true
+				}
 				if isTable && o.IsAction && !prevAction && i > 0 {
 					fmt.Fprintf(out, "      %s\n", FormatDivider(maxRowWidth))
 				}
@@ -429,21 +437,32 @@ func (m selectorModel) View() string {
 	}
 	sb.WriteString(div + "\n")
 
-	if isTable && len(m.headers) > 0 {
-		sb.WriteString("  " + colHdrStyle.Render(FormatRow(m.headers, colWidths, 2)) + "\n")
-		sb.WriteString(div + "\n")
-	}
-
 	if len(m.filtered) == 0 {
+		if isTable && len(m.headers) > 0 {
+			sb.WriteString("  " + colHdrStyle.Render(FormatRow(m.headers, colWidths, 2)) + "\n")
+			sb.WriteString(div + "\n")
+		}
 		sb.WriteString(dimStyle.Render("  (无匹配项)") + "\n")
 	} else {
 		end := m.offset + maxShow
 		if end > len(m.filtered) {
 			end = len(m.filtered)
 		}
+		startsWithAction := m.filtered[m.offset].IsAction
+		headerPrinted := !startsWithAction
+		if !startsWithAction && isTable && len(m.headers) > 0 {
+			sb.WriteString("  " + colHdrStyle.Render(FormatRow(m.headers, colWidths, 2)) + "\n")
+			sb.WriteString(div + "\n")
+		}
 		prevAction := false
 		for i := m.offset; i < end; i++ {
 			o := m.filtered[i]
+			if isTable && !o.IsAction && !headerPrinted && len(m.headers) > 0 {
+				sb.WriteString(div + "\n")
+				sb.WriteString("  " + colHdrStyle.Render(FormatRow(m.headers, colWidths, 2)) + "\n")
+				sb.WriteString(div + "\n")
+				headerPrinted = true
+			}
 			if isTable && o.IsAction && !prevAction && i > m.offset {
 				sb.WriteString(div + "\n")
 			}

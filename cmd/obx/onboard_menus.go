@@ -138,7 +138,7 @@ func runLayer1ClusterGapMenu(ctx context.Context, cli *client.Client) error {
 			ignoredMap[ig.ClusterName] = ig.Reason
 		}
 
-		var opts []tui.Option
+		var unmanagedOpts, managedOpts []tui.Option
 		var unmanagedDiscovered []protocol.OCPDiscoveredCluster
 		managedCnt, gapCnt, ignoredCnt := 0, 0, 0
 
@@ -154,7 +154,7 @@ func runLayer1ClusterGapMenu(ctx context.Context, cli *client.Client) error {
 			}
 			if lc, ok := localMap[dc.ClusterName]; ok {
 				managedCnt++
-				opts = append(opts, tui.Option{
+				managedOpts = append(managedOpts, tui.Option{
 					ID:         "managed:" + dc.ClusterName,
 					Label:      dc.ClusterName,
 					Columns:    []string{dc.ClusterName, "已纳管", "v" + dc.OBVersion, ep, fmt.Sprintf("本地租户:%d", lc.TenantCount)},
@@ -163,7 +163,7 @@ func runLayer1ClusterGapMenu(ctx context.Context, cli *client.Client) error {
 			} else {
 				gapCnt++
 				unmanagedDiscovered = append(unmanagedDiscovered, dc)
-				opts = append(opts, tui.Option{
+				unmanagedOpts = append(unmanagedOpts, tui.Option{
 					ID:         "gap:" + dc.ClusterName,
 					Label:      dc.ClusterName,
 					Columns:    []string{dc.ClusterName, "未纳管", "v" + dc.OBVersion, ep, fmt.Sprintf("OCP租户:%d", dc.TenantCount)},
@@ -172,10 +172,11 @@ func runLayer1ClusterGapMenu(ctx context.Context, cli *client.Client) error {
 			}
 		}
 
+		var opts []tui.Option
 		if len(unmanagedDiscovered) > 0 {
 			opts = append(opts, tui.Option{
 				ID:       "action:sync_all_gaps",
-				Label:    fmt.Sprintf("[+ 勾选导入未纳管集群 (%d 个)]", len(unmanagedDiscovered)),
+				Label:    fmt.Sprintf("[▶ 勾选导入未纳管集群 (%d 个)]", len(unmanagedDiscovered)),
 				Detail:   "一次性勾选同步至 obx 本地台账",
 				IsAction: true,
 			})
@@ -188,6 +189,8 @@ func runLayer1ClusterGapMenu(ctx context.Context, cli *client.Client) error {
 				IsAction: true,
 			})
 		}
+		opts = append(opts, unmanagedOpts...)
+		opts = append(opts, managedOpts...)
 
 		sub := fmt.Sprintf("OCP [%s]: 远端 %d | 已纳管 %d | 未纳管缺口 %d | 已忽略 %d",
 			srcName, len(discovered), managedCnt, gapCnt, ignoredCnt)
@@ -350,12 +353,13 @@ func runLayer2ClusterTenantGapMenu(ctx context.Context, cli *client.Client, prof
 			return err
 		}
 
-		var opts []tui.Option
-		var unmanagedCount, ignoredCount int
+		var unmanagedItems []protocol.ClusterTenantGapItem
+		var gapOpts, managedOpts []tui.Option
+		ignoredCount := 0
 		for _, it := range cov.Items {
 			if it.Status == "unmanaged" {
-				unmanagedCount++
-				opts = append(opts, tui.Option{
+				unmanagedItems = append(unmanagedItems, it)
+				gapOpts = append(gapOpts, tui.Option{
 					ID:         "gap:" + it.TenantName,
 					Label:      it.TenantName,
 					Columns:    []string{it.TenantName, it.CompatMode, "未纳管", "无可用管理员凭证（不入连库列表）"},
@@ -371,7 +375,7 @@ func runLayer2ClusterTenantGapMenu(ctx context.Context, cli *client.Client, prof
 				if it.HasReadonly {
 					roTag = "只读OK"
 				}
-				opts = append(opts, tui.Option{
+				managedOpts = append(managedOpts, tui.Option{
 					ID:         "managed:" + it.TenantName,
 					Label:      it.TenantName,
 					Columns:    []string{it.TenantName, it.CompatMode, "已纳管", fmt.Sprintf("账号:%d | %s | 未纳管:%d", it.AccountCount, roTag, it.UnmanagedCount)},
@@ -380,11 +384,21 @@ func runLayer2ClusterTenantGapMenu(ctx context.Context, cli *client.Client, prof
 			}
 		}
 
-		if unmanagedCount > 0 {
+		// Pin batch actions at the very top so they remain visible on the first screen even when >14 tenants exist.
+		var opts []tui.Option
+		if len(unmanagedItems) > 0 {
 			opts = append(opts, tui.Option{
 				ID:       "action:onboard_all",
-				Label:    fmt.Sprintf("[+ 一键并发纳管全部未纳管租户 (%d 个)]", unmanagedCount),
-				Detail:   "零落地文件；自动区分测试/生产业务密码策略，未匹配管理员密码不入库",
+				Label:    fmt.Sprintf("[▶ 一键并发纳管全部未纳管租户 (%d 个)]", len(unmanagedItems)),
+				Detail:   "自动区分测试/生产业务密码策略，未匹配管理员密码不入库",
+				IsAction: true,
+			})
+		}
+		if len(unmanagedItems) > 1 {
+			opts = append(opts, tui.Option{
+				ID:       "action:onboard_select",
+				Label:    "[▶ 勾选部分未纳管租户批量纳管]",
+				Detail:   "Space 复选框多选指定租户，并发探测入库",
 				IsAction: true,
 			})
 		}
@@ -396,6 +410,8 @@ func runLayer2ClusterTenantGapMenu(ctx context.Context, cli *client.Client, prof
 				IsAction: true,
 			})
 		}
+		opts = append(opts, gapOpts...)
+		opts = append(opts, managedOpts...)
 
 		sub := fmt.Sprintf("来源:%s | 现网共 %d 个租户 -> 已纳管 %d | 未纳管缺口 %d | 已忽略 %d",
 			cov.Source, cov.TotalRemote, cov.ManagedCount, cov.UnmanagedCount, cov.IgnoredCount)
@@ -415,6 +431,35 @@ func runLayer2ClusterTenantGapMenu(ctx context.Context, cli *client.Client, prof
 				fmt.Fprintf(os.Stderr, "批量纳管失败: %v\n", err)
 			}
 			pauseBeforeMenu()
+
+		case sel.ID == "action:onboard_select":
+			multiOpts := make([]tui.Option, 0, len(unmanagedItems))
+			for _, it := range unmanagedItems {
+				multiOpts = append(multiOpts, tui.Option{
+					ID:     it.TenantName,
+					Label:  it.TenantName,
+					Detail: it.CompatMode + " | 未纳管",
+				})
+			}
+			chosen, canceled, merr := tui.SelectMulti(
+				"勾选要批量纳管的未纳管租户 — "+clusterName,
+				"Space 勾选/取消 | a 全选/反选 | Enter 开始并发纳管 | Esc 返回",
+				multiOpts,
+				nil,
+			)
+			if merr != nil {
+				fmt.Fprintf(os.Stderr, "选择失败: %v\n", merr)
+				pauseBeforeMenu()
+			} else if !canceled && len(chosen) > 0 {
+				var selectedNames []string
+				for _, c := range chosen {
+					selectedNames = append(selectedNames, c.ID)
+				}
+				if err := interactiveOnboardCluster(ctx, reader, cli, prof, clusterName, selectedNames); err != nil {
+					fmt.Fprintf(os.Stderr, "批量纳管失败: %v\n", err)
+				}
+				pauseBeforeMenu()
+			}
 
 		case sel.ID == "action:ignored_tenants":
 			if err := runIgnoredTenantsSubMenu(ctx, cli, clusterName); err != nil {
