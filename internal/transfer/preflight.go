@@ -201,6 +201,12 @@ func RunDumpPreflight(ctx context.Context, pc PreflightContext, req protocol.Tra
 				resp.SuggestSwitchToPro = true
 				addCheck("轻量快导规模评估", "warn", fmt.Sprintf("预估行数 (%d) 超过轻量快导上限 (%d 行)，建议切换专业大导数模式 (obdumper)", estTotal, pc.Cfg.Security.QuickExportMaxRows))
 			}
+			if engine == "quick" && ob.IsOracleCompat(pc.Tenant.CompatMode) {
+				if lobCols, lerr := InspectOracleLOBColumns(ctx, connP, req.Database, req.ObjectNames); lerr == nil && len(lobCols) > 0 {
+					resp.SuggestSwitchToPro = true
+					addCheck("Oracle 大字段兼容性评估", "warn", fmt.Sprintf("检测到 LOB/RAW 列 [%s]，轻量快导 (obclient) 可能截断或产生编码失真，建议切换专业大导数模式 (obdumper)", strings.Join(lobCols, ", ")))
+				}
+			}
 		}
 	} else {
 		// Whole DB / --all
@@ -214,6 +220,12 @@ func RunDumpPreflight(ctx context.Context, pc PreflightContext, req protocol.Tra
 			}
 			resp.EstimatedRows = estTotal
 			addCheck("目标库连通性预检", "ok", fmt.Sprintf("目标库 %s 可访问，包含 %d 张可见表（预估约 %d 行）", req.Database, len(objs), estTotal))
+			if engine == "quick" && ob.IsOracleCompat(pc.Tenant.CompatMode) {
+				if lobCols, lerr := InspectOracleLOBColumns(ctx, connP, req.Database, nil); lerr == nil && len(lobCols) > 0 {
+					resp.SuggestSwitchToPro = true
+					addCheck("Oracle 大字段兼容性评估", "warn", fmt.Sprintf("检测到 LOB/RAW 列 [%s]，轻量快导 (obclient) 可能截断或产生编码失真，建议切换专业大导数模式 (obdumper)", strings.Join(lobCols, ", ")))
+				}
+			}
 		}
 	}
 
@@ -353,11 +365,11 @@ func RunLoadPreflight(ctx context.Context, pc PreflightContext, req protocol.Tra
 			addCheck("目标表与写入权限预检", "ok", fmt.Sprintf("全部 %d 张目标表已就绪", len(val.Valid)))
 		}
 	} else {
-		db, err := openInspectDB(ctx, connP)
+		sess, err := openInspectSession(ctx, connP)
 		if err != nil {
 			addCheck("目标库连通性预检", "error", fmt.Sprintf("无法连接目标库 %s: %v", req.Database, err))
 		} else {
-			_ = db.Close()
+			_ = sess.Close()
 			addCheck("目标库连通性预检", "ok", fmt.Sprintf("目标库 %s 连通正常", req.Database))
 		}
 	}

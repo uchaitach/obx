@@ -19,7 +19,7 @@ type mockProber struct {
 	attempts  map[string]*int32
 }
 
-func (m *mockProber) Ping(_ context.Context, _ store.ClusterRecord, tenantName, username, password string) error {
+func (m *mockProber) Ping(_ context.Context, _ store.ClusterRecord, tenantName, _ string, username, password string) error {
 	key := tenantName + ":" + username
 	if m.attempts[username] == nil {
 		var c int32

@@ -1067,4 +1067,28 @@ docker exec obx-lab-prod obpty --timeout 15s \
   -- obx baseline diff aptv4/t_pay_01
 pass "12.4 真实 PTY 驱动 obx baseline diff 交互界面零 Panic 通过"
 
+# 12.7 OB-Oracle 租户零 CGO 透明路由 obclient 全链路验证
+ora_dual="$(docker exec obx-lab-prod obx --non-interactive exec aptv4/t_ora_01 -u RO_ORA -e 'SELECT 1 FROM DUAL')"
+assert_contains "$ora_dual" "1" "OB-Oracle 租户经 obclient 执行 SELECT 1 FROM DUAL 应成功"
+
+ora_view_ro="$(docker exec -u view obx-lab-prod obx --non-interactive exec aptv4/t_ora_01 -e 'SELECT * FROM T_ORDERS')"
+assert_contains "$ora_view_ro" "张三" "view 角色在 OB-Oracle 租户执行只读查询应通过"
+if docker exec -u view obx-lab-prod obx --non-interactive exec aptv4/t_ora_01 -e 'DELETE FROM T_ORDERS' >/dev/null 2>&1; then
+  fail "view 角色在 OB-Oracle 租户执行写 SQL 必须被拦截"
+fi
+
+ora_diff="$(docker exec obx-lab-prod obx --non-interactive baseline diff aptv4/t_ora_01)"
+assert_contains "$ora_diff" "对比基线: ob4.2-oracle" "OB-Oracle 租户基线漂移巡检应匹配 ob4.2-oracle"
+assert_contains "$ora_diff" "DRIFT" "OB-Oracle 基线巡检应能通过 obclient 检出参数漂移"
+
+docker exec -u obuser obx-lab-prod obx --non-interactive dump aptv4/t_ora_01 \
+  -u RO_ORA -D RO_ORA --engine quick --tables T_ORDERS -o /tmp/q_ora_orders.xlsx >/dev/null
+docker exec obx-lab-prod sh -c 'unzip -p /tmp/q_ora_orders.xlsx xl/worksheets/sheet1.xml | grep -q "张三"' \
+  || fail "OB-Oracle 轻量快导 .xlsx 校验失败"
+
+pf_ora_lob="$(docker exec -u obuser obx-lab-prod obuds POST /v1/transfer/preflight '{"task_type":"dump","dump":{"engine":"quick","cluster_name":"aptv4","tenant_name":"t_ora_01","account_target":"RO_ORA","database":"RO_ORA","content_mode":"data","format":"xlsx","object_names":["T_ATTACHMENTS"],"output_path":"/tmp/ora_lob.xlsx"}}')"
+assert_contains "$pf_ora_lob" '"suggest_switch_to_pro":true' "Oracle LOB 列预检应置 suggest_switch_to_pro=true"
+assert_contains "$pf_ora_lob" "Oracle 大字段兼容性评估" "Oracle LOB 列预检应输出告警引导切换 obdumper"
+pass "12.5 OB-Oracle 全链路适配 (obclient 透明路由/view只读/基线巡检/快导xlsx/LOB告警) 验证通过"
+
 printf "\n\033[32m🎉 Docker Linux 全功能仿真测试矩阵全部通过 (共 %d 项实测 [PASS])！\033[0m\n" "$PASS_COUNT"

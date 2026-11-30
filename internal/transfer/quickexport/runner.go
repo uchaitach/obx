@@ -2,7 +2,6 @@ package quickexport
 
 import (
 	"context"
-	"database/sql"
 	"fmt"
 	"io"
 	"os"
@@ -81,14 +80,23 @@ func Run(ctx context.Context, opts Options) (*Result, error) {
 
 	logf("开始轻量快导: target=%s/%s db=%s format=%s max_rows=%d", opts.ClusterName, opts.TenantName, opts.Database, format, opts.MaxRows)
 
-	db, err := ob.OpenDB(ctx, opts.Host, opts.Port, opts.Username, opts.TenantName, opts.ClusterName, opts.Password, opts.Database)
+	sess, err := ob.OpenSession(ctx, ob.ConnConfig{
+		Host:        opts.Host,
+		Port:        opts.Port,
+		ClusterName: opts.ClusterName,
+		TenantName:  opts.TenantName,
+		CompatMode:  opts.CompatMode,
+		Username:    opts.Username,
+		Password:    opts.Password,
+		Database:    opts.Database,
+	})
 	if err != nil {
 		return nil, fmt.Errorf("连接目标租户失败: %w", err)
 	}
-	defer db.Close()
+	defer sess.Close()
 
-	if opts.IsViewer && !strings.EqualFold(opts.CompatMode, "oracle") {
-		_, _ = db.ExecContext(ctx, `SET SESSION transaction_read_only = 1`)
+	if opts.IsViewer && !ob.IsOracleCompat(opts.CompatMode) {
+		_, _ = sess.Exec(ctx, `SET SESSION transaction_read_only = 1`)
 	}
 
 	var results []TableResult
@@ -100,15 +108,18 @@ func Run(ctx context.Context, opts Options) (*Result, error) {
 		if opts.WeakRead {
 			q = injectWeakReadHint(q)
 		}
+		if opts.IsViewer && ob.IsOracleCompat(opts.CompatMode) {
+			q = "SET TRANSACTION READ ONLY;\n" + q
+		}
 		logf("执行自定义查询导出...")
-		tr, n, err := queryTable(ctx, db, "query_result", opts.CompatMode, q, int64(opts.MaxRows), &totalRows, opts.ProgressCb)
+		tr, n, err := queryTable(ctx, sess, "query_result", opts.CompatMode, q, int64(opts.MaxRows), &totalRows, opts.ProgressCb)
 		if err != nil {
 			return nil, err
 		}
 		results = append(results, tr)
 		logf("查询导出读取完成: %d 行", n)
 	} else {
-		isOracle := strings.EqualFold(opts.CompatMode, "oracle")
+		isOracle := ob.IsOracleCompat(opts.CompatMode)
 		for idx, tbl := range opts.Tables {
 			tblName := strings.TrimSpace(tbl)
 			if tblName == "" {
@@ -135,8 +146,11 @@ func Run(ctx context.Context, opts Options) (*Result, error) {
 			if strings.TrimSpace(opts.Where) != "" {
 				q += " WHERE " + strings.TrimSpace(opts.Where)
 			}
+			if opts.IsViewer && isOracle {
+				q = "SET TRANSACTION READ ONLY;\n" + q
+			}
 			logf("[%d/%d] 正在读取表 %s ...", idx+1, len(opts.Tables), tblName)
-			tr, n, err := queryTable(ctx, db, tblName, opts.CompatMode, q, int64(opts.MaxRows), &totalRows, opts.ProgressCb)
+			tr, n, err := queryTable(ctx, sess, tblName, opts.CompatMode, q, int64(opts.MaxRows), &totalRows, opts.ProgressCb)
 			if err != nil {
 				return nil, fmt.Errorf("导出表 %s 失败: %w", tblName, err)
 			}
@@ -144,7 +158,7 @@ func Run(ctx context.Context, opts Options) (*Result, error) {
 				tr = filterExcludedColumns(tr, opts.ExcludeColumns)
 			}
 			if format == "sql" && opts.IncludeDDLInSQL {
-				tr.DDL = fetchTableDDL(ctx, db, opts.Database, tblName, isOracle)
+				tr.DDL = fetchTableDDL(ctx, sess, opts.Database, tblName, isOracle)
 			}
 			results = append(results, tr)
 			logf("[%d/%d] 表 %s 读取完成: %d 行（累计 %d 行）", idx+1, len(opts.Tables), tblName, n, totalRows)
@@ -196,51 +210,32 @@ func Run(ctx context.Context, opts Options) (*Result, error) {
 	}, nil
 }
 
-func queryTable(ctx context.Context, db *sql.DB, tableName, compatMode, query string, maxRows int64, totalRows *int64, progressCb func(int64, string)) (TableResult, int64, error) {
-	rows, err := db.QueryContext(ctx, query)
-	if err != nil {
-		return TableResult{}, 0, err
-	}
-	defer rows.Close()
-
-	cols, err := rows.Columns()
-	if err != nil {
-		return TableResult{}, 0, err
-	}
-
+func queryTable(ctx context.Context, sess ob.Session, tableName, compatMode, query string, maxRows int64, totalRows *int64, progressCb func(int64, string)) (TableResult, int64, error) {
 	tr := TableResult{
 		Name:       tableName,
 		CompatMode: compatMode,
-		Columns:    cols,
-	}
-
-	vals := make([]any, len(cols))
-	ptrs := make([]any, len(cols))
-	for i := range vals {
-		ptrs[i] = &vals[i]
 	}
 
 	var count int64
-	for rows.Next() {
+	err := sess.QueryStream(ctx, query, func(cols []string, cells []ob.Cell) error {
+		if len(tr.Columns) == 0 && len(cols) > 0 {
+			tr.Columns = cols
+		}
+		if cells == nil {
+			return nil
+		}
 		if err := ctx.Err(); err != nil {
-			return TableResult{}, count, err
+			return err
 		}
 		if *totalRows+1 > maxRows {
-			return TableResult{}, count, fmt.Errorf("导出行数已超过轻量快导安全上限 %d 行，请切换为专业大导数模式（obdumper）以流式分片导出", maxRows)
+			return fmt.Errorf("导出行数已超过轻量快导安全上限 %d 行，请切换为专业大导数模式（obdumper）以流式分片导出", maxRows)
 		}
-		if err := rows.Scan(ptrs...); err != nil {
-			return TableResult{}, count, err
-		}
-		row := make([]CellValue, len(cols))
-		for i, v := range vals {
-			if v == nil {
+		row := make([]CellValue, len(tr.Columns))
+		for i := range tr.Columns {
+			if i >= len(cells) || !cells[i].Valid {
 				row[i] = CellValue{IsNull: true}
-			} else if b, ok := v.([]byte); ok {
-				row[i] = CellValue{Text: string(b)}
-			} else if t, ok := v.(time.Time); ok {
-				row[i] = CellValue{Text: t.Format("2006-01-02 15:04:05")}
 			} else {
-				row[i] = CellValue{Text: fmt.Sprintf("%v", v)}
+				row[i] = CellValue{Text: cells[i].Text}
 			}
 		}
 		tr.Rows = append(tr.Rows, row)
@@ -249,8 +244,9 @@ func queryTable(ctx context.Context, db *sql.DB, tableName, compatMode, query st
 		if progressCb != nil && (*totalRows%500 == 0 || *totalRows == 1) {
 			progressCb(*totalRows, fmt.Sprintf("正在导出 %s: 已读取 %d 行", tableName, *totalRows))
 		}
-	}
-	if err := rows.Err(); err != nil {
+		return nil
+	})
+	if err != nil {
 		return TableResult{}, count, err
 	}
 	if progressCb != nil {
@@ -270,19 +266,17 @@ func qualifiedTable(dbName, tblName string, isOracle bool) string {
 	return quoteIdent(tblName, isOracle)
 }
 
-func fetchTableDDL(ctx context.Context, db *sql.DB, dbName, tblName string, isOracle bool) string {
+func fetchTableDDL(ctx context.Context, sess ob.Session, dbName, tblName string, isOracle bool) string {
 	if isOracle {
-		var ddl string
-		err := db.QueryRowContext(ctx, fmt.Sprintf(`SELECT DBMS_METADATA.GET_DDL('TABLE', '%s') FROM DUAL`, strings.ReplaceAll(strings.ToUpper(tblName), "'", ""))).Scan(&ddl)
-		if err == nil {
-			return ddl
+		res, err := sess.Query(ctx, fmt.Sprintf(`SELECT DBMS_METADATA.GET_DDL('TABLE', '%s') FROM DUAL`, strings.ReplaceAll(strings.ToUpper(tblName), "'", "")))
+		if err == nil && len(res.Rows) > 0 && len(res.Rows[0]) > 0 {
+			return res.Rows[0][0].String()
 		}
 		return ""
 	}
-	var name, ddl string
-	err := db.QueryRowContext(ctx, "SHOW CREATE TABLE "+qualifiedTable(dbName, tblName, false)).Scan(&name, &ddl)
-	if err == nil {
-		return ddl
+	res, err := sess.Query(ctx, "SHOW CREATE TABLE "+qualifiedTable(dbName, tblName, false))
+	if err == nil && len(res.Rows) > 0 && len(res.Rows[0]) >= 2 {
+		return res.Rows[0][1].String()
 	}
 	return ""
 }

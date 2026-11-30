@@ -102,10 +102,17 @@ flowchart TD
 | 适配维度 | MySQL 兼容模式 | Oracle 兼容模式 |
 | :--- | :--- | :--- |
 | **内置超级管理员** | `root` | `SYS` |
+| **底层连接通道（零 CGO）** | 纯 Go `go-sql-driver/mysql` 原生直连 | 透明路由至本机 `obclient -B --quick` 批处理管道（保持 `CGO_ENABLED=0` 零 OCI/RPM 依赖） |
 | **库与用户结构** | 先 `CREATE DATABASE`，再 `CREATE USER 'u'@'%'` 并逐库 `GRANT` | **用户即 Schema**（无独立 `CREATE DATABASE`），`CREATE USER "U" IDENTIFIED BY "..."` + `GRANT CONNECT, RESOURCE` 等 |
 | **独立运维读写账号** | 直接授予目标业务库 `SELECT, INSERT, UPDATE, DELETE` 等 | 新建独立运维读写账号后，连接时通过初始化 SQL 自动执行 `ALTER SESSION SET CURRENT_SCHEMA = <业务Schema>` |
+| **只读会话保护** | 执行 `SET SESSION transaction_read_only = 1` | 执行 `SET TRANSACTION READ ONLY` |
 | **导数所需系统视图权限** | 自动补齐 `GRANT SELECT ON oceanbase.* TO ...` | 自动补齐 `GRANT SELECT ON "SYS".* TO ...`（导出表定义/对象定义时使用管理或具备对应权限账号） |
-| **标识符与日期处理** | 反引号 `` ` `` 转义；`DATE` / `DATETIME` / `TIMESTAMP` | 双引号 `"` 转义（默认大写）；导数按需自动透传 `--nls-date-format` / `--nls-timestamp-format` |
+| **标识符与日期处理** | 反引号 `` ` `` 转义；`DATE` / `DATETIME` / `TIMESTAMP` | 双引号 `"` 转义（默认大写）；导数按需自动透传 `--nls-date-format` / `--nls-timestamp-format`；轻量快导预检发现 `BLOB`/`CLOB`/`RAW` 等大字段列时输出告警并建议切换 `obdumper` |
+
+**OB-Oracle `obclient` 透明路由安全机制（`internal/ob/session.go`、`obclient.go`）**：
+- **统一会话接口 (`ob.Session`)**：`onboard` 探测与扫描、`obx exec`、`provision` 租户初始化、基线抓取与漂移巡检、`transfer` 对象/SQL 预检（含 Oracle `EXPLAIN PLAN FOR`）与轻量快导流式读取（`QueryStream` + `--batch` TSV 解码保留 SQL `NULL` 语义）统一通过 `ob.OpenSession` 按租户 `compat_mode` 分流。
+- **零明文泄漏执行**：密码以双引号 INI 转义格式写入 `/tmp/obx-obcli-*` (`0700`) 下一次性 `0600` `my.cnf` 并通过 `--defaults-extra-file` 传递（防止 `#`/`;` 截断）；SQL 文本（含 `CREATE USER ... IDENTIFIED BY ...` 等建号语句）全部经由 `stdin` 管道传入，严禁通过 `-e`/`--execute` 命令行参数传递；当守护进程以 `root` 运行时，子进程统一降权为 `_obxrunner`（`SysProcAttr.Credential`）。
+- **工具路径发现优先级**：优先解析工具中心（`obx tool`）已启用的默认 `obclient` 版本目录，其次依次回退至 `PATH` 与 `/u01/obclient/bin/obclient`、`/usr/bin/obclient`、`/usr/local/bin/obclient`。
 
 ### 2.4 推荐 Go 工程目录结构
 

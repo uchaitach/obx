@@ -316,7 +316,7 @@ type fakeSysProber struct {
 	users map[string][]ob.DiscoveredUser // "tenant" -> users
 }
 
-func (f *fakeSysProber) Ping(_ context.Context, c store.ClusterRecord, tenantName, username, password string) error {
+func (f *fakeSysProber) Ping(_ context.Context, c store.ClusterRecord, tenantName, _ string, username, password string) error {
 	if want, ok := f.valid[c.ClusterName+":"+tenantName+":"+username]; ok {
 		if want == password {
 			return nil

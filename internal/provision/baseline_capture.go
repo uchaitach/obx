@@ -2,7 +2,6 @@ package provision
 
 import (
 	"context"
-	"database/sql"
 	"fmt"
 	"strings"
 
@@ -68,13 +67,22 @@ func CaptureBaselineFromTenant(ctx context.Context, st *store.Store, v *vault.Va
 	adminPwd := string(pt)
 	vault.ZeroBytes(pt)
 
-	db, err := ob.OpenDB(ctx, cluster.OBProxyHost, cluster.OBProxyPort, adminAcc.Username, tenant.TenantName, cluster.ClusterName, adminPwd, "")
+	sess, err := ob.OpenSession(ctx, ob.ConnConfig{
+		Host:        cluster.OBProxyHost,
+		Port:        cluster.OBProxyPort,
+		ClusterName: cluster.ClusterName,
+		TenantName:  tenant.TenantName,
+		CompatMode:  tenant.CompatMode,
+		Username:    adminAcc.Username,
+		Password:    adminPwd,
+	})
+	adminPwd = ""
 	if err != nil {
 		return nil, fmt.Errorf("连接标杆租户失败: %w", err)
 	}
-	defer db.Close()
+	defer sess.Close()
 
-	items := captureItemsFromDB(ctx, db)
+	items := captureItemsFromSession(ctx, sess, tenant.CompatMode)
 	ver := strings.TrimSpace(req.OBVersion)
 	if ver == "" {
 		ver = extractMM(cluster.OBVersion)
@@ -96,25 +104,33 @@ func CaptureBaselineFromTenant(ctx context.Context, st *store.Store, v *vault.Va
 	})
 }
 
-func captureItemsFromDB(ctx context.Context, db *sql.DB) []protocol.BaselineItemInfo {
+func captureItemsFromSession(ctx context.Context, sess ob.Session, compatMode string) []protocol.BaselineItemInfo {
 	var items []protocol.BaselineItemInfo
 
 	// Query global variables (best effort per variable)
 	for _, gv := range trackedGlobalVars {
-		var name, val string
-		if err := db.QueryRowContext(ctx, fmt.Sprintf("SHOW GLOBAL VARIABLES LIKE '%s'", gv)).Scan(&name, &val); err == nil && val != "" {
-			items = append(items, protocol.BaselineItemInfo{
-				ItemKind: "global_var", ParamName: gv, ParamValue: val,
-			})
+		if res, err := sess.Query(ctx, fmt.Sprintf("SHOW GLOBAL VARIABLES LIKE '%s'", gv)); err == nil && len(res.Rows) > 0 && len(res.Rows[0]) >= 2 {
+			val := strings.TrimSpace(res.Rows[0][1].String())
+			if val != "" {
+				items = append(items, protocol.BaselineItemInfo{
+					ItemKind: "global_var", ParamName: gv, ParamValue: val,
+				})
+			}
 		}
 	}
 	// Query tenant parameters
 	for _, tp := range trackedTenantParams {
-		var val string
-		if err := db.QueryRowContext(ctx, fmt.Sprintf("SELECT VALUE FROM oceanbase.GV$OB_PARAMETERS WHERE NAME = '%s' LIMIT 1", tp)).Scan(&val); err == nil && val != "" {
-			items = append(items, protocol.BaselineItemInfo{
-				ItemKind: "tenant_param", ParamName: tp, ParamValue: val,
-			})
+		q := fmt.Sprintf("SELECT VALUE FROM oceanbase.GV$OB_PARAMETERS WHERE NAME = '%s' LIMIT 1", tp)
+		if ob.IsOracleCompat(compatMode) {
+			q = fmt.Sprintf("SELECT VALUE FROM GV$OB_PARAMETERS WHERE NAME = '%s' AND ROWNUM = 1", tp)
+		}
+		if res, err := sess.Query(ctx, q); err == nil && len(res.Rows) > 0 && len(res.Rows[0]) > 0 {
+			val := strings.TrimSpace(res.Rows[0][0].String())
+			if val != "" {
+				items = append(items, protocol.BaselineItemInfo{
+					ItemKind: "tenant_param", ParamName: tp, ParamValue: val,
+				})
+			}
 		}
 	}
 	return items

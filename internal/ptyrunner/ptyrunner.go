@@ -102,7 +102,7 @@ func RunOBClientPTY(conn net.Conn, p ConnectParams) int {
 	defer os.RemoveAll(tmpDir)
 
 	defaultsFile := filepath.Join(tmpDir, "my.cnf")
-	cnfContent := fmt.Sprintf("[client]\npassword=%s\n", p.Password)
+	cnfContent := fmt.Sprintf("[client]\npassword=%s\n", ob.FormatMyCNFPassword(p.Password))
 	if err := os.WriteFile(defaultsFile, []byte(cnfContent), 0o600); err != nil {
 		_ = WriteFrame(conn, FrameData, []byte(fmt.Sprintf("write temp auth failed: %v\r\n", err)))
 		return 1
@@ -116,8 +116,12 @@ func RunOBClientPTY(conn net.Conn, p ConnectParams) int {
 		"-A",
 		"--prompt=" + promptTag,
 	}
-	if p.IsViewer && p.CompatMode == "mysql" {
-		args = append(args, "--init-command=SET SESSION transaction_read_only = 1")
+	if p.IsViewer {
+		if ob.IsOracleCompat(p.CompatMode) {
+			args = append(args, "--init-command=SET TRANSACTION READ ONLY")
+		} else {
+			args = append(args, "--init-command=SET SESSION transaction_read_only = 1")
+		}
 	}
 
 	cmd := exec.Command(bin, args...)
@@ -237,14 +241,23 @@ func ExecSQL(ctx context.Context, host string, port int, clusterName, tenantName
 		return nil, fmt.Errorf("viewer role is restricted to read-only SQL statements")
 	}
 
-	db, err := ob.OpenDB(ctx, host, port, username, tenantName, clusterName, password, database)
+	sess, err := ob.OpenSession(ctx, ob.ConnConfig{
+		Host:        host,
+		Port:        port,
+		ClusterName: clusterName,
+		TenantName:  tenantName,
+		CompatMode:  compatMode,
+		Username:    username,
+		Password:    password,
+		Database:    database,
+	})
 	if err != nil {
 		return nil, err
 	}
-	defer db.Close()
+	defer sess.Close()
 
-	if isViewer && compatMode == "mysql" {
-		_, _ = db.ExecContext(ctx, `SET SESSION transaction_read_only = 1`)
+	if isViewer && !ob.IsOracleCompat(compatMode) {
+		_, _ = sess.Exec(ctx, `SET SESSION transaction_read_only = 1`)
 	}
 
 	upper := strings.ToUpper(trimmed)
@@ -255,52 +268,36 @@ func ExecSQL(ctx context.Context, host string, port int, clusterName, tenantName
 		strings.HasPrefix(upper, "WITH")
 
 	if isQuery {
-		rows, err := db.QueryContext(ctx, trimmed)
-		if err != nil {
-			return nil, err
+		querySQL := trimmed
+		if isViewer && ob.IsOracleCompat(compatMode) && (strings.HasPrefix(upper, "SELECT") || strings.HasPrefix(upper, "WITH")) {
+			querySQL = "SET TRANSACTION READ ONLY;\n" + trimmed
 		}
-		defer rows.Close()
-
-		cols, err := rows.Columns()
+		res, err := sess.Query(ctx, querySQL)
 		if err != nil {
 			return nil, err
 		}
 		resp := &protocol.ExecResp{
-			Columns: cols,
+			Columns: res.Columns,
 		}
-		vals := make([]any, len(cols))
-		ptrs := make([]any, len(cols))
-		for i := range vals {
-			ptrs[i] = &vals[i]
-		}
-		for rows.Next() {
-			if err := rows.Scan(ptrs...); err != nil {
-				return nil, err
-			}
-			rowStr := make([]string, len(cols))
-			for i, v := range vals {
-				if v == nil {
+		for _, row := range res.Rows {
+			rowStr := make([]string, len(res.Columns))
+			for i, c := range row {
+				if !c.Valid {
 					rowStr[i] = "NULL"
-				} else if b, ok := v.([]byte); ok {
-					rowStr[i] = string(b)
 				} else {
-					rowStr[i] = fmt.Sprintf("%v", v)
+					rowStr[i] = c.Text
 				}
 			}
 			resp.Rows = append(resp.Rows, rowStr)
-		}
-		if err := rows.Err(); err != nil {
-			return nil, err
 		}
 		resp.Duration = time.Since(start).Round(time.Millisecond).String()
 		return resp, nil
 	}
 
-	res, err := db.ExecContext(ctx, trimmed)
+	affected, err := sess.Exec(ctx, trimmed)
 	if err != nil {
 		return nil, err
 	}
-	affected, _ := res.RowsAffected()
 	return &protocol.ExecResp{
 		Affected: affected,
 		Message:  fmt.Sprintf("Query OK, %d row(s) affected", affected),

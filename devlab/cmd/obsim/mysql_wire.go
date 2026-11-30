@@ -24,6 +24,7 @@ const (
 	capMultiStatements         uint32 = 0x00010000
 	capMultiResults            uint32 = 0x00020000
 	capPluginAuth              uint32 = 0x00080000
+	capConnectAttrs            uint32 = 0x00100000
 	capPluginAuthLenencClient  uint32 = 0x00200000
 
 	comQuit   byte = 0x01
@@ -56,14 +57,14 @@ func (s *SimState) ServeMySQLConn(conn net.Conn, connID uint32) {
 	}
 	seq = pktSeq + 1
 
-	fullUser, authResp, err := parseHandshakeResponse(payload)
+	fullUser, authResp, isOBClient, err := parseHandshakeResponse(payload)
 	if err != nil {
 		_ = writeMySQLPacket(conn, seq, buildERRPacket(1043, "HY000", "bad handshake response"))
 		return
 	}
 
 	clusterName, tenantName, username := parseOBUser(fullUser)
-	cluster, tenant, errCode, sqlState, errMsg := s.authenticate(clusterName, tenantName, username, authResp, salt)
+	cluster, tenant, errCode, sqlState, errMsg := s.authenticate(clusterName, tenantName, username, authResp, salt, isOBClient)
 	if errMsg != "" {
 		_ = writeMySQLPacket(conn, seq, buildERRPacket(errCode, sqlState, errMsg))
 		return
@@ -94,7 +95,7 @@ func (s *SimState) ServeMySQLConn(conn net.Conn, connID uint32) {
 	}
 }
 
-func (s *SimState) authenticate(clusterName, tenantName, username string, authResp []byte, salt [20]byte) (*SimCluster, *SimTenant, uint16, string, string) {
+func (s *SimState) authenticate(clusterName, tenantName, username string, authResp []byte, salt [20]byte, isOBClient bool) (*SimCluster, *SimTenant, uint16, string, string) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 
@@ -113,6 +114,9 @@ func (s *SimState) authenticate(clusterName, tenantName, username string, authRe
 	tenant, ok := cluster.Tenants[tenantName]
 	if !ok {
 		return nil, nil, 1045, "28000", fmt.Sprintf("Access denied: unknown tenant %q in cluster %q", tenantName, clusterName)
+	}
+	if strings.EqualFold(tenant.CompatMode, "oracle") && !isOBClient {
+		return nil, nil, 9000, "HY000", "Oracle tenant for current client driver is not supported"
 	}
 	user, ok := tenant.Users[username]
 	if !ok {
@@ -171,7 +175,9 @@ func (s *SimState) handleQuery(conn net.Conn, seq byte, cluster *SimCluster, ten
 	upper := strings.ToUpper(strings.TrimSpace(sqlText))
 	upper = strings.TrimRight(upper, "; \t\r\n")
 
-	if strings.Contains(upper, "SET SESSION TRANSACTION_READ_ONLY = 1") || strings.Contains(upper, "SET SESSION TRANSACTION READ ONLY") {
+	if strings.Contains(upper, "SET SESSION TRANSACTION_READ_ONLY = 1") ||
+		strings.Contains(upper, "SET SESSION TRANSACTION READ ONLY") ||
+		upper == "SET TRANSACTION READ ONLY" {
 		*readOnly = true
 		_ = writeMySQLPacket(conn, seq, buildOKPacket(0, 0))
 		return
@@ -181,7 +187,7 @@ func (s *SimState) handleQuery(conn net.Conn, seq byte, cluster *SimCluster, ten
 		_ = writeMySQLPacket(conn, seq, buildOKPacket(0, 0))
 		return
 	}
-	if strings.HasPrefix(upper, "SET ") || strings.HasPrefix(upper, "USE ") {
+	if strings.HasPrefix(upper, "SET ") || strings.HasPrefix(upper, "USE ") || strings.HasPrefix(upper, "ALTER SESSION ") {
 		_ = writeMySQLPacket(conn, seq, buildOKPacket(0, 0))
 		return
 	}
@@ -395,11 +401,24 @@ func (s *SimState) handleQuery(conn net.Conn, seq byte, cluster *SimCluster, ten
 		_ = writeResultSet(conn, seq, []string{"TABLE_NAME", "COALESCE(NUM_ROWS, 0)"}, [][]string{
 			{"T_ORDERS", "3"},
 			{"T_ITEMS", "2"},
+			{"T_ATTACHMENTS", "5"},
 		})
+	case strings.Contains(upper, "ALL_TAB_COLUMNS"):
+		if strings.Contains(upper, "TABLE_NAME IN") && !strings.Contains(upper, "T_ATTACHMENTS") {
+			_ = writeResultSet(conn, seq, []string{"TABLE_NAME", "COLUMN_NAME", "DATA_TYPE"}, nil)
+		} else {
+			_ = writeResultSet(conn, seq, []string{"TABLE_NAME", "COLUMN_NAME", "DATA_TYPE"}, [][]string{
+				{"T_ATTACHMENTS", "PAYLOAD", "CLOB"},
+			})
+		}
 	case strings.Contains(upper, "ALL_OBJECTS"):
 		_ = writeResultSet(conn, seq, []string{"OBJECT_TYPE", "OBJECT_NAME"}, [][]string{
 			{"VIEW", "V_ORDERS"},
 			{"SEQUENCE", "SEQ_ORDERS"},
+		})
+	case strings.Contains(upper, "DBMS_METADATA.GET_DDL"):
+		_ = writeResultSet(conn, seq, []string{"DDL"}, [][]string{
+			{`CREATE TABLE "T_ORDERS" ("ID" NUMBER PRIMARY KEY, "CUSTOMER" VARCHAR2(64))`},
 		})
 	case strings.HasPrefix(upper, "SHOW CREATE TABLE"):
 		tbl := "t_orders"
@@ -408,6 +427,12 @@ func (s *SimState) handleQuery(conn net.Conn, seq byte, cluster *SimCluster, ten
 		}
 		ddl := fmt.Sprintf("CREATE TABLE `%s` (`id` bigint PRIMARY KEY, `customer` varchar(64), `amount` decimal(10,2))", tbl)
 		_ = writeResultSet(conn, seq, []string{"Table", "Create Table"}, [][]string{{tbl, ddl}})
+	case strings.HasPrefix(upper, "EXPLAIN PLAN FOR "):
+		if strings.Contains(upper, "BAD_SYNTAX") || strings.Contains(upper, "NO_SUCH_TABLE") {
+			_ = writeMySQLPacket(conn, seq, buildERRPacket(942, "42S02", "ORA-00942: table or view does not exist"))
+		} else {
+			_ = writeMySQLPacket(conn, seq, buildOKPacket(0, 0))
+		}
 	case strings.HasPrefix(upper, "EXPLAIN "):
 		if strings.Contains(upper, "BAD_SYNTAX") || strings.Contains(upper, "NO_SUCH_TABLE") {
 			_ = writeMySQLPacket(conn, seq, buildERRPacket(1146, "42S02", "Table does not exist or SQL syntax error"))
@@ -583,7 +608,7 @@ func sortedUserNames(t *SimTenant) []string {
 
 func buildHandshakeV10(connID uint32, salt [20]byte) []byte {
 	caps := capLongPassword | capFoundRows | capLongFlag | capConnectWithDB |
-		capProtocol41 | capTransactions | capSecureConnection | capMultiStatements | capMultiResults | capPluginAuth
+		capProtocol41 | capTransactions | capSecureConnection | capMultiStatements | capMultiResults | capPluginAuth | capConnectAttrs
 
 	var buf bytes.Buffer
 	buf.WriteByte(0x0a)
@@ -605,16 +630,16 @@ func buildHandshakeV10(connID uint32, salt [20]byte) []byte {
 	return buf.Bytes()
 }
 
-func parseHandshakeResponse(payload []byte) (username string, authResp []byte, err error) {
+func parseHandshakeResponse(payload []byte) (username string, authResp []byte, isOBClient bool, err error) {
 	if len(payload) < 34 {
-		return "", nil, fmt.Errorf("short handshake packet (%d)", len(payload))
+		return "", nil, false, fmt.Errorf("short handshake packet (%d)", len(payload))
 	}
 	flags := binary.LittleEndian.Uint32(payload[0:4])
 	pos := 32
 
 	nul := bytes.IndexByte(payload[pos:], 0x00)
 	if nul == -1 {
-		return "", nil, fmt.Errorf("missing username terminator")
+		return "", nil, false, fmt.Errorf("missing username terminator")
 	}
 	username = string(payload[pos : pos+nul])
 	pos += nul + 1
@@ -622,8 +647,11 @@ func parseHandshakeResponse(payload []byte) (username string, authResp []byte, e
 	if flags&capPluginAuthLenencClient != 0 {
 		l, n := readLenEncInt(payload[pos:])
 		pos += n
-		if pos+int(l) <= len(payload) {
+		if n > 0 && pos+int(l) <= len(payload) {
 			authResp = payload[pos : pos+int(l)]
+			pos += int(l)
+		} else {
+			pos = len(payload)
 		}
 	} else if flags&capSecureConnection != 0 {
 		if pos < len(payload) {
@@ -631,10 +659,66 @@ func parseHandshakeResponse(payload []byte) (username string, authResp []byte, e
 			pos++
 			if pos+l <= len(payload) {
 				authResp = payload[pos : pos+l]
+				pos += l
+			} else {
+				pos = len(payload)
+			}
+		}
+	} else if pos < len(payload) {
+		if dbNul := bytes.IndexByte(payload[pos:], 0x00); dbNul >= 0 {
+			authResp = payload[pos : pos+dbNul]
+			pos += dbNul + 1
+		} else {
+			pos = len(payload)
+		}
+	}
+
+	if flags&capConnectWithDB != 0 && pos < len(payload) {
+		if dbNul := bytes.IndexByte(payload[pos:], 0x00); dbNul >= 0 {
+			pos += dbNul + 1
+		} else {
+			pos = len(payload)
+		}
+	}
+	if flags&capPluginAuth != 0 && pos < len(payload) {
+		if pNul := bytes.IndexByte(payload[pos:], 0x00); pNul >= 0 {
+			pos += pNul + 1
+		} else {
+			pos = len(payload)
+		}
+	}
+	if flags&capConnectAttrs != 0 && pos < len(payload) {
+		totalLen, n := readLenEncInt(payload[pos:])
+		pos += n
+		if n > 0 {
+			end := pos + int(totalLen)
+			if end > len(payload) {
+				end = len(payload)
+			}
+			for pos < end {
+				kl, kn := readLenEncInt(payload[pos:])
+				pos += kn
+				if kn == 0 || pos+int(kl) > end {
+					break
+				}
+				k := string(payload[pos : pos+int(kl)])
+				pos += int(kl)
+
+				vl, vn := readLenEncInt(payload[pos:])
+				pos += vn
+				if vn == 0 || pos+int(vl) > end {
+					break
+				}
+				v := string(payload[pos : pos+int(vl)])
+				pos += int(vl)
+
+				if k == "_client_name" && strings.Contains(strings.ToLower(v), "obclient") {
+					isOBClient = true
+				}
 			}
 		}
 	}
-	return username, authResp, nil
+	return username, authResp, isOBClient, nil
 }
 
 func buildOKPacket(affected, lastInsert uint64) []byte {

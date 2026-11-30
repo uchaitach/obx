@@ -63,14 +63,22 @@ func OpenDB(ctx context.Context, host string, port int, username, tenantName, cl
 	return db, nil
 }
 
-func PingCredential(ctx context.Context, host string, port int, username, tenantName, clusterName, password string) error {
+func PingCredential(ctx context.Context, host string, port int, username, tenantName, clusterName, compatMode, password string) error {
 	cctx, cancel := context.WithTimeout(ctx, 5*time.Second)
 	defer cancel()
-	db, err := OpenDB(cctx, host, port, username, tenantName, clusterName, password, "")
+	sess, err := OpenSession(cctx, ConnConfig{
+		Host:        host,
+		Port:        port,
+		ClusterName: clusterName,
+		TenantName:  tenantName,
+		CompatMode:  compatMode,
+		Username:    username,
+		Password:    password,
+	})
 	if err != nil {
 		return err
 	}
-	return db.Close()
+	return sess.Close()
 }
 
 func DetectOBVersion(ctx context.Context, db *sql.DB) (string, error) {
@@ -125,26 +133,26 @@ func ListTenantsFromSys(ctx context.Context, sysDB *sql.DB, obMajor int) ([]Disc
 	return out, rows.Err()
 }
 
-func CheckLockoutThreshold(ctx context.Context, db *sql.DB, compatMode string) int {
+func CheckLockoutThreshold(ctx context.Context, sess Session, compatMode string) int {
 	const safeDefault = 5
-	if compatMode == "oracle" {
-		var val string
-		err := db.QueryRowContext(ctx, `SELECT LIMIT FROM DBA_PROFILES WHERE PROFILE = 'DEFAULT' AND RESOURCE_NAME = 'FAILED_LOGIN_ATTEMPTS'`).Scan(&val)
-		if err == nil {
+	if IsOracleCompat(compatMode) {
+		res, err := sess.Query(ctx, `SELECT LIMIT FROM DBA_PROFILES WHERE PROFILE = 'DEFAULT' AND RESOURCE_NAME = 'FAILED_LOGIN_ATTEMPTS'`)
+		if err == nil && len(res.Rows) > 0 && len(res.Rows[0]) > 0 {
+			val := strings.TrimSpace(res.Rows[0][0].String())
 			if strings.EqualFold(val, "UNLIMITED") {
 				return 100
 			}
-			if n, err := strconv.Atoi(strings.TrimSpace(val)); err == nil && n > 0 {
+			if n, err := strconv.Atoi(val); err == nil && n > 0 {
 				return n
 			}
 		}
 		return safeDefault
 	}
 
-	var varName, val string
-	err := db.QueryRowContext(ctx, `SHOW VARIABLES LIKE 'connection_control_failed_connections_threshold'`).Scan(&varName, &val)
-	if err == nil {
-		if n, err := strconv.Atoi(strings.TrimSpace(val)); err == nil {
+	res, err := sess.Query(ctx, `SHOW VARIABLES LIKE 'connection_control_failed_connections_threshold'`)
+	if err == nil && len(res.Rows) > 0 && len(res.Rows[0]) >= 2 {
+		val := strings.TrimSpace(res.Rows[0][1].String())
+		if n, err := strconv.Atoi(val); err == nil {
 			if n == 0 {
 				return 100
 			}
@@ -154,48 +162,42 @@ func CheckLockoutThreshold(ctx context.Context, db *sql.DB, compatMode string) i
 	return safeDefault
 }
 
-func ListUsersInTenant(ctx context.Context, tenantDB *sql.DB, compatMode string) ([]DiscoveredUser, error) {
-	if compatMode == "oracle" {
-		rows, err := tenantDB.QueryContext(ctx, `SELECT USERNAME FROM ALL_USERS WHERE USERNAME NOT IN ('SYS', 'PUBLIC', 'ORAAUDITOR', 'LBACSYS') ORDER BY USERNAME`)
+func ListUsersInTenant(ctx context.Context, sess Session, compatMode string) ([]DiscoveredUser, error) {
+	if IsOracleCompat(compatMode) {
+		res, err := sess.Query(ctx, `SELECT USERNAME FROM ALL_USERS WHERE USERNAME NOT IN ('SYS', 'PUBLIC', 'ORAAUDITOR', 'LBACSYS') ORDER BY USERNAME`)
 		if err != nil {
 			return nil, err
 		}
-		defer rows.Close()
 		var out []DiscoveredUser
-		for rows.Next() {
-			var u string
-			if err := rows.Scan(&u); err != nil {
-				return nil, err
+		for _, row := range res.Rows {
+			if len(row) == 0 {
+				continue
 			}
+			u := row[0].String()
 			out = append(out, DiscoveredUser{
 				Username:      u,
 				SuggestedRole: ClassifyUserRole(u, ""),
 			})
 		}
-		return out, rows.Err()
+		return out, nil
 	}
 
-	rows, err := tenantDB.QueryContext(ctx, `SELECT DISTINCT User FROM mysql.user WHERE User NOT IN ('root', 'oceanbase', 'OBProxy', '') ORDER BY User`)
+	res, err := sess.Query(ctx, `SELECT DISTINCT User FROM mysql.user WHERE User NOT IN ('root', 'oceanbase', 'OBProxy', '') ORDER BY User`)
 	if err != nil {
 		return nil, err
 	}
-	defer rows.Close()
 
 	var users []string
-	for rows.Next() {
-		var u string
-		if err := rows.Scan(&u); err != nil {
-			return nil, err
+	for _, row := range res.Rows {
+		if len(row) == 0 {
+			continue
 		}
-		users = append(users, u)
-	}
-	if err := rows.Err(); err != nil {
-		return nil, err
+		users = append(users, row[0].String())
 	}
 
 	var out []DiscoveredUser
 	for _, u := range users {
-		privSummary := fetchMySQLGrantSummary(ctx, tenantDB, u)
+		privSummary := fetchMySQLGrantSummary(ctx, sess, u)
 		out = append(out, DiscoveredUser{
 			Username:         u,
 			SuggestedRole:    ClassifyUserRole(u, privSummary),
@@ -205,17 +207,15 @@ func ListUsersInTenant(ctx context.Context, tenantDB *sql.DB, compatMode string)
 	return out, nil
 }
 
-func fetchMySQLGrantSummary(ctx context.Context, db *sql.DB, username string) string {
-	rows, err := db.QueryContext(ctx, fmt.Sprintf("SHOW GRANTS FOR '%s'@'%%'", strings.ReplaceAll(username, "'", "")))
+func fetchMySQLGrantSummary(ctx context.Context, sess Session, username string) string {
+	res, err := sess.Query(ctx, fmt.Sprintf("SHOW GRANTS FOR '%s'@'%%'", strings.ReplaceAll(username, "'", "")))
 	if err != nil {
 		return ""
 	}
-	defer rows.Close()
 	var grants []string
-	for rows.Next() {
-		var g string
-		if err := rows.Scan(&g); err == nil {
-			grants = append(grants, g)
+	for _, row := range res.Rows {
+		if len(row) > 0 {
+			grants = append(grants, row[0].String())
 		}
 	}
 	return strings.Join(grants, "; ")

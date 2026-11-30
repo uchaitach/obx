@@ -50,7 +50,7 @@ type fakeSQLOpener struct {
 	conn *fakeSQLConn
 }
 
-func (o *fakeSQLOpener) OpenAdmin(_ context.Context, _ store.ClusterRecord, _, _, _ string) (SQLConn, error) {
+func (o *fakeSQLOpener) OpenAdmin(_ context.Context, _ store.ClusterRecord, _, _, _, _ string) (SQLConn, error) {
 	return o.conn, nil
 }
 

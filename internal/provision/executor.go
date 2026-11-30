@@ -31,14 +31,44 @@ type SQLConn interface {
 
 // SQLOpener opens a connection to a target tenant as admin.
 type SQLOpener interface {
-	OpenAdmin(ctx context.Context, cluster store.ClusterRecord, tenantName, adminUser, adminPwd string) (SQLConn, error)
+	OpenAdmin(ctx context.Context, cluster store.ClusterRecord, tenantName, compatMode, adminUser, adminPwd string) (SQLConn, error)
 }
 
 type LiveSQLOpener struct{}
 
-func (LiveSQLOpener) OpenAdmin(ctx context.Context, cluster store.ClusterRecord, tenantName, adminUser, adminPwd string) (SQLConn, error) {
-	return ob.OpenDB(ctx, cluster.OBProxyHost, cluster.OBProxyPort, adminUser, tenantName, cluster.ClusterName, adminPwd, "")
+func (LiveSQLOpener) OpenAdmin(ctx context.Context, cluster store.ClusterRecord, tenantName, compatMode, adminUser, adminPwd string) (SQLConn, error) {
+	sess, err := ob.OpenSession(ctx, ob.ConnConfig{
+		Host:        cluster.OBProxyHost,
+		Port:        cluster.OBProxyPort,
+		ClusterName: cluster.ClusterName,
+		TenantName:  tenantName,
+		CompatMode:  compatMode,
+		Username:    adminUser,
+		Password:    adminPwd,
+	})
+	if err != nil {
+		return nil, err
+	}
+	return &sessionSQLConn{sess: sess}, nil
 }
+
+type sessionSQLConn struct {
+	sess ob.Session
+}
+
+func (s *sessionSQLConn) ExecContext(ctx context.Context, query string, _ ...any) (sql.Result, error) {
+	n, err := s.sess.Exec(ctx, query)
+	return sessionSQLResult(n), err
+}
+
+func (s *sessionSQLConn) Close() error {
+	return s.sess.Close()
+}
+
+type sessionSQLResult int64
+
+func (r sessionSQLResult) LastInsertId() (int64, error) { return 0, nil }
+func (r sessionSQLResult) RowsAffected() (int64, error) { return int64(r), nil }
 
 type ExecuteInput struct {
 	Store         *store.Store
@@ -318,7 +348,7 @@ func runInitSteps(
 	var conn SQLConn
 	var lastErr error
 	for attempt := 0; attempt < routeRetries; attempt++ {
-		conn, lastErr = opener.OpenAdmin(ctx, cluster, plan.TenantName, adminAcc.Username, adminPwd)
+		conn, lastErr = opener.OpenAdmin(ctx, cluster, plan.TenantName, plan.CompatMode, adminAcc.Username, adminPwd)
 		if lastErr == nil {
 			break
 		}

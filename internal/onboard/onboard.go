@@ -42,33 +42,49 @@ type PlanAccount struct {
 
 // Prober abstracts live OB connectivity so onboarding logic is thoroughly unit-testable.
 type Prober interface {
-	Ping(ctx context.Context, cluster store.ClusterRecord, tenantName, username, password string) error
+	Ping(ctx context.Context, cluster store.ClusterRecord, tenantName, compatMode, username, password string) error
 	LockoutThreshold(ctx context.Context, cluster store.ClusterRecord, tenantName, compatMode, adminUser, adminPwd string) int
 	ListUsers(ctx context.Context, cluster store.ClusterRecord, tenantName, compatMode, adminUser, adminPwd string) ([]ob.DiscoveredUser, error)
 }
 
 type LiveProber struct{}
 
-func (LiveProber) Ping(ctx context.Context, c store.ClusterRecord, tenantName, username, password string) error {
-	return ob.PingCredential(ctx, c.OBProxyHost, c.OBProxyPort, username, tenantName, c.ClusterName, password)
+func (LiveProber) Ping(ctx context.Context, c store.ClusterRecord, tenantName, compatMode, username, password string) error {
+	return ob.PingCredential(ctx, c.OBProxyHost, c.OBProxyPort, username, tenantName, c.ClusterName, compatMode, password)
 }
 
 func (LiveProber) LockoutThreshold(ctx context.Context, c store.ClusterRecord, tenantName, compatMode, adminUser, adminPwd string) int {
-	db, err := ob.OpenDB(ctx, c.OBProxyHost, c.OBProxyPort, adminUser, tenantName, c.ClusterName, adminPwd, "")
+	sess, err := ob.OpenSession(ctx, ob.ConnConfig{
+		Host:        c.OBProxyHost,
+		Port:        c.OBProxyPort,
+		ClusterName: c.ClusterName,
+		TenantName:  tenantName,
+		CompatMode:  compatMode,
+		Username:    adminUser,
+		Password:    adminPwd,
+	})
 	if err != nil {
 		return 5
 	}
-	defer db.Close()
-	return ob.CheckLockoutThreshold(ctx, db, compatMode)
+	defer sess.Close()
+	return ob.CheckLockoutThreshold(ctx, sess, compatMode)
 }
 
 func (LiveProber) ListUsers(ctx context.Context, c store.ClusterRecord, tenantName, compatMode, adminUser, adminPwd string) ([]ob.DiscoveredUser, error) {
-	db, err := ob.OpenDB(ctx, c.OBProxyHost, c.OBProxyPort, adminUser, tenantName, c.ClusterName, adminPwd, "")
+	sess, err := ob.OpenSession(ctx, ob.ConnConfig{
+		Host:        c.OBProxyHost,
+		Port:        c.OBProxyPort,
+		ClusterName: c.ClusterName,
+		TenantName:  tenantName,
+		CompatMode:  compatMode,
+		Username:    adminUser,
+		Password:    adminPwd,
+	})
 	if err != nil {
 		return nil, err
 	}
-	defer db.Close()
-	return ob.ListUsersInTenant(ctx, db, compatMode)
+	defer sess.Close()
+	return ob.ListUsersInTenant(ctx, sess, compatMode)
 }
 
 // DiscoverClusterTenants discovers live user tenants for a cluster (OCP API first, sys SQL fallback).
@@ -342,7 +358,7 @@ func onboardSingleTenant(
 		return res
 	}
 
-	matchedAdminPwd, matched, probeErr := probeWithCap(ctx, prober, cluster, dt.TenantName, adminUser, in.AdminPasswords, in.MaxProbeAttempts)
+	matchedAdminPwd, matched, probeErr := probeWithCap(ctx, prober, cluster, dt.TenantName, dt.CompatMode, adminUser, in.AdminPasswords, in.MaxProbeAttempts)
 	if !matched {
 		res.Status = "unmatched_admin"
 		if probeErr != nil {
@@ -390,7 +406,7 @@ func onboardSingleTenant(
 	matchedAdminPwd = ""
 	if uerr == nil {
 		for _, du := range users {
-			accManaged, accErr := saveOrProbeDiscoveredUser(ctx, st, v, prober, cluster, dt.TenantName, tid, du, in.ReadonlyPasswords, in.TryUsernameAsBizPwd, safeCap)
+			accManaged, accErr := saveOrProbeDiscoveredUser(ctx, st, v, prober, cluster, dt.TenantName, dt.CompatMode, tid, du, in.ReadonlyPasswords, in.TryUsernameAsBizPwd, safeCap)
 			if accErr != nil {
 				continue
 			}
@@ -416,6 +432,7 @@ func saveOrProbeDiscoveredUser(
 	prober Prober,
 	cluster store.ClusterRecord,
 	tenantName string,
+	compatMode string,
 	tenantID int64,
 	du ob.DiscoveredUser,
 	roPool []string,
@@ -431,14 +448,14 @@ func saveOrProbeDiscoveredUser(
 	switch role {
 	case "readonly":
 		if len(roPool) > 0 && safeCap > 0 {
-			if pwd, ok, _ := probeWithCap(ctx, prober, cluster, tenantName, du.Username, roPool, safeCap); ok {
+			if pwd, ok, _ := probeWithCap(ctx, prober, cluster, tenantName, compatMode, du.Username, roPool, safeCap); ok {
 				matchedPwd = pwd
 			}
 		}
 	case "biz":
 		// Test environment option: probe password == username once if lockout threshold allows.
 		if tryUsernameAsBiz && safeCap > 0 {
-			if pwd, ok, _ := probeWithCap(ctx, prober, cluster, tenantName, du.Username, []string{du.Username}, 1); ok {
+			if pwd, ok, _ := probeWithCap(ctx, prober, cluster, tenantName, compatMode, du.Username, []string{du.Username}, 1); ok {
 				matchedPwd = pwd
 			}
 		}
@@ -539,7 +556,7 @@ func RescanManagedTenant(
 			}
 			// Try filling missing password while keeping existing RoleType intact
 			if ea.RoleType == "readonly" && len(in.ReadonlyPasswords) > 0 && safeCap > 0 {
-				if pwd, ok, _ := probeWithCap(ctx, prober, *c, t.TenantName, ea.Username, in.ReadonlyPasswords, safeCap); ok {
+				if pwd, ok, _ := probeWithCap(ctx, prober, *c, t.TenantName, t.CompatMode, ea.Username, in.ReadonlyPasswords, safeCap); ok {
 					ct, nonce, err := v.Encrypt([]byte(pwd), vault.AccountAAD(c.ClusterName, t.TenantName, ea.Username))
 					pwd = ""
 					if err == nil {
@@ -553,7 +570,7 @@ func RescanManagedTenant(
 					}
 				}
 			} else if ea.RoleType == "biz" && in.TryUsernameAsBizPwd && safeCap > 0 {
-				if pwd, ok, _ := probeWithCap(ctx, prober, *c, t.TenantName, ea.Username, []string{ea.Username}, 1); ok {
+				if pwd, ok, _ := probeWithCap(ctx, prober, *c, t.TenantName, t.CompatMode, ea.Username, []string{ea.Username}, 1); ok {
 					ct, nonce, err := v.Encrypt([]byte(pwd), vault.AccountAAD(c.ClusterName, t.TenantName, ea.Username))
 					pwd = ""
 					if err == nil {
@@ -570,7 +587,7 @@ func RescanManagedTenant(
 			continue
 		}
 
-		managed, err := saveOrProbeDiscoveredUser(ctx, st, v, prober, *c, t.TenantName, t.ID, du, in.ReadonlyPasswords, in.TryUsernameAsBizPwd, safeCap)
+		managed, err := saveOrProbeDiscoveredUser(ctx, st, v, prober, *c, t.TenantName, t.CompatMode, t.ID, du, in.ReadonlyPasswords, in.TryUsernameAsBizPwd, safeCap)
 		if err == nil {
 			resp.NewAccounts++
 			if managed {
@@ -637,12 +654,20 @@ func ScanCluster(
 
 		if scanUsers && len(adminPool) > 0 {
 			for _, cand := range adminPool {
-				tdb, err := ob.OpenDB(ctx, cluster.OBProxyHost, cluster.OBProxyPort, adminUser, dt.TenantName, cluster.ClusterName, cand, "")
+				tsess, err := ob.OpenSession(ctx, ob.ConnConfig{
+					Host:        cluster.OBProxyHost,
+					Port:        cluster.OBProxyPort,
+					ClusterName: cluster.ClusterName,
+					TenantName:  dt.TenantName,
+					CompatMode:  dt.CompatMode,
+					Username:    adminUser,
+					Password:    cand,
+				})
 				if err != nil {
 					continue
 				}
-				users, uerr := ob.ListUsersInTenant(ctx, tdb, dt.CompatMode)
-				_ = tdb.Close()
+				users, uerr := ob.ListUsersInTenant(ctx, tsess, dt.CompatMode)
+				_ = tsess.Close()
 				if uerr == nil {
 					for _, du := range users {
 						act := "unmanaged"
@@ -801,7 +826,7 @@ func ApplyPlan(
 				continue
 			}
 
-			matchedPwd, matched, probeErr := probeWithCap(ctx, prober, *cluster, pt.TenantName, pa.Username, pool, lockoutLimit)
+			matchedPwd, matched, probeErr := probeWithCap(ctx, prober, *cluster, pt.TenantName, pt.CompatMode, pa.Username, pool, lockoutLimit)
 			if !matched {
 				msg := "no candidate password matched"
 				if probeErr != nil {
@@ -874,14 +899,14 @@ func computeSafeProbeCap(threshold, maxConfigured int) int {
 	return maxConfigured
 }
 
-func probeWithCap(ctx context.Context, prober Prober, c store.ClusterRecord, tenantName, username string, pool []string, capLimit int) (string, bool, error) {
+func probeWithCap(ctx context.Context, prober Prober, c store.ClusterRecord, tenantName, compatMode, username string, pool []string, capLimit int) (string, bool, error) {
 	tries := len(pool)
 	if tries > capLimit {
 		tries = capLimit
 	}
 	var lastErr error
 	for i := 0; i < tries; i++ {
-		err := prober.Ping(ctx, c, tenantName, username, pool[i])
+		err := prober.Ping(ctx, c, tenantName, compatMode, username, pool[i])
 		if err == nil {
 			return pool[i], true, nil
 		}

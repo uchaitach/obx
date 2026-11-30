@@ -61,6 +61,12 @@ func NewServer(cfg *config.Config, st *store.Store, v *vault.Vault) *Server {
 		prober:      onboard.LiveProber{},
 		transferMgr: transfer.NewManager(cfg, st),
 	}
+	ob.ConfigureRuntime(ob.RuntimeConfig{
+		RunnerUser: cfg.Daemon.RunnerUser,
+		OBClientResolver: func() string {
+			return s.resolveOBClientBin("")
+		},
+	})
 	mux := http.NewServeMux()
 	mux.HandleFunc("/v1/session/profile", s.handleSessionProfile)
 	mux.HandleFunc("/v1/tenants", s.handleTenants)
@@ -568,11 +574,13 @@ func (s *Server) handleAddAccount(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	var tenantID int64
+	var compatMode string
 	if t == nil {
 		mode := req.CompatMode
 		if mode == "" {
 			mode = "mysql"
 		}
+		compatMode = mode
 		tenantID, err = s.st.UpsertTenant(store.TenantRecord{
 			ClusterID:     cluster.ID,
 			TenantName:    req.TenantName,
@@ -588,6 +596,7 @@ func (s *Server) handleAddAccount(w http.ResponseWriter, r *http.Request) {
 		}
 	} else {
 		tenantID = t.ID
+		compatMode = t.CompatMode
 	}
 
 	var ct, nonce []byte
@@ -595,7 +604,7 @@ func (s *Server) handleAddAccount(w http.ResponseWriter, r *http.Request) {
 	var verifiedAt *time.Time
 	if req.Password != "" {
 		if !req.SkipVerify {
-			if err := s.prober.Ping(r.Context(), *cluster, req.TenantName, req.Username, req.Password); err != nil {
+			if err := s.prober.Ping(r.Context(), *cluster, req.TenantName, compatMode, req.Username, req.Password); err != nil {
 				_ = s.st.InsertAuditLog(protocol.AuditLogEntry{
 					OSUID: pc.Identity.UID, OSUser: pc.Identity.Username, Role: string(pc.Role),
 					Action: "onboard.add_account", TargetCluster: req.ClusterName, TargetTenant: req.TenantName, TargetUser: req.Username,
@@ -1362,7 +1371,7 @@ func (s *Server) handleClusterSetSys(w http.ResponseWriter, r *http.Request) {
 	}
 
 	if !req.SkipVerify {
-		if err := s.prober.Ping(r.Context(), *cluster, "sys", req.Username, req.Password); err != nil {
+		if err := s.prober.Ping(r.Context(), *cluster, "sys", "mysql", req.Username, req.Password); err != nil {
 			_ = s.st.InsertAuditLog(protocol.AuditLogEntry{
 				OSUID: pc.Identity.UID, OSUser: pc.Identity.Username, Role: string(pc.Role),
 				Action: "cluster.set_sys", TargetCluster: req.ClusterName, TargetTenant: "sys", TargetUser: req.Username,
@@ -1443,7 +1452,7 @@ func (s *Server) handleClusterProbeSys(w http.ResponseWriter, r *http.Request) {
 		var lastErr error
 		matched := ""
 		for i := 0; i < tries; i++ {
-			if err := s.prober.Ping(r.Context(), *c, "sys", username, pool[i]); err == nil {
+			if err := s.prober.Ping(r.Context(), *c, "sys", "mysql", username, pool[i]); err == nil {
 				matched = pool[i]
 				break
 			} else {

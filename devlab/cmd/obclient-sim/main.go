@@ -5,17 +5,20 @@ import (
 	"context"
 	"database/sql"
 	"fmt"
+	"io"
 	"os"
 	"os/exec"
 	"strconv"
 	"strings"
 	"text/tabwriter"
 
+	_ "github.com/go-sql-driver/mysql"
 	"obtool/internal/ob"
 )
 
 func main() {
-	var defaultsFile, host, fullUser, prompt, initCmd string
+	var defaultsFile, host, fullUser, prompt, initCmd, database, execArg string
+	var batchMode, skipColNames bool
 	port := 2883
 
 	args := os.Args[1:]
@@ -42,11 +45,29 @@ func main() {
 			fullUser = args[i]
 		case strings.HasPrefix(a, "-u") && len(a) > 2:
 			fullUser = a[2:]
+		case a == "-D" && i+1 < len(args):
+			i++
+			database = args[i]
+		case strings.HasPrefix(a, "-D") && len(a) > 2:
+			database = a[2:]
+		case strings.HasPrefix(a, "--database="):
+			database = strings.TrimPrefix(a, "--database=")
+		case a == "-e" && i+1 < len(args):
+			i++
+			execArg = args[i]
+			batchMode = true
+		case strings.HasPrefix(a, "--execute="):
+			execArg = strings.TrimPrefix(a, "--execute=")
+			batchMode = true
+		case a == "-B" || a == "--batch":
+			batchMode = true
+		case a == "--quick" || a == "-q" || a == "-A":
+		case a == "-N" || a == "--skip-column-names":
+			skipColNames = true
 		case strings.HasPrefix(a, "--prompt="):
 			prompt = strings.TrimPrefix(a, "--prompt=")
 		case strings.HasPrefix(a, "--init-command="):
 			initCmd = strings.TrimPrefix(a, "--init-command=")
-		case a == "-A":
 		}
 	}
 
@@ -62,9 +83,9 @@ func main() {
 			os.Exit(1)
 		}
 		for _, line := range strings.Split(string(raw), "\n") {
-			line = strings.TrimSpace(line)
-			if strings.HasPrefix(line, "password=") {
-				password = strings.TrimPrefix(line, "password=")
+			t := strings.TrimSpace(line)
+			if strings.HasPrefix(t, "password=") {
+				password = parseMyCNFPassword(strings.TrimPrefix(t, "password="))
 				break
 			}
 		}
@@ -72,13 +93,51 @@ func main() {
 
 	clusterName, tenantName, username := splitOBUser(fullUser)
 	ctx := context.Background()
-	db, err := ob.OpenDB(ctx, host, port, username, tenantName, clusterName, password, "")
+	dsn := ob.BuildDSN(host, port, username, tenantName, clusterName, password, database) + "&connectionAttributes=_client_name:libobclient"
 	password = ""
+	db, err := sql.Open("mysql", dsn)
 	if err != nil {
 		fmt.Fprintf(os.Stderr, "ERROR 1045: %v\n", err)
 		os.Exit(1)
 	}
+	if err := db.PingContext(ctx); err != nil {
+		_ = db.Close()
+		fmt.Fprintf(os.Stderr, "ERROR 1045: %v\n", err)
+		os.Exit(1)
+	}
 	defer db.Close()
+
+	if batchMode {
+		sqlInput := execArg
+		if sqlInput == "" {
+			raw, rerr := io.ReadAll(os.Stdin)
+			if rerr != nil {
+				fmt.Fprintf(os.Stderr, "ERROR reading stdin: %v\n", rerr)
+				os.Exit(1)
+			}
+			sqlInput = string(raw)
+		}
+		conn, cerr := db.Conn(ctx)
+		if cerr != nil {
+			fmt.Fprintf(os.Stderr, "ERROR acquiring connection: %v\n", cerr)
+			os.Exit(1)
+		}
+		defer conn.Close()
+
+		if initCmd != "" {
+			if _, err := conn.ExecContext(ctx, initCmd); err != nil {
+				fmt.Fprintf(os.Stderr, "ERROR init-command: %v\n", err)
+				os.Exit(1)
+			}
+		}
+		for _, stmt := range splitSQLStatements(sqlInput) {
+			if err := execBatchStatement(ctx, conn, stmt, skipColNames); err != nil {
+				fmt.Fprintf(os.Stderr, "ERROR: %v\n", err)
+				os.Exit(1)
+			}
+		}
+		return
+	}
 
 	if initCmd != "" {
 		if _, err := db.ExecContext(ctx, initCmd); err != nil {
@@ -116,6 +175,162 @@ func main() {
 
 		execInteractiveSQL(ctx, db, line)
 	}
+}
+
+func parseMyCNFPassword(raw string) string {
+	s := strings.TrimSpace(raw)
+	if len(s) >= 2 && s[0] == '"' && s[len(s)-1] == '"' {
+		inner := s[1 : len(s)-1]
+		var b strings.Builder
+		b.Grow(len(inner))
+		for i := 0; i < len(inner); i++ {
+			if inner[i] != '\\' || i+1 >= len(inner) {
+				b.WriteByte(inner[i])
+				continue
+			}
+			i++
+			switch inner[i] {
+			case 'n':
+				b.WriteByte('\n')
+			case 'r':
+				b.WriteByte('\r')
+			case 't':
+				b.WriteByte('\t')
+			case '"', '\\':
+				b.WriteByte(inner[i])
+			default:
+				b.WriteByte(inner[i])
+			}
+		}
+		return b.String()
+	}
+	if len(s) >= 2 && s[0] == '\'' && s[len(s)-1] == '\'' {
+		return s[1 : len(s)-1]
+	}
+	if idx := strings.IndexAny(s, "#;"); idx >= 0 {
+		s = strings.TrimSpace(s[:idx])
+	}
+	return s
+}
+
+func splitSQLStatements(input string) []string {
+	var stmts []string
+	var cur strings.Builder
+	var quote byte
+	for i := 0; i < len(input); i++ {
+		ch := input[i]
+		if quote != 0 {
+			cur.WriteByte(ch)
+			if ch == '\\' && i+1 < len(input) {
+				i++
+				cur.WriteByte(input[i])
+				continue
+			}
+			if ch == quote {
+				if i+1 < len(input) && input[i+1] == quote {
+					i++
+					cur.WriteByte(input[i])
+				} else {
+					quote = 0
+				}
+			}
+			continue
+		}
+		if ch == '\'' || ch == '"' {
+			quote = ch
+			cur.WriteByte(ch)
+			continue
+		}
+		if ch == ';' {
+			if t := strings.TrimSpace(cur.String()); t != "" {
+				stmts = append(stmts, t)
+			}
+			cur.Reset()
+			continue
+		}
+		cur.WriteByte(ch)
+	}
+	if t := strings.TrimSpace(cur.String()); t != "" {
+		stmts = append(stmts, t)
+	}
+	return stmts
+}
+
+func isQueryStatement(stmt string) bool {
+	upper := strings.ToUpper(strings.TrimSpace(stmt))
+	if strings.HasPrefix(upper, "EXPLAIN PLAN FOR") {
+		return false
+	}
+	for _, p := range []string{"SELECT", "SHOW", "DESC", "DESCRIBE", "EXPLAIN", "WITH"} {
+		if strings.HasPrefix(upper, p) {
+			return true
+		}
+	}
+	return false
+}
+
+func execBatchStatement(ctx context.Context, conn *sql.Conn, stmt string, skipColNames bool) error {
+	if !isQueryStatement(stmt) {
+		_, err := conn.ExecContext(ctx, stmt)
+		return err
+	}
+	rows, err := conn.QueryContext(ctx, stmt)
+	if err != nil {
+		return err
+	}
+	defer rows.Close()
+
+	cols, err := rows.Columns()
+	if err != nil {
+		return err
+	}
+	if !skipColNames && len(cols) > 0 {
+		fmt.Println(strings.Join(cols, "\t"))
+	}
+
+	vals := make([]sql.RawBytes, len(cols))
+	ptrs := make([]any, len(cols))
+	for i := range vals {
+		ptrs[i] = &vals[i]
+	}
+
+	for rows.Next() {
+		if err := rows.Scan(ptrs...); err != nil {
+			return err
+		}
+		rowStr := make([]string, len(cols))
+		for i, b := range vals {
+			if b == nil {
+				rowStr[i] = `\N`
+			} else {
+				rowStr[i] = escapeBatchField(string(b))
+			}
+		}
+		fmt.Println(strings.Join(rowStr, "\t"))
+	}
+	return rows.Err()
+}
+
+func escapeBatchField(s string) string {
+	var b strings.Builder
+	b.Grow(len(s))
+	for i := 0; i < len(s); i++ {
+		switch s[i] {
+		case '\\':
+			b.WriteString(`\\`)
+		case '\t':
+			b.WriteString(`\t`)
+		case '\n':
+			b.WriteString(`\n`)
+		case '\r':
+			b.WriteString(`\r`)
+		case 0:
+			b.WriteString(`\0`)
+		default:
+			b.WriteByte(s[i])
+		}
+	}
+	return b.String()
 }
 
 func execInteractiveSQL(ctx context.Context, db *sql.DB, query string) {

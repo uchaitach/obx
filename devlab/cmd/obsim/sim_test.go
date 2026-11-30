@@ -2,12 +2,14 @@ package main
 
 import (
 	"context"
+	"database/sql"
 	"net"
 	"net/http/httptest"
 	"strings"
 	"sync/atomic"
 	"testing"
 
+	_ "github.com/go-sql-driver/mysql"
 	"obtool/internal/ob"
 	"obtool/internal/ocp"
 )
@@ -89,25 +91,40 @@ func TestSimOCPandMySQLProtocolEndToEnd(t *testing.T) {
 		t.Fatal(err)
 	}
 	defer dbPay.Close()
-	users, err := ob.ListUsersInTenant(ctx, dbPay, "mysql")
+	users, err := ob.ListUsersInTenant(ctx, ob.WrapSQLDB(dbPay), "mysql")
 	if err != nil || len(users) != 3 {
 		t.Fatalf("ListUsersInTenant mismatch: %+v err=%v", users, err)
 	}
-	th := ob.CheckLockoutThreshold(ctx, dbPay, "mysql")
+	th := ob.CheckLockoutThreshold(ctx, ob.WrapSQLDB(dbPay), "mysql")
 	if th != 5 {
 		t.Fatalf("expected lockout threshold 5, got %d", th)
 	}
 
 	// Lockout trigger check on t_pay_14 (threshold=4)
 	for i := 0; i < 4; i++ {
-		_ = ob.PingCredential(ctx, "127.0.0.1", port, "ro_strict", "t_pay_14", "aptv4", "WrongPwd")
+		_ = ob.PingCredential(ctx, "127.0.0.1", port, "ro_strict", "t_pay_14", "aptv4", "mysql", "WrongPwd")
 	}
-	errLock := ob.PingCredential(ctx, "127.0.0.1", port, "ro_strict", "t_pay_14", "aptv4", "RoPool#1")
+	errLock := ob.PingCredential(ctx, "127.0.0.1", port, "ro_strict", "t_pay_14", "aptv4", "mysql", "RoPool#1")
 	if errLock == nil || !strings.Contains(errLock.Error(), "locked") {
 		t.Fatalf("expected Account is locked after 4 failures, got %v", errLock)
 	}
 	state.ResetLocks()
-	if err := ob.PingCredential(ctx, "127.0.0.1", port, "ro_strict", "t_pay_14", "aptv4", "RoPool#1"); err != nil {
+	if err := ob.PingCredential(ctx, "127.0.0.1", port, "ro_strict", "t_pay_14", "aptv4", "mysql", "RoPool#1"); err != nil {
 		t.Fatalf("expected login success after ResetLocks, got %v", err)
+	}
+
+	// 5. Verify Oracle tenant rejects plain Go MySQL driver and accepts libobclient attribute
+	_, oraRejectErr := ob.OpenDB(ctx, "127.0.0.1", port, "SYS", "t_ora_01", "aptv4", "AdmPool#1", "")
+	if oraRejectErr == nil || !strings.Contains(oraRejectErr.Error(), "Oracle tenant for current client driver is not supported") {
+		t.Fatalf("expected plain driver to be rejected on Oracle tenant, got: %v", oraRejectErr)
+	}
+	oraDSN := ob.BuildDSN("127.0.0.1", port, "SYS", "t_ora_01", "aptv4", "AdmPool#1", "") + "&connectionAttributes=_client_name:libobclient"
+	dbOra, err := sql.Open("mysql", oraDSN)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer dbOra.Close()
+	if err := dbOra.PingContext(ctx); err != nil {
+		t.Fatalf("expected libobclient connection attribute to succeed on Oracle tenant, got: %v", err)
 	}
 }

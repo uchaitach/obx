@@ -2,7 +2,6 @@ package provision
 
 import (
 	"context"
-	"database/sql"
 	"fmt"
 	"math"
 	"strconv"
@@ -207,12 +206,20 @@ func diffClusterBaseline(ctx context.Context, st *store.Store, v *vault.Vault, r
 	if err != nil {
 		return nil, err
 	}
-	db, err := ob.OpenDB(ctx, c.OBProxyHost, c.OBProxyPort, sysUser, "sys", c.ClusterName, sysPwd, "")
+	sess, err := ob.OpenSession(ctx, ob.ConnConfig{
+		Host:        c.OBProxyHost,
+		Port:        c.OBProxyPort,
+		ClusterName: c.ClusterName,
+		TenantName:  "sys",
+		CompatMode:  "mysql",
+		Username:    sysUser,
+		Password:    sysPwd,
+	})
 	sysPwd = ""
 	if err != nil {
 		return nil, fmt.Errorf("连接集群 %s sys 租户失败: %w", c.ClusterName, err)
 	}
-	defer db.Close()
+	defer sess.Close()
 
 	obMajor := ob.ParseMajorVersion(c.OBVersion)
 	resp := &protocol.BaselineDiffResp{
@@ -227,7 +234,7 @@ func diffClusterBaseline(ctx context.Context, st *store.Store, v *vault.Vault, r
 		if it.ItemKind != "cluster_param" {
 			continue
 		}
-		live := queryOBParameter(ctx, db, obMajor, it.ParamName, "CLUSTER")
+		live := queryOBParameter(ctx, sess, obMajor, "mysql", it.ParamName, "CLUSTER")
 		item := evaluateDiffItem(it, live)
 		resp.Items = append(resp.Items, item)
 		accumulateDiffCounters(resp, item, &fixLines, &rollbackLines)
@@ -288,12 +295,20 @@ func diffTenantBaseline(ctx context.Context, st *store.Store, v *vault.Vault, re
 	if err != nil {
 		return nil, err
 	}
-	db, err := ob.OpenDB(ctx, c.OBProxyHost, c.OBProxyPort, user, t.TenantName, c.ClusterName, pwd, "")
+	sess, err := ob.OpenSession(ctx, ob.ConnConfig{
+		Host:        c.OBProxyHost,
+		Port:        c.OBProxyPort,
+		ClusterName: c.ClusterName,
+		TenantName:  t.TenantName,
+		CompatMode:  t.CompatMode,
+		Username:    user,
+		Password:    pwd,
+	})
 	pwd = ""
 	if err != nil {
 		return nil, fmt.Errorf("连接租户 %s/%s (%s) 失败: %w", c.ClusterName, t.TenantName, user, err)
 	}
-	defer db.Close()
+	defer sess.Close()
 
 	obMajor := ob.ParseMajorVersion(c.OBVersion)
 	var fixLines, rollbackLines []string
@@ -301,9 +316,9 @@ func diffTenantBaseline(ctx context.Context, st *store.Store, v *vault.Vault, re
 		var live liveParamValue
 		switch it.ItemKind {
 		case "tenant_param":
-			live = queryOBParameter(ctx, db, obMajor, it.ParamName, "TENANT")
+			live = queryOBParameter(ctx, sess, obMajor, t.CompatMode, it.ParamName, "TENANT")
 		case "global_var":
-			live = queryGlobalVar(ctx, db, it.ParamName)
+			live = queryGlobalVar(ctx, sess, it.ParamName)
 		default:
 			continue
 		}
@@ -418,8 +433,9 @@ func ExecuteBaselineFix(ctx context.Context, cfg *config.Config, st *store.Store
 		return nil, fmt.Errorf("生产环境安全拦截：执行在线修复必须精确输入确认目标 %q", expectedConfirm)
 	}
 
-	var db *sql.DB
+	var sess ob.Session
 	var obMajor int
+	compatMode := "mysql"
 	if scope == "cluster" {
 		c, err := st.GetClusterByName(req.ClusterName)
 		if err != nil || c == nil {
@@ -429,7 +445,15 @@ func ExecuteBaselineFix(ctx context.Context, cfg *config.Config, st *store.Store
 		if err != nil {
 			return nil, err
 		}
-		db, err = ob.OpenDB(ctx, c.OBProxyHost, c.OBProxyPort, sysUser, "sys", c.ClusterName, sysPwd, "")
+		sess, err = ob.OpenSession(ctx, ob.ConnConfig{
+			Host:        c.OBProxyHost,
+			Port:        c.OBProxyPort,
+			ClusterName: c.ClusterName,
+			TenantName:  "sys",
+			CompatMode:  "mysql",
+			Username:    sysUser,
+			Password:    sysPwd,
+		})
 		sysPwd = ""
 		if err != nil {
 			return nil, fmt.Errorf("连接集群 %s sys 管理员失败: %w", c.ClusterName, err)
@@ -440,18 +464,27 @@ func ExecuteBaselineFix(ctx context.Context, cfg *config.Config, st *store.Store
 		if err != nil || t == nil || c == nil {
 			return nil, fmt.Errorf("租户 %s/%s 不存在", req.ClusterName, req.TenantName)
 		}
+		compatMode = t.CompatMode
 		adminUser, adminPwd, err := decryptTenantUserForBaseline(st, v, c, t, true)
 		if err != nil {
 			return nil, err
 		}
-		db, err = ob.OpenDB(ctx, c.OBProxyHost, c.OBProxyPort, adminUser, t.TenantName, c.ClusterName, adminPwd, "")
+		sess, err = ob.OpenSession(ctx, ob.ConnConfig{
+			Host:        c.OBProxyHost,
+			Port:        c.OBProxyPort,
+			ClusterName: c.ClusterName,
+			TenantName:  t.TenantName,
+			CompatMode:  t.CompatMode,
+			Username:    adminUser,
+			Password:    adminPwd,
+		})
 		adminPwd = ""
 		if err != nil {
 			return nil, fmt.Errorf("连接租户 %s/%s 管理员失败: %w", c.ClusterName, t.TenantName, err)
 		}
 		obMajor = ob.ParseMajorVersion(c.OBVersion)
 	}
-	defer db.Close()
+	defer sess.Close()
 
 	resp := &protocol.BaselineFixResp{
 		Scope:        scope,
@@ -479,7 +512,7 @@ func ExecuteBaselineFix(ctx context.Context, cfg *config.Config, st *store.Store
 				resp.Results = append(resp.Results, res)
 				continue
 			}
-			live = queryOBParameter(ctx, db, obMajor, sel.ParamName, "CLUSTER")
+			live = queryOBParameter(ctx, sess, obMajor, compatMode, sel.ParamName, "CLUSTER")
 		case "tenant_param":
 			if scope != "tenant" {
 				res.Status = "blocked"
@@ -488,7 +521,7 @@ func ExecuteBaselineFix(ctx context.Context, cfg *config.Config, st *store.Store
 				resp.Results = append(resp.Results, res)
 				continue
 			}
-			live = queryOBParameter(ctx, db, obMajor, sel.ParamName, "TENANT")
+			live = queryOBParameter(ctx, sess, obMajor, compatMode, sel.ParamName, "TENANT")
 		case "global_var":
 			if scope != "tenant" {
 				res.Status = "blocked"
@@ -497,7 +530,7 @@ func ExecuteBaselineFix(ctx context.Context, cfg *config.Config, st *store.Store
 				resp.Results = append(resp.Results, res)
 				continue
 			}
-			live = queryGlobalVar(ctx, db, sel.ParamName)
+			live = queryGlobalVar(ctx, sess, sel.ParamName)
 			resp.HasGlobalVar = true
 		default:
 			res.Status = "blocked"
@@ -525,7 +558,7 @@ func ExecuteBaselineFix(ctx context.Context, cfg *config.Config, st *store.Store
 		res.FixSQL = fixSQL
 		res.RollbackSQL = rbSQL
 
-		if _, err := db.ExecContext(ctx, fixSQL); err != nil {
+		if _, err := sess.Exec(ctx, fixSQL); err != nil {
 			res.Status = "failed"
 			res.Message = fmt.Sprintf("执行失败: %v", err)
 			resp.Failed++
@@ -537,11 +570,11 @@ func ExecuteBaselineFix(ctx context.Context, cfg *config.Config, st *store.Store
 		var after liveParamValue
 		switch sel.ItemKind {
 		case "cluster_param":
-			after = queryOBParameter(ctx, db, obMajor, sel.ParamName, "CLUSTER")
+			after = queryOBParameter(ctx, sess, obMajor, compatMode, sel.ParamName, "CLUSTER")
 		case "tenant_param":
-			after = queryOBParameter(ctx, db, obMajor, sel.ParamName, "TENANT")
+			after = queryOBParameter(ctx, sess, obMajor, compatMode, sel.ParamName, "TENANT")
 		case "global_var":
-			after = queryGlobalVar(ctx, db, sel.ParamName)
+			after = queryGlobalVar(ctx, sess, sel.ParamName)
 		}
 		res.ActualAfter = after.Value
 		res.Verified = after.Found && ValuesEquivalent(sel.ExpectedValue, after.Value)
@@ -675,40 +708,43 @@ func formatSQLScript(title, cluster, tenant, baseline string, lines []string) st
 	return sb.String()
 }
 
-func queryOBParameter(ctx context.Context, db *sql.DB, obMajor int, name, scope string) liveParamValue {
+func queryOBParameter(ctx context.Context, sess ob.Session, obMajor int, compatMode, name, scope string) liveParamValue {
 	safe := strings.ReplaceAll(strings.TrimSpace(name), "'", "''")
+	isOracle := ob.IsOracleCompat(compatMode)
 	if obMajor >= 4 {
-		var val, editLevel sql.NullString
 		q := fmt.Sprintf(`SELECT VALUE, EDIT_LEVEL FROM oceanbase.GV$OB_PARAMETERS WHERE NAME = '%s' LIMIT 1`, safe)
-		if scope != "" {
+		if isOracle {
+			q = fmt.Sprintf(`SELECT VALUE, EDIT_LEVEL FROM GV$OB_PARAMETERS WHERE NAME = '%s' AND ROWNUM = 1`, safe)
+			if scope != "" {
+				q = fmt.Sprintf(`SELECT VALUE, EDIT_LEVEL FROM GV$OB_PARAMETERS WHERE NAME = '%s' AND UPPER(SCOPE) = '%s' AND ROWNUM = 1`, safe, strings.ToUpper(scope))
+			}
+		} else if scope != "" {
 			q = fmt.Sprintf(`SELECT VALUE, EDIT_LEVEL FROM oceanbase.GV$OB_PARAMETERS WHERE NAME = '%s' AND UPPER(SCOPE) = '%s' LIMIT 1`, safe, strings.ToUpper(scope))
 		}
-		if err := db.QueryRowContext(ctx, q).Scan(&val, &editLevel); err == nil && val.Valid {
-			el := strings.TrimSpace(editLevel.String)
-			if el == "" {
-				el = "DYNAMIC_EFFECTIVE"
+		if res, err := sess.Query(ctx, q); err == nil && len(res.Rows) > 0 && len(res.Rows[0]) > 0 && res.Rows[0][0].Valid {
+			el := "DYNAMIC_EFFECTIVE"
+			if len(res.Rows[0]) > 1 && res.Rows[0][1].Valid && strings.TrimSpace(res.Rows[0][1].Text) != "" {
+				el = strings.TrimSpace(res.Rows[0][1].Text)
 			}
-			return liveParamValue{Value: val.String, EditLevel: el, Found: true}
+			return liveParamValue{Value: res.Rows[0][0].Text, EditLevel: el, Found: true}
 		}
 		// Fallback without SCOPE filter or without EDIT_LEVEL column
-		var v2 sql.NullString
-		if err := db.QueryRowContext(ctx, fmt.Sprintf(`SELECT VALUE FROM oceanbase.GV$OB_PARAMETERS WHERE NAME = '%s' LIMIT 1`, safe)).Scan(&v2); err == nil && v2.Valid {
-			return liveParamValue{Value: v2.String, EditLevel: "DYNAMIC_EFFECTIVE", Found: true}
+		q2 := fmt.Sprintf(`SELECT VALUE FROM oceanbase.GV$OB_PARAMETERS WHERE NAME = '%s' LIMIT 1`, safe)
+		if isOracle {
+			q2 = fmt.Sprintf(`SELECT VALUE FROM GV$OB_PARAMETERS WHERE NAME = '%s' AND ROWNUM = 1`, safe)
+		}
+		if res, err := sess.Query(ctx, q2); err == nil && len(res.Rows) > 0 && len(res.Rows[0]) > 0 && res.Rows[0][0].Valid {
+			return liveParamValue{Value: res.Rows[0][0].Text, EditLevel: "DYNAMIC_EFFECTIVE", Found: true}
 		}
 	}
 
 	// OB 2.x / 3.x or fallback: SHOW PARAMETERS LIKE '<name>'
-	rows, err := db.QueryContext(ctx, fmt.Sprintf(`SHOW PARAMETERS LIKE '%s'`, safe))
-	if err != nil {
-		return liveParamValue{}
-	}
-	defer rows.Close()
-	cols, err := rows.Columns()
-	if err != nil || len(cols) == 0 {
+	res, err := sess.Query(ctx, fmt.Sprintf(`SHOW PARAMETERS LIKE '%s'`, safe))
+	if err != nil || len(res.Columns) == 0 || len(res.Rows) == 0 {
 		return liveParamValue{}
 	}
 	valIdx, editIdx := -1, -1
-	for i, c := range cols {
+	for i, c := range res.Columns {
 		lc := strings.ToLower(c)
 		if lc == "value" {
 			valIdx = i
@@ -716,31 +752,20 @@ func queryOBParameter(ctx context.Context, db *sql.DB, obMajor int, name, scope 
 			editIdx = i
 		}
 	}
-	if valIdx < 0 {
+	if valIdx < 0 || valIdx >= len(res.Rows[0]) || !res.Rows[0][valIdx].Valid {
 		return liveParamValue{}
 	}
-	if rows.Next() {
-		raw := make([]sql.NullString, len(cols))
-		ptrs := make([]any, len(cols))
-		for i := range raw {
-			ptrs[i] = &raw[i]
-		}
-		if err := rows.Scan(ptrs...); err == nil && raw[valIdx].Valid {
-			el := "DYNAMIC_EFFECTIVE"
-			if editIdx >= 0 && raw[editIdx].Valid && strings.TrimSpace(raw[editIdx].String) != "" {
-				el = strings.TrimSpace(raw[editIdx].String)
-			}
-			return liveParamValue{Value: raw[valIdx].String, EditLevel: el, Found: true}
-		}
+	el := "DYNAMIC_EFFECTIVE"
+	if editIdx >= 0 && editIdx < len(res.Rows[0]) && res.Rows[0][editIdx].Valid && strings.TrimSpace(res.Rows[0][editIdx].Text) != "" {
+		el = strings.TrimSpace(res.Rows[0][editIdx].Text)
 	}
-	return liveParamValue{}
+	return liveParamValue{Value: res.Rows[0][valIdx].Text, EditLevel: el, Found: true}
 }
 
-func queryGlobalVar(ctx context.Context, db *sql.DB, name string) liveParamValue {
+func queryGlobalVar(ctx context.Context, sess ob.Session, name string) liveParamValue {
 	safe := strings.ReplaceAll(strings.TrimSpace(name), "'", "''")
-	var k, v sql.NullString
-	if err := db.QueryRowContext(ctx, fmt.Sprintf(`SHOW GLOBAL VARIABLES LIKE '%s'`, safe)).Scan(&k, &v); err == nil && v.Valid {
-		return liveParamValue{Value: v.String, EditLevel: "DYNAMIC_GLOBAL_VAR", Found: true}
+	if res, err := sess.Query(ctx, fmt.Sprintf(`SHOW GLOBAL VARIABLES LIKE '%s'`, safe)); err == nil && len(res.Rows) > 0 && len(res.Rows[0]) >= 2 && res.Rows[0][1].Valid {
+		return liveParamValue{Value: res.Rows[0][1].Text, EditLevel: "DYNAMIC_GLOBAL_VAR", Found: true}
 	}
 	return liveParamValue{}
 }
