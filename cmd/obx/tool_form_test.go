@@ -84,23 +84,26 @@ func TestValidateToolVersionTagAndOBRange(t *testing.T) {
 }
 
 func TestNoManualNumberPrefixInOptionLabels(t *testing.T) {
-	re := regexp.MustCompile(`Label:\s*(?:"[0-9]+\.\s|fmt\.Sprintf\("[0-9]+\.\s)`)
-	entries, err := filepath.Glob("*.go")
-	if err != nil {
-		t.Fatal(err)
-	}
-	for _, path := range entries {
-		if strings.HasSuffix(path, "_test.go") {
-			continue
-		}
-		raw, err := os.ReadFile(path)
+	re := regexp.MustCompile(`Label:\s*(?:"[0-9]+\.\s|fmt\.Sprintf\("[^\"]*?(?:[0-9]+|%d)\.\s|[^\n]*\+\s*"\.\s")`)
+	patterns := []string{"*.go", filepath.Join("..", "..", "internal", "tui", "*.go")}
+	for _, pat := range patterns {
+		entries, err := filepath.Glob(pat)
 		if err != nil {
 			t.Fatal(err)
 		}
-		lines := strings.Split(string(raw), "\n")
-		for idx, line := range lines {
-			if re.MatchString(line) {
-				t.Fatalf("%s:%d contains manual number prefix in Option Label (tui.SelectOne adds numbering automatically): %s", path, idx+1, strings.TrimSpace(line))
+		for _, path := range entries {
+			if strings.HasSuffix(path, "_test.go") {
+				continue
+			}
+			raw, err := os.ReadFile(path)
+			if err != nil {
+				t.Fatal(err)
+			}
+			lines := strings.Split(string(raw), "\n")
+			for idx, line := range lines {
+				if re.MatchString(line) {
+					t.Fatalf("%s:%d contains manual number prefix in Option Label (tui.SelectOne adds numbering automatically): %s", path, idx+1, strings.TrimSpace(line))
+				}
 			}
 		}
 	}

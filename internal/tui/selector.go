@@ -5,6 +5,7 @@ import (
 	"fmt"
 	"io"
 	"os"
+	"regexp"
 	"strconv"
 	"strings"
 
@@ -59,11 +60,17 @@ func IsShellMode() bool {
 // Option represents an item in a unified inline TUI / shell selection list or table.
 type Option struct {
 	ID         string
-	Label      string
+	Label      string // Display title; selector auto-renders numbering for non-table lists, so callers must not prepend "1. "
 	Detail     string
 	Columns    []string // optional structured columns for table alignment
 	SearchText string
 	IsAction   bool // highlights [+ Add / Action] rows
+}
+
+var leadingNumPrefixRe = regexp.MustCompile(`^[0-9]+\.\s+`)
+
+func stripLeadingNumberPrefix(label string) string {
+	return leadingNumPrefixRe.ReplaceAllString(label, "")
 }
 
 func (o Option) matchText() string {
@@ -160,7 +167,7 @@ func computeSelectorLayout(headers []string, opts []Option, maxRowWidth int, wit
 	rows := make([][]string, 0, len(opts))
 	hasDetail := false
 	for i, o := range opts {
-		lbl := o.Label
+		lbl := stripLeadingNumberPrefix(o.Label)
 		if withNumPrefix && i < 9 {
 			lbl = fmt.Sprintf("%d. %s", i+1, lbl)
 		} else if withNumPrefix {
@@ -233,9 +240,9 @@ func selectTableShell(in io.Reader, out io.Writer, title, subtitle string, heade
 						fmt.Fprintf(out, "  %2d) %s\n", i+1, o.Label)
 					}
 				} else if len(colWidths) >= 2 && o.Detail != "" {
-					fmt.Fprintf(out, "  %2d) %s   %s\n", i+1, PadRight(o.Label, colWidths[0]), TruncateWidth(o.Detail, colWidths[1]))
+					fmt.Fprintf(out, "  %2d) %s   %s\n", i+1, PadRight(stripLeadingNumberPrefix(o.Label), colWidths[0]), TruncateWidth(o.Detail, colWidths[1]))
 				} else {
-					fmt.Fprintf(out, "  %2d) %s\n", i+1, o.Label)
+					fmt.Fprintf(out, "  %2d) %s\n", i+1, stripLeadingNumberPrefix(o.Label))
 				}
 			}
 		}
@@ -525,6 +532,7 @@ func (m selectorModel) View() string {
 			// 2-column or action row with uniform display-width padding on both selected & unselected states
 			lbl := o.Label
 			if withNum && !isTable {
+				lbl = stripLeadingNumberPrefix(lbl)
 				if i < 9 {
 					lbl = fmt.Sprintf("%d. %s", i+1, lbl)
 				} else {

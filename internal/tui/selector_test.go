@@ -358,3 +358,50 @@ func TestPromptInputEditClearValidateAndQuitClear(t *testing.T) {
 		t.Fatalf("expected clean empty exit view on Esc")
 	}
 }
+
+func TestStripLeadingNumberPrefixAndNoDoubleNumbering(t *testing.T) {
+	cases := []struct {
+		in   string
+		want string
+	}{
+		{in: "1. 安装根目录", want: "安装根目录"},
+		{in: "12.  多空格字段", want: "多空格字段"},
+		{in: "4.3.5", want: "4.3.5"},
+		{in: "2.x,3.x", want: "2.x,3.x"},
+		{in: "3.x", want: "3.x"},
+		{in: "2.x", want: "2.x"},
+	}
+	for _, tc := range cases {
+		if got := stripLeadingNumberPrefix(tc.in); got != tc.want {
+			t.Fatalf("stripLeadingNumberPrefix(%q) = %q, want %q", tc.in, got, tc.want)
+		}
+	}
+
+	opts := []Option{
+		{ID: "dir", Label: "1. 安装根目录: /opt/dumper", Detail: "测试细节"},
+		{ID: "ver", Label: "2.x,3.x", Detail: "版本号不被剥离"},
+	}
+	m := newSelectorModel("测试标题", "", nil, opts, false)
+	v := m.View()
+	if strings.Contains(v, "1. 1.") {
+		t.Fatalf("View rendered duplicate number prefix:\n%s", v)
+	}
+	if !strings.Contains(v, "1. 安装根目录: /opt/dumper") {
+		t.Fatalf("expected stripped label with single numbering in View:\n%s", v)
+	}
+	if !strings.Contains(v, "2. 2.x,3.x") {
+		t.Fatalf("expected version label preserved in View:\n%s", v)
+	}
+
+	var shellOut bytes.Buffer
+	chosen, err := selectOneShell(strings.NewReader("1\n"), &shellOut, "测试标题", "", opts, false)
+	if err != nil || chosen == nil || chosen.ID != "dir" {
+		t.Fatalf("selectOneShell unexpected result: chosen=%+v err=%v", chosen, err)
+	}
+	if strings.Contains(shellOut.String(), "1) 1.") {
+		t.Fatalf("selectOneShell rendered duplicate number prefix:\n%s", shellOut.String())
+	}
+	if !strings.Contains(shellOut.String(), " 1) 安装根目录: /opt/dumper") {
+		t.Fatalf("expected stripped label in selectOneShell output:\n%s", shellOut.String())
+	}
+}
