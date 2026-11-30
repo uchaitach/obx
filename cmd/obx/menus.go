@@ -342,8 +342,8 @@ func interactiveSetClusterEndpoint(ctx context.Context, cli *client.Client, clus
 	notice := ""
 	for {
 		opts := []tui.Option{
-			{ID: "host", Label: "1. OBProxy VIP / 域名: " + firstNonEmptyStr(host, "<必填>"), Detail: "新的 OBProxy 接入地址"},
-			{ID: "port", Label: fmt.Sprintf("2. OBProxy SQL 端口: %d", port), Detail: "默认 2883"},
+			{ID: "host", Label: "OBProxy VIP / 域名: " + firstNonEmptyStr(host, "<必填>"), Detail: "新的 OBProxy 接入地址"},
+			{ID: "port", Label: fmt.Sprintf("OBProxy SQL 端口: %d", port), Detail: "默认 2883"},
 			{ID: "save", Label: "[✓ 确认保存接入地址]", Detail: fmt.Sprintf("将更新为 %s:%d", firstNonEmptyStr(host, "?"), port), IsAction: true},
 		}
 		sub := "选择要修改的字段（Esc 取消返回）"
@@ -405,12 +405,12 @@ func interactiveAddCluster(ctx context.Context, cli *client.Client) (bool, error
 			pwdState = fmt.Sprintf("已输入 (%d 位掩码)", len(req.SysPassword))
 		}
 		opts := []tui.Option{
-			{ID: "name", Label: "1. 集群名称: " + firstNonEmptyStr(req.ClusterName, "<必填>"), Detail: "跳板机本地全局唯一集群标识"},
-			{ID: "host", Label: "2. OBProxy VIP / 地址: " + firstNonEmptyStr(req.OBProxyHost, "<必填>"), Detail: "连接该集群的 OBProxy IP 或域名"},
-			{ID: "port", Label: fmt.Sprintf("3. OBProxy 端口: %d", req.OBProxyPort), Detail: "默认 2883"},
-			{ID: "version", Label: "4. OB 版本: " + req.OBVersion, Detail: "用于导数工具路由匹配（如 4.3.5.0 / 3.2.4.4）"},
-			{ID: "sys_user", Label: "5. sys 租户管理员用户名: " + req.SysUser, Detail: "默认 root"},
-			{ID: "sys_pwd", Label: "6. sys 管理员密码: " + pwdState, Detail: "加密存入 Vault，可留空稍后通过 set-sys 补录"},
+			{ID: "name", Label: "集群名称: " + firstNonEmptyStr(req.ClusterName, "<必填>"), Detail: "跳板机本地全局唯一集群标识"},
+			{ID: "host", Label: "OBProxy VIP / 地址: " + firstNonEmptyStr(req.OBProxyHost, "<必填>"), Detail: "连接该集群的 OBProxy IP 或域名"},
+			{ID: "port", Label: fmt.Sprintf("OBProxy 端口: %d", req.OBProxyPort), Detail: "默认 2883"},
+			{ID: "version", Label: "OB 版本: " + req.OBVersion, Detail: "用于导数工具路由匹配（如 4.3.5.0 / 3.2.4.4）"},
+			{ID: "sys_user", Label: "sys 租户管理员用户名: " + req.SysUser, Detail: "默认 root"},
+			{ID: "sys_pwd", Label: "sys 管理员密码: " + pwdState, Detail: "加密存入 Vault，可留空稍后通过 set-sys 补录"},
 			{ID: "save", Label: "[✓ 确认注册集群]", Detail: "提交并写入本地元库", IsAction: true},
 		}
 		sub := "点选字段逐项填写或修改（Esc 放弃返回）"
@@ -525,11 +525,11 @@ func interactiveSetClusterSys(ctx context.Context, cli *client.Client, clusterNa
 			verifyLabel = "否（跳过校验离线保存）"
 		}
 		opts := []tui.Option{
-			{ID: "sys_user", Label: "1. sys 管理员用户名: " + sysUser, Detail: "默认 root"},
-			{ID: "sys_pwd", Label: "2. sys 管理员密码: " + sysPwdState, Detail: "留空则不更新管理员密码"},
-			{ID: "ro_user", Label: "3. sys 自定义只读账号名: " + roUserLabel, Detail: "可选，如 view"},
-			{ID: "ro_pwd", Label: "4. sys 只读账号密码: " + roPwdState, Detail: "填写只读账号名后生效"},
-			{ID: "verify", Label: "5. 保存前连库校验: " + verifyLabel, Detail: "按 Enter 原地切换 是 / 否"},
+			{ID: "sys_user", Label: "sys 管理员用户名: " + sysUser, Detail: "默认 root"},
+			{ID: "sys_pwd", Label: "sys 管理员密码: " + sysPwdState, Detail: "留空则不更新管理员密码"},
+			{ID: "ro_user", Label: "sys 自定义只读账号名: " + roUserLabel, Detail: "可选，如 view"},
+			{ID: "ro_pwd", Label: "sys 只读账号密码: " + roPwdState, Detail: "填写只读账号名后生效"},
+			{ID: "verify", Label: "保存前连库校验: " + verifyLabel, Detail: "按 Enter 原地切换 是 / 否"},
 			{ID: "save", Label: "[✓ 确认保存 sys 凭证]", Detail: "写入本地 Vault 密文", IsAction: true},
 		}
 		sub := "可仅更新管理员或只读账号（Esc 放弃返回）"

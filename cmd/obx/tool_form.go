@@ -215,25 +215,21 @@ func runToolFormPanel(ctx context.Context, cli *client.Client, initial *protocol
 		var opts []tui.Option
 		opts = append(opts, tui.Option{
 			ID:     "install_dir",
-			Label:  "1. 安装根目录: " + dirLabel,
+			Label:  "安装根目录: " + dirLabel,
 			Detail: dirDetail,
 		})
 		if !editMode {
 			opts = append(opts, tui.Option{
 				ID:     "version_tag",
-				Label:  "2. 版本标签: " + tagLabel,
+				Label:  "版本标签: " + tagLabel,
 				Detail: "用于版本路由与参数适配（含版本号如 v3.2.0 / 4.3.5 / v5.0.0，填目录后自动探测）",
 			})
 		}
 		if tv.ToolKind == "ob-loader-dumper" {
 			jhLabel := firstNonEmptyStr(tv.JavaHome, "使用系统默认 JDK")
-			stepNo := "3"
-			if editMode {
-				stepNo = "2"
-			}
 			opts = append(opts, tui.Option{
 				ID:     "java_home",
-				Label:  stepNo + ". 专用 JAVA_HOME: " + jhLabel,
+				Label:  "专用 JAVA_HOME: " + jhLabel,
 				Detail: "留空使用系统默认 java，老版本导数工具可指定专用 JDK 8 目录",
 			})
 		}
