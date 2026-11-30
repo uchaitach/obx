@@ -12,6 +12,8 @@ security:
   reveal_burn_seconds: 30                     # TUI 阅后即焚倒计时
   allow_manual_pwd_for_unmanaged_in_test: true
   max_onboard_probe_attempts: 3               # 防锁号单账号最大探测上限
+  allow_operator_load_in_prod: false          # 生产环境默认仅限 admin 导入（true 可放开 operator）
+  quick_export_max_rows: 100000               # 轻量快导安全行数上限（超限自动引导专业 obdumper）
 
 os_role_mapping:
   admin:

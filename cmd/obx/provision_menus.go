@@ -1042,7 +1042,7 @@ func runBaselineManagerMenu(ctx context.Context, cli *client.Client) error {
 		case sel.ID == "action:new":
 			scopeSel, err := tui.SelectOne("选择基线作用域", "", []tui.Option{
 				{ID: "tenant", Label: "租户参数与全局变量基线 (tenant)", Detail: "按 OB版本 × 模式(mysql/oracle) × 场景(TP/AP)"},
-				{ID: "cluster", Label: "集群参数基线 (cluster)", Detail: "按 OB版本 录入集群级参数（预留新集群参数标准化）"},
+				{ID: "cluster", Label: "集群参数基线 (cluster)", Detail: "按 OB版本 维护集群级参数，用于集群漂移巡检与对齐修复"},
 			}, false)
 			if err != nil || scopeSel == nil {
 				continue

@@ -179,7 +179,7 @@ func defaultBaselineProfiles() []protocol.BaselineProfileInfo {
 				CompatMode:   "common",
 				WorkloadType: "common",
 				IsDefault:    true,
-				Description:  fmt.Sprintf("OB %s 集群参数标准基线（预留新集群参数标准化使用）", ver),
+				Description:  fmt.Sprintf("OB %s 集群参数标准基线（用于集群参数巡检与对齐）", ver),
 				Items:        clusterCommon,
 			},
 			protocol.BaselineProfileInfo{

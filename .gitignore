@@ -7,3 +7,11 @@ devlab/bin/
 .DS_Store
 failed_plan.yaml
 onboard_plan.yaml
+logs/
+*.log
+run/
+.env
+.env.*
+!.env.example
+*.local.*
+*.pem
