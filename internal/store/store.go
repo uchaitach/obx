@@ -55,6 +55,10 @@ func Open(dbPath string) (*Store, error) {
 		_ = db.Close()
 		return nil, fmt.Errorf("seed provision defaults: %w", err)
 	}
+	if err := s.seedGovernanceDefaults(); err != nil {
+		_ = db.Close()
+		return nil, fmt.Errorf("seed governance defaults: %w", err)
+	}
 	return s, nil
 }
 

@@ -208,4 +208,30 @@ CREATE TABLE IF NOT EXISTS provision_jobs (
     created_at      DATETIME NOT NULL DEFAULT CURRENT_TIMESTAMP,
     updated_at      DATETIME NOT NULL DEFAULT CURRENT_TIMESTAMP
 );
+
+CREATE TABLE IF NOT EXISTS global_filter_rules (
+    id          INTEGER PRIMARY KEY AUTOINCREMENT,
+    rule_kind   TEXT NOT NULL CHECK (rule_kind IN ('system_user', 'system_db')),
+    compat_mode TEXT NOT NULL DEFAULT 'all' CHECK (compat_mode IN ('all', 'mysql', 'oracle')),
+    pattern     TEXT NOT NULL,
+    enabled     INTEGER NOT NULL DEFAULT 1,
+    is_builtin  INTEGER NOT NULL DEFAULT 0,
+    remark      TEXT NOT NULL DEFAULT '',
+    created_at  DATETIME NOT NULL DEFAULT CURRENT_TIMESTAMP,
+    updated_at  DATETIME NOT NULL DEFAULT CURRENT_TIMESTAMP,
+    UNIQUE(rule_kind, compat_mode, pattern)
+);
+
+CREATE TABLE IF NOT EXISTS account_role_rules (
+    id          INTEGER PRIMARY KEY AUTOINCREMENT,
+    role_type   TEXT NOT NULL CHECK (role_type IN ('sync', 'monitor', 'archive', 'readonly', 'biz')),
+    pattern     TEXT NOT NULL,
+    priority    INTEGER NOT NULL DEFAULT 50,
+    enabled     INTEGER NOT NULL DEFAULT 1,
+    is_builtin  INTEGER NOT NULL DEFAULT 0,
+    remark      TEXT NOT NULL DEFAULT '',
+    created_at  DATETIME NOT NULL DEFAULT CURRENT_TIMESTAMP,
+    updated_at  DATETIME NOT NULL DEFAULT CURRENT_TIMESTAMP,
+    UNIQUE(role_type, pattern)
+);
 `

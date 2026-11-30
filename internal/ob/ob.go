@@ -163,8 +163,9 @@ func CheckLockoutThreshold(ctx context.Context, sess Session, compatMode string)
 }
 
 func ListUsersInTenant(ctx context.Context, sess Session, compatMode string) ([]DiscoveredUser, error) {
+	policy := GetGovernancePolicy()
 	if IsOracleCompat(compatMode) {
-		res, err := sess.Query(ctx, `SELECT USERNAME FROM ALL_USERS WHERE USERNAME NOT IN ('SYS', 'PUBLIC', 'ORAAUDITOR', 'LBACSYS') ORDER BY USERNAME`)
+		res, err := sess.Query(ctx, `SELECT USERNAME FROM ALL_USERS ORDER BY USERNAME`)
 		if err != nil {
 			return nil, err
 		}
@@ -174,48 +175,83 @@ func ListUsersInTenant(ctx context.Context, sess Session, compatMode string) ([]
 				continue
 			}
 			u := row[0].String()
+			if u == "" {
+				continue
+			}
+			if filtered, _ := policy.ShouldFilterUser("oracle", u); filtered {
+				continue
+			}
+			role, _ := ClassifyUserRoleWithPolicy(u, "", policy)
 			out = append(out, DiscoveredUser{
 				Username:      u,
-				SuggestedRole: ClassifyUserRole(u, ""),
+				SuggestedRole: role,
 			})
 		}
 		return out, nil
 	}
 
-	res, err := sess.Query(ctx, `SELECT DISTINCT User FROM mysql.user WHERE User NOT IN ('root', 'oceanbase', 'OBProxy', '') ORDER BY User`)
+	res, err := sess.Query(ctx, `SELECT User, Host FROM mysql.user WHERE User != '' ORDER BY User, Host`)
 	if err != nil {
 		return nil, err
 	}
 
 	var users []string
+	hostsByUser := make(map[string][]string)
 	for _, row := range res.Rows {
 		if len(row) == 0 {
 			continue
 		}
-		users = append(users, row[0].String())
+		u := row[0].String()
+		if u == "" {
+			continue
+		}
+		host := "%"
+		if len(row) >= 2 && strings.TrimSpace(row[1].String()) != "" {
+			host = strings.TrimSpace(row[1].String())
+		}
+		if _, seen := hostsByUser[u]; !seen {
+			users = append(users, u)
+		}
+		hostsByUser[u] = append(hostsByUser[u], host)
 	}
 
 	var out []DiscoveredUser
 	for _, u := range users {
-		privSummary := fetchMySQLGrantSummary(ctx, sess, u)
+		if filtered, _ := policy.ShouldFilterUser("mysql", u); filtered {
+			continue
+		}
+		privSummary := fetchMySQLGrantSummary(ctx, sess, u, hostsByUser[u])
+		role, _ := ClassifyUserRoleWithPolicy(u, privSummary, policy)
 		out = append(out, DiscoveredUser{
 			Username:         u,
-			SuggestedRole:    ClassifyUserRole(u, privSummary),
+			SuggestedRole:    role,
 			PrivilegeSummary: privSummary,
 		})
 	}
 	return out, nil
 }
 
-func fetchMySQLGrantSummary(ctx context.Context, sess Session, username string) string {
-	res, err := sess.Query(ctx, fmt.Sprintf("SHOW GRANTS FOR '%s'@'%%'", strings.ReplaceAll(username, "'", "")))
-	if err != nil {
-		return ""
+func fetchMySQLGrantSummary(ctx context.Context, sess Session, username string, hosts []string) string {
+	if len(hosts) == 0 {
+		hosts = []string{"%"}
 	}
+	safeUser := strings.ReplaceAll(username, "'", "''")
+	seen := make(map[string]bool)
 	var grants []string
-	for _, row := range res.Rows {
-		if len(row) > 0 {
-			grants = append(grants, row[0].String())
+	for _, h := range hosts {
+		safeHost := strings.ReplaceAll(h, "'", "''")
+		res, err := sess.Query(ctx, fmt.Sprintf("SHOW GRANTS FOR '%s'@'%s'", safeUser, safeHost))
+		if err != nil {
+			continue
+		}
+		for _, row := range res.Rows {
+			if len(row) > 0 {
+				g := row[0].String()
+				if g != "" && !seen[g] {
+					seen[g] = true
+					grants = append(grants, g)
+				}
+			}
 		}
 	}
 	return strings.Join(grants, "; ")
@@ -223,27 +259,6 @@ func fetchMySQLGrantSummary(ctx context.Context, sess Session, username string) 
 
 // ClassifyUserRole infers a standard role label from grant characteristics and username patterns.
 func ClassifyUserRole(username, privSummary string) string {
-	upperPriv := strings.ToUpper(privSummary)
-	lowerName := strings.ToLower(username)
-
-	if lowerName == "root" || lowerName == "sys" || strings.Contains(upperPriv, "ALL PRIVILEGES") {
-		return "admin"
-	}
-	if strings.Contains(upperPriv, "REPLICATION") || strings.HasPrefix(lowerName, "sync") || strings.Contains(lowerName, "_sync") {
-		return "sync"
-	}
-	if strings.HasPrefix(lowerName, "mon") || strings.Contains(lowerName, "monitor") {
-		return "monitor"
-	}
-	if strings.HasPrefix(lowerName, "arch") || strings.Contains(lowerName, "archive") {
-		return "archive"
-	}
-	hasWrite := strings.Contains(upperPriv, "INSERT") || strings.Contains(upperPriv, "UPDATE") || strings.Contains(upperPriv, "DELETE")
-	if hasWrite {
-		return "biz"
-	}
-	if strings.Contains(upperPriv, "SELECT") || strings.HasPrefix(lowerName, "ro") || strings.Contains(lowerName, "view") || strings.Contains(lowerName, "read") {
-		return "readonly"
-	}
-	return "biz"
+	role, _ := ClassifyUserRoleWithPolicy(username, privSummary, GetGovernancePolicy())
+	return role
 }

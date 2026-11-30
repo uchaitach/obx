@@ -146,9 +146,11 @@ func buildRootCmd() *cobra.Command {
 	ocpCmd := buildOCPCmd()
 	clusterCmd := buildClusterCmd()
 	onboardCmd := buildOnboardCmd()
+	filterCmd := buildFilterCmd()
 	ocpCmd.GroupID = "assets"
 	clusterCmd.GroupID = "assets"
 	onboardCmd.GroupID = "assets"
+	filterCmd.GroupID = "assets"
 
 	secretCmd := buildSecretCmd()
 	auditCmd := buildAuditCmd()
@@ -177,7 +179,7 @@ func buildRootCmd() *cobra.Command {
 	baselineCmd.GroupID = "assets"
 
 	root.AddCommand(
-		connCmd, execCmd, dumpCmd, loadCmd, taskCmd, tenantCmd, clusterCmd, ocpCmd, onboardCmd, baselineCmd,
+		connCmd, execCmd, dumpCmd, loadCmd, taskCmd, tenantCmd, clusterCmd, ocpCmd, onboardCmd, filterCmd, baselineCmd,
 		secretCmd, auditCmd, keyCmd, initCmd, upgradeCmd, toolCmd, templateCmd, verCmd,
 	)
 
@@ -190,6 +192,7 @@ func buildRootCmd() *cobra.Command {
 			clusterCmd.Hidden = true
 			ocpCmd.Hidden = true
 			onboardCmd.Hidden = true
+			filterCmd.Hidden = true
 			baselineCmd.Hidden = true
 			secretCmd.Hidden = true
 			keyCmd.Hidden = true

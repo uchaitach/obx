@@ -650,16 +650,18 @@ type ProvisionExecResp struct {
 // --- Safe Data Transfer (Quick Export + Pro obdumper/obloader) & Task Center ---
 
 type InspectDatabasesReq struct {
-	ClusterName   string `json:"cluster_name"`
-	TenantName    string `json:"tenant_name"`
-	AccountTarget string `json:"account_target,omitempty"`
+	ClusterName     string `json:"cluster_name"`
+	TenantName      string `json:"tenant_name"`
+	AccountTarget   string `json:"account_target,omitempty"`
+	IncludeFiltered bool   `json:"include_filtered,omitempty"`
 }
 
 type InspectDatabasesResp struct {
-	ClusterName string   `json:"cluster_name"`
-	TenantName  string   `json:"tenant_name"`
-	CompatMode  string   `json:"compat_mode"`
-	Databases   []string `json:"databases"`
+	ClusterName   string   `json:"cluster_name"`
+	TenantName    string   `json:"tenant_name"`
+	CompatMode    string   `json:"compat_mode"`
+	Databases     []string `json:"databases"`
+	FilteredCount int      `json:"filtered_count,omitempty"`
 }
 
 type DBObjectInfo struct {
@@ -932,4 +934,88 @@ type BaselineFixResp struct {
 	HasGlobalVar    bool                    `json:"has_global_var,omitempty"`
 	Results         []BaselineFixItemResult `json:"results"`
 	RollbackScript  string                  `json:"rollback_script,omitempty"`
+}
+
+// --- Global Filter Rules, Account Role Rules & Existing Inventory Reconcile ---
+
+type GlobalFilterRuleInfo struct {
+	ID         int64  `json:"id"`
+	RuleKind   string `json:"rule_kind"`   // system_user | system_db
+	CompatMode string `json:"compat_mode"` // all | mysql | oracle
+	Pattern    string `json:"pattern"`
+	Enabled    bool   `json:"enabled"`
+	IsBuiltin  bool   `json:"is_builtin"`
+	Remark     string `json:"remark,omitempty"`
+	UpdatedAt  string `json:"updated_at,omitempty"`
+}
+
+type AccountRoleRuleInfo struct {
+	ID        int64  `json:"id"`
+	RoleType  string `json:"role_type"` // sync | monitor | archive | readonly | biz
+	Pattern   string `json:"pattern"`
+	Priority  int    `json:"priority"`
+	Enabled   bool   `json:"enabled"`
+	IsBuiltin bool   `json:"is_builtin"`
+	Remark    string `json:"remark,omitempty"`
+	UpdatedAt string `json:"updated_at,omitempty"`
+}
+
+type UpsertFilterRuleReq struct {
+	RuleKind   string `json:"rule_kind"`
+	CompatMode string `json:"compat_mode"`
+	Pattern    string `json:"pattern"`
+	Remark     string `json:"remark,omitempty"`
+}
+
+type UpsertRoleRuleReq struct {
+	RoleType string `json:"role_type"`
+	Pattern  string `json:"pattern"`
+	Priority int    `json:"priority,omitempty"`
+	Remark   string `json:"remark,omitempty"`
+}
+
+type ToggleRuleReq struct {
+	Enabled bool `json:"enabled"`
+}
+
+type ReconcileAccountsReq struct {
+	ClusterName         string `json:"cluster_name,omitempty"`
+	TenantName          string `json:"tenant_name,omitempty"`
+	DryRun              bool   `json:"dry_run"`
+	IncludeManagedRoles bool   `json:"include_managed_roles,omitempty"`
+}
+
+type ReconcilePruneItem struct {
+	AccountID        int64  `json:"account_id"`
+	ClusterName      string `json:"cluster_name"`
+	TenantName       string `json:"tenant_name"`
+	CompatMode       string `json:"compat_mode"`
+	Username         string `json:"username"`
+	OldRole          string `json:"old_role"`
+	CredentialStatus string `json:"credential_status"`
+	MatchedPattern   string `json:"matched_pattern"`
+}
+
+type ReconcileRoleChangeItem struct {
+	AccountID        int64  `json:"account_id"`
+	ClusterName      string `json:"cluster_name"`
+	TenantName       string `json:"tenant_name"`
+	CompatMode       string `json:"compat_mode"`
+	Username         string `json:"username"`
+	CredentialStatus string `json:"credential_status"`
+	OldRole          string `json:"old_role"`
+	NewRole          string `json:"new_role"`
+	Reason           string `json:"reason"`
+}
+
+type ReconcileAccountsResp struct {
+	DryRun          bool                      `json:"dry_run"`
+	TenantsScanned  int                       `json:"tenants_scanned"`
+	LiveGrantHits   int                       `json:"live_grant_hits"`
+	OfflineFallback int                       `json:"offline_fallback"`
+	PruneItems      []ReconcilePruneItem      `json:"prune_items"`
+	RoleChanges     []ReconcileRoleChangeItem `json:"role_changes"`
+	PrunedCount     int                       `json:"pruned_count"`
+	UpdatedCount    int                       `json:"updated_count"`
+	Warnings        []string                  `json:"warnings,omitempty"`
 }

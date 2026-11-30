@@ -68,7 +68,7 @@ func (s *Server) handleTransferInspectDatabases(w http.ResponseWriter, r *http.R
 	}
 	defer func() { pwd = "" }()
 
-	dbs, err := transfer.InspectDatabases(r.Context(), transfer.DBConnParams{
+	dbs, filteredCount, err := transfer.InspectDatabasesWithOptions(r.Context(), transfer.DBConnParams{
 		Host:        c.OBProxyHost,
 		Port:        c.OBProxyPort,
 		ClusterName: c.ClusterName,
@@ -76,16 +76,17 @@ func (s *Server) handleTransferInspectDatabases(w http.ResponseWriter, r *http.R
 		CompatMode:  t.CompatMode,
 		Username:    acc.Username,
 		Password:    pwd,
-	})
+	}, req.IncludeFiltered)
 	if err != nil {
 		writeError(w, http.StatusBadRequest, fmt.Sprintf("查询数据库列表失败: %v", err))
 		return
 	}
 	writeJSON(w, http.StatusOK, protocol.InspectDatabasesResp{
-		ClusterName: c.ClusterName,
-		TenantName:  t.TenantName,
-		CompatMode:  t.CompatMode,
-		Databases:   dbs,
+		ClusterName:   c.ClusterName,
+		TenantName:    t.TenantName,
+		CompatMode:    t.CompatMode,
+		Databases:     dbs,
+		FilteredCount: filteredCount,
 	})
 }
 

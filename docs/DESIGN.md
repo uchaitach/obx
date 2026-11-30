@@ -307,7 +307,7 @@ obtool/
 1. **入口 A：TUI 批量向导（适合密码统一的老集群）**：
    - 选定集群 → 自动对比现网租户与已纳管台账，列出「未纳管租户」支持一键全选/多选 → 内存输入候选管理员密码池、候选只读密码池 → 实时进度条并发探测入库。
 2. **入口 B：两段式清单流水线（适合大规模复杂存量盘点）**：
-   - **Step 1 扫描生成清单（`obx onboard scan`）**：从 OCP 或 `sys` 租户拉取未纳管租户，生成**不含任何明文密码**的纳管清单 `onboard_plan.yaml`；当输入管理员候选密码能连通时，顺手只读扫描租户内全部非系统账号，按**授权特征（`SHOW GRANTS` / `DBA_TAB_PRIVS` / `DBA_SYS_PRIVS`）+ 名称规则**自动预分类为 `readonly` / `biz` / `sync` / `monitor` / `archive` 候选列表。
+   - **Step 1 扫描生成清单（`obx onboard scan`）**：从 OCP 或 `sys` 租户拉取未纳管租户，生成**不含任何明文密码**的纳管清单 `onboard_plan.yaml`；当输入管理员候选密码能连通时，顺手只读扫描租户内全部业务账号（按全局 `system_user` 通配符过滤引擎排除 `ORAAUDITOR`/`LBACSYS`/`proxyro`/`ocp_monitor` 等系统账号，并按真实 `(User, Host)` 聚合 `SHOW GRANTS`），严格按「全局管理员（`root`/`SYS` 或全局 `ALL PRIVILEGES ON *.*`）→ 可配置 `account_role_rules` 命名规则 → 权限兜底（库级 `ALL PRIVILEGES` 或写权限归 `biz`，纯 `SELECT` 归 `readonly`）」预分类为 `readonly` / `biz` / `sync` / `monitor` / `archive` 候选列表。
    - **Step 2 人工核对清单**：DBA 编辑 `onboard_plan.yaml`，补充业务别名/标签、剔除待下线租户、微调非标准账号的角色归属，标记本次需纳管或跳过的账号。
    - **Step 3 候选密码池批量应用（`obx onboard apply -f onboard_plan.yaml`）**：
      - 交互式提示 DBA 输入本次内存级候选密码池（例如 1~3 个常用管理员密码、1~3 个统一只读密码，**仅驻留进程内存，绝不写盘**）；
@@ -326,6 +326,12 @@ obtool/
   1. 业务方提供原密码后，由 DBA 执行 `obx onboard add-account` 校验录入；
   2. 由 DBA **零侵入新建一个独立运维读写账号**（如 `ob_rw`，授予对应业务库读写权限；Oracle 模式自动绑定 `CURRENT_SCHEMA`），完全不碰原业务账号和密码。
 - **`env: test`（`obtest`）**：允许用户选择该未纳管业务账号后，**本次交互临时手输密码**完成连接或导入（密码仅用于本次会话且使用后立刻内存擦除，绝不入库，操作照常写审计）。
+
+#### 4.3.5 全局可配置过滤、角色规则与存量台账重算（`obx filter`）
+- **双维规则库与通配符语法**：在 SQLite 中持久化 `global_filter_rules`（区分 `system_user` 与 `system_db`，适用模式 `all | mysql | oracle`）与 `account_role_rules`（按 `priority` 升序匹配 `sync | monitor | archive | readonly | biz`）；支持大小写不敏感与 `*` 通配符（无 `*` 即精确匹配），规则修改实时生效并写入操作审计日志。
+- **内置规则不可硬删、重启不复活**：首次初始化一次性注入系统内置过滤与常见角色命名规则（如 `oraauditor`、`lbacsys`、`proxyro`、`oms*`、`*dbmon*`、`dlm*`），通过 `meta_kv` 标记防止重启重复复活；内置规则支持按需启用/禁用（如临时放开 `test` 库）及一键 `reset` 恢复，自定义规则支持完整增删改。
+- **软过滤边界与 Oracle Schema 联动**：仅作用于自动扫描发现和导数选库列表，CLI 显式传 `-D` 或手工录入账号继续放行；Oracle 模式下导数检索 Schema 列表时自动叠加 `system_user` 规则避免重复维护，并在交互选库末尾提供「显示全部库/Schema（含已过滤项）」切换。
+- **存量台账预览清理与重算（`obx filter reconcile`）**：规则变更不自动覆盖历史存量记录，由 DBA 按需触发预览（Dry-Run）与确认应用：若租户存在可用管理员凭证则先连库拉取最新权限，否则降级仅按命名规则重算；仅清理命中 `system_user` 的 `unmanaged` 账号（绝不删除 `managed` 凭证及 `root`/`SYS` 主管理员占位），并按新规则修正错配角色。
 
 ---
 
@@ -373,7 +379,7 @@ obtool/
 #### 4.5.2 渐进式可回退交互向导与两道前置预检（Preflight Check）
 导出与导入均采用**有状态步骤机**，确保交互人性化、防误操作：
 - **随时 `Esc` 回退上一步**并保留已选/已填值；顶部持续展示步骤进度与上下文面包屑；确认页支持**原地局部修改**（改完直回确认页无需重走）；单可用账号/整库/自定义 SQL 等场景自动智能跳步。
-- **防线 1（选对象当下实时校验）**：列表多选模式直接查库拉取当前账号真实可见的库与对象（MySQL `information_schema` / Oracle `ALL_OBJECTS`）；手工粘贴/文件清单输入后当场连库逐一核对存在性，不存在或无权可见的对象立刻红字标出供原地修正。
+- **防线 1（选对象当下实时校验）**：列表多选模式直接查库拉取当前账号真实可见的库与对象（MySQL `SHOW DATABASES` / `information_schema`、Oracle `ALL_USERS` / `ALL_OBJECTS`），并经全局 `system_db` 过滤引擎（Oracle 自动叠加 `system_user`）软过滤系统库与杂项，交互列表支持一键展开全部已过滤项或手工指定；手工粘贴/文件清单输入后当场连库逐一核对存在性，不存在或无权可见的对象立刻红字标出供原地修正。
 - **防线 2（确认页提交前 5 项一站式预检条）**：
   1. **对象与权限**：验证对象存在与 `SELECT`/`INSERT`/`CREATE` 权限（专业导数同步检 `oceanbase.*`/`"SYS".*` 及 OB `< 4.0` `sys` 凭证连通性；`--query-sql` 用 `EXPLAIN` 预检语法与只读合规）；
   2. **路径、文件与磁盘**：校验输出目录非敏感路径、可写与挂载点剩余磁盘空间；导入校验本地文件/目录非空可读且扩展名与格式匹配；
@@ -659,6 +665,34 @@ CREATE TABLE IF NOT EXISTS provision_jobs (
     created_at      DATETIME NOT NULL DEFAULT CURRENT_TIMESTAMP,
     updated_at      DATETIME NOT NULL DEFAULT CURRENT_TIMESTAMP
 );
+
+-- 17. 全局系统用户/系统库过滤规则表（支持大小写不敏感 * 通配符，内置规则可禁用不可硬删）
+CREATE TABLE IF NOT EXISTS global_filter_rules (
+    id          INTEGER PRIMARY KEY AUTOINCREMENT,
+    rule_kind   TEXT NOT NULL CHECK (rule_kind IN ('system_user', 'system_db')),
+    compat_mode TEXT NOT NULL DEFAULT 'all' CHECK (compat_mode IN ('all', 'mysql', 'oracle')),
+    pattern     TEXT NOT NULL,
+    enabled     INTEGER NOT NULL DEFAULT 1,
+    is_builtin  INTEGER NOT NULL DEFAULT 0,
+    remark      TEXT NOT NULL DEFAULT '',
+    created_at  DATETIME NOT NULL DEFAULT CURRENT_TIMESTAMP,
+    updated_at  DATETIME NOT NULL DEFAULT CURRENT_TIMESTAMP,
+    UNIQUE(rule_kind, compat_mode, pattern)
+);
+
+-- 18. 账号角色自动分类规则表（按 priority 升序优先匹配）
+CREATE TABLE IF NOT EXISTS account_role_rules (
+    id          INTEGER PRIMARY KEY AUTOINCREMENT,
+    role_type   TEXT NOT NULL CHECK (role_type IN ('sync', 'monitor', 'archive', 'readonly', 'biz')),
+    pattern     TEXT NOT NULL,
+    priority    INTEGER NOT NULL DEFAULT 50,
+    enabled     INTEGER NOT NULL DEFAULT 1,
+    is_builtin  INTEGER NOT NULL DEFAULT 0,
+    remark      TEXT NOT NULL DEFAULT '',
+    created_at  DATETIME NOT NULL DEFAULT CURRENT_TIMESTAMP,
+    updated_at  DATETIME NOT NULL DEFAULT CURRENT_TIMESTAMP,
+    UNIQUE(role_type, pattern)
+);
 ```
 
 ### 5.2 `obx` ↔ `obxd` Unix Domain Socket 通信协议
@@ -701,6 +735,7 @@ CREATE TABLE IF NOT EXISTS provision_jobs (
 | `obx tenant create [--dry-run]` / `resume <job_id>` | 通过 OCP API 标准化新建租户（Unit 规格/PrimaryZone/TP-AP 联动）+ 租户内初始化 + 断点续跑 + 双交付单 | `admin` |
 | `obx tenant set-workload <cluster/tenant> <tp\|ap\|common>` | 设置租户独立的业务负载场景（用于 OB 4.4+ 基线巡检精确匹配） | `admin` |
 | `obx onboard [scan \| apply \| add-account]` | 无参进入纳管交互菜单；`scan`/`apply`/`add-account` 批量渐进纳管老租户 | `admin` |
+| `obx filter [list \| add \| enable \| disable \| delete \| reset \| role \| reconcile]` | 无参进入治理菜单；在线管理全局过滤与角色匹配规则，支持存量台账预览清理与重算 | `admin` |
 | `obx baseline [list \| diff \| capture]` | 工具内管理集群/租户（`OB版本 × 模式 × TP/AP`）参数变量基线、现网标杆抓取与漂移巡检 Diff | `admin` |
 | `obx template [roles \| export \| import \| validate]` | 工具内定制数据库化角色模板（含按类预存密码绑定），及可选 YAML 导入导出与零明文校验 | `admin` |
 | `obx secret [reveal \| preset]` | 无参进入凭据交互菜单；`reveal` 单账号 30s 阅后即焚查密；`preset` 管理 `vault_preset` | `admin` |

@@ -1091,4 +1091,71 @@ assert_contains "$pf_ora_lob" '"suggest_switch_to_pro":true' "Oracle LOB 列预�
 assert_contains "$pf_ora_lob" "Oracle 大字段兼容性评估" "Oracle LOB 列预检应输出告警引导切换 obdumper"
 pass "12.5 OB-Oracle 全链路适配 (obclient 透明路由/view只读/基线巡检/快导xlsx/LOB告警) 验证通过"
 
+# 12.8 全局可配置过滤（系统用户/系统库）+ 账号判角修复 + 存量台账 Reconcile 验收
+# a) 在 aptv4/t_pay_02 中造出 ORAAUDITOR、单库 ALL PRIVILEGES 的 abs、以及 dbmon/dlm/oms/u_view 后执行 rescan-tenant
+docker exec obx-lab-prod obx --non-interactive exec aptv4/t_pay_02 -u root -e "CREATE USER 'ORAAUDITOR'@'%' IDENTIFIED BY 'Aud#1'" >/dev/null
+docker exec obx-lab-prod obx --non-interactive exec aptv4/t_pay_02 -u root -e "CREATE USER 'abs'@'%' IDENTIFIED BY 'Abs#1'" >/dev/null
+docker exec obx-lab-prod obx --non-interactive exec aptv4/t_pay_02 -u root -e "GRANT ALL PRIVILEGES ON \`abs_db\`.* TO 'abs'@'%'" >/dev/null
+docker exec obx-lab-prod obx --non-interactive exec aptv4/t_pay_02 -u root -e "CREATE USER 'dbmon'@'%' IDENTIFIED BY 'Mon#1'" >/dev/null
+docker exec obx-lab-prod obx --non-interactive exec aptv4/t_pay_02 -u root -e "GRANT SELECT ON *.* TO 'dbmon'@'%'" >/dev/null
+docker exec obx-lab-prod obx --non-interactive exec aptv4/t_pay_02 -u root -e "CREATE USER 'dlm'@'%' IDENTIFIED BY 'Dlm#1'" >/dev/null
+docker exec obx-lab-prod obx --non-interactive exec aptv4/t_pay_02 -u root -e "GRANT SELECT ON *.* TO 'dlm'@'%'" >/dev/null
+docker exec obx-lab-prod obx --non-interactive exec aptv4/t_pay_02 -u root -e "CREATE USER 'oms'@'%' IDENTIFIED BY 'Oms#1'" >/dev/null
+docker exec obx-lab-prod obx --non-interactive exec aptv4/t_pay_02 -u root -e "GRANT SELECT ON *.* TO 'oms'@'%'" >/dev/null
+docker exec obx-lab-prod obx --non-interactive exec aptv4/t_pay_02 -u root -e "CREATE USER 'u_view'@'%' IDENTIFIED BY 'View#1'" >/dev/null
+docker exec obx-lab-prod obx --non-interactive exec aptv4/t_pay_02 -u root -e "GRANT SELECT ON *.* TO 'u_view'@'%'" >/dev/null
+
+docker exec obx-lab-prod obuds POST /v1/onboard/rescan-tenant '{"cluster_name":"aptv4","tenant_name":"t_pay_02"}' >/dev/null
+t02_acc="$(docker exec obx-lab-prod obx --non-interactive tenant list | grep 'aptv4/t_pay_02')"
+assert_not_contains "$t02_acc" "ORAAUDITOR" "内置 system_user 过滤应自动排除 MySQL 租户中的 ORAAUDITOR"
+assert_contains "$t02_acc" "abs(biz:" "单库 ALL PRIVILEGES 的应用账号 abs 必须归为 biz 而非 admin"
+assert_contains "$t02_acc" "dbmon(monitor:" "dbmon 应按默认角色规则归为 monitor"
+assert_contains "$t02_acc" "dlm(archive:" "dlm 应按默认角色规则归为 archive"
+assert_contains "$t02_acc" "oms(sync:" "oms 应按默认角色规则归为 sync"
+assert_contains "$t02_acc" "u_view(readonly:" "u_view 应归为 readonly"
+
+# b) 存量台账脏数据（历史已入库的 ORAAUDITOR 与错判为 readonly 的 dbmon）预览与受控清理/修正
+docker exec obx-lab-prod obuds POST /v1/onboard/account '{"cluster_name":"aptv4","tenant_name":"t_pay_03","compat_mode":"mysql","username":"ORAAUDITOR","role_type":"biz","skip_verify":true}' >/dev/null
+docker exec obx-lab-prod obuds POST /v1/onboard/account '{"cluster_name":"aptv4","tenant_name":"t_pay_03","compat_mode":"mysql","username":"dbmon","role_type":"readonly","skip_verify":true}' >/dev/null
+rec_dry="$(docker exec obx-lab-prod obx --non-interactive filter reconcile --cluster aptv4 --tenant t_pay_03)"
+assert_contains "$rec_dry" "ORAAUDITOR" "reconcile dry-run 预览应列出待清理的 ORAAUDITOR"
+assert_contains "$rec_dry" "dbmon" "reconcile dry-run 预览应列出待修正的 dbmon"
+rec_apply="$(docker exec obx-lab-prod obx --non-interactive filter reconcile --cluster aptv4 --tenant t_pay_03 --apply)"
+assert_contains "$rec_apply" "已清理 1 个未纳管系统账号，已修正 1 个账号角色归属" "reconcile --apply 应精准清理 1 项并修正 1 项"
+t03_acc="$(docker exec obx-lab-prod obx --non-interactive tenant list | grep 'aptv4/t_pay_03')"
+assert_not_contains "$t03_acc" "ORAAUDITOR" "清理后 t_pay_03 台账不应再含 ORAAUDITOR"
+assert_contains "$t03_acc" "dbmon(monitor:" "修正后 t_pay_03 中 dbmon 应更新为 monitor"
+assert_contains "$t03_acc" "root(admin:managed)" "reconcile 绝不能破坏已纳管的 root 管理员"
+
+# c) 导数选库过滤、include_filtered 临时展开、禁用/恢复内置规则、Oracle Schema 叠加过滤与 RBAC 隔离
+db_def="$(docker exec -u obuser obx-lab-prod obuds POST /v1/transfer/inspect/databases '{"cluster_name":"aptv4","tenant_name":"t_pay_01","account_target":"ro_app"}')"
+assert_contains "$db_def" "test_app" "默认选库列表应保留业务库 test_app"
+assert_not_contains "$db_def" '"test"' "默认 system_db 规则应隐藏 test 库"
+assert_not_contains "$db_def" "__recyclebin" "默认 system_db 规则应隐藏 __recyclebin"
+db_all="$(docker exec -u obuser obx-lab-prod obuds POST /v1/transfer/inspect/databases '{"cluster_name":"aptv4","tenant_name":"t_pay_01","account_target":"ro_app","include_filtered":true}')"
+assert_contains "$db_all" '"test"' "传入 include_filtered=true 应展示被过滤的 test 库"
+
+test_rule_id="$(docker exec obx-lab-prod obx --non-interactive filter list --kind system_db | awk '$4 == "test" {print $1; exit}')"
+[ -n "$test_rule_id" ] || fail "未在 obx filter list 中找到内置 system_db 规则 test"
+docker exec obx-lab-prod obx --non-interactive filter disable "$test_rule_id" >/dev/null
+db_after_dis="$(docker exec -u obuser obx-lab-prod obuds POST /v1/transfer/inspect/databases '{"cluster_name":"aptv4","tenant_name":"t_pay_01","account_target":"ro_app"}')"
+assert_contains "$db_after_dis" '"test"' "禁用内置规则 test 后，默认选库列表应即时露出 test"
+docker exec obx-lab-prod obx --non-interactive filter reset >/dev/null
+db_after_rst="$(docker exec -u obuser obx-lab-prod obuds POST /v1/transfer/inspect/databases '{"cluster_name":"aptv4","tenant_name":"t_pay_01","account_target":"ro_app"}')"
+assert_not_contains "$db_after_rst" '"test"' "filter reset 后内置规则 test 应恢复默认过滤"
+
+ora_rule_out="$(docker exec obx-lab-prod obx --non-interactive filter add --kind system_user --mode all --pattern 'ORA_APP')"
+ora_rule_id="$(printf '%s\n' "$ora_rule_out" | sed -n 's/.*#\([0-9]*\).*/\1/p')"
+ora_dbs="$(docker exec -u obuser obx-lab-prod obuds POST /v1/transfer/inspect/databases '{"cluster_name":"aptv4","tenant_name":"t_ora_01","account_target":"RO_ORA"}')"
+assert_contains "$ora_dbs" "RO_ORA" "Oracle Schema 列表应包含正常账号 Schema RO_ORA"
+assert_not_contains "$ora_dbs" "ORA_APP" "Oracle Schema 选库应自动叠加 system_user 过滤规则"
+docker exec obx-lab-prod obx --non-interactive filter delete "$ora_rule_id" >/dev/null
+
+if docker exec -u obuser obx-lab-prod obx --non-interactive filter list >/dev/null 2>&1; then
+  fail "非 admin 角色 (obuser) 严禁访问 obx filter"
+fi
+op_help2="$(docker exec -u obuser obx-lab-prod obx -h)"
+assert_not_contains "$op_help2" "  filter " "非 admin 角色帮助菜单应动态隐藏 filter 命令"
+pass "12.6 全局可配置过滤（系统用户/库+Oracle联动+展开）/ 角色判角修复 / 存量台账 Reconcile 验证通过"
+
 printf "\n\033[32m🎉 Docker Linux 全功能仿真测试矩阵全部通过 (共 %d 项实测 [PASS])！\033[0m\n" "$PASS_COUNT"

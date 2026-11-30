@@ -12,24 +12,6 @@ import (
 	"obtool/internal/transfer/quickexport"
 )
 
-var mysqlSystemDBs = map[string]bool{
-	"information_schema": true,
-	"mysql":              true,
-	"oceanbase":          true,
-	"performance_schema": true,
-	"sys":                true,
-	"__recyclebin":       true,
-	"__public":           true,
-}
-
-var oracleSystemSchemas = map[string]bool{
-	"SYS":        true,
-	"PUBLIC":     true,
-	"ORAAUDITOR": true,
-	"LBACSYS":    true,
-	"OCEANBASE":  true,
-}
-
 type DBConnParams struct {
 	Host        string
 	Port        int
@@ -55,52 +37,75 @@ func openInspectSession(ctx context.Context, p DBConnParams) (ob.Session, error)
 }
 
 func InspectDatabases(ctx context.Context, p DBConnParams) ([]string, error) {
+	dbs, _, err := InspectDatabasesWithOptions(ctx, p, false)
+	return dbs, err
+}
+
+// InspectDatabasesWithOptions discovers tenant databases/schemas, applying global filter policy unless includeFiltered is true.
+func InspectDatabasesWithOptions(ctx context.Context, p DBConnParams, includeFiltered bool) ([]string, int, error) {
 	sess, err := openInspectSession(ctx, p)
 	if err != nil {
-		return nil, err
+		return nil, 0, err
 	}
 	defer sess.Close()
 
+	policy := ob.GetGovernancePolicy()
+	filteredCount := 0
 	var out []string
+
 	if ob.IsOracleCompat(p.CompatMode) {
 		res, err := sess.Query(ctx, `SELECT USERNAME FROM ALL_USERS ORDER BY USERNAME`)
 		if err != nil {
 			// Fallback to current user schema
 			if p.Username != "" {
-				return []string{strings.ToUpper(p.Username)}, nil
+				return []string{strings.ToUpper(p.Username)}, 0, nil
 			}
-			return nil, err
+			return nil, 0, err
 		}
 		for _, row := range res.Rows {
 			if len(row) == 0 {
 				continue
 			}
 			u := row[0].String()
-			if !oracleSystemSchemas[strings.ToUpper(u)] {
-				out = append(out, u)
+			if u == "" {
+				continue
 			}
+			if !includeFiltered {
+				if filtered, _ := policy.ShouldFilterDB("oracle", u); filtered {
+					filteredCount++
+					continue
+				}
+			}
+			out = append(out, u)
 		}
 		if len(out) == 0 && p.Username != "" {
 			out = append(out, strings.ToUpper(p.Username))
 		}
-		return out, nil
+		return out, filteredCount, nil
 	}
 
 	res, err := sess.Query(ctx, `SHOW DATABASES`)
 	if err != nil {
-		return nil, err
+		return nil, 0, err
 	}
 	for _, row := range res.Rows {
 		if len(row) == 0 {
 			continue
 		}
 		name := row[0].String()
-		if !mysqlSystemDBs[strings.ToLower(name)] {
-			out = append(out, name)
+		if name == "" {
+			continue
 		}
+		if !includeFiltered {
+			if filtered, _ := policy.ShouldFilterDB("mysql", name); filtered {
+				filteredCount++
+				continue
+			}
+		}
+		out = append(out, name)
 	}
 	sort.Strings(out)
-	return out, nil
+	return out, filteredCount, nil
 }
 
 func InspectObjects(ctx context.Context, p DBConnParams, database string, objectTypes []string) ([]protocol.DBObjectInfo, error) {

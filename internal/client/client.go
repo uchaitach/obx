@@ -645,3 +645,61 @@ func (c *Client) ConnectPTY(req protocol.ConnectPTYReq) (int, error) {
 	}
 	return exitCode, nil
 }
+
+func (c *Client) ListGlobalFilterRules(ctx context.Context, ruleKind string) ([]protocol.GlobalFilterRuleInfo, error) {
+	path := "/v1/governance/filters"
+	if ruleKind != "" {
+		path += "?kind=" + url.QueryEscape(ruleKind)
+	}
+	var out []protocol.GlobalFilterRuleInfo
+	err := c.doJSON(ctx, http.MethodGet, path, nil, &out)
+	return out, err
+}
+
+func (c *Client) AddGlobalFilterRule(ctx context.Context, req protocol.UpsertFilterRuleReq) (*protocol.GlobalFilterRuleInfo, error) {
+	var out protocol.GlobalFilterRuleInfo
+	err := c.doJSON(ctx, http.MethodPost, "/v1/governance/filters", req, &out)
+	return &out, err
+}
+
+func (c *Client) ToggleGlobalFilterRule(ctx context.Context, id int64, enabled bool) error {
+	return c.doJSON(ctx, http.MethodPut, fmt.Sprintf("/v1/governance/filters/%d", id), protocol.ToggleRuleReq{Enabled: enabled}, nil)
+}
+
+func (c *Client) DeleteGlobalFilterRule(ctx context.Context, id int64) error {
+	return c.doJSON(ctx, http.MethodDelete, fmt.Sprintf("/v1/governance/filters/%d", id), nil, nil)
+}
+
+func (c *Client) ResetGlobalFilterRules(ctx context.Context) error {
+	return c.doJSON(ctx, http.MethodPost, "/v1/governance/filters/reset", nil, nil)
+}
+
+func (c *Client) ListAccountRoleRules(ctx context.Context) ([]protocol.AccountRoleRuleInfo, error) {
+	var out []protocol.AccountRoleRuleInfo
+	err := c.doJSON(ctx, http.MethodGet, "/v1/governance/role-rules", nil, &out)
+	return out, err
+}
+
+func (c *Client) AddAccountRoleRule(ctx context.Context, req protocol.UpsertRoleRuleReq) (*protocol.AccountRoleRuleInfo, error) {
+	var out protocol.AccountRoleRuleInfo
+	err := c.doJSON(ctx, http.MethodPost, "/v1/governance/role-rules", req, &out)
+	return &out, err
+}
+
+func (c *Client) ToggleAccountRoleRule(ctx context.Context, id int64, enabled bool) error {
+	return c.doJSON(ctx, http.MethodPut, fmt.Sprintf("/v1/governance/role-rules/%d", id), protocol.ToggleRuleReq{Enabled: enabled}, nil)
+}
+
+func (c *Client) DeleteAccountRoleRule(ctx context.Context, id int64) error {
+	return c.doJSON(ctx, http.MethodDelete, fmt.Sprintf("/v1/governance/role-rules/%d", id), nil, nil)
+}
+
+func (c *Client) ResetAccountRoleRules(ctx context.Context) error {
+	return c.doJSON(ctx, http.MethodPost, "/v1/governance/role-rules/reset", nil, nil)
+}
+
+func (c *Client) ReconcileAccounts(ctx context.Context, req protocol.ReconcileAccountsReq) (*protocol.ReconcileAccountsResp, error) {
+	var out protocol.ReconcileAccountsResp
+	err := c.doJSON(ctx, http.MethodPost, "/v1/governance/reconcile", req, &out)
+	return &out, err
+}

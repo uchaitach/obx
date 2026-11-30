@@ -56,7 +56,6 @@ func runDumpWizard(ctx context.Context, cli *client.Client, prof *protocol.Sessi
 		FileEncoding: "UTF-8",
 	}
 	var selectedTenant *protocol.TenantSummary
-	var cachedDBs []string
 	var cachedObjs []protocol.DBObjectInfo
 
 	if preTarget != "" {
@@ -144,7 +143,6 @@ func runDumpWizard(ctx context.Context, cli *client.Client, prof *protocol.Sessi
 				continue
 			}
 			if selectedTenant == nil || selectedTenant.ClusterName != t.ClusterName || selectedTenant.TenantName != t.TenantName || req.AccountTarget != acc.Username {
-				cachedDBs = nil
 				cachedObjs = nil
 				req.Database = ""
 				req.ObjectNames = nil
@@ -155,65 +153,25 @@ func runDumpWizard(ctx context.Context, cli *client.Client, prof *protocol.Sessi
 			req.AccountTarget = acc.Username
 			step = 2
 
-		case 2: // Step 3: Target database / schema (live query)
-			if len(cachedDBs) == 0 {
-				fmt.Fprintf(os.Stderr, "\n正在连库检索 %s/%s (%s) 可见数据库...\n", req.ClusterName, req.TenantName, req.AccountTarget)
-				dbResp, err := cli.InspectDatabases(ctx, protocol.InspectDatabasesReq{
-					ClusterName:   req.ClusterName,
-					TenantName:    req.TenantName,
-					AccountTarget: req.AccountTarget,
-				})
-				if err == nil && len(dbResp.Databases) > 0 {
-					cachedDBs = dbResp.Databases
-				}
+		case 2: // Step 3: Target database / schema (live query with global filter & show-all toggle)
+			pickedDB, back, err := pickDatabaseInteractive(
+				ctx, cli,
+				"数据导出向导 — 选择目标库/Schema",
+				breadcrumb(3, 5)+" | Esc 返回上一步",
+				req.ClusterName, req.TenantName, req.AccountTarget, req.Database,
+			)
+			if err != nil {
+				return err
 			}
-			if len(cachedDBs) > 0 {
-				opts := make([]tui.Option, 0, len(cachedDBs)+1)
-				for _, d := range cachedDBs {
-					opts = append(opts, tui.Option{ID: d, Label: d})
-				}
-				opts = append(opts, tui.Option{ID: "__manual__", Label: "手工输入库名 / Schema..."})
-				sel, err := tui.SelectOne("数据导出向导 — 选择目标库/Schema", breadcrumb(3, 5)+" | Esc 返回上一步", opts, true)
-				if err != nil {
-					return err
-				}
-				if sel == nil {
-					step = 1
-					continue
-				}
-				if sel.ID == "__manual__" {
-					v, back := promptLineDefault("请输入目标库名 / Schema", req.Database)
-					if back {
-						continue
-					}
-					if v == "" {
-						fmt.Fprintln(os.Stderr, "库名不能为空。")
-						continue
-					}
-					if req.Database != v {
-						cachedObjs = nil
-						req.ObjectNames = nil
-					}
-					req.Database = v
-				} else {
-					if req.Database != sel.ID {
-						cachedObjs = nil
-						req.ObjectNames = nil
-					}
-					req.Database = sel.ID
-				}
-			} else {
-				v, back := promptLineDefault("未能自动列出库名，请手工输入目标库名/Schema", req.Database)
-				if back {
-					step = 1
-					continue
-				}
-				if v == "" {
-					fmt.Fprintln(os.Stderr, "库名不能为空。")
-					continue
-				}
-				req.Database = v
+			if back {
+				step = 1
+				continue
 			}
+			if req.Database != pickedDB {
+				cachedObjs = nil
+				req.ObjectNames = nil
+			}
+			req.Database = pickedDB
 			step = 3
 
 		case 3: // Step 4: Content mode & Objects (with Defense Line 1 real-time validation)
@@ -734,44 +692,20 @@ func runLoadWizard(ctx context.Context, cli *client.Client, prof *protocol.Sessi
 			req.TenantName = t.TenantName
 			req.AccountTarget = acc.Username
 
-			dbResp, err := cli.InspectDatabases(ctx, protocol.InspectDatabasesReq{
-				ClusterName: req.ClusterName, TenantName: req.TenantName, AccountTarget: req.AccountTarget,
-			})
-			if err == nil && len(dbResp.Databases) > 0 {
-				opts := make([]tui.Option, 0, len(dbResp.Databases)+1)
-				for _, d := range dbResp.Databases {
-					opts = append(opts, tui.Option{ID: d, Label: d})
-				}
-				opts = append(opts, tui.Option{ID: "__manual__", Label: "手工输入目标库名..."})
-				selDB, err := tui.SelectOne("数据导入向导 — 选择目标库/Schema", "[2/4] 目标: "+req.ClusterName+"/"+req.TenantName, opts, true)
-				if err != nil {
-					return err
-				}
-				if selDB == nil {
-					step = 0
-					continue
-				}
-				if selDB.ID == "__manual__" {
-					v, back := promptLineDefault("请输入目标库名", req.Database)
-					if back {
-						continue
-					}
-					req.Database = v
-				} else {
-					req.Database = selDB.ID
-				}
-			} else {
-				v, back := promptLineDefault("请输入目标库名/Schema", req.Database)
-				if back {
-					step = 0
-					continue
-				}
-				req.Database = v
+			pickedDB, back, err := pickDatabaseInteractive(
+				ctx, cli,
+				"数据导入向导 — 选择目标库/Schema",
+				"[2/4] 目标: "+req.ClusterName+"/"+req.TenantName,
+				req.ClusterName, req.TenantName, req.AccountTarget, req.Database,
+			)
+			if err != nil {
+				return err
 			}
-			if req.Database == "" {
-				fmt.Fprintln(os.Stderr, "目标库名不能为空。")
+			if back {
+				step = 0
 				continue
 			}
+			req.Database = pickedDB
 			step = 2
 
 		case 2: // Content mode, tables, remap & advanced options
@@ -1256,4 +1190,65 @@ func inferQuickFormatOrError(outPath, explicitFormat string) (string, error) {
 		return "", fmt.Errorf("无法从输出路径 %q 推断轻量导出格式，请使用 .xlsx/.csv/.sql/.md/.txt/.json 后缀或显式指定 --format", outPath)
 	}
 	return f, nil
+}
+
+func pickDatabaseInteractive(ctx context.Context, cli *client.Client, title, subtitle, clusterName, tenantName, accountTarget, currentDB string) (string, bool, error) {
+	includeFiltered := false
+	for {
+		fmt.Fprintf(os.Stderr, "\n正在连库检索 %s/%s (%s) 可见数据库...\n", clusterName, tenantName, accountTarget)
+		dbResp, err := cli.InspectDatabases(ctx, protocol.InspectDatabasesReq{
+			ClusterName:     clusterName,
+			TenantName:      tenantName,
+			AccountTarget:   accountTarget,
+			IncludeFiltered: includeFiltered,
+		})
+		if err != nil || (len(dbResp.Databases) == 0 && dbResp.FilteredCount == 0) {
+			v, back := promptLineDefault("未能自动列出库名，请手工输入目标库名/Schema", currentDB)
+			if back {
+				return "", true, nil
+			}
+			if v == "" {
+				fmt.Fprintln(os.Stderr, "库名不能为空。")
+				continue
+			}
+			return v, false, nil
+		}
+
+		opts := make([]tui.Option, 0, len(dbResp.Databases)+2)
+		for _, d := range dbResp.Databases {
+			opts = append(opts, tui.Option{ID: d, Label: d})
+		}
+		if !includeFiltered && dbResp.FilteredCount > 0 {
+			opts = append(opts, tui.Option{
+				ID:    "__show_all__",
+				Label: fmt.Sprintf("显示全部库/Schema（含已过滤的 %d 个系统项）", dbResp.FilteredCount),
+			})
+		}
+		opts = append(opts, tui.Option{ID: "__manual__", Label: "手工输入库名 / Schema..."})
+
+		sel, err := tui.SelectOne(title, subtitle, opts, true)
+		if err != nil {
+			return "", false, err
+		}
+		if sel == nil {
+			return "", true, nil
+		}
+		switch sel.ID {
+		case "__show_all__":
+			includeFiltered = true
+			continue
+		case "__manual__":
+			v, back := promptLineDefault("请输入目标库名 / Schema", currentDB)
+			if back {
+				continue
+			}
+			if v == "" {
+				fmt.Fprintln(os.Stderr, "库名不能为空。")
+				continue
+			}
+			return v, false, nil
+		default:
+			return sel.ID, false, nil
+		}
+	}
 }

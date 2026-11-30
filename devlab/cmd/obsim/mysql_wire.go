@@ -349,18 +349,18 @@ func (s *SimState) handleQuery(conn net.Conn, seq byte, cluster *SimCluster, ten
 		s.mu.RLock()
 		var rows [][]string
 		for _, uname := range sortedUserNames(tenant) {
-			if uname == "root" || uname == "oceanbase" || uname == "OBProxy" || uname == "" {
+			if uname == "" {
 				continue
 			}
-			rows = append(rows, []string{uname})
+			rows = append(rows, []string{uname, "%"})
 		}
 		s.mu.RUnlock()
-		_ = writeResultSet(conn, seq, []string{"User"}, rows)
+		_ = writeResultSet(conn, seq, []string{"User", "Host"}, rows)
 	case strings.Contains(upper, "ALL_USERS"):
 		s.mu.RLock()
 		var rows [][]string
 		for _, uname := range sortedUserNames(tenant) {
-			if uname == "SYS" || uname == "PUBLIC" {
+			if uname == "" {
 				continue
 			}
 			rows = append(rows, []string{uname})
@@ -383,7 +383,9 @@ func (s *SimState) handleQuery(conn net.Conn, seq byte, cluster *SimCluster, ten
 		}
 		_ = writeResultSet(conn, seq, []string{fmt.Sprintf("Grants for %s@%%", targetU)}, rows)
 	case strings.HasPrefix(upper, "SHOW DATABASES"):
-		_ = writeResultSet(conn, seq, []string{"Database"}, [][]string{{"oceanbase"}, {"information_schema"}, {"test_app"}})
+		_ = writeResultSet(conn, seq, []string{"Database"}, [][]string{
+			{"oceanbase"}, {"information_schema"}, {"__recyclebin"}, {"test"}, {"test_app"},
+		})
 	case strings.Contains(upper, "INFORMATION_SCHEMA.TABLES"):
 		_ = writeResultSet(conn, seq, []string{"TABLE_NAME", "TABLE_TYPE", "COALESCE(TABLE_ROWS, 0)"}, [][]string{
 			{"t_orders", "BASE TABLE", "3"},
@@ -458,6 +460,9 @@ func (s *SimState) handleQuery(conn net.Conn, seq byte, cluster *SimCluster, ten
 		})
 	case strings.HasPrefix(upper, "SELECT "):
 		_ = writeResultSet(conn, seq, []string{"result"}, [][]string{{"ok"}})
+	case strings.HasPrefix(upper, "GRANT "):
+		s.handleGrantSQL(tenant, sqlText)
+		_ = writeMySQLPacket(conn, seq, buildOKPacket(0, 0))
 	case isWriteSQL(upper):
 		_ = writeMySQLPacket(conn, seq, buildOKPacket(1, 0))
 	default:
@@ -506,6 +511,32 @@ func (s *SimState) handleCreateUserSQL(tenant *SimTenant, sqlText string) {
 			Username: uname,
 			Password: pwd,
 			Role:     "biz",
+		}
+	}
+}
+
+func (s *SimState) handleGrantSQL(tenant *SimTenant, sqlText string) {
+	upper := strings.ToUpper(sqlText)
+	idx := strings.LastIndex(upper, " TO ")
+	if idx < 0 {
+		return
+	}
+	targetPart := strings.TrimSpace(sqlText[idx+4:])
+	uname := extractFirstSingleQuoted(targetPart)
+	if uname == "" {
+		uname = extractFirstDoubleQuoted(targetPart)
+	}
+	if uname == "" {
+		return
+	}
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if u, ok := tenant.Users[uname]; ok {
+		stmt := strings.TrimRight(strings.TrimSpace(sqlText), "; \t\r\n")
+		if u.PrivilegeSummary == "" {
+			u.PrivilegeSummary = stmt
+		} else {
+			u.PrivilegeSummary += "; " + stmt
 		}
 	}
 }

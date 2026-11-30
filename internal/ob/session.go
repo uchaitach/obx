@@ -50,10 +50,11 @@ type Session interface {
 	Close() error
 }
 
-// RuntimeConfig injects process-wide obclient resolution and privilege-drop user settings.
+// RuntimeConfig injects process-wide obclient resolution, runner user, and governance policy settings.
 type RuntimeConfig struct {
-	RunnerUser       string
-	OBClientResolver func() string
+	RunnerUser         string
+	OBClientResolver   func() string
+	GovernanceProvider func() GovernancePolicy
 }
 
 var (

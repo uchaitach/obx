@@ -649,3 +649,85 @@ func TestTransferProdLoadGuardAndTaskIsolation(t *testing.T) {
 		t.Fatalf("expected 403 for operator UpdateTenantWorkload, got: %v", err)
 	}
 }
+
+func TestGovernanceAPIsAndInventoryReconcile(t *testing.T) {
+	srv, admCli, st, _ := startTestServer(t, "admin", false)
+	_, opCli, _, _ := startTestServer(t, "operator", false)
+	ctx := context.Background()
+
+	// Non-admin must be rejected
+	if _, err := opCli.ListGlobalFilterRules(ctx, ""); err == nil || !strings.Contains(err.Error(), "403") {
+		t.Fatalf("expected 403 for non-admin ListGlobalFilterRules, got: %v", err)
+	}
+	if _, err := opCli.ReconcileAccounts(ctx, protocol.ReconcileAccountsReq{DryRun: true}); err == nil || !strings.Contains(err.Error(), "403") {
+		t.Fatalf("expected 403 for non-admin ReconcileAccounts, got: %v", err)
+	}
+
+	// Admin filter CRUD
+	fr, err := admCli.AddGlobalFilterRule(ctx, protocol.UpsertFilterRuleReq{
+		RuleKind: "system_user", CompatMode: "all", Pattern: "bak_*", Remark: "backup user",
+	})
+	if err != nil || fr.ID == 0 {
+		t.Fatalf("AddGlobalFilterRule failed: %+v err=%v", fr, err)
+	}
+	rr, err := admCli.AddAccountRoleRule(ctx, protocol.UpsertRoleRuleReq{
+		RoleType: "monitor", Pattern: "prom_*", Priority: 18,
+	})
+	if err != nil || rr.ID == 0 {
+		t.Fatalf("AddAccountRoleRule failed: %+v err=%v", rr, err)
+	}
+
+	// Seed inventory with misclassified / system unmanaged accounts + managed root
+	cid, _ := st.UpsertCluster(store.ClusterRecord{ClusterName: "c_gov", OBVersion: "4.2.5.3", OBProxyHost: "127.0.0.1", OBProxyPort: 2883})
+	tid, _ := st.UpsertTenant(store.TenantRecord{ClusterID: cid, TenantName: "t_gov", CompatMode: "mysql"})
+	ct, nonce, _ := srv.currentVault().Encrypt([]byte("Adm#1"), vault.AccountAAD("c_gov", "t_gov", "root"))
+	_, _ = st.UpsertTenantAccount(store.AccountRecord{TenantID: tid, RoleType: "admin", Username: "root", IsDefault: true, CredentialStatus: "managed", PwdCiphertext: ct, PwdNonce: nonce})
+	_, _ = st.UpsertTenantAccount(store.AccountRecord{TenantID: tid, RoleType: "biz", Username: "ORAAUDITOR", CredentialStatus: "unmanaged"})
+	_, _ = st.UpsertTenantAccount(store.AccountRecord{TenantID: tid, RoleType: "admin", Username: "abs", CredentialStatus: "unmanaged"})
+	_, _ = st.UpsertTenantAccount(store.AccountRecord{TenantID: tid, RoleType: "readonly", Username: "dbmon", CredentialStatus: "unmanaged"})
+	_, _ = st.UpsertTenantAccount(store.AccountRecord{TenantID: tid, RoleType: "readonly", Username: "dlm", CredentialStatus: "unmanaged"})
+	_, _ = st.UpsertTenantAccount(store.AccountRecord{TenantID: tid, RoleType: "readonly", Username: "oms", CredentialStatus: "unmanaged"})
+	_, _ = st.UpsertTenantAccount(store.AccountRecord{TenantID: tid, RoleType: "biz", Username: "prom_exp", CredentialStatus: "unmanaged"})
+
+	srv.prober = &fakeSysProber{
+		users: map[string][]ob.DiscoveredUser{
+			"t_gov": {
+				{Username: "abs", SuggestedRole: "biz", PrivilegeSummary: "GRANT ALL PRIVILEGES ON `abs`.* TO 'abs'@'%'"},
+				{Username: "dbmon", SuggestedRole: "monitor", PrivilegeSummary: "GRANT SELECT ON *.* TO 'dbmon'@'%'"},
+				{Username: "dlm", SuggestedRole: "archive", PrivilegeSummary: "GRANT SELECT ON *.* TO 'dlm'@'%'"},
+				{Username: "oms", SuggestedRole: "sync", PrivilegeSummary: "GRANT SELECT ON *.* TO 'oms'@'%'"},
+				{Username: "prom_exp", SuggestedRole: "monitor", PrivilegeSummary: "GRANT SELECT ON *.* TO 'prom_exp'@'%'"},
+			},
+		},
+	}
+
+	dryResp, err := admCli.ReconcileAccounts(ctx, protocol.ReconcileAccountsReq{ClusterName: "c_gov", TenantName: "t_gov", DryRun: true})
+	if err != nil {
+		t.Fatalf("ReconcileAccounts dry-run failed: %v", err)
+	}
+	if len(dryResp.PruneItems) != 1 || dryResp.PruneItems[0].Username != "ORAAUDITOR" {
+		t.Fatalf("expected ORAAUDITOR in prune preview, got: %+v", dryResp.PruneItems)
+	}
+	if len(dryResp.RoleChanges) != 5 {
+		t.Fatalf("expected 5 role corrections (abs/dbmon/dlm/oms/prom_exp), got %d: %+v", len(dryResp.RoleChanges), dryResp.RoleChanges)
+	}
+
+	applyResp, err := admCli.ReconcileAccounts(ctx, protocol.ReconcileAccountsReq{ClusterName: "c_gov", TenantName: "t_gov", DryRun: false})
+	if err != nil {
+		t.Fatalf("ReconcileAccounts apply failed: %v", err)
+	}
+	if applyResp.PrunedCount != 1 || applyResp.UpdatedCount != 5 {
+		t.Fatalf("expected pruned=1 updated=5, got %+v", applyResp)
+	}
+	accsAfter, _ := st.ListAccountsByTenant(tid)
+	roleByUser := make(map[string]string)
+	for _, a := range accsAfter {
+		roleByUser[a.Username] = a.RoleType
+	}
+	if _, exists := roleByUser["ORAAUDITOR"]; exists {
+		t.Fatal("ORAAUDITOR should have been pruned")
+	}
+	if roleByUser["root"] != "admin" || roleByUser["abs"] != "biz" || roleByUser["dbmon"] != "monitor" || roleByUser["dlm"] != "archive" || roleByUser["oms"] != "sync" || roleByUser["prom_exp"] != "monitor" {
+		t.Fatalf("unexpected post-reconcile roles: %+v", roleByUser)
+	}
+}

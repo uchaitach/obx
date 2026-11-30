@@ -347,3 +347,81 @@ func TestIgnoredAssetsProbePoolsAndAccountMeta(t *testing.T) {
 		t.Fatalf("expected updated meta readonly/default=true, got %+v", acc)
 	}
 }
+
+func TestGovernanceRulesAndNoReviveAfterRestart(t *testing.T) {
+	dir := t.TempDir()
+	dbPath := filepath.Join(dir, "gov.db")
+	st, err := Open(dbPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	filters, err := st.ListGlobalFilterRules("")
+	if err != nil || len(filters) == 0 {
+		t.Fatalf("expected built-in filters seeded, got len=%d err=%v", len(filters), err)
+	}
+	// Built-in rule cannot be hard deleted, only disabled
+	var testDBID int64
+	for _, f := range filters {
+		if f.RuleKind == "system_db" && f.Pattern == "test" {
+			testDBID = f.ID
+			break
+		}
+	}
+	if testDBID == 0 {
+		t.Fatal("missing built-in system_db rule 'test'")
+	}
+	if err := st.DeleteGlobalFilterRule(testDBID); err == nil {
+		t.Fatal("expected error deleting built-in filter rule")
+	}
+	if err := st.SetGlobalFilterRuleEnabled(testDBID, false); err != nil {
+		t.Fatal(err)
+	}
+
+	// Custom filter rule CRUD
+	custom, err := st.UpsertGlobalFilterRule(protocol.UpsertFilterRuleReq{
+		RuleKind: "system_user", CompatMode: "all", Pattern: "dba_audit_*", Remark: "custom",
+	})
+	if err != nil || custom.IsBuiltin || !custom.Enabled {
+		t.Fatalf("unexpected custom filter rule: %+v err=%v", custom, err)
+	}
+
+	// Role rule CRUD
+	rr, err := st.UpsertAccountRoleRule(protocol.UpsertRoleRuleReq{
+		RoleType: "sync", Pattern: "etl_*", Priority: 15,
+	})
+	if err != nil || rr.IsBuiltin {
+		t.Fatalf("unexpected custom role rule: %+v err=%v", rr, err)
+	}
+	_ = st.Close()
+
+	// Re-open must NOT revive disabled built-in rule 'test'
+	st2, err := Open(dbPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer st2.Close()
+
+	pol := st2.LoadGovernancePolicy()
+	if filtered, _ := pol.ShouldFilterDB("mysql", "test"); filtered {
+		t.Fatal("disabled built-in rule 'test' must stay disabled across restart")
+	}
+	if filtered, _ := pol.ShouldFilterUser("oracle", "dba_audit_01"); !filtered {
+		t.Fatal("custom rule dba_audit_* should persist across restart")
+	}
+	if role, _, ok := pol.MatchRoleRule("ETL_CORE"); !ok || role != "sync" {
+		t.Fatalf("expected custom role rule etl_* -> sync, got (%q, %v)", role, ok)
+	}
+
+	// Reset restores built-in rule
+	if err := st2.ResetGlobalFilterRules(); err != nil {
+		t.Fatal(err)
+	}
+	pol2 := st2.LoadGovernancePolicy()
+	if filtered, _ := pol2.ShouldFilterDB("mysql", "test"); !filtered {
+		t.Fatal("expected ResetGlobalFilterRules to re-enable built-in rule 'test'")
+	}
+	if err := st2.DeleteGlobalFilterRule(custom.ID); err != nil {
+		t.Fatalf("custom filter rule delete failed: %v", err)
+	}
+}

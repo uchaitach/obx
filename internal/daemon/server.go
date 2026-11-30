@@ -66,6 +66,9 @@ func NewServer(cfg *config.Config, st *store.Store, v *vault.Vault) *Server {
 		OBClientResolver: func() string {
 			return s.resolveOBClientBin("")
 		},
+		GovernanceProvider: func() ob.GovernancePolicy {
+			return st.LoadGovernancePolicy()
+		},
 	})
 	mux := http.NewServeMux()
 	mux.HandleFunc("/v1/session/profile", s.handleSessionProfile)
@@ -119,6 +122,11 @@ func NewServer(cfg *config.Config, st *store.Store, v *vault.Vault) *Server {
 	mux.HandleFunc("/v1/transfer/load", s.handleTransferLoad)
 	mux.HandleFunc("/v1/transfer/tasks", s.handleTransferTasks)
 	mux.HandleFunc("/v1/transfer/tasks/", s.handleTransferTaskAction)
+	mux.HandleFunc("/v1/governance/filters", s.handleGovernanceFilters)
+	mux.HandleFunc("/v1/governance/filters/", s.handleGovernanceFilterAction)
+	mux.HandleFunc("/v1/governance/role-rules", s.handleGovernanceRoleRules)
+	mux.HandleFunc("/v1/governance/role-rules/", s.handleGovernanceRoleRuleAction)
+	mux.HandleFunc("/v1/governance/reconcile", s.handleGovernanceReconcile)
 
 	s.httpSrv = &http.Server{
 		Handler: mux,
