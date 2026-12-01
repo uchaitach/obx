@@ -2,6 +2,7 @@ package store
 
 import (
 	"database/sql"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"os"
@@ -15,7 +16,10 @@ import (
 	"obtool/internal/vault"
 )
 
-const MetaKeyRevealPassphraseHash = "vault_reveal_passphrase_hash"
+const (
+	MetaKeyRevealPassphraseHash = "vault_reveal_passphrase_hash"
+	MetaKeyVaultPolicyOverride  = "vault_guard_policy_override"
+)
 
 type Store struct {
 	db *sql.DB
@@ -140,6 +144,57 @@ func (s *Store) SetMeta(key, val string) error {
 		ON CONFLICT(k) DO UPDATE SET v = excluded.v, updated_at = CURRENT_TIMESTAMP
 	`, key, val)
 	return err
+}
+
+func (s *Store) DeleteMeta(key string) error {
+	_, err := s.db.Exec(`DELETE FROM meta_kv WHERE k = ?`, key)
+	return err
+}
+
+// VaultPolicyOverride 表示持久化在 meta_kv 中的 Vault 门禁策略热覆写配置。
+type VaultPolicyOverride struct {
+	Enabled *bool                 `json:"enabled,omitempty"`
+	Guards  *protocol.VaultGuards `json:"guards,omitempty"`
+}
+
+// GetVaultPolicyOverride 读取持久化的 Vault 门禁策略覆写项及更新时间。
+func (s *Store) GetVaultPolicyOverride() (*VaultPolicyOverride, string, error) {
+	if s == nil || s.db == nil {
+		return nil, "", nil
+	}
+	var raw, updatedAt string
+	err := s.db.QueryRow(`SELECT v, COALESCE(updated_at, '') FROM meta_kv WHERE k = ?`, MetaKeyVaultPolicyOverride).Scan(&raw, &updatedAt)
+	if errors.Is(err, sql.ErrNoRows) {
+		return nil, "", nil
+	}
+	if err != nil {
+		return nil, "", err
+	}
+	var ov VaultPolicyOverride
+	if err := json.Unmarshal([]byte(raw), &ov); err != nil {
+		return nil, "", fmt.Errorf("解析 Vault 门禁策略配置失败: %w", err)
+	}
+	return &ov, updatedAt, nil
+}
+
+// SaveVaultPolicyOverride 持久化 Vault 门禁策略覆写项到 SQLite。
+func (s *Store) SaveVaultPolicyOverride(ov VaultPolicyOverride) error {
+	if s == nil || s.db == nil {
+		return errors.New("store 未初始化")
+	}
+	data, err := json.Marshal(ov)
+	if err != nil {
+		return fmt.Errorf("序列化 Vault 门禁策略失败: %w", err)
+	}
+	return s.SetMeta(MetaKeyVaultPolicyOverride, string(data))
+}
+
+// ResetVaultPolicyOverride 清空在线策略覆写，恢复为 config.yaml 与环境默认值。
+func (s *Store) ResetVaultPolicyOverride() error {
+	if s == nil || s.db == nil {
+		return errors.New("store 未初始化")
+	}
+	return s.DeleteMeta(MetaKeyVaultPolicyOverride)
 }
 
 type OCPSourceRecord struct {
@@ -1411,4 +1466,33 @@ func (s *Store) UpdateTenantAccountMeta(clusterName, tenantName, username, roleT
 		return err
 	}
 	return tx.Commit()
+}
+
+// GetTenantAccount 按集群名、租户名与精确用户名查询账号记录。
+func (s *Store) GetTenantAccount(clusterName, tenantName, username string) (*AccountRecord, error) {
+	var r AccountRecord
+	var isDef int
+	var lv sql.NullTime
+	err := s.db.QueryRow(`
+		SELECT a.id, a.tenant_id, a.role_type, a.username, a.is_default, a.credential_status,
+		       a.pwd_ciphertext, a.pwd_nonce, a.last_verified_at
+		FROM tenant_accounts a
+		JOIN tenants t ON a.tenant_id = t.id
+		JOIN clusters c ON t.cluster_id = c.id
+		WHERE c.cluster_name = ? AND t.tenant_name = ? AND a.username = ?
+	`, clusterName, tenantName, username).Scan(
+		&r.ID, &r.TenantID, &r.RoleType, &r.Username, &isDef, &r.CredentialStatus,
+		&r.PwdCiphertext, &r.PwdNonce, &lv,
+	)
+	if errors.Is(err, sql.ErrNoRows) {
+		return nil, nil
+	}
+	if err != nil {
+		return nil, err
+	}
+	r.IsDefault = isDef == 1
+	if lv.Valid {
+		r.LastVerifiedAt = &lv.Time
+	}
+	return &r, nil
 }

@@ -6,6 +6,7 @@ import (
 	"context"
 	"encoding/binary"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"io"
 	"net"
@@ -24,6 +25,45 @@ import (
 	"obtool/internal/protocol"
 	"obtool/internal/ptyrunner"
 )
+
+type ctxVaultPassKey struct{}
+
+// APIError 表示服务端返回的结构化 HTTP 错误。
+type APIError struct {
+	StatusCode int
+	Code       string
+	Message    string
+}
+
+func (e *APIError) Error() string {
+	return fmt.Sprintf("HTTP %d: %s", e.StatusCode, e.Message)
+}
+
+// WithVaultPassphrase 将 Vault 密码附着到请求上下文，供服务端安全门禁校验。
+func WithVaultPassphrase(ctx context.Context, pass string) context.Context {
+	return context.WithValue(ctx, ctxVaultPassKey{}, pass)
+}
+
+// VaultPassphraseFromContext 提取附着在上下文中的 Vault 密码。
+func VaultPassphraseFromContext(ctx context.Context) (string, bool) {
+	if ctx == nil {
+		return "", false
+	}
+	v, ok := ctx.Value(ctxVaultPassKey{}).(string)
+	return v, ok && v != ""
+}
+
+// IsVaultPassphraseRequired 判断错误是否为服务端要求输入 Vault 密码。
+func IsVaultPassphraseRequired(err error) bool {
+	var ae *APIError
+	return errors.As(err, &ae) && ae.Code == protocol.ErrCodeVaultPassphraseRequired
+}
+
+// IsInvalidVaultPassphrase 判断错误是否为 Vault 密码校验失败。
+func IsInvalidVaultPassphrase(err error) bool {
+	var ae *APIError
+	return errors.As(err, &ae) && ae.Code == protocol.ErrCodeInvalidVaultPassphrase
+}
 
 type Client struct {
 	socketPath string
@@ -74,6 +114,9 @@ func (c *Client) doJSONWithClient(ctx context.Context, hc *http.Client, method, 
 	if reqBody != nil {
 		req.Header.Set("Content-Type", "application/json")
 	}
+	if pass, ok := VaultPassphraseFromContext(ctx); ok {
+		req.Header.Set(protocol.HeaderVaultPassphrase, pass)
+	}
 	resp, err := hc.Do(req)
 	if err != nil {
 		return fmt.Errorf("connect obxd (%s): %w", c.socketPath, err)
@@ -87,9 +130,9 @@ func (c *Client) doJSONWithClient(ctx context.Context, hc *http.Client, method, 
 	if resp.StatusCode >= 400 {
 		var er protocol.ErrorResponse
 		if json.Unmarshal(raw, &er) == nil && er.Error != "" {
-			return fmt.Errorf("HTTP %d: %s", resp.StatusCode, er.Error)
+			return &APIError{StatusCode: resp.StatusCode, Code: er.Code, Message: er.Error}
 		}
-		return fmt.Errorf("HTTP %d: %s", resp.StatusCode, strings.TrimSpace(string(raw)))
+		return &APIError{StatusCode: resp.StatusCode, Message: strings.TrimSpace(string(raw))}
 	}
 	if respOut != nil && len(raw) > 0 {
 		return json.Unmarshal(raw, respOut)
@@ -719,5 +762,17 @@ func (c *Client) ResetAccountRoleRules(ctx context.Context) error {
 func (c *Client) ReconcileAccounts(ctx context.Context, req protocol.ReconcileAccountsReq) (*protocol.ReconcileAccountsResp, error) {
 	var out protocol.ReconcileAccountsResp
 	err := c.doJSON(ctx, http.MethodPost, "/v1/governance/reconcile", req, &out)
+	return &out, err
+}
+
+func (c *Client) GetVaultPolicy(ctx context.Context) (*protocol.VaultPolicyInfo, error) {
+	var out protocol.VaultPolicyInfo
+	err := c.doJSON(ctx, http.MethodGet, "/v1/secret/policy", nil, &out)
+	return &out, err
+}
+
+func (c *Client) UpdateVaultPolicy(ctx context.Context, req protocol.VaultPolicyUpdateReq) (*protocol.VaultPolicyInfo, error) {
+	var out protocol.VaultPolicyInfo
+	err := c.doJSON(ctx, http.MethodPut, "/v1/secret/policy", req, &out)
 	return &out, err
 }

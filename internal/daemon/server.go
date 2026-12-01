@@ -94,6 +94,7 @@ func NewServer(cfg *config.Config, st *store.Store, v *vault.Vault) *Server {
 	mux.HandleFunc("/v1/connect/pty", s.handleConnectPTY)
 	mux.HandleFunc("/v1/exec", s.handleExec)
 	mux.HandleFunc("/v1/secret/reveal", s.handleSecretReveal)
+	mux.HandleFunc("/v1/secret/policy", s.handleSecretPolicy)
 	mux.HandleFunc("/v1/secret/presets", s.handleSecretPresets)
 	mux.HandleFunc("/v1/secret/presets/", s.handleSecretPresetDelete)
 	mux.HandleFunc("/v1/key/rotate", s.handleKeyRotate)
@@ -218,7 +219,7 @@ func (s *Server) handleSessionProfile(w http.ResponseWriter, r *http.Request) {
 	if !ok {
 		return
 	}
-	_, hasPassHash, _ := s.st.GetMeta(store.MetaKeyRevealPassphraseHash)
+	pol, _ := s.resolveVaultPolicy()
 	canLoad := auth.CanLoadInEnv(pc.Role, s.cfg.Env, s.cfg.Security.AllowOperatorLoadInProd)
 	policy, _ := transfer.ResolveTransferPolicy(s.cfg, s.st)
 	resp := protocol.SessionProfile{
@@ -228,7 +229,8 @@ func (s *Server) handleSessionProfile(w http.ResponseWriter, r *http.Request) {
 		Role:                  pc.Role,
 		Menus:                 auth.VisibleMenusForEnv(pc.Role, s.cfg.Env, s.cfg.Security.AllowOperatorLoadInProd),
 		AllowedAccountRoles:   auth.AllowedAccountRoles(pc.Role),
-		RequireRevealPassword: s.cfg.Security.RequireVaultPassphraseForReveal && hasPassHash,
+		RequireRevealPassword: pol.Enabled && pol.Guards.Reveal,
+		VaultPolicy:           pol,
 		RevealBurnSeconds:     s.cfg.Security.RevealBurnSeconds,
 		AllowManualPwdInTest:  s.cfg.Env == config.EnvTest && s.cfg.Security.AllowManualPwdForUnmanagedTest,
 		CanLoad:               canLoad,
@@ -338,6 +340,13 @@ func (s *Server) handleClusters(w http.ResponseWriter, r *http.Request) {
 		if req.SysUser == "" {
 			req.SysUser = "root"
 		}
+		if req.SysPassword != "" {
+			if existing, _ := s.st.GetClusterByName(req.ClusterName); existing != nil && len(existing.SysPwdCiphertext) > 0 {
+				if _, ok := s.requireVaultPassphrase(w, r, pc, vaultGuardSecretMutate, "", "cluster.upsert", req.ClusterName, "sys", req.SysUser); !ok {
+					return
+				}
+			}
+		}
 		var ct, nonce []byte
 		if req.SysPassword != "" {
 			var err error
@@ -399,6 +408,9 @@ func (s *Server) handleClusterByName(w http.ResponseWriter, r *http.Request) {
 	if !ok {
 		return
 	}
+	if _, ok := s.requireVaultPassphrase(w, r, pc, vaultGuardLocalAdmin, "", "cluster.delete", clusterName, "", ""); !ok {
+		return
+	}
 	force := r.URL.Query().Get("force") == "true" || r.URL.Query().Get("force") == "1"
 	delTenants, delAccounts, delTasks, err := s.st.DeleteCluster(clusterName, force)
 	if err != nil {
@@ -453,6 +465,9 @@ func (s *Server) handleTenantByKey(w http.ResponseWriter, r *http.Request) {
 
 	pc, ok := s.requireRole(w, r, auth.ActionConfigManage, clusterName, tenantName, "")
 	if !ok {
+		return
+	}
+	if _, ok := s.requireVaultPassphrase(w, r, pc, vaultGuardLocalAdmin, "", "tenant.delete", clusterName, tenantName, ""); !ok {
 		return
 	}
 	delAccounts, delTasks, err := s.st.DeleteTenant(clusterName, tenantName)
@@ -585,6 +600,18 @@ func (s *Server) handleAddAccount(w http.ResponseWriter, r *http.Request) {
 	if err != nil {
 		writeError(w, http.StatusInternalServerError, err.Error())
 		return
+	}
+	if t != nil {
+		existingAcc, gerr := s.st.GetTenantAccount(req.ClusterName, req.TenantName, req.Username)
+		if gerr != nil {
+			writeError(w, http.StatusInternalServerError, gerr.Error())
+			return
+		}
+		if existingAcc != nil && len(existingAcc.PwdCiphertext) > 0 {
+			if _, ok := s.requireVaultPassphrase(w, r, pc, vaultGuardSecretMutate, "", "onboard.add_account", req.ClusterName, req.TenantName, req.Username); !ok {
+				return
+			}
+		}
 	}
 	var tenantID int64
 	var compatMode string
@@ -921,25 +948,8 @@ func (s *Server) handleSecretReveal(w http.ResponseWriter, r *http.Request) {
 		req.Mode = "tui_burn"
 	}
 
-	if s.cfg.Security.RequireVaultPassphraseForReveal {
-		hash, hasHash, err := s.st.GetMeta(store.MetaKeyRevealPassphraseHash)
-		if err != nil {
-			writeError(w, http.StatusInternalServerError, err.Error())
-			return
-		}
-		if hasHash {
-			okPass, verr := vault.VerifyPassphrase(req.VaultPassphrase, hash)
-			if verr != nil || !okPass {
-				_ = s.st.InsertAuditLog(protocol.AuditLogEntry{
-					OSUID: pc.Identity.UID, OSUser: pc.Identity.Username, Role: string(pc.Role),
-					Action: "secret.reveal", TargetCluster: req.ClusterName, TargetTenant: req.TenantName, TargetUser: req.Username,
-					Reason: req.Reason, Ticket: req.Ticket,
-					DetailJSON: fmt.Sprintf(`{"mode":%q}`, req.Mode), Result: "denied", ErrorMessage: "invalid vault reveal passphrase",
-				})
-				writeError(w, http.StatusForbidden, "invalid vault reveal passphrase")
-				return
-			}
-		}
+	if _, ok := s.requireVaultPassphrase(w, r, pc, vaultGuardReveal, req.VaultPassphrase, "secret.reveal", req.ClusterName, req.TenantName, req.Username); !ok {
+		return
 	}
 
 	var c *store.ClusterRecord
@@ -1088,6 +1098,9 @@ func (s *Server) handleSecretPresets(w http.ResponseWriter, r *http.Request) {
 			writeError(w, http.StatusBadRequest, "preset name and password are required")
 			return
 		}
+		if _, ok := s.requireVaultPassphrase(w, r, pc, vaultGuardSecretMutate, "", "secret.preset.set", "", "", req.Name); !ok {
+			return
+		}
 		ct, nonce, err := s.currentVault().Encrypt([]byte(req.Password), vault.PresetAAD(req.Name))
 		if err != nil {
 			writeError(w, http.StatusInternalServerError, err.Error())
@@ -1121,6 +1134,9 @@ func (s *Server) handleSecretPresetDelete(w http.ResponseWriter, r *http.Request
 		writeError(w, http.StatusBadRequest, "preset name required")
 		return
 	}
+	if _, ok := s.requireVaultPassphrase(w, r, pc, vaultGuardSecretMutate, "", "secret.preset.delete", "", "", name); !ok {
+		return
+	}
 	if err := s.st.DeleteSecretPreset(name); err != nil {
 		writeError(w, http.StatusNotFound, err.Error())
 		return
@@ -1139,6 +1155,9 @@ func (s *Server) handleKeyRotate(w http.ResponseWriter, r *http.Request) {
 	}
 	pc, ok := s.requireRole(w, r, auth.ActionKeyRotate, "", "", "")
 	if !ok {
+		return
+	}
+	if _, ok := s.requireVaultPassphrase(w, r, pc, vaultGuardSecretMutate, "", "key.rotate", "", "", ""); !ok {
 		return
 	}
 
@@ -1395,6 +1414,13 @@ func (s *Server) handleClusterSetSys(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
+	isOverwrite := (!req.IsReadOnly && len(cluster.SysPwdCiphertext) > 0) || (req.IsReadOnly && len(cluster.SysROPwdCiphertext) > 0)
+	if isOverwrite {
+		if _, ok := s.requireVaultPassphrase(w, r, pc, vaultGuardSecretMutate, "", "cluster.set_sys", cluster.ClusterName, "sys", req.Username); !ok {
+			return
+		}
+	}
+
 	if !req.SkipVerify {
 		if err := s.prober.Ping(r.Context(), *cluster, "sys", "mysql", req.Username, req.Password); err != nil {
 			_ = s.st.InsertAuditLog(protocol.AuditLogEntry{
@@ -1578,6 +1604,12 @@ func (s *Server) handleOCPSources(w http.ResponseWriter, r *http.Request) {
 			return
 		}
 
+		if existing, _ := s.st.GetOCPSourceByName(req.Name); existing != nil && len(existing.SKCiphertext) > 0 {
+			if _, ok := s.requireVaultPassphrase(w, r, pc, vaultGuardSecretMutate, "", "ocp.add", req.Name, "", ""); !ok {
+				return
+			}
+		}
+
 		// Connectivity + credential test before saving
 		ocpCli := ocp.NewClient(req.Endpoint, ocp.AuthType(req.AuthType), req.AKOrUser, req.SKOrPass, req.InsecureTLS)
 		if _, err := ocpCli.ListClusters(r.Context()); err != nil {
@@ -1631,6 +1663,9 @@ func (s *Server) handleOCPSourceAction(w http.ResponseWriter, r *http.Request) {
 	if len(parts) == 1 && r.Method == http.MethodDelete {
 		pc, ok := s.requireRole(w, r, auth.ActionConfigManage, name, "", "")
 		if !ok {
+			return
+		}
+		if _, ok := s.requireVaultPassphrase(w, r, pc, vaultGuardLocalAdmin, "", "ocp.delete", name, "", ""); !ok {
 			return
 		}
 		if err := s.st.DeleteOCPSource(name); err != nil {
@@ -1841,6 +1876,9 @@ func (s *Server) handleOnboardPools(w http.ResponseWriter, r *http.Request) {
 			writeError(w, http.StatusBadRequest, "pool_type must be admin or readonly")
 			return
 		}
+		if _, ok := s.requireVaultPassphrase(w, r, pc, vaultGuardSecretMutate, "", "onboard.pool.set", "", "", req.PoolType); !ok {
+			return
+		}
 		var merged []string
 		defer wipeStrings(merged)
 		if req.Append {
@@ -1885,6 +1923,9 @@ func (s *Server) handleOnboardPools(w http.ResponseWriter, r *http.Request) {
 		poolType := r.URL.Query().Get("pool_type")
 		pc, ok := s.requireRole(w, r, auth.ActionOnboard, "", "", poolType)
 		if !ok {
+			return
+		}
+		if _, ok := s.requireVaultPassphrase(w, r, pc, vaultGuardSecretMutate, "", "onboard.pool.delete", "", "", poolType); !ok {
 			return
 		}
 		if err := s.st.DeleteProbePool(poolType); err != nil {

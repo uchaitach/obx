@@ -206,13 +206,15 @@ func runProvisionWizard(ctx context.Context, cli *client.Client, prof *protocol.
 			}
 			req.Verbose = act.ID == "exec_verbose"
 			fmt.Fprintf(os.Stderr, "\n⏳ [阶段 1/2] 正在通过 OCP 创建租户 %s/%s（并等待任务就绪与路由探活）...\n", req.ClusterName, req.TenantName)
-			resp, execErr := cli.ExecuteProvision(ctx, req)
+			resp, execErr := callWithVaultGuard(ctx, "标准化创建租户 "+req.ClusterName+"/"+req.TenantName, func(gctx context.Context) (*protocol.ProvisionExecResp, error) {
+				return cli.ExecuteProvision(gctx, req)
+			})
 			if execErr != nil {
 				fmt.Fprintf(os.Stderr, "\n✗ 部署未完全成功: %v\n", execErr)
 				pauseBeforeMenu()
 				return nil
 			}
-			printProvisionExecSummary(resp, req.Verbose)
+			printProvisionExecSummary(ctx, cli, resp, req.Verbose)
 			pauseBeforeMenu()
 			return nil
 		}
@@ -653,7 +655,7 @@ func printProvisionDryRunCard(plan *protocol.ProvisionPlanResp) {
 	fmt.Println("==============================================================")
 }
 
-func printProvisionExecSummary(resp *protocol.ProvisionExecResp, verbose bool) {
+func printProvisionExecSummary(ctx context.Context, cli *client.Client, resp *protocol.ProvisionExecResp, verbose bool) {
 	job := resp.Job
 	plan := job.Plan
 
@@ -727,10 +729,18 @@ func printProvisionExecSummary(resp *protocol.ProvisionExecResp, verbose bool) {
 	}
 
 	if resp.Handoff != nil {
-		fmt.Println()
-		fmt.Println(resp.Handoff.SecurityText)
-		fmt.Println()
-		fmt.Println(resp.Handoff.DevText)
+		if resp.Handoff.SecurityTextRedacted {
+			if resp.Handoff.DevText != "" {
+				fmt.Println()
+				fmt.Println(resp.Handoff.DevText)
+			}
+			promptConfirmProvisionSecurityHandoff(ctx, cli, resp)
+		} else {
+			fmt.Println()
+			fmt.Println(resp.Handoff.SecurityText)
+			fmt.Println()
+			fmt.Println(resp.Handoff.DevText)
+		}
 	}
 	fmt.Printf("\n任务编号: %s | 状态: %s\n", job.ID, job.Stage)
 }
@@ -761,11 +771,13 @@ func runProvisionResumeMenu(ctx context.Context, cli *client.Client) error {
 		return err
 	}
 	fmt.Fprintf(os.Stderr, "正在续跑任务 %s...\n", sel.ID)
-	resp, err := cli.ResumeProvisionJob(ctx, sel.ID)
+	resp, err := callWithVaultGuard(ctx, "断点续跑部署任务 "+sel.ID, func(gctx context.Context) (*protocol.ProvisionExecResp, error) {
+		return cli.ResumeProvisionJob(gctx, sel.ID)
+	})
 	if err != nil {
 		return err
 	}
-	printProvisionExecSummary(resp, false)
+	printProvisionExecSummary(ctx, cli, resp, false)
 	printCLITip("obx tenant resume " + sel.ID)
 	pauseBeforeMenu()
 	return nil
@@ -810,22 +822,17 @@ func runProvisionJobsHistoryMenu(ctx context.Context, cli *client.Client, prof *
 	}
 	switch act.ID {
 	case "handoff":
-		pass := ""
-		if prof.RequireRevealPassword {
-			pass, err = promptHidden("请输入 Vault 独立查看口令: ")
-			if err != nil {
-				if errors.Is(err, tui.ErrCancelled) {
-					return nil
-				}
-				return err
-			}
-		}
-		ho, err := cli.RenderProvisionHandoff(ctx, sel.ID, protocol.ProvisionHandoffReq{
-			VaultPassphrase: pass,
-			IncludeROPass:   true,
+		ho, err := callWithVaultGuard(ctx, "重打任务 "+sel.ID+" 双交付单", func(gctx context.Context) (*protocol.ProvisionHandoffResp, error) {
+			pass, _ := client.VaultPassphraseFromContext(gctx)
+			return cli.RenderProvisionHandoff(gctx, sel.ID, protocol.ProvisionHandoffReq{
+				VaultPassphrase: pass,
+				IncludeROPass:   true,
+			})
 		})
-		pass = ""
 		if err != nil {
+			if errors.Is(err, tui.ErrCancelled) {
+				return nil
+			}
 			return err
 		}
 		fmt.Println()
@@ -834,11 +841,13 @@ func runProvisionJobsHistoryMenu(ctx context.Context, cli *client.Client, prof *
 		fmt.Println(ho.DevText)
 		pauseBeforeMenu()
 	case "resume":
-		resp, err := cli.ResumeProvisionJob(ctx, sel.ID)
+		resp, err := callWithVaultGuard(ctx, "断点续跑部署任务 "+sel.ID, func(gctx context.Context) (*protocol.ProvisionExecResp, error) {
+			return cli.ResumeProvisionJob(gctx, sel.ID)
+		})
 		if err != nil {
 			return err
 		}
-		printProvisionExecSummary(resp, false)
+		printProvisionExecSummary(ctx, cli, resp, false)
 		pauseBeforeMenu()
 	}
 	return nil
@@ -944,7 +953,9 @@ func runRoleTemplateManagerMenu(ctx context.Context, cli *client.Client) error {
 				if werr != nil || cancelled || pwd == "" {
 					continue
 				}
-				if err := cli.SetPreset(ctx, protocol.SecretPresetReq{Name: pname, Description: pdesc, Password: pwd}); err != nil {
+				if err := execWithVaultGuard(ctx, "保存预设密码 "+pname, func(gctx context.Context) error {
+					return cli.SetPreset(gctx, protocol.SecretPresetReq{Name: pname, Description: pdesc, Password: pwd})
+				}); err != nil {
 					fmt.Fprintf(os.Stderr, "保存预存密码失败: %v\n", err)
 					pauseBeforeMenu()
 					continue

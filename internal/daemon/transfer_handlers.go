@@ -610,6 +610,9 @@ func (s *Server) handleTransferPolicy(w http.ResponseWriter, r *http.Request) {
 		if !ok {
 			return
 		}
+		if _, ok := s.requireVaultPassphrase(w, r, pc, vaultGuardLocalAdmin, "", "transfer.policy.update", "", "", ""); !ok {
+			return
+		}
 		var req protocol.TransferPolicyUpdateReq
 		if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
 			writeError(w, http.StatusBadRequest, "请求 JSON 无效")
@@ -647,6 +650,9 @@ func (s *Server) handleTransferPolicyReset(w http.ResponseWriter, r *http.Reques
 	}
 	pc, ok := s.requireRole(w, r, auth.ActionConfigManage, "", "", "")
 	if !ok {
+		return
+	}
+	if _, ok := s.requireVaultPassphrase(w, r, pc, vaultGuardLocalAdmin, "", "transfer.policy.reset", "", "", ""); !ok {
 		return
 	}
 	if err := s.st.ResetTransferPolicyOverride(); err != nil {

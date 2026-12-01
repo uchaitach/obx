@@ -47,7 +47,7 @@ WantedBy=multi-user.target
 `
 
 func buildInitCmd() *cobra.Command {
-	var envName, dataDir, sockPath, revealPass string
+	var envName, dataDir, sockPath string
 	var withRevealPass bool
 
 	cmd := &cobra.Command{
@@ -61,22 +61,20 @@ func buildInitCmd() *cobra.Command {
 			if envName != config.EnvProd && envName != config.EnvTest {
 				return fmt.Errorf("请指定 --env prod 或 --env test（或在交互终端中直接运行 obx init 进入引导向导）")
 			}
-			return runNonInteractiveInit(envName, flagConfigPath, dataDir, sockPath, withRevealPass, revealPass)
+			return runNonInteractiveInit(envName, flagConfigPath, dataDir, sockPath, withRevealPass)
 		},
 	}
 
 	cmd.Flags().StringVar(&envName, "env", "", "环境标识 (prod | test，留空进入交互引导向导)")
 	cmd.Flags().StringVar(&dataDir, "data-dir", "", "自定义数据目录")
 	cmd.Flags().StringVar(&sockPath, "socket-path", "", "自定义守护进程 Socket 路径")
-	cmd.Flags().BoolVar(&withRevealPass, "with-reveal-passphrase", false, "启用独立 Vault 查看口令")
-	cmd.Flags().StringVar(&revealPass, "reveal-passphrase", "", "直接传入独立查看口令")
+	cmd.Flags().BoolVar(&withRevealPass, "with-reveal-passphrase", false, "启用独立 Vault 密码门禁（非交互模式配合 --passphrase-stdin 传入）")
 	_ = cmd.Flags().MarkHidden("data-dir")
 	_ = cmd.Flags().MarkHidden("socket-path")
-	_ = cmd.Flags().MarkHidden("reveal-passphrase")
 	return cmd
 }
 
-func runNonInteractiveInit(envName, cfgFile, dataDir, sockPath string, withRevealPass bool, revealPass string) error {
+func runNonInteractiveInit(envName, cfgFile, dataDir, sockPath string, withRevealPass bool) error {
 	cfg, err := config.DefaultConfig(envName)
 	if err != nil {
 		return err
@@ -113,19 +111,30 @@ func runNonInteractiveInit(envName, cfgFile, dataDir, sockPath string, withRevea
 	defer st.Close()
 	_ = st.SetMeta("env", envName)
 
-	if withRevealPass && revealPass == "" && term.IsTerminal(int(os.Stdin.Fd())) && !flagNonInteractive {
-		p1, err := promptHidden("设置 Vault 独立查看口令（用于 DBA secret reveal）: ")
-		if err != nil {
-			return err
+	var revealPass string
+	if withRevealPass {
+		if flagPassphraseStdin {
+			p, err := readVaultPassphraseStdin()
+			if err != nil {
+				return err
+			}
+			revealPass = p
+		} else if term.IsTerminal(int(os.Stdin.Fd())) && !flagNonInteractive {
+			p1, err := promptHidden("设置 Vault 密码门禁口令: ")
+			if err != nil {
+				return err
+			}
+			p2, err := promptHidden("再次确认 Vault 密码门禁口令: ")
+			if err != nil {
+				return err
+			}
+			if p1 != p2 {
+				return fmt.Errorf("两次输入的口令不一致")
+			}
+			revealPass = p1
+		} else {
+			return fmt.Errorf("启用 --with-reveal-passphrase 时，非交互模式请通过 --passphrase-stdin 传入初始口令")
 		}
-		p2, err := promptHidden("再次确认 Vault 独立查看口令: ")
-		if err != nil {
-			return err
-		}
-		if p1 != p2 {
-			return fmt.Errorf("两次输入的口令不一致")
-		}
-		revealPass = p1
 	}
 	if revealPass != "" {
 		h, err := vault.HashPassphrase(revealPass)
@@ -137,7 +146,7 @@ func runNonInteractiveInit(envName, cfgFile, dataDir, sockPath string, withRevea
 			return err
 		}
 		cfg.Security.RequireVaultPassphraseForReveal = true
-	} else if !withRevealPass {
+	} else {
 		cfg.Security.RequireVaultPassphraseForReveal = false
 	}
 
@@ -305,9 +314,9 @@ func runInitWizard() error {
 	cfg.OSRoleMapping.Viewer.Users = splitCSVNonEmpty(viewUsers)
 
 	// Step 4: Optional Vault reveal passphrase
-	fmt.Println("\n[4/8] DBA 密码解密（secret reveal）独立口令设置:")
+	fmt.Println("\n[4/8] Vault 密码安全门禁设置:")
 	var revealPass string
-	enableReveal, cancelled, err := askConfirm("是否启用「独立 Vault 查看口令」?", "仅 DBA 查看明文密码时校验，日常免密连库无感", false)
+	enableReveal, cancelled, err := askConfirm("是否启用「Vault 密码安全门禁」?", "仅 DBA 持有；prod 默认保护明文查看/密钥变更/远端变更/删库策略，test 默认保护明文查看", false)
 	if err != nil {
 		return err
 	}
@@ -317,7 +326,7 @@ func runInitWizard() error {
 	}
 	if enableReveal {
 		for {
-			p1, cancelled, err := askPassword("设置 Vault 查看口令", "按 Esc 取消初始化")
+			p1, cancelled, err := askPassword("设置 Vault 密码", "按 Esc 取消初始化")
 			if err != nil {
 				return err
 			}
@@ -325,7 +334,7 @@ func runInitWizard() error {
 				fmt.Println("已取消初始化。")
 				return nil
 			}
-			p2, cancelled, err := askPassword("再次确认 Vault 查看口令", "请保持两次输入一致；Esc 取消")
+			p2, cancelled, err := askPassword("再次确认 Vault 密码", "请保持两次输入一致；Esc 取消")
 			if err != nil {
 				return err
 			}
@@ -345,6 +354,11 @@ func runInitWizard() error {
 			break
 		}
 		cfg.Security.RequireVaultPassphraseForReveal = true
+		if envName == config.EnvProd {
+			fmt.Println("  ✓ prod 默认开启全部 4 组门禁（明文暴露 / 密钥凭据 / 远端变更 / 删库策略），后续可通过 obx secret policy 调整")
+		} else {
+			fmt.Println("  ✓ test 默认开启「明文暴露」门禁，后续可通过 obx secret policy 随时调整")
+		}
 	} else {
 		cfg.Security.RequireVaultPassphraseForReveal = false
 	}
@@ -518,13 +532,15 @@ func interactiveOCPSetupAndSync(ctx context.Context, cli *client.Client) error {
 	}
 
 	fmt.Println("  正在校验 OCP 连通性...")
-	if err := cli.UpsertOCPSource(ctx, protocol.OCPSourceUpsertReq{
-		Name:        ocpName,
-		Endpoint:    endpoint,
-		AuthType:    authType,
-		AKOrUser:    akOrUser,
-		SKOrPass:    skOrPass,
-		InsecureTLS: insecureTLS,
+	if err := execWithVaultGuard(ctx, "保存 OCP 数据源 "+ocpName, func(gctx context.Context) error {
+		return cli.UpsertOCPSource(gctx, protocol.OCPSourceUpsertReq{
+			Name:        ocpName,
+			Endpoint:    endpoint,
+			AuthType:    authType,
+			AKOrUser:    akOrUser,
+			SKOrPass:    skOrPass,
+			InsecureTLS: insecureTLS,
+		})
 	}); err != nil {
 		return err
 	}

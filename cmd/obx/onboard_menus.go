@@ -629,7 +629,9 @@ func interactiveOnboardCluster(
 				return tui.ErrCancelled
 			}
 			if savePool {
-				if serr := cli.SaveProbePool(ctx, protocol.ProbePoolSetReq{PoolType: "admin", Passwords: extraAdmin}); serr != nil {
+				if serr := execWithVaultGuard(ctx, "保存管理员候选密码池", func(gctx context.Context) error {
+					return cli.SaveProbePool(gctx, protocol.ProbePoolSetReq{PoolType: "admin", Passwords: extraAdmin})
+				}); serr != nil {
 					fmt.Fprintf(os.Stderr, "  ! 保存 Vault 管理员池提示: %v\n", serr)
 				} else {
 					fmt.Printf("  ✓ 已保存 %d 条管理员候选密码到 Vault\n", len(extraAdmin))
@@ -673,7 +675,9 @@ func interactiveOnboardCluster(
 				return tui.ErrCancelled
 			}
 			if savePool {
-				if serr := cli.SaveProbePool(ctx, protocol.ProbePoolSetReq{PoolType: "readonly", Passwords: extraRO}); serr != nil {
+				if serr := execWithVaultGuard(ctx, "保存只读候选密码池", func(gctx context.Context) error {
+					return cli.SaveProbePool(gctx, protocol.ProbePoolSetReq{PoolType: "readonly", Passwords: extraRO})
+				}); serr != nil {
 					fmt.Fprintf(os.Stderr, "  ! 保存 Vault 只读池提示: %v\n", serr)
 				} else {
 					fmt.Printf("  ✓ 已保存 %d 条只读候选密码到 Vault\n", len(extraRO))
@@ -959,9 +963,11 @@ func runLayer3SingleTenantGovMenu(ctx context.Context, cli *client.Client, prof 
 						continue
 					}
 					skipV := !verifyConn
-					err := cli.AddAccount(ctx, protocol.AddAccountReq{
-						ClusterName: t.ClusterName, TenantName: t.TenantName, CompatMode: t.CompatMode,
-						RoleType: curAcc.RoleType, Username: uname, Password: pwd, IsDefault: curAcc.IsDefault, SkipVerify: skipV,
+					err := execWithVaultGuard(ctx, "更新账号 "+key+"/"+uname+" 凭证", func(gctx context.Context) error {
+						return cli.AddAccount(gctx, protocol.AddAccountReq{
+							ClusterName: t.ClusterName, TenantName: t.TenantName, CompatMode: t.CompatMode,
+							RoleType: curAcc.RoleType, Username: uname, Password: pwd, IsDefault: curAcc.IsDefault, SkipVerify: skipV,
+						})
 					})
 					pwd = ""
 					if err != nil {
@@ -1050,8 +1056,10 @@ func runProbePoolManagerMenu(ctx context.Context, cli *client.Client) error {
 			}
 			list := splitCSVNonEmpty(raw)
 			if len(list) > 0 {
-				if err := cli.SaveProbePool(ctx, protocol.ProbePoolSetReq{
-					PoolType: pt, Passwords: list, Append: appendMode,
+				if err := execWithVaultGuard(ctx, "更新 "+pt+" 候选密码池", func(gctx context.Context) error {
+					return cli.SaveProbePool(gctx, protocol.ProbePoolSetReq{
+						PoolType: pt, Passwords: list, Append: appendMode,
+					})
 				}); err != nil {
 					fmt.Fprintf(os.Stderr, "保存失败: %v\n", err)
 				} else {
@@ -1068,7 +1076,9 @@ func runProbePoolManagerMenu(ctx context.Context, cli *client.Client) error {
 			if cerr != nil || cancelled || !yes {
 				continue
 			}
-			if err := cli.DeleteProbePool(ctx, pt); err != nil {
+			if err := execWithVaultGuard(ctx, "清空 "+pt+" 候选密码池", func(gctx context.Context) error {
+				return cli.DeleteProbePool(gctx, pt)
+			}); err != nil {
 				fmt.Fprintf(os.Stderr, "清空提示: %v\n", err)
 			} else {
 				fmt.Printf("✓ 已清空 %s 候选密码池\n", pt)

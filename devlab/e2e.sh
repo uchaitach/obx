@@ -516,13 +516,13 @@ assert_contains "$burn_out" "敏感凭据阅后即焚窗口" "secret reveal 默�
 assert_contains "$burn_out" "AdmPool#1" "弹窗中应正确展示解密后的密码"
 pass "8.1 secret reveal 全屏 alt-screen 阅后即焚与掩码切换验证通过"
 
-# 8.2 启用 Vault 独立查看口令的独立实例测试 (不污染主环境)
+# 8.2 启用 Vault 安全门禁的独立实例测试 (不污染主环境)
 docker exec obx-lab-prod sh -c '
   set -eu
   rm -rf /tmp/vp_test
   mkdir -p /tmp/vp_test/data
-  obx init --env prod --data-dir /tmp/vp_test/data --socket-path /tmp/vp_test/obxd.sock \
-    --config /tmp/vp_test/config.yaml --with-reveal-passphrase --reveal-passphrase "VaultLook#2026" --non-interactive >/dev/null
+  printf "VaultLook#2026\n" | obx init --env prod --data-dir /tmp/vp_test/data --socket-path /tmp/vp_test/obxd.sock \
+    --config /tmp/vp_test/config.yaml --with-reveal-passphrase --passphrase-stdin --non-interactive >/dev/null
   obxd --config /tmp/vp_test/config.yaml >/tmp/vp_test/obxd.log 2>&1 &
   VP_PID=$!
   echo "$VP_PID" > /tmp/vp_test/obxd.pid
@@ -532,19 +532,26 @@ docker exec obx-lab-prod sh -c '
   done
   obx --config /tmp/vp_test/config.yaml --socket /tmp/vp_test/obxd.sock --non-interactive \
     cluster add --name vp_cl --host obsim --port 2883 --version 4.2.5.3 --sys-user root --sys-password "SysRoot#2026" >/dev/null
-  if obx --config /tmp/vp_test/config.yaml --socket /tmp/vp_test/obxd.sock --non-interactive \
-       secret reveal vp_cl/sys -u root --passphrase "WrongVaultPass" --plain >/dev/null 2>&1; then
+  if printf "WrongVaultPass\n" | obx --config /tmp/vp_test/config.yaml --socket /tmp/vp_test/obxd.sock --non-interactive --passphrase-stdin \
+       secret reveal vp_cl/sys -u root --plain >/dev/null 2>&1; then
     kill "$VP_PID" 2>/dev/null || true
     exit 1
   fi
-  ok_rev="$(obx --config /tmp/vp_test/config.yaml --socket /tmp/vp_test/obxd.sock --non-interactive \
-       secret reveal vp_cl/sys -u root --passphrase "VaultLook#2026" --plain)"
+  if obx --config /tmp/vp_test/config.yaml --socket /tmp/vp_test/obxd.sock --non-interactive \
+       key rotate >/dev/null 2>&1; then
+    kill "$VP_PID" 2>/dev/null || true
+    exit 1
+  fi
+  printf "VaultLook#2026\n" | obx --config /tmp/vp_test/config.yaml --socket /tmp/vp_test/obxd.sock --non-interactive --passphrase-stdin \
+       key rotate >/dev/null
+  ok_rev="$(printf "VaultLook#2026\n" | obx --config /tmp/vp_test/config.yaml --socket /tmp/vp_test/obxd.sock --non-interactive --passphrase-stdin \
+       secret reveal vp_cl/sys -u root --plain)"
   kill "$VP_PID" 2>/dev/null || true
   wait "$VP_PID" 2>/dev/null || true
   echo "$ok_rev"
-' | grep -Fq -- "SysRoot#2026" || fail "独立 Vault 查看口令校验或正确口令解密失败"
+' | grep -Fq -- "SysRoot#2026" || fail "Vault 密码门禁校验或密钥轮换/解密失败"
 docker exec obx-lab-prod rm -rf /tmp/vp_test
-pass "8.2 独立 Vault 查看口令 (错误拒绝 / 正确解密) 验证通过"
+pass "8.2 Vault 密码门禁 (错误拒绝 / prod 密钥轮换拦截 / --passphrase-stdin 解密) 验证通过"
 
 # 8.3 secret preset CRUD
 docker exec obx-lab-prod obpty --timeout 12s \

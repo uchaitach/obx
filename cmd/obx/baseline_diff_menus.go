@@ -259,13 +259,15 @@ func runInteractiveBaselineFix(ctx context.Context, cli *client.Client, prof *pr
 		}
 	}
 
-	fixResp, err := cli.FixBaseline(ctx, protocol.BaselineFixReq{
-		Scope:         resp.Scope,
-		ClusterName:   resp.ClusterName,
-		TenantName:    resp.TenantName,
-		BaselineName:  resp.BaselineName,
-		ConfirmTarget: confirmTarget,
-		Items:         selections,
+	fixResp, err := callWithVaultGuard(ctx, "执行基线一键修复", func(gctx context.Context) (*protocol.BaselineFixResp, error) {
+		return cli.FixBaseline(gctx, protocol.BaselineFixReq{
+			Scope:         resp.Scope,
+			ClusterName:   resp.ClusterName,
+			TenantName:    resp.TenantName,
+			BaselineName:  resp.BaselineName,
+			ConfirmTarget: confirmTarget,
+			Items:         selections,
+		})
 	})
 	if err != nil {
 		return err

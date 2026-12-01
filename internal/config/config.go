@@ -23,13 +23,21 @@ type DaemonConfig struct {
 	TaskWorkDir   string `yaml:"task_work_dir"`
 }
 
+type VaultGuardsConfig struct {
+	Reveal       *bool `yaml:"reveal,omitempty"`        // 分组 1：明文密码暴露
+	SecretMutate *bool `yaml:"secret_mutate,omitempty"` // 分组 2：密钥与凭据变更
+	RemoteChange *bool `yaml:"remote_change,omitempty"` // 分组 3：远端集群与租户变更
+	LocalAdmin   *bool `yaml:"local_admin,omitempty"`   // 分组 4：本地资产删除与策略变更
+}
+
 type SecurityConfig struct {
-	RequireVaultPassphraseForReveal bool `yaml:"require_vault_passphrase_for_reveal"`
-	RevealBurnSeconds               int  `yaml:"reveal_burn_seconds"`
-	AllowManualPwdForUnmanagedTest  bool `yaml:"allow_manual_pwd_for_unmanaged_in_test"`
-	MaxOnboardProbeAttempts         int  `yaml:"max_onboard_probe_attempts"`
-	AllowOperatorLoadInProd         bool `yaml:"allow_operator_load_in_prod"`
-	QuickExportMaxRows              int  `yaml:"quick_export_max_rows"`
+	RequireVaultPassphraseForReveal bool              `yaml:"require_vault_passphrase_for_reveal"`
+	VaultGuards                     VaultGuardsConfig `yaml:"vault_guards,omitempty"`
+	RevealBurnSeconds               int               `yaml:"reveal_burn_seconds"`
+	AllowManualPwdForUnmanagedTest  bool              `yaml:"allow_manual_pwd_for_unmanaged_in_test"`
+	MaxOnboardProbeAttempts         int               `yaml:"max_onboard_probe_attempts"`
+	AllowOperatorLoadInProd         bool              `yaml:"allow_operator_load_in_prod"`
+	QuickExportMaxRows              int               `yaml:"quick_export_max_rows"`
 }
 
 type RoleSubject struct {

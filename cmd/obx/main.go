@@ -25,10 +25,11 @@ import (
 )
 
 var (
-	flagSocketPath     string
-	flagConfigPath     string
-	flagNonInteractive bool
-	flagUIMode         string
+	flagSocketPath      string
+	flagConfigPath      string
+	flagNonInteractive  bool
+	flagPassphraseStdin bool
+	flagUIMode          string
 )
 
 func main() {
@@ -122,6 +123,7 @@ func buildRootCmd() *cobra.Command {
 	root.PersistentFlags().StringVar(&flagSocketPath, "socket", "", "obxd Unix Socket 路径")
 	root.PersistentFlags().StringVar(&flagConfigPath, "config", config.DefaultConfigPath, "配置文件路径")
 	root.PersistentFlags().BoolVar(&flagNonInteractive, "non-interactive", false, "非交互脚本模式（缺参直接报错不挂起）")
+	root.PersistentFlags().BoolVar(&flagPassphraseStdin, "passphrase-stdin", false, "从标准输入读取 Vault 密码（非交互安全传参）")
 	root.PersistentFlags().StringVar(&flagUIMode, "ui", "auto", "交互界面模式: auto | tui | shell (可用 OBX_UI=shell)")
 	_ = root.PersistentFlags().MarkHidden("socket")
 	_ = root.PersistentFlags().MarkHidden("config")
@@ -875,7 +877,9 @@ func buildTenantCmd() *cobra.Command {
 					return nil
 				}
 			}
-			resp, err := cli.DeleteTenant(ctx, parts[0], parts[1])
+			resp, err := callWithVaultGuard(ctx, "从本地下线租户 "+args[0], func(gctx context.Context) (*protocol.TenantDeleteResp, error) {
+				return cli.DeleteTenant(gctx, parts[0], parts[1])
+			})
 			if err != nil {
 				return err
 			}
@@ -948,11 +952,13 @@ func buildTenantCmd() *cobra.Command {
 				printProvisionDryRunCard(plan)
 				return nil
 			}
-			resp, err := cli.ExecuteProvision(ctx, req)
+			resp, err := callWithVaultGuard(ctx, "标准化创建租户 "+req.ClusterName+"/"+req.TenantName, func(gctx context.Context) (*protocol.ProvisionExecResp, error) {
+				return cli.ExecuteProvision(gctx, req)
+			})
 			if err != nil {
 				return err
 			}
-			printProvisionExecSummary(resp, crVerbose)
+			printProvisionExecSummary(ctx, cli, resp, crVerbose)
 			return nil
 		},
 	}
@@ -987,11 +993,13 @@ func buildTenantCmd() *cobra.Command {
 				}
 				return runProvisionResumeMenu(ctx, cli)
 			}
-			resp, err := cli.ResumeProvisionJob(ctx, args[0])
+			resp, err := callWithVaultGuard(ctx, "断点续跑部署任务 "+args[0], func(gctx context.Context) (*protocol.ProvisionExecResp, error) {
+				return cli.ResumeProvisionJob(gctx, args[0])
+			})
 			if err != nil {
 				return err
 			}
-			printProvisionExecSummary(resp, false)
+			printProvisionExecSummary(ctx, cli, resp, false)
 			return nil
 		},
 	}
@@ -1066,15 +1074,17 @@ func buildClusterCmd() *cobra.Command {
 				}
 				sysPwd = p
 			}
-			err := newClient().UpsertCluster(context.Background(), protocol.ClusterUpsertReq{
-				ClusterName:      name,
-				SourceType:       "direct",
-				OBVersion:        ver,
-				OBProxyHost:      host,
-				OBProxyPort:      port,
-				SysUser:          sysUser,
-				SysPassword:      sysPwd,
-				BoundToolVersion: boundTool,
+			err := execWithVaultGuard(context.Background(), "更新集群 "+name+" 接入信息", func(gctx context.Context) error {
+				return newClient().UpsertCluster(gctx, protocol.ClusterUpsertReq{
+					ClusterName:      name,
+					SourceType:       "direct",
+					OBVersion:        ver,
+					OBProxyHost:      host,
+					OBProxyPort:      port,
+					SysUser:          sysUser,
+					SysPassword:      sysPwd,
+					BoundToolVersion: boundTool,
+				})
 			})
 			sysPwd = ""
 			if err != nil {
@@ -1183,8 +1193,10 @@ func buildClusterCmd() *cobra.Command {
 
 			updated := 0
 			if setSysPwd != "" {
-				if err := cli.SetClusterSys(ctx, protocol.ClusterSetSysReq{
-					ClusterName: clusterName, Username: setSysUser, Password: setSysPwd, IsReadOnly: false, SkipVerify: setSysSkipVerify,
+				if err := execWithVaultGuard(ctx, "更新集群 "+clusterName+" sys 管理员密码", func(gctx context.Context) error {
+					return cli.SetClusterSys(gctx, protocol.ClusterSetSysReq{
+						ClusterName: clusterName, Username: setSysUser, Password: setSysPwd, IsReadOnly: false, SkipVerify: setSysSkipVerify,
+					})
 				}); err != nil {
 					return err
 				}
@@ -1193,8 +1205,10 @@ func buildClusterCmd() *cobra.Command {
 				updated++
 			}
 			if setSysROUser != "" && setSysROPwd != "" {
-				if err := cli.SetClusterSys(ctx, protocol.ClusterSetSysReq{
-					ClusterName: clusterName, Username: setSysROUser, Password: setSysROPwd, IsReadOnly: true, SkipVerify: setSysSkipVerify,
+				if err := execWithVaultGuard(ctx, "更新集群 "+clusterName+" sys 只读密码", func(gctx context.Context) error {
+					return cli.SetClusterSys(gctx, protocol.ClusterSetSysReq{
+						ClusterName: clusterName, Username: setSysROUser, Password: setSysROPwd, IsReadOnly: true, SkipVerify: setSysSkipVerify,
+					})
 				}); err != nil {
 					return err
 				}
@@ -1261,7 +1275,9 @@ func buildClusterCmd() *cobra.Command {
 					return nil
 				}
 			}
-			resp, err := cli.DeleteCluster(ctx, cname, delClusterForce)
+			resp, err := callWithVaultGuard(ctx, "从本地下线集群 "+cname, func(gctx context.Context) (*protocol.ClusterDeleteResp, error) {
+				return cli.DeleteCluster(gctx, cname, delClusterForce)
+			})
 			if err != nil {
 				return err
 			}
@@ -1310,9 +1326,11 @@ func buildOCPCmd() *cobra.Command {
 				}
 				skOrPass = p
 			}
-			if err := cli.UpsertOCPSource(ctx, protocol.OCPSourceUpsertReq{
-				Name: name, Endpoint: endpoint, AuthType: authType,
-				AKOrUser: akOrUser, SKOrPass: skOrPass, InsecureTLS: insecureTLS,
+			if err := execWithVaultGuard(ctx, "保存 OCP 数据源 "+name, func(gctx context.Context) error {
+				return cli.UpsertOCPSource(gctx, protocol.OCPSourceUpsertReq{
+					Name: name, Endpoint: endpoint, AuthType: authType,
+					AKOrUser: akOrUser, SKOrPass: skOrPass, InsecureTLS: insecureTLS,
+				})
 			}); err != nil {
 				return err
 			}
@@ -1389,7 +1407,9 @@ func buildOCPCmd() *cobra.Command {
 					return nil
 				}
 			}
-			if err := newClient().DeleteOCPSource(context.Background(), args[0]); err != nil {
+			if err := execWithVaultGuard(context.Background(), "删除本地 OCP 数据源 "+args[0], func(gctx context.Context) error {
+				return newClient().DeleteOCPSource(gctx, args[0])
+			}); err != nil {
 				return err
 			}
 			fmt.Printf("OCP 数据源 %s 已删除\n", args[0])
@@ -1529,16 +1549,18 @@ func buildOnboardCmd() *cobra.Command {
 				}
 				accPwd = p
 			}
-			err := newClient().AddAccount(context.Background(), protocol.AddAccountReq{
-				ClusterName: parts[0],
-				TenantName:  parts[1],
-				CompatMode:  accMode,
-				Alias:       accAlias,
-				RoleType:    accRole,
-				Username:    accUser,
-				Password:    accPwd,
-				IsDefault:   accDefault,
-				SkipVerify:  accSkipVerify,
+			err := execWithVaultGuard(context.Background(), "更新账号 "+args[0]+"/"+accUser+" 凭证", func(gctx context.Context) error {
+				return newClient().AddAccount(gctx, protocol.AddAccountReq{
+					ClusterName: parts[0],
+					TenantName:  parts[1],
+					CompatMode:  accMode,
+					Alias:       accAlias,
+					RoleType:    accRole,
+					Username:    accUser,
+					Password:    accPwd,
+					IsDefault:   accDefault,
+					SkipVerify:  accSkipVerify,
+				})
 			})
 			accPwd = ""
 			if err != nil {
@@ -1651,7 +1673,7 @@ func buildSecretCmd() *cobra.Command {
 		},
 	}
 
-	var revealUser, reason, ticket, passphrase string
+	var revealUser, reason, ticket string
 	var plain bool
 	revealCmd := &cobra.Command{
 		Use:   "reveal <cluster/tenant>",
@@ -1664,34 +1686,22 @@ func buildSecretCmd() *cobra.Command {
 			}
 			ctx := context.Background()
 			cli := newClient()
-			prof, err := cli.SessionProfile(ctx)
-			if err != nil {
-				return err
-			}
-			if prof.RequireRevealPassword && passphrase == "" {
-				if flagNonInteractive || !term.IsTerminal(int(os.Stdin.Fd())) {
-					return fmt.Errorf("已启用独立 Vault 查看口令，非交互模式需显式确认")
-				}
-				p, err := promptHidden("请输入 Vault 独立查看口令: ")
-				if err != nil {
-					return err
-				}
-				passphrase = p
-			}
 			mode := "tui_burn"
 			if plain {
 				mode = "plain"
 			}
-			resp, err := cli.RevealSecret(ctx, protocol.SecretRevealReq{
-				ClusterName:     parts[0],
-				TenantName:      parts[1],
-				Username:        revealUser,
-				VaultPassphrase: passphrase,
-				Reason:          reason,
-				Ticket:          ticket,
-				Mode:            mode,
+			resp, err := callWithVaultGuard(ctx, "解密账号 "+args[0]+"/"+revealUser+" 明文密码", func(gctx context.Context) (*protocol.SecretRevealResp, error) {
+				pass, _ := client.VaultPassphraseFromContext(gctx)
+				return cli.RevealSecret(gctx, protocol.SecretRevealReq{
+					ClusterName:     parts[0],
+					TenantName:      parts[1],
+					Username:        revealUser,
+					VaultPassphrase: pass,
+					Reason:          reason,
+					Ticket:          ticket,
+					Mode:            mode,
+				})
 			})
-			passphrase = ""
 			if err != nil {
 				return err
 			}
@@ -1705,9 +1715,7 @@ func buildSecretCmd() *cobra.Command {
 	revealCmd.Flags().StringVarP(&revealUser, "user", "u", "", "精确的数据库用户名")
 	revealCmd.Flags().StringVar(&reason, "reason", "", "查看用途（可选）")
 	revealCmd.Flags().StringVar(&ticket, "ticket", "", "关联单号（可选）")
-	revealCmd.Flags().StringVar(&passphrase, "passphrase", "", "Vault 独立查看口令")
 	revealCmd.Flags().BoolVar(&plain, "plain", false, "在终端输出单行明文（默认使用阅后即焚弹窗）")
-	_ = revealCmd.Flags().MarkHidden("passphrase")
 
 	presetCmd := &cobra.Command{
 		Use:   "preset",
@@ -1724,8 +1732,10 @@ func buildSecretCmd() *cobra.Command {
 				return err
 			}
 			defer func() { pwd = "" }()
-			if err := newClient().SetPreset(context.Background(), protocol.SecretPresetReq{
-				Name: args[0], Description: presetDesc, Password: pwd,
+			if err := execWithVaultGuard(context.Background(), "设置预设密码 "+args[0], func(gctx context.Context) error {
+				return newClient().SetPreset(gctx, protocol.SecretPresetReq{
+					Name: args[0], Description: presetDesc, Password: pwd,
+				})
 			}); err != nil {
 				return err
 			}
@@ -1756,7 +1766,9 @@ func buildSecretCmd() *cobra.Command {
 		Short: "删除指定预设密码",
 		Args:  cobra.ExactArgs(1),
 		RunE: func(cmd *cobra.Command, args []string) error {
-			if err := newClient().DeletePreset(context.Background(), args[0]); err != nil {
+			if err := execWithVaultGuard(context.Background(), "删除预设密码 "+args[0], func(gctx context.Context) error {
+				return newClient().DeletePreset(gctx, args[0])
+			}); err != nil {
 				return err
 			}
 			fmt.Printf("预设 %s 已删除\n", args[0])
@@ -1764,7 +1776,7 @@ func buildSecretCmd() *cobra.Command {
 		},
 	}
 	presetCmd.AddCommand(presetSetCmd, presetListCmd, presetDelCmd)
-	secretCmd.AddCommand(revealCmd, presetCmd)
+	secretCmd.AddCommand(revealCmd, presetCmd, buildVaultPolicyCmd(), buildResetPassphraseCmd())
 	return secretCmd
 }
 
@@ -1781,21 +1793,16 @@ func doRevealInteractive(ctx context.Context, cli *client.Client, prof *protocol
 	if err != nil || acc == nil {
 		return err
 	}
-	var pass string
-	if prof.RequireRevealPassword {
-		pass, err = promptHidden("请输入 Vault 独立查看口令: ")
-		if err != nil {
-			return err
-		}
-	}
-	resp, err := cli.RevealSecret(ctx, protocol.SecretRevealReq{
-		ClusterName:     t.ClusterName,
-		TenantName:      t.TenantName,
-		Username:        acc.Username,
-		VaultPassphrase: pass,
-		Mode:            "tui_burn",
+	resp, err := callWithVaultGuard(ctx, "解密账号 "+t.ClusterName+"/"+t.TenantName+"/"+acc.Username+" 明文密码", func(gctx context.Context) (*protocol.SecretRevealResp, error) {
+		pass, _ := client.VaultPassphraseFromContext(gctx)
+		return cli.RevealSecret(gctx, protocol.SecretRevealReq{
+			ClusterName:     t.ClusterName,
+			TenantName:      t.TenantName,
+			Username:        acc.Username,
+			VaultPassphrase: pass,
+			Mode:            "tui_burn",
+		})
 	})
-	pass = ""
 	if err != nil {
 		return err
 	}
@@ -1817,7 +1824,9 @@ func buildKeyCmd() *cobra.Command {
 		Use:   "rotate",
 		Short: "在线生成新主密钥并重加密全部 Vault 凭证",
 		RunE: func(cmd *cobra.Command, args []string) error {
-			resp, err := newClient().RotateKey(context.Background())
+			resp, err := callWithVaultGuard(context.Background(), "在线轮换 Vault 主密钥", func(gctx context.Context) (*protocol.KeyRotateResp, error) {
+				return newClient().RotateKey(gctx)
+			})
 			if err != nil {
 				return err
 			}
@@ -2157,13 +2166,15 @@ func buildBaselineCmd() *cobra.Command {
 				if len(sels) == 0 {
 					return fmt.Errorf("未在漂移项中匹配到待修复参数: %s", diffFixParams)
 				}
-				fixResp, err := cli.FixBaseline(ctx, protocol.BaselineFixReq{
-					Scope:         scope,
-					ClusterName:   clName,
-					TenantName:    tnName,
-					BaselineName:  resp.BaselineName,
-					ConfirmTarget: diffConfirm,
-					Items:         sels,
+				fixResp, err := callWithVaultGuard(ctx, "执行基线一键修复", func(gctx context.Context) (*protocol.BaselineFixResp, error) {
+					return cli.FixBaseline(gctx, protocol.BaselineFixReq{
+						Scope:         scope,
+						ClusterName:   clName,
+						TenantName:    tnName,
+						BaselineName:  resp.BaselineName,
+						ConfirmTarget: diffConfirm,
+						Items:         sels,
+					})
 				})
 				if err != nil {
 					return err

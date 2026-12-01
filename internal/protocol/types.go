@@ -6,8 +6,40 @@ import (
 	"obtool/internal/auth"
 )
 
+const (
+	HeaderVaultPassphrase          = "X-OBX-Vault-Passphrase"
+	ErrCodeVaultPassphraseRequired = "vault_passphrase_required"
+	ErrCodeInvalidVaultPassphrase  = "invalid_vault_passphrase"
+)
+
 type ErrorResponse struct {
 	Error string `json:"error"`
+	Code  string `json:"code,omitempty"`
+}
+
+// VaultGuards 定义 Vault 密码门禁的 4 个高危功能域分组开关。
+type VaultGuards struct {
+	Reveal       bool `json:"reveal"`
+	SecretMutate bool `json:"secret_mutate"`
+	RemoteChange bool `json:"remote_change"`
+	LocalAdmin   bool `json:"local_admin"`
+}
+
+// VaultPolicyInfo 表示当前生效的 Vault 密码门禁策略。
+type VaultPolicyInfo struct {
+	Enabled       bool        `json:"enabled"`
+	HasPassphrase bool        `json:"has_passphrase"`
+	Guards        VaultGuards `json:"guards"`
+	HasOverrides  bool        `json:"has_overrides"`
+	UpdatedAt     string      `json:"updated_at,omitempty"`
+}
+
+// VaultPolicyUpdateReq 用于在线更新 Vault 密码门禁开关、启停门禁或修改 Vault 口令。
+type VaultPolicyUpdateReq struct {
+	Action         string       `json:"action"` // update_guards | enable | disable | change_passphrase
+	Guards         *VaultGuards `json:"guards,omitempty"`
+	NewPassphrase  string       `json:"new_passphrase,omitempty"`
+	ResetOverrides bool         `json:"reset_overrides,omitempty"`
 }
 
 type SessionProfile struct {
@@ -18,6 +50,7 @@ type SessionProfile struct {
 	Menus                 []auth.MenuItem `json:"menus"`
 	AllowedAccountRoles   []string        `json:"allowed_account_roles"`
 	RequireRevealPassword bool            `json:"require_reveal_passphrase"`
+	VaultPolicy           VaultPolicyInfo `json:"vault_policy"`
 	RevealBurnSeconds     int             `json:"reveal_burn_seconds"`
 	AllowManualPwdInTest  bool            `json:"allow_manual_pwd_in_test"`
 	CanLoad               bool            `json:"can_load"`
@@ -634,12 +667,13 @@ type ProvisionHandoffReq struct {
 }
 
 type ProvisionHandoffResp struct {
-	JobID        string `json:"job_id"`
-	ClusterName  string `json:"cluster_name"`
-	TenantName   string `json:"tenant_name"`
-	SystemAlias  string `json:"system_alias"`
-	SecurityText string `json:"security_text"` // ONLY biz users (system name + 3-part user + password)
-	DevText      string `json:"dev_text"`      // biz users (NO password) + readonly users + obx conn commands
+	JobID                string `json:"job_id"`
+	ClusterName          string `json:"cluster_name"`
+	TenantName           string `json:"tenant_name"`
+	SystemAlias          string `json:"system_alias"`
+	SecurityText         string `json:"security_text"` // ONLY biz users (system name + 3-part user + password)
+	SecurityTextRedacted bool   `json:"security_text_redacted,omitempty"`
+	DevText              string `json:"dev_text"` // biz users (NO password) + readonly users + obx conn commands
 }
 
 type ProvisionExecResp struct {

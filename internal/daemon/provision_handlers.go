@@ -285,6 +285,9 @@ func (s *Server) handleBaselineFix(w http.ResponseWriter, r *http.Request) {
 	if !ok {
 		return
 	}
+	if _, ok := s.requireVaultPassphrase(w, r, pc, vaultGuardRemoteChange, "", "baseline.fix", req.ClusterName, req.TenantName, ""); !ok {
+		return
+	}
 	resp, err := provision.ExecuteBaselineFix(r.Context(), s.cfg, s.st, s.currentVault(), req)
 	if err != nil {
 		_ = s.st.InsertAuditLog(protocol.AuditLogEntry{
@@ -529,6 +532,10 @@ func (s *Server) handleProvisionExecute(w http.ResponseWriter, r *http.Request) 
 	if !ok {
 		return
 	}
+	vaultVerified, ok := s.requireVaultPassphrase(w, r, pc, vaultGuardRemoteChange, "", "tenant.create", req.ClusterName, req.TenantName, "")
+	if !ok {
+		return
+	}
 	cluster, err := s.st.GetClusterByName(req.ClusterName)
 	if err != nil || cluster == nil {
 		writeError(w, http.StatusNotFound, fmt.Sprintf("集群 %q 不存在", req.ClusterName))
@@ -586,6 +593,7 @@ func (s *Server) handleProvisionExecute(w http.ResponseWriter, r *http.Request) 
 		return
 	}
 
+	s.applyProvisionHandoffGuard(resp, vaultVerified)
 	_ = s.st.InsertAuditLog(protocol.AuditLogEntry{
 		OSUID: pc.Identity.UID, OSUser: pc.Identity.Username, Role: string(pc.Role),
 		Action: "tenant.create", TargetCluster: req.ClusterName, TargetTenant: req.TenantName,
@@ -662,6 +670,10 @@ func (s *Server) handleProvisionJobAction(w http.ResponseWriter, r *http.Request
 		if !ok {
 			return
 		}
+		vaultVerified, ok := s.requireVaultPassphrase(w, r, pc, vaultGuardRemoteChange, "", "tenant.resume", "", "", "")
+		if !ok {
+			return
+		}
 		resp, err := provision.Resume(r.Context(), s.st, s.currentVault(), provision.LiveSQLOpener{}, jobID, s.cfg.Env, 6, 500*time.Millisecond)
 		if err != nil {
 			_ = s.st.InsertAuditLog(protocol.AuditLogEntry{
@@ -672,6 +684,7 @@ func (s *Server) handleProvisionJobAction(w http.ResponseWriter, r *http.Request
 			writeError(w, http.StatusBadRequest, err.Error())
 			return
 		}
+		s.applyProvisionHandoffGuard(resp, vaultVerified)
 		_ = s.st.InsertAuditLog(protocol.AuditLogEntry{
 			OSUID: pc.Identity.UID, OSUser: pc.Identity.Username, Role: string(pc.Role),
 			Action: "tenant.resume", TargetCluster: resp.Job.ClusterName, TargetTenant: resp.Job.TenantName,
@@ -697,26 +710,9 @@ func (s *Server) handleProvisionJobAction(w http.ResponseWriter, r *http.Request
 			return
 		}
 
-		// Enforce optional Vault reveal passphrase when generating plaintext security handoff
-		if s.cfg.Security.RequireVaultPassphraseForReveal {
-			hash, hasHash, err := s.st.GetMeta(store.MetaKeyRevealPassphraseHash)
-			if err != nil {
-				writeError(w, http.StatusInternalServerError, err.Error())
-				return
-			}
-			if hasHash {
-				okPass, verr := vault.VerifyPassphrase(req.VaultPassphrase, hash)
-				if verr != nil || !okPass {
-					_ = s.st.InsertAuditLog(protocol.AuditLogEntry{
-						OSUID: pc.Identity.UID, OSUser: pc.Identity.Username, Role: string(pc.Role),
-						Action: "secret.reveal", TargetCluster: rec.ClusterName, TargetTenant: rec.TenantName,
-						DetailJSON: fmt.Sprintf(`{"mode":"provision_handoff","job_id":%q}`, jobID),
-						Result:     "denied", ErrorMessage: "invalid vault reveal passphrase",
-					})
-					writeError(w, http.StatusForbidden, "invalid vault reveal passphrase")
-					return
-				}
-			}
+		// Enforce Vault reveal passphrase when generating plaintext security handoff
+		if _, ok := s.requireVaultPassphrase(w, r, pc, vaultGuardReveal, req.VaultPassphrase, "secret.reveal", rec.ClusterName, rec.TenantName, ""); !ok {
+			return
 		}
 
 		handoff, err := provision.RenderHandoff(s.st, s.currentVault(), rec, req.IncludeROPass)

@@ -319,7 +319,9 @@ func runClusterDetailMenu(ctx context.Context, cli *client.Client, prof *protoco
 			warn := fmt.Sprintf("即将从本地台账下线集群 %q（将连带清理 %d 个本地纳管租户、%d 个账号密文）。",
 				clusterName, current.TenantCount, current.AccountCount)
 			if confirmTypedName(warn, clusterName) {
-				resp, err := cli.DeleteCluster(ctx, clusterName, true)
+				resp, err := callWithVaultGuard(ctx, "从本地下线集群 "+clusterName, func(gctx context.Context) (*protocol.ClusterDeleteResp, error) {
+					return cli.DeleteCluster(gctx, clusterName, true)
+				})
 				if err != nil {
 					fmt.Fprintf(os.Stderr, "删除失败: %v\n", err)
 					pauseBeforeMenu()
@@ -495,7 +497,9 @@ func interactiveAddCluster(ctx context.Context, cli *client.Client) (bool, error
 				notice = "请先填写 OBProxy 地址"
 				continue
 			}
-			err = cli.UpsertCluster(ctx, req)
+			err = execWithVaultGuard(ctx, "保存集群 "+req.ClusterName+" 接入信息", func(gctx context.Context) error {
+				return cli.UpsertCluster(gctx, req)
+			})
 			req.SysPassword = ""
 			if err != nil {
 				return false, err
@@ -599,8 +603,10 @@ func interactiveSetClusterSys(ctx context.Context, cli *client.Client, clusterNa
 			skipVerify := !verifyConn
 			updated := 0
 			if sysPwd != "" {
-				if err := cli.SetClusterSys(ctx, protocol.ClusterSetSysReq{
-					ClusterName: clusterName, Username: sysUser, Password: sysPwd, IsReadOnly: false, SkipVerify: skipVerify,
+				if err := execWithVaultGuard(ctx, "更新集群 "+clusterName+" sys 管理员密码", func(gctx context.Context) error {
+					return cli.SetClusterSys(gctx, protocol.ClusterSetSysReq{
+						ClusterName: clusterName, Username: sysUser, Password: sysPwd, IsReadOnly: false, SkipVerify: skipVerify,
+					})
 				}); err != nil {
 					sysPwd, roPwd = "", ""
 					return false, err
@@ -610,8 +616,10 @@ func interactiveSetClusterSys(ctx context.Context, cli *client.Client, clusterNa
 				updated++
 			}
 			if roUser != "" && roPwd != "" {
-				if err := cli.SetClusterSys(ctx, protocol.ClusterSetSysReq{
-					ClusterName: clusterName, Username: roUser, Password: roPwd, IsReadOnly: true, SkipVerify: skipVerify,
+				if err := execWithVaultGuard(ctx, "更新集群 "+clusterName+" sys 只读密码", func(gctx context.Context) error {
+					return cli.SetClusterSys(gctx, protocol.ClusterSetSysReq{
+						ClusterName: clusterName, Username: roUser, Password: roPwd, IsReadOnly: true, SkipVerify: skipVerify,
+					})
 				}); err != nil {
 					roPwd = ""
 					return false, err
@@ -895,7 +903,9 @@ func runTenantDetailMenu(ctx context.Context, cli *client.Client, prof *protocol
 		case "delete":
 			warn := fmt.Sprintf("即将从本地台账下线租户 %q（连带清理 %d 个本地账号密文）。", targetKey, len(t.Accounts))
 			if confirmTypedName(warn, t.TenantName) {
-				resp, err := cli.DeleteTenant(ctx, t.ClusterName, t.TenantName)
+				resp, err := callWithVaultGuard(ctx, "从本地下线租户 "+targetKey, func(gctx context.Context) (*protocol.TenantDeleteResp, error) {
+					return cli.DeleteTenant(gctx, t.ClusterName, t.TenantName)
+				})
 				if err != nil {
 					fmt.Fprintf(os.Stderr, "删除失败: %v\n", err)
 					pauseBeforeMenu()
@@ -1027,7 +1037,9 @@ func runOCPDetailMenu(ctx context.Context, cli *client.Client, src protocol.OCPS
 			pauseBeforeMenu()
 		case "delete":
 			if confirmTypedName(fmt.Sprintf("即将删除本地 OCP 数据源 %q（已同步的本地集群与租户不受影响）。", src.Name), src.Name) {
-				if err := cli.DeleteOCPSource(ctx, src.Name); err != nil {
+				if err := execWithVaultGuard(ctx, "删除本地 OCP 数据源 "+src.Name, func(gctx context.Context) error {
+					return cli.DeleteOCPSource(gctx, src.Name)
+				}); err != nil {
 					fmt.Fprintf(os.Stderr, "删除失败: %v\n", err)
 					pauseBeforeMenu()
 				} else {
@@ -1322,7 +1334,9 @@ func interactiveAddAccount(ctx context.Context, cli *client.Client, clusterName,
 			if req.Password == "" {
 				req.SkipVerify = false
 			}
-			err = cli.AddAccount(ctx, req)
+			err = execWithVaultGuard(ctx, "更新账号 "+clusterName+"/"+req.TenantName+"/"+req.Username+" 凭证", func(gctx context.Context) error {
+				return cli.AddAccount(gctx, req)
+			})
 			savedUser := req.Username
 			savedTenant := req.TenantName
 			req.Password = ""
@@ -1345,6 +1359,7 @@ func runSecretInteractiveMenu(ctx context.Context, cli *client.Client, prof *pro
 		opts := []tui.Option{
 			{ID: "reveal", Label: "单账号明文密码解密 (30s 阅后即焚)", Detail: "独立屏保护，严禁落入终端滚屏，自动记审计"},
 			{ID: "presets", Label: "预设密码管理 (vault_preset)", Detail: "查看、新增、更新或删除供 YAML 引用的加密预设密码"},
+			{ID: "policy", Label: "Vault 密码与门禁策略 (obx secret policy)", Detail: "在线启用/关闭/改密及配置 4 组高危操作门禁"},
 		}
 		sel, err := tui.SelectOne("敏感凭据与预设密码 (obx secret)", "管理员专属 Vault 凭据中心（Esc 返回）", opts, false)
 		if err != nil {
@@ -1362,6 +1377,11 @@ func runSecretInteractiveMenu(ctx context.Context, cli *client.Client, prof *pro
 		case "presets":
 			if err := runPresetInteractiveMenu(ctx, cli); err != nil {
 				fmt.Fprintf(os.Stderr, "操作失败: %v\n", err)
+				pauseBeforeMenu()
+			}
+		case "policy":
+			if err := runVaultPolicyMenu(ctx, cli); err != nil {
+				fmt.Fprintf(os.Stderr, "策略配置提示: %v\n", err)
 				pauseBeforeMenu()
 			}
 		}
@@ -1418,7 +1438,9 @@ func runPresetInteractiveMenu(ctx context.Context, cli *client.Client) error {
 				continue
 			}
 			if pwd != "" {
-				if err := cli.SetPreset(ctx, protocol.SecretPresetReq{Name: name, Description: desc, Password: pwd}); err != nil {
+				if err := execWithVaultGuard(ctx, "保存预设密码 "+name, func(gctx context.Context) error {
+					return cli.SetPreset(gctx, protocol.SecretPresetReq{Name: name, Description: desc, Password: pwd})
+				}); err != nil {
 					fmt.Fprintf(os.Stderr, "保存失败: %v\n", err)
 				} else {
 					fmt.Printf("✓ 预设 %s 已加密存入 Vault\n", name)
@@ -1454,7 +1476,9 @@ func runPresetInteractiveMenu(ctx context.Context, cli *client.Client) error {
 				continue
 			}
 			if pwd != "" {
-				if err := cli.SetPreset(ctx, protocol.SecretPresetReq{Name: pName, Description: desc, Password: pwd}); err != nil {
+				if err := execWithVaultGuard(ctx, "更新预设密码 "+pName, func(gctx context.Context) error {
+					return cli.SetPreset(gctx, protocol.SecretPresetReq{Name: pName, Description: desc, Password: pwd})
+				}); err != nil {
 					fmt.Fprintf(os.Stderr, "更新失败: %v\n", err)
 				} else {
 					fmt.Printf("✓ 预设 %s 已更新\n", pName)
@@ -1464,7 +1488,9 @@ func runPresetInteractiveMenu(ctx context.Context, cli *client.Client) error {
 			pauseBeforeMenu()
 		case "delete":
 			if confirmTypedName(fmt.Sprintf("即将删除 Vault 预设密码 %q。", pName), pName) {
-				if err := cli.DeletePreset(ctx, pName); err != nil {
+				if err := execWithVaultGuard(ctx, "删除预设密码 "+pName, func(gctx context.Context) error {
+					return cli.DeletePreset(gctx, pName)
+				}); err != nil {
 					fmt.Fprintf(os.Stderr, "删除失败: %v\n", err)
 				} else {
 					fmt.Printf("✓ 预设 %s 已删除\n", pName)
@@ -1481,18 +1507,13 @@ func doRevealForTenant(ctx context.Context, cli *client.Client, prof *protocol.S
 	if err != nil || acc == nil {
 		return err
 	}
-	var pass string
-	if prof.RequireRevealPassword {
-		pass, err = promptHidden("请输入 Vault 独立查看口令: ")
-		if err != nil {
-			return err
-		}
-	}
-	resp, err := cli.RevealSecret(ctx, protocol.SecretRevealReq{
-		ClusterName: t.ClusterName, TenantName: t.TenantName,
-		Username: acc.Username, VaultPassphrase: pass, Mode: "tui_burn",
+	resp, err := callWithVaultGuard(ctx, "解密账号 "+t.ClusterName+"/"+t.TenantName+"/"+acc.Username+" 明文密码", func(gctx context.Context) (*protocol.SecretRevealResp, error) {
+		pass, _ := client.VaultPassphraseFromContext(gctx)
+		return cli.RevealSecret(gctx, protocol.SecretRevealReq{
+			ClusterName: t.ClusterName, TenantName: t.TenantName,
+			Username: acc.Username, VaultPassphrase: pass, Mode: "tui_burn",
+		})
 	})
-	pass = ""
 	if err != nil {
 		return err
 	}
@@ -1672,7 +1693,9 @@ func runKeyRotateInteractive(ctx context.Context, cli *client.Client) error {
 	if !confirmTypedName("即将在线生成新 256-bit 主密钥并原子重加密 SQLite 中全部密文凭证。", "rotate") {
 		return nil
 	}
-	resp, err := cli.RotateKey(ctx)
+	resp, err := callWithVaultGuard(ctx, "在线轮换 Vault 主密钥", func(gctx context.Context) (*protocol.KeyRotateResp, error) {
+		return cli.RotateKey(gctx)
+	})
 	if err != nil {
 		return err
 	}

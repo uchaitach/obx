@@ -8,7 +8,12 @@ daemon:
   task_work_dir: /var/lib/obx/jobs
 
 security:
-  require_vault_passphrase_for_reveal: true   # 是否对 secret reveal 开启独立查看口令
+  require_vault_passphrase_for_reveal: true   # 是否启用独立 Vault 密码安全门禁
+  # vault_guards:                             # 可选：按 4 个高危功能域覆写默认门禁开关（prod 默认全开；test 默认仅开 reveal）
+  #   reveal: true                            # 分组 1：明文密码暴露（secret reveal / 安全交付单）
+  #   secret_mutate: true                     # 分组 2：密钥与凭据变更（key rotate / 预设密码 / 密码池 / 已有密码覆盖）
+  #   remote_change: true                     # 分组 3：远端集群与租户变更（标准化建租户 / 续跑 / 基线一键修复）
+  #   local_admin: true                       # 分组 4：本地资产删除与导数保护策略变更
   reveal_burn_seconds: 30                     # TUI 阅后即焚倒计时
   allow_manual_pwd_for_unmanaged_in_test: true
   max_onboard_probe_attempts: 3               # 防锁号单账号最大探测上限

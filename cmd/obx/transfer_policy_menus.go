@@ -104,7 +104,10 @@ func buildTransferPolicyCmd() *cobra.Command {
 				return fmt.Errorf("请至少指定一项需要更新的参数（可运行 obx transfer-policy set -h 查看可用参数）")
 			}
 
-			pol, err := newClient().UpdateTransferPolicy(context.Background(), req)
+			ctx := context.Background()
+			pol, err := callWithVaultGuard(ctx, "更新导数与磁盘保护策略", func(gctx context.Context) (*protocol.TransferPolicyInfo, error) {
+				return newClient().UpdateTransferPolicy(gctx, req)
+			})
 			if err != nil {
 				return err
 			}
@@ -126,7 +129,9 @@ func buildTransferPolicyCmd() *cobra.Command {
 		Use:   "reset",
 		Short: "清除在线热配置覆写，全部参数恢复为 config.yaml 基线默认",
 		RunE: func(cmd *cobra.Command, args []string) error {
-			pol, err := newClient().ResetTransferPolicy(context.Background())
+			pol, err := callWithVaultGuard(context.Background(), "恢复导数与磁盘保护默认策略", func(gctx context.Context) (*protocol.TransferPolicyInfo, error) {
+				return newClient().ResetTransferPolicy(gctx)
+			})
 			if err != nil {
 				return err
 			}
@@ -401,7 +406,9 @@ func runTransferPolicyMenu(ctx context.Context, cli *client.Client) error {
 				return err
 			}
 			if !back && confirmed {
-				if _, err := cli.ResetTransferPolicy(ctx); err != nil {
+				if _, err := callWithVaultGuard(ctx, "恢复导数与磁盘保护默认策略", func(gctx context.Context) (*protocol.TransferPolicyInfo, error) {
+					return cli.ResetTransferPolicy(gctx)
+				}); err != nil {
 					fmt.Fprintf(os.Stderr, "\n✗ 重置策略失败: %v\n", err)
 					pauseBeforeMenu()
 				}
@@ -409,7 +416,9 @@ func runTransferPolicyMenu(ctx context.Context, cli *client.Client) error {
 		}
 
 		if patch != nil {
-			if _, err := cli.UpdateTransferPolicy(ctx, *patch); err != nil {
+			if _, err := callWithVaultGuard(ctx, "更新导数与磁盘保护策略", func(gctx context.Context) (*protocol.TransferPolicyInfo, error) {
+				return cli.UpdateTransferPolicy(gctx, *patch)
+			}); err != nil {
 				fmt.Fprintf(os.Stderr, "\n✗ 更新策略失败: %v\n", err)
 				pauseBeforeMenu()
 			}
