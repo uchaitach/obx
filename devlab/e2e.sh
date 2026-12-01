@@ -901,7 +901,21 @@ docker exec obx-lab-prod obx --non-interactive dump aptv4/t_pay_01 \
 v428_task_id="$(docker exec obx-lab-prod obx --non-interactive task list | awk '/pro_v428_dump/{print $1; exit}')"
 v428_log="$(docker exec obx-lab-prod obx --non-interactive task logs "$v428_task_id")"
 assert_contains "$v428_log" "--column-delimiter" "v4.2.8 (< V4.3.5) 应自动编译为 --column-delimiter"
-pass "11.3 专业 obdumper (view配额弱读 / 隔离凭据零明文 / chown / 来源指纹 / 跨版本参数编译) 验证通过"
+
+# view 0700 家目录自适应暂存落盘 + OB 3.x (cs_dev_v3 未纳管 sys) 使用 >=3.3.2 (v4.2.8) 自动 --no-sys 导出
+docker exec -u view obx-lab-prod sh -c 'mkdir -p /home/view/priv_0700 && chmod 0700 /home/view/priv_0700'
+docker exec -u view obx-lab-prod obx --non-interactive dump cs_dev_v3/t_dev_v3 \
+  -D test_app --engine obdumper --tables t_orders -o /home/view/priv_0700/dump_priv >/dev/null
+priv_owner="$(docker exec obx-lab-prod stat -c '%U' /home/view/priv_0700/dump_priv)"
+[ "$priv_owner" = "view" ] || fail "0700 家目录导出产物应归属 view，实际: ${priv_owner}"
+priv_meta="$(docker exec obx-lab-prod cat /home/view/priv_0700/dump_priv/.obx_dump_meta.json)"
+assert_contains "$priv_meta" '"cluster_name": "cs_dev_v3"' "0700 目录导出应携带 .obx_dump_meta.json"
+priv_task_id="$(docker exec -u view obx-lab-prod obx --non-interactive task list | awk '/dump_priv/{print $1; exit}')"
+priv_log="$(docker exec -u view obx-lab-prod obx --non-interactive task logs "$priv_task_id")"
+assert_contains "$priv_log" "已启用隔离暂存落盘" "0700 父目录不可穿越时应启用隔离暂存落盘"
+assert_contains "$priv_log" "--no-sys" "OB 3.x + >=3.3.2 应自动启用 --no-sys 免 sys 凭据"
+assert_not_contains "$priv_log" "--sys-user" "启用 --no-sys 时不应传 --sys-user"
+pass "11.3 专业 obdumper (view配额弱读 / 0700暂存移交 / OB3.x --no-sys / 跨版本编译) 验证通过"
 
 # 11.4 受控 obloader 导入（生产拦 obuser / 跨租户来源告警 / 手打目标防误导 / --remap-table 版本拦截 / test 放行 obtest）
 op_help="$(docker exec -u obuser obx-lab-prod obx -h)"
@@ -939,7 +953,17 @@ docker exec -u obtest obx-lab-test obx --non-interactive dump aptv4/t_pay_01 \
   -u ro_app -D test_app --engine obdumper --tables t_orders -o /tmp/test_dump_dir >/dev/null
 docker exec -u obtest obx-lab-test obx --non-interactive load aptv4/t_pay_01 \
   -u app_rw -D test_app --mode data --tables t_orders -f /tmp/test_dump_dir --confirm-target aptv4/t_pay_01 >/dev/null
-pass "11.4 受控 obloader 导入 (生产拦obuser / 测试放行obtest / 跨租户告警 / 手打确认 / remap版本校验) 验证通过"
+
+# obtest 0700 私有目录对称导出 + 导回自适应暂存读取验证
+docker exec -u obtest obx-lab-test sh -c 'mkdir -p /home/obtest/priv_load && chmod 0700 /home/obtest/priv_load'
+docker exec -u obtest obx-lab-test obx --non-interactive dump aptv4/t_pay_01 \
+  -u ro_app -D test_app --engine obdumper --tables t_orders -o /home/obtest/priv_load/dump_in >/dev/null
+docker exec -u obtest obx-lab-test obx --non-interactive load aptv4/t_pay_01 \
+  -u app_rw -D test_app --mode data --tables t_orders -f /home/obtest/priv_load/dump_in --confirm-target aptv4/t_pay_01 >/dev/null
+priv_load_id="$(docker exec -u obtest obx-lab-test obx --non-interactive task list | awk '/priv_load\/dump_in/ && /load-/{print $1; exit}')"
+priv_load_log="$(docker exec -u obtest obx-lab-test obx --non-interactive task logs "$priv_load_id")"
+assert_contains "$priv_load_log" "已启用隔离暂存副本" "0700 源目录导入应启用隔离暂存副本"
+pass "11.4 受控 obloader 导入 (生产拦obuser / 测试放行obtest / 0700暂存读取 / 跨租户告警 / 手打确认 / remap校验) 验证通过"
 
 # 11.5 任务中心跨用户隔离 + 慢任务 cancel 杀进程树 + retry 断点续导
 op_tasks="$(docker exec -u obuser obx-lab-prod obx --non-interactive task list)"

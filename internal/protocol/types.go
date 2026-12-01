@@ -22,6 +22,7 @@ type SessionProfile struct {
 	AllowManualPwdInTest  bool            `json:"allow_manual_pwd_in_test"`
 	CanLoad               bool            `json:"can_load"`
 	QuickExportMaxRows    int             `json:"quick_export_max_rows"`
+	DefaultExportDir      string          `json:"default_export_dir,omitempty"`
 }
 
 type ClusterInfo struct {

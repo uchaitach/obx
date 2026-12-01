@@ -199,9 +199,16 @@ func CompileDumpCommand(in CompileDumpInput) (*CompiledCommand, error) {
 	}
 
 	obMaj := ob.ParseMajorVersion(in.OBVersion)
-	needSys := obMaj < 4
-	if needSys && in.SysUser != "" {
-		args = append(args, "--sys-user", in.SysUser)
+	needSys := false
+	if obMaj < 4 {
+		if IsToolVersionAtLeast(in.Tool.VersionTag, 3, 3, 2) {
+			args = append(args, "--no-sys")
+		} else {
+			needSys = true
+			if in.SysUser != "" {
+				args = append(args, "--sys-user", in.SysUser)
+			}
+		}
 	}
 
 	// Content & Format
@@ -349,9 +356,16 @@ func CompileLoadCommand(in CompileLoadInput) (*CompiledCommand, error) {
 	}
 
 	obMaj := ob.ParseMajorVersion(in.OBVersion)
-	needSys := obMaj < 4
-	if needSys && in.SysUser != "" {
-		args = append(args, "--sys-user", in.SysUser)
+	needSys := false
+	if obMaj < 4 {
+		if IsToolVersionAtLeast(in.Tool.VersionTag, 3, 3, 2) {
+			args = append(args, "--no-sys")
+		} else {
+			needSys = true
+			if in.SysUser != "" {
+				args = append(args, "--sys-user", in.SysUser)
+			}
+		}
 	}
 
 	// Content & Format (DDL ALWAYS includes --skip-existing-object)

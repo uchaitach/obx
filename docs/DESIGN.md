@@ -368,13 +368,15 @@ obtool/
    - **双入口融合**：在 `obx dump` 首页提供「轻量快导」与「专业大导数」二选一；同时 `obx exec` 支持 `-o/--out <file.xlsx|csv|sql|md|txt|json>` 一键把查询结果另存为文件。
 
 2. **专业大导数引擎（多版本 `ob-loader-dumper` 注册表与三级路由）**：
-   - 复用 `tool_versions` 注册表（支持独立 `JAVA_HOME`、`GC_OPTS`、`ob_version_range`）按 **单次显式指定（仅 `admin`） > 集群强绑定 > OB 版本区间自动匹配 > 默认版本** 自动路由；注册/编辑面板优先填写安装根目录并自动从目录名或 `lib/*ob-loader-dumper*.jar` 提取版本预填 `VersionTag`，`ob_version_range` 提供常用区间预设（`*`、`4.x`、`2.x,3.x` 等）与英文逗号语法校验，保存前实时检测本地二进制与 `JAVA_HOME` 就绪度（缺失高亮告警并需二次确认）。
+   - 复用 `tool_versions` 注册表（支持独立 `JAVA_HOME`、`GC_OPTS`、`ob_version_range`）按 **单次显式指定（仅 `admin`） > 集群强绑定 > OB 版本区间自动匹配 > 默认版本** 自动路由；注册/编辑面板优先填写安装根目录并自动从目录名或 `lib/*ob-loader-dumper*.jar` 提取版本预填 `VersionTag`，`ob_version_range` 提供常用区间预设（`*`、`4.x`、`2.x,3.x` 等）与英文逗号语法校验，保存前实时检测本地二进制与 `JAVA_HOME` 就绪度（缺失高亮告警并需二次确认）。当未配置专用 `JAVA_HOME` 时，守护进程按 `tool.java_home` → 环境变量 `JAVA_HOME` → `java` 可执行路径反推 → `/etc/profile.d/*.sh` → 系统常见 JDK 目录多级自动探测并去重注入 `PATH`。
    - **跨版本能力感知参数编译**：
      - `< V4.3.5`：将 CSV 包围符 `--column-quote` 自动映射为 `--column-delimiter`；
      - `< V4.3.7`：若请求 `--remap-table` 等高版本特性，预检阶段即拦截提示；
-     - OB `< 4.0.0`：自动静默注入集群 `sys` 只读元数据凭据，OB `>= 4.0.0` 自动省略；
+     - OB `< 4.0.0`：工具版本 `>= V3.3.2` 自动启用 `--no-sys` 限制模式（免 `sys` 租户账号与密码依赖）；低于 `V3.3.2` 保留静默注入集群 `sys` 只读凭据；OB `>= 4.0.0` 自动省略 `sys` 参数；
      - **防打爆 CPU 硬护栏**：**所有导出与导入命令始终显式注入保守 `--thread` 与 `--mem`（绝不留空走工具默认 `CPU×2`）**；`prod` 环境 `view` 默认 `--thread 2`（上限 `4`）且强制 `--weak-read`，`obuser` 默认 `4`（上限 `8`），`root` 默认 `4`（上限 `16`）；导出多表 DDL 自动封顶 `--thread <= 4`。
-   - **零明文传密与产物属主移交**：任务在私有隔离工作目录（`0700` 归 `_obxrunner`）运行，优先通过加密凭据文件（V4.2+/V5.0.0 `security.properties` / 隔离配置）传密，命令行与日志永不落盘明文；导出默认落用户当前目录（自动拦截 `/etc`、`/var/lib/obx` 等敏感系统路径），执行期由 `_obxrunner` 写入，完成后由 `obxd` 自动 `chown` 移交给发起 OS 用户，并在导出目录写入轻量来源指纹（`.obx_dump_meta.json`）。
+   - **隔离传密与 `0700` 家目录自适应落盘/读取**：
+     - 由 `_obxrunner` 低权降权拉起 `obdumper`/`obloader`；任务日志、SQLite 台账、审计记录与等效 CLI 全链路严格零明文密码（真实官方工具仅在最终 `exec` 运行时按需注入凭据，并在启动后立即擦除局部密码变量；推荐跳板机 `/proc` 挂载 `hidepid=2` 配合隔离）。
+     - **自适应暂存机制**：目标导出父目录对 `_obxrunner` 可穿越时零拷贝直写；若处于 `0700` 用户家目录（如 `/home/view`、`/home/obuser`）或任意不可穿越子目录下，自动先落盘至 `task_work_dir` 下的隔离暂存目录，完成后写入 `.obx_dump_meta.json` 并原子移交（跨分区自动流式复制）至目标目录且递归 `chown` 为发起 OS 用户；`obloader` 导入面对不可读的 `0700` 源目录时自动创建只读暂存副本，任务结束或中止后自动清理暂存。导出默认落用户当前目录（或通过 `transfer.default_export_dir` 配置默认目录，支持 `{user}` 占位符）。
 
 #### 4.5.2 渐进式可回退交互向导与两道前置预检（Preflight Check）
 导出与导入均采用**有状态步骤机**，确保交互人性化、防误操作：
@@ -796,6 +798,9 @@ transfer_quotas:
     max_mem: "8G"
     max_file_size: "50G"
 
+transfer:
+  default_export_dir: ""                      # 可选：统一导数默认根目录（支持 {user} 占位符；留空则默认当前工作目录）
+
 templates:
   baselines_dir: /etc/obx/templates/baselines
   roles_file: /etc/obx/templates/roles/standard_roles.yaml
@@ -810,8 +815,9 @@ templates:
    - 创建无登录权限低权用户：`useradd -r -s /sbin/nologin _obxrunner`
    - `/usr/local/bin/obx`（`0755`，`root:root`），`/usr/local/sbin/obxd`（`0700`，`root:root`）
    - `/etc/obx/`（`0700`，`root:root`），`/etc/obx/master.key`（`0400`），`/etc/obx/config.yaml`（`0600`）
-   - `/var/lib/obx/`（`0700`，`root:root`），`/var/lib/obx/jobs/`（`0750`，`root:_obxrunner`）
+   - `/var/lib/obx/`（`0750`，`root:_obxrunner`），`/var/lib/obx/jobs/`（`0750`，`root:_obxrunner`）
    - `/run/obx/`（`0755`，`root:root`），Socket `/run/obx/obxd.sock`（`0666`）
+   - 建议在跳板机 `/etc/fstab` 为 `/proc` 挂载 `hidepid=2`，屏蔽普通用户对 `_obxrunner` 进程命令行的跨用户可见性。
 2. **多版本工具准备**：在 `/opt/ob-tools/` 下解压不同版本 `ob-loader-dumper` 与 `obclient`（确保 `_obxrunner` 可读可执行），并在安装对应 JDK 8+（如遇麒麟等国产 OS，可在注册表中指定 `GC_OPTS="-XX:+UseConcMarkSweepGC"`）。
 3. **服务托管**：配置 `systemd` `obxd.service`（`Restart=always`，`ExecStart=/usr/local/sbin/obxd --config /etc/obx/config.yaml`），确保跳板机重启后自动拉起恢复服务。
 

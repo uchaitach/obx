@@ -4,6 +4,7 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
+	"strings"
 
 	"gopkg.in/yaml.v3"
 )
@@ -60,13 +61,34 @@ type TemplatesConfig struct {
 	RolesFile    string `yaml:"roles_file"`
 }
 
+type TransferConfig struct {
+	DefaultExportDir string `yaml:"default_export_dir,omitempty"`
+}
+
 type Config struct {
 	Env            string          `yaml:"env"`
 	Daemon         DaemonConfig    `yaml:"daemon"`
 	Security       SecurityConfig  `yaml:"security"`
 	OSRoleMapping  OSRoleMapping   `yaml:"os_role_mapping"`
 	TransferQuotas TransferQuotas  `yaml:"transfer_quotas"`
+	Transfer       TransferConfig  `yaml:"transfer,omitempty"`
 	Templates      TemplatesConfig `yaml:"templates"`
+}
+
+// ResolveDefaultExportDir returns the configured default export base directory
+// with {user} replaced by osUser, or "" when unset.
+func (c *Config) ResolveDefaultExportDir(osUser string) string {
+	if c == nil {
+		return ""
+	}
+	dir := strings.TrimSpace(c.Transfer.DefaultExportDir)
+	if dir == "" {
+		return ""
+	}
+	if strings.TrimSpace(osUser) != "" {
+		dir = strings.ReplaceAll(dir, "{user}", osUser)
+	}
+	return filepath.Clean(dir)
 }
 
 func DefaultConfig(env string) (*Config, error) {

@@ -20,6 +20,7 @@ import (
 	"obtool/internal/config"
 	"obtool/internal/protocol"
 	"obtool/internal/store"
+	"obtool/internal/transfer"
 	"obtool/internal/tui"
 	"obtool/internal/vault"
 )
@@ -149,6 +150,9 @@ func runNonInteractiveInit(envName, cfgFile, dataDir, sockPath string, withRevea
 	fmt.Printf("  主密钥   : %s (0400)\n", cfg.Daemon.MasterKeyPath)
 	fmt.Printf("  数据库   : %s\n", cfg.Daemon.DBPath)
 	fmt.Printf("  模板目录 : %s\n", filepath.Dir(cfg.Templates.BaselinesDir))
+	if hideOK, hideHint := transfer.CheckProcHidePID(); !hideOK {
+		fmt.Printf("  [!] 安全提示: %s\n", hideHint)
+	}
 	return nil
 }
 
@@ -448,6 +452,9 @@ func runInitWizard() error {
 		}
 	}
 
+	if hideOK, hideHint := transfer.CheckProcHidePID(); !hideOK {
+		fmt.Printf("  [!] 安全提示: %s\n", hideHint)
+	}
 	fmt.Println("\n🎉 初始化全部完成！直接输入 `obx` 即可打开轻量运维工作台。")
 	return nil
 }

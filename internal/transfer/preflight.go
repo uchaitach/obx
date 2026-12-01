@@ -4,7 +4,6 @@ import (
 	"context"
 	"fmt"
 	"os"
-	"os/exec"
 	"path/filepath"
 	"strings"
 
@@ -126,8 +125,10 @@ func RunDumpPreflight(ctx context.Context, pc PreflightContext, req protocol.Tra
 			}
 		}
 		if ob.ParseMajorVersion(pc.Cluster.OBVersion) < 4 {
-			if !pc.HasSysCred {
-				addCheck("OB < 4.0 sys 凭据", "error", fmt.Sprintf("集群 %s 版本为 %s (< 4.0)，专业导数需 sys 租户只读凭据；请 DBA 执行 obx cluster set-sys", pc.Cluster.ClusterName, pc.Cluster.OBVersion))
+			if resolvedTool != nil && IsToolVersionAtLeast(resolvedTool.VersionTag, 3, 3, 2) {
+				addCheck("OB < 4.0 sys 凭据", "ok", fmt.Sprintf("工具 %s (>= V3.3.2) 已自动启用 --no-sys 限制模式（免 sys 租户凭据）", resolvedTool.VersionTag))
+			} else if !pc.HasSysCred {
+				addCheck("OB < 4.0 sys 凭据", "error", fmt.Sprintf("集群 %s 版本为 %s (< 4.0)，请 DBA 执行 obx cluster set-sys，或升级 ob-loader-dumper 至 >= 3.3.2 以免除 sys 依赖", pc.Cluster.ClusterName, pc.Cluster.OBVersion))
 			} else {
 				addCheck("OB < 4.0 sys 凭据", "ok", fmt.Sprintf("将静默注入隔离 sys 只读账号 (%s@sys)", pc.SysUser))
 			}
@@ -303,8 +304,12 @@ func RunLoadPreflight(ctx context.Context, pc PreflightContext, req protocol.Tra
 		}
 	}
 
-	if ob.ParseMajorVersion(pc.Cluster.OBVersion) < 4 && !pc.HasSysCred {
-		addCheck("OB < 4.0 sys 凭据", "error", fmt.Sprintf("集群 %s 版本为 %s (< 4.0)，专业导入需 sys 租户只读凭据", pc.Cluster.ClusterName, pc.Cluster.OBVersion))
+	if ob.ParseMajorVersion(pc.Cluster.OBVersion) < 4 {
+		if tv != nil && IsToolVersionAtLeast(tv.VersionTag, 3, 3, 2) {
+			addCheck("OB < 4.0 sys 凭据", "ok", fmt.Sprintf("工具 %s (>= V3.3.2) 已自动启用 --no-sys 限制模式（免 sys 租户凭据）", tv.VersionTag))
+		} else if !pc.HasSysCred {
+			addCheck("OB < 4.0 sys 凭据", "error", fmt.Sprintf("集群 %s 版本为 %s (< 4.0)，请 DBA 执行 obx cluster set-sys，或升级 ob-loader-dumper 至 >= 3.3.2 以免除 sys 依赖", pc.Cluster.ClusterName, pc.Cluster.OBVersion))
+		}
 	}
 
 	// 4. Compile & high-risk parameter check (also validates < V4.3.7 --remap-table)
@@ -391,17 +396,18 @@ func checkToolHealth(tv *protocol.ToolVersionInfo, binName string) error {
 		if _, err := os.Stat(javaBin); err != nil {
 			return fmt.Errorf("绑定的 JAVA_HOME 无效（找不到 %s）", javaBin)
 		}
-	} else if _, err := exec.LookPath("java"); err != nil {
+	} else if ResolveJavaHome("") == "" {
 		// Allow static native binaries (e.g. devlab simulator) if java is absent only when bin is ELF/Mach-O,
-		// otherwise warn via check below. Check magic bytes briefly:
-		if !isNativeExecutable(bin) {
-			return fmt.Errorf("未配置 JAVA_HOME 且系统 PATH 中未找到 java")
+		// otherwise fail fast with actionable guidance.
+		if !IsNativeExecutable(bin) {
+			return fmt.Errorf("未配置 JAVA_HOME 且系统中未自动探测到可用的 java（请安装 JDK 8 或在 obx tool 中指定专用 JAVA_HOME）")
 		}
 	}
 	return nil
 }
 
-func isNativeExecutable(path string) bool {
+// IsNativeExecutable reports whether path is an ELF or Mach-O native binary rather than a shell wrapper.
+func IsNativeExecutable(path string) bool {
 	f, err := os.Open(path)
 	if err != nil {
 		return false

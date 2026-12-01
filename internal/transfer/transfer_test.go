@@ -14,7 +14,47 @@ import (
 func TestCompilerVersionAdaptationAndQuotas(t *testing.T) {
 	cfg, _ := config.DefaultConfig(config.EnvProd)
 
-	// 1. Tool < V4.3.5 maps --column-quote -> --column-delimiter, OB 2.x injects --sys-user, viewer forces --weak-read & max thread 4
+	// 1. Legacy tool (< V3.3.2) on OB 2.x requires --sys-user; < V4.3.5 maps --column-quote -> --column-delimiter
+	tvLegacy := &protocol.ToolVersionInfo{
+		ToolKind:   "obdumper",
+		VersionTag: "v3.2.0",
+		InstallDir: "/opt/ob-loader-dumper-3.2.0",
+	}
+	c0, err := CompileDumpCommand(CompileDumpInput{
+		Req: protocol.TransferDumpReq{
+			Engine:      "obdumper",
+			ClusterName: "ob_legacy",
+			TenantName:  "t_biz",
+			Database:    "appdb",
+			ContentMode: "data",
+			Format:      "csv",
+			ObjectNames: []string{"t_orders"},
+			ColumnQuote: `"`,
+			Thread:      16,
+			OutputPath:  "/tmp/out0",
+		},
+		Host:        "127.0.0.1",
+		Port:        2883,
+		ClusterName: "ob_legacy",
+		TenantName:  "t_biz",
+		CompatMode:  "mysql",
+		OBVersion:   "2.2.77",
+		AccountUser: "ro_user",
+		SysUser:     "ro_sys",
+		Tool:        tvLegacy,
+		Role:        auth.RoleViewer,
+		Cfg:         cfg,
+	})
+	if err != nil {
+		t.Fatalf("CompileDumpCommand legacy tool failed: %v", err)
+	}
+	joined0 := strings.Join(c0.Args, " ")
+	if !c0.NeedSysCred || !strings.Contains(joined0, "--sys-user ro_sys") || strings.Contains(joined0, "--no-sys") {
+		t.Fatalf("expected sys-user without --no-sys for v3.2.0 on OB 2.x, got args: %s", joined0)
+	}
+
+	// 2. Tool >= V3.3.2 & < V4.3.5 (e.g. v3.3.2 / v4.2.8) on OB 2.x/3.x uses --no-sys (no sys password needed)
+	// and maps --column-quote -> --column-delimiter; viewer forces --weak-read & max thread 4
 	tvOld := &protocol.ToolVersionInfo{
 		ToolKind:   "obdumper",
 		VersionTag: "v4.2.8",
@@ -38,7 +78,7 @@ func TestCompilerVersionAdaptationAndQuotas(t *testing.T) {
 		ClusterName: "ob_legacy",
 		TenantName:  "t_biz",
 		CompatMode:  "mysql",
-		OBVersion:   "2.2.77",
+		OBVersion:   "3.2.4",
 		AccountUser: "ro_user",
 		SysUser:     "ro_sys",
 		Tool:        tvOld,
@@ -46,11 +86,11 @@ func TestCompilerVersionAdaptationAndQuotas(t *testing.T) {
 		Cfg:         cfg,
 	})
 	if err != nil {
-		t.Fatalf("CompileDumpCommand old tool failed: %v", err)
+		t.Fatalf("CompileDumpCommand v4.2.8 tool failed: %v", err)
 	}
 	joined1 := strings.Join(c1.Args, " ")
-	if !c1.NeedSysCred || !strings.Contains(joined1, "--sys-user ro_sys") {
-		t.Fatalf("expected sys-user for OB 2.x, got args: %s", joined1)
+	if c1.NeedSysCred || !strings.Contains(joined1, "--no-sys") || strings.Contains(joined1, "--sys-user") {
+		t.Fatalf("expected --no-sys without sys-user for >= 3.3.2 on OB 3.x, got args: %s", joined1)
 	}
 	if !strings.Contains(joined1, "--column-delimiter") || strings.Contains(joined1, "--column-quote") {
 		t.Fatalf("expected --column-delimiter on v4.2.8, got: %s", joined1)
@@ -59,10 +99,24 @@ func TestCompilerVersionAdaptationAndQuotas(t *testing.T) {
 		t.Fatalf("expected viewer quota (--weak-read, --thread 4), got: %s", joined1)
 	}
 	if strings.Contains(joined1, "-p ") || strings.Contains(joined1, "--sys-password") {
-		t.Fatalf("passwords must NEVER appear in command args: %s", joined1)
+		t.Fatalf("passwords must NEVER appear in compiled args: %s", joined1)
 	}
 
-	// 2. OB 4.x omits --sys-user, v5.0.0 uses --column-quote, multi-table DDL clamps thread <= 4 even for admin
+	// 2b. Verify exact boundary V3.3.2 also enables --no-sys
+	tv332 := &protocol.ToolVersionInfo{ToolKind: "obdumper", VersionTag: "v3.3.2", InstallDir: "/opt/ob-loader-dumper-3.3.2"}
+	c332, err := CompileDumpCommand(CompileDumpInput{
+		Req: protocol.TransferDumpReq{
+			Engine: "obdumper", ClusterName: "ob_legacy", TenantName: "t_biz", Database: "appdb",
+			ContentMode: "data", Format: "csv", ObjectNames: []string{"t_orders"}, OutputPath: "/tmp/out332",
+		},
+		Host: "127.0.0.1", Port: 2883, ClusterName: "ob_legacy", TenantName: "t_biz", OBVersion: "3.2.4",
+		AccountUser: "ro_user", Tool: tv332, Role: auth.RoleViewer, Cfg: cfg,
+	})
+	if err != nil || c332.NeedSysCred || !strings.Contains(strings.Join(c332.Args, " "), "--no-sys") {
+		t.Fatalf("expected v3.3.2 on OB 3.x to enable --no-sys, got err=%v needSys=%v args=%v", err, c332.NeedSysCred, c332.Args)
+	}
+
+	// 3. OB 4.x omits --sys-user & --no-sys, v5.0.0 uses --column-quote, multi-table DDL clamps thread <= 4 even for admin
 	tvNew := &protocol.ToolVersionInfo{
 		ToolKind:   "obdumper",
 		VersionTag: "v5.0.0",

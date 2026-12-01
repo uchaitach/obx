@@ -272,7 +272,7 @@ func runDumpWizard(ctx context.Context, cli *client.Client, prof *protocol.Sessi
 			case "switch_pro":
 				req.Engine = "obdumper"
 				req.Format = "csv"
-				req.OutputPath = defaultDumpOutputPath(req)
+				req.OutputPath = defaultDumpOutputPath(prof, req)
 				continue
 			case "edit_objects":
 				_, err := wizardDumpStepContentAndObjects(ctx, cli, &req, &cachedObjs, breadcrumb(4, 5))
@@ -548,7 +548,7 @@ func wizardDumpStepFormatAndPath(req *protocol.TransferDumpReq, prof *protocol.S
 	}
 
 	if req.OutputPath == "" {
-		req.OutputPath = defaultDumpOutputPath(*req)
+		req.OutputPath = defaultDumpOutputPath(prof, *req)
 	}
 	outPath, back := promptLineValidated("请输入导出保存路径", crumb, "输入导出文件或目录路径", req.OutputPath, validateNonEmpty("导出保存路径"))
 	if back {
@@ -723,11 +723,19 @@ func editDumpAdvancedOptions(req *protocol.TransferDumpReq, prof *protocol.Sessi
 	}
 }
 
-func defaultDumpOutputPath(req protocol.TransferDumpReq) string {
+func defaultDumpOutputPath(prof *protocol.SessionProfile, req protocol.TransferDumpReq) string {
 	ts := time.Now().Format("20060102_150405")
-	cwd, err := os.Getwd()
-	if err != nil {
-		cwd = "/tmp"
+	baseDir := ""
+	if prof != nil && strings.TrimSpace(prof.DefaultExportDir) != "" {
+		baseDir = strings.TrimSpace(prof.DefaultExportDir)
+	}
+	if baseDir == "" {
+		cwd, err := os.Getwd()
+		if err != nil {
+			baseDir = "/tmp"
+		} else {
+			baseDir = cwd
+		}
 	}
 	safeBase := fmt.Sprintf("%s_%s_%s", req.TenantName, req.Database, ts)
 	if req.Engine == "quick" {
@@ -735,9 +743,9 @@ func defaultDumpOutputPath(req protocol.TransferDumpReq) string {
 		if ext == "" {
 			ext = "xlsx"
 		}
-		return filepath.Join(cwd, safeBase+"."+ext)
+		return filepath.Join(baseDir, safeBase+"."+ext)
 	}
-	return filepath.Join(cwd, "dump_"+safeBase)
+	return filepath.Join(baseDir, "dump_"+safeBase)
 }
 
 // runLoadWizard provides a stateful, back-navigable safe load wizard with cross-tenant warning & typed confirmation.

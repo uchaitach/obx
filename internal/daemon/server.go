@@ -230,6 +230,7 @@ func (s *Server) handleSessionProfile(w http.ResponseWriter, r *http.Request) {
 		AllowManualPwdInTest:  s.cfg.Env == config.EnvTest && s.cfg.Security.AllowManualPwdForUnmanagedTest,
 		CanLoad:               canLoad,
 		QuickExportMaxRows:    s.cfg.Security.QuickExportMaxRows,
+		DefaultExportDir:      s.cfg.ResolveDefaultExportDir(pc.Identity.Username),
 	}
 	writeJSON(w, http.StatusOK, resp)
 }
@@ -1283,6 +1284,18 @@ func (s *Server) handleToolsCheck(w http.ResponseWriter, r *http.Request) {
 				if _, jerr := os.Stat(javaBin); jerr != nil {
 					res.Healthy = false
 					res.Detail += "; java not found at " + javaBin
+				} else {
+					res.Detail += "; JAVA_HOME=" + tv.JavaHome
+				}
+			} else if autoJH := transfer.ResolveJavaHome(""); autoJH != "" {
+				res.Detail += "; JAVA_HOME(auto)=" + autoJH
+			} else if !transfer.IsNativeExecutable(dumper) {
+				res.Healthy = false
+				res.Detail += "; JAVA_HOME not found in env/system"
+			}
+			if res.Healthy {
+				if hideOK, hideHint := transfer.CheckProcHidePID(); !hideOK {
+					res.Detail += "; " + hideHint
 				}
 			}
 		} else {

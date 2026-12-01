@@ -196,7 +196,7 @@ func (m *Manager) StartDump(sc StartContext, req protocol.TransferDumpReq) (*pro
 	if engine == "quick" {
 		go m.runQuickDump(ctx, taskID, logPath, rs, sc, req, compiled)
 	} else {
-		go m.runProProcess(ctx, taskID, taskDir, logPath, rs, sc, compiled, &req, true)
+		go m.runProProcess(ctx, taskID, taskDir, logPath, rs, sc, compiled, &req, nil, true)
 	}
 
 	return m.buildTaskInfo(rec), nil
@@ -292,7 +292,7 @@ func (m *Manager) StartLoad(sc StartContext, req protocol.TransferLoadReq) (*pro
 	m.running[taskID] = rs
 	m.mu.Unlock()
 
-	go m.runProProcess(ctx, taskID, taskDir, logPath, rs, sc, compiled, nil, false)
+	go m.runProProcess(ctx, taskID, taskDir, logPath, rs, sc, compiled, nil, &req, false)
 	return m.buildTaskInfo(rec), nil
 }
 
@@ -359,7 +359,7 @@ func (m *Manager) runQuickDump(ctx context.Context, taskID, logPath string, rs *
 	_ = m.st.UpdateTransferTaskStatus(taskID, "success", "")
 }
 
-func (m *Manager) runProProcess(ctx context.Context, taskID, taskDir, logPath string, rs *runningState, sc StartContext, compiled *CompiledCommand, dumpReq *protocol.TransferDumpReq, isDump bool) {
+func (m *Manager) runProProcess(ctx context.Context, taskID, taskDir, logPath string, rs *runningState, sc StartContext, compiled *CompiledCommand, dumpReq *protocol.TransferDumpReq, loadReq *protocol.TransferLoadReq, isDump bool) {
 	defer func() {
 		m.mu.Lock()
 		delete(m.running, taskID)
@@ -373,8 +373,20 @@ func (m *Manager) runProProcess(ctx context.Context, taskID, taskDir, logPath st
 	}
 	defer lf.Close()
 
+	dbPassword := sc.Password
+	sysPassword := sc.SysPassword
+	sc.Password = ""
+	sc.SysPassword = ""
+
+	rUID, rGID, hasRunner := lookupRunnerUGID(m.cfg.Daemon.RunnerUser)
+	if err := ensureRunnerWorkDir(m.taskWorkRoot(), taskDir, rUID, rGID); err != nil {
+		fmt.Fprintf(lf, "[FAILED] 准备任务工作目录权限失败: %v\n", err)
+		_ = m.st.UpdateTransferTaskStatus(taskID, "failed", "")
+		return
+	}
+
 	// Create isolated 0700 credential directory in /tmp (owned by _obxrunner when daemon runs as root)
-	// so _obxrunner can read it without ever granting traversal access into /var/lib/obx (0700 root:root).
+	// so _obxrunner can read it without ever exposing plaintext files to regular OS users.
 	credDir, err := os.MkdirTemp("", "obx-job-cred-*")
 	if err != nil {
 		fmt.Fprintf(lf, "[FAILED] 创建隔离凭据目录失败: %v\n", err)
@@ -386,67 +398,96 @@ func (m *Manager) runProProcess(ctx context.Context, taskID, taskDir, logPath st
 
 	credFile := filepath.Join(credDir, "cred.env")
 	var credContent strings.Builder
-	fmt.Fprintf(&credContent, "OBX_DB_PASSWORD=%s\n", sc.Password)
+	fmt.Fprintf(&credContent, "OBX_DB_PASSWORD=%s\n", dbPassword)
 	if compiled.NeedSysCred && sc.HasSysCred {
 		fmt.Fprintf(&credContent, "OBX_SYS_USER=%s\n", sc.SysUser)
-		fmt.Fprintf(&credContent, "OBX_SYS_PASSWORD=%s\n", sc.SysPassword)
+		fmt.Fprintf(&credContent, "OBX_SYS_PASSWORD=%s\n", sysPassword)
 	}
 	if err := os.WriteFile(credFile, []byte(credContent.String()), 0o600); err != nil {
 		fmt.Fprintf(lf, "[FAILED] 写入隔离凭据失败: %v\n", err)
 		_ = m.st.UpdateTransferTaskStatus(taskID, "failed", "")
 		return
 	}
-	sc.Password = ""
-	sc.SysPassword = ""
+	_ = os.Chmod(credFile, 0o600)
+	credContent.Reset()
 
-	if isDump && dumpReq != nil {
-		if err := os.MkdirAll(dumpReq.OutputPath, 0o755); err != nil {
+	if hasRunner {
+		_ = os.Chown(credDir, rUID, rGID)
+		_ = os.Chown(credFile, rUID, rGID)
+	}
+
+	execArgs := append([]string(nil), compiled.Args...)
+
+	var stageOutDir string
+	needStageOut := isDump && dumpReq != nil && hasRunner && !canUserTraverseDir(filepath.Dir(dumpReq.OutputPath), rUID, rGID)
+	if needStageOut {
+		stageOutDir = filepath.Join(taskDir, "staging_out")
+		if err := os.MkdirAll(stageOutDir, 0o700); err != nil {
+			fmt.Fprintf(lf, "[FAILED] 创建隔离暂存导出目录失败: %v\n", err)
+			_ = m.st.UpdateTransferTaskStatus(taskID, "failed", "")
+			return
+		}
+		_ = os.Chmod(stageOutDir, 0o700)
+		_ = os.Chown(stageOutDir, rUID, rGID)
+		defer os.RemoveAll(stageOutDir)
+		execArgs = replaceFlagValue(execArgs, "-f", stageOutDir)
+		fmt.Fprintf(lf, "[%s] 目标父目录受限，已启用隔离暂存落盘: %s\n", time.Now().Format("15:04:05"), stageOutDir)
+	} else if isDump && dumpReq != nil {
+		if err := mkdirAllWithOwner(dumpReq.OutputPath, 0o755, int(sc.OSUID), int(sc.OSGID)); err != nil {
 			fmt.Fprintf(lf, "[FAILED] 创建导出目录失败: %v\n", err)
 			_ = m.st.UpdateTransferTaskStatus(taskID, "failed", "")
 			return
 		}
-	}
-
-	if rUID, rGID, ok := lookupRunnerUGID(m.cfg.Daemon.RunnerUser); ok {
-		_ = os.Chown(credDir, rUID, rGID)
-		_ = os.Chown(credFile, rUID, rGID)
-		if isDump && dumpReq != nil {
+		_ = os.Chmod(dumpReq.OutputPath, 0o755)
+		if hasRunner {
 			_ = os.Chown(dumpReq.OutputPath, rUID, rGID)
 		}
 	}
 
+	if !isDump && loadReq != nil && hasRunner && !canUserReadPath(loadReq.InputPath, rUID, rGID) {
+		stageInRoot := filepath.Join(taskDir, "staging_in")
+		defer os.RemoveAll(stageInRoot)
+		stagedIn, serr := stageInputForRunner(loadReq.InputPath, stageInRoot, rUID, rGID)
+		if serr != nil {
+			fmt.Fprintf(lf, "[FAILED] 准备隔离暂存导入源失败: %v\n", serr)
+			_ = m.st.UpdateTransferTaskStatus(taskID, "failed", "")
+			return
+		}
+		execArgs = replaceFlagValue(execArgs, "-f", stagedIn)
+		fmt.Fprintf(lf, "[%s] 导入源路径受限，已启用隔离暂存副本: %s\n", time.Now().Format("15:04:05"), stagedIn)
+	}
+
+	// Write sanitized logs BEFORE appending any runtime credentials to execArgs.
 	fmt.Fprintf(lf, "[%s] 启动 %s %s\n", time.Now().Format("15:04:05"), filepath.Base(compiled.BinaryPath), compiled.ToolVersion)
 	fmt.Fprintf(lf, "[%s] 等价命令: %s\n", time.Now().Format("15:04:05"), compiled.EquivalentCLI)
 	fmt.Fprintf(lf, "[%s] 参数列表: %s\n", time.Now().Format("15:04:05"), strings.Join(compiled.Args, " "))
 
-	cmd := exec.Command(compiled.BinaryPath, compiled.Args...)
-	configureProcAttr(cmd, m.cfg.Daemon.RunnerUser)
+	if !IsNativeExecutable(compiled.BinaryPath) {
+		if dbPassword != "" {
+			execArgs = append(execArgs, "-p", dbPassword)
+		}
+		if compiled.NeedSysCred && sc.HasSysCred && sysPassword != "" {
+			execArgs = append(execArgs, "--sys-password", sysPassword)
+		}
+	}
 
-	env := []string{
-		"PATH=" + os.Getenv("PATH"),
-		"LANG=en_US.UTF-8",
-		"OBX_CRED_FILE=" + credFile,
-		"OBX_MEM=" + compiled.Quota.Mem,
-	}
-	if compiled.JavaHome != "" {
-		env = append(env, "JAVA_HOME="+compiled.JavaHome)
-		env = append(env, "PATH="+filepath.Join(compiled.JavaHome, "bin")+":"+os.Getenv("PATH"))
-	}
-	if compiled.GCOpts != "" {
-		env = append(env, "JAVA_OPTS="+compiled.GCOpts+" -Xmx"+compiled.Quota.Mem)
-	} else {
-		env = append(env, "JAVA_OPTS=-Xmx"+compiled.Quota.Mem)
-	}
-	cmd.Env = env
+	effectiveJavaHome := ResolveJavaHome(compiled.JavaHome)
+	cmd := exec.Command(compiled.BinaryPath, execArgs...)
+	configureProcAttr(cmd, m.cfg.Daemon.RunnerUser)
+	cmd.Env = BuildProcessEnv(os.Getenv("PATH"), credFile, compiled.Quota.Mem, effectiveJavaHome, compiled.GCOpts)
 
 	pr, pw := io.Pipe()
 	cmd.Stdout = pw
 	cmd.Stderr = pw
 
-	if err := cmd.Start(); err != nil {
+	startErr := cmd.Start()
+	dbPassword = ""
+	sysPassword = ""
+	execArgs = nil
+	if startErr != nil {
 		_ = pw.Close()
 		_ = pr.Close()
-		fmt.Fprintf(lf, "[FAILED] 启动进程失败: %v\n", err)
+		fmt.Fprintf(lf, "[FAILED] 启动进程失败: %v\n", startErr)
 		_ = m.st.UpdateTransferTaskStatus(taskID, "failed", "")
 		return
 	}
@@ -504,7 +545,11 @@ func (m *Manager) runProProcess(ctx context.Context, taskID, taskDir, logPath st
 
 	// Write source metadata fingerprint and transfer ownership to initiating user
 	if isDump && dumpReq != nil {
-		_ = WriteDumpSourceMeta(dumpReq.OutputPath, protocol.DumpSourceMeta{
+		metaDir := dumpReq.OutputPath
+		if needStageOut {
+			metaDir = stageOutDir
+		}
+		_ = WriteDumpSourceMeta(metaDir, protocol.DumpSourceMeta{
 			Version:     "1",
 			ClusterName: sc.Cluster.ClusterName,
 			TenantName:  sc.Tenant.TenantName,
@@ -518,7 +563,16 @@ func (m *Manager) runProProcess(ctx context.Context, taskID, taskDir, logPath st
 			ExportedBy:  sc.OSUser,
 			ExportedAt:  time.Now(),
 		})
-		chownRecursive(dumpReq.OutputPath, int(sc.OSUID), int(sc.OSGID))
+		if needStageOut {
+			if derr := deliverStagedOutput(stageOutDir, dumpReq.OutputPath, int(sc.OSUID), int(sc.OSGID)); derr != nil {
+				fmt.Fprintf(lf, "\n[FAILED] 移交导出产物失败: %v\n", derr)
+				_ = m.st.UpdateTransferTaskStatus(taskID, "failed", "")
+				return
+			}
+			fmt.Fprintf(lf, "[%s] 已将导出产物安全移交至目标目录并归属用户 %s: %s\n", time.Now().Format("15:04:05"), sc.OSUser, dumpReq.OutputPath)
+		} else {
+			chownRecursive(dumpReq.OutputPath, int(sc.OSUID), int(sc.OSGID))
+		}
 	}
 
 	fmt.Fprintf(lf, "\n[SUCCESS] 任务执行完成\n")
