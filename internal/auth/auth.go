@@ -196,14 +196,14 @@ func VisibleMenusForEnv(role Role, env string, allowOperatorLoadInProd bool) []M
 		if CanLoadInEnv(role, env, allowOperatorLoadInProd) {
 			menus = append(menus, MenuItem{ID: "load", Label: "数据导入", Description: "安全追加导入 dump目录 / 第三方CSV / SQL"})
 		}
-		menus = append(menus, MenuItem{ID: "tasks", Label: "我的任务", Description: "查看本人导数任务进度、日志与续导"})
+		menus = append(menus, MenuItem{ID: "tasks", Label: "我的任务", Description: "查看本人导数任务进度、日志与取消"})
 		return menus
 	case RoleAdmin:
 		return []MenuItem{
 			{ID: "connect", Label: "免密连库", Description: "全账号免密连接（含管理员与运维账号）"},
 			{ID: "dump", Label: "数据导出", Description: "轻量快导 (Excel/表格) 与多版本专业导出"},
 			{ID: "load", Label: "数据导入", Description: "安全导入（防导错租户手打确认与来源指纹核对）"},
-			{ID: "tasks", Label: "任务中心", Description: "查看与管控全部用户的导数任务、日志与续导"},
+			{ID: "tasks", Label: "任务中心", Description: "查看与管控全部用户的导数任务、日志与取消"},
 			{ID: "provision", Label: "租户标准化部署", Description: "OCP API 建租户、数据库化模板基线与双交付单"},
 			{ID: "onboard", Label: "老租户纳管", Description: "资产缺口发现、账号补录与并发纳管"},
 			{ID: "baseline", Label: "基线模板管理", Description: "集群与租户 (版本×模式×TP/AP) 基线管理与标杆抓取"},

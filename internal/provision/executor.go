@@ -23,9 +23,15 @@ type OCPProvisionAPI interface {
 	WaitTask(ctx context.Context, taskID int64, pollInterval time.Duration) (*ocp.TaskInstance, error)
 }
 
+// ResumeTTL 限定建租户任务允许断点续跑的最大时间窗口。
+const ResumeTTL = 8 * time.Hour
+
+var nowFunc = time.Now
+
 // SQLConn abstracts a database session into the newly provisioned tenant.
 type SQLConn interface {
 	ExecContext(ctx context.Context, query string, args ...any) (sql.Result, error)
+	QueryContext(ctx context.Context, query string) (*ob.QueryResult, error)
 	Close() error
 }
 
@@ -59,6 +65,10 @@ type sessionSQLConn struct {
 func (s *sessionSQLConn) ExecContext(ctx context.Context, query string, _ ...any) (sql.Result, error) {
 	n, err := s.sess.Exec(ctx, query)
 	return sessionSQLResult(n), err
+}
+
+func (s *sessionSQLConn) QueryContext(ctx context.Context, query string) (*ob.QueryResult, error) {
+	return s.sess.Query(ctx, query)
 }
 
 func (s *sessionSQLConn) Close() error {
@@ -199,7 +209,7 @@ func Execute(ctx context.Context, in ExecuteInput) (*protocol.ProvisionExecResp,
 
 	// --- Phase 2: Idempotent In-Tenant Initialization ---
 	initStart := time.Now()
-	initErr := runInitSteps(ctx, in.Store, in.Vault, in.SQLOpener, in.Cluster, tid, jobID, task.ID, plan, steps, pwds, in.RouteRetries, in.RouteWaitStep)
+	initErr := runInitSteps(ctx, in.Store, in.Vault, in.SQLOpener, in.Cluster, tid, jobID, task.ID, plan, steps, pwds, in.RouteRetries, in.RouteWaitStep, false)
 	initDur := time.Since(initStart).Round(time.Millisecond).String()
 
 	jobRec, _ := in.Store.GetProvisionJob(jobID)
@@ -242,12 +252,6 @@ func Resume(ctx context.Context, st *store.Store, v *vault.Vault, opener SQLOpen
 	if rec == nil {
 		return nil, fmt.Errorf("未找到建租户任务 %q（仅允许续跑由 obx 创建的未完成任务）", jobID)
 	}
-	if rec.Stage == "completed" {
-		return nil, fmt.Errorf("任务 %s 已经完成，无需续跑", jobID)
-	}
-	if rec.Stage == "ocp_creating" {
-		return nil, fmt.Errorf("任务 %s 仍处于 OCP 建租户阶段且尚未落库管理员凭证，请确认 OCP 任务 #%d 状态后重新发起", jobID, rec.OCPTaskID)
-	}
 
 	var plan protocol.ProvisionPlanResp
 	if err := json.Unmarshal([]byte(rec.PlanJSON), &plan); err != nil {
@@ -257,7 +261,10 @@ func Resume(ctx context.Context, st *store.Store, v *vault.Vault, opener SQLOpen
 	_ = json.Unmarshal([]byte(rec.StepsJSON), &steps)
 	if len(steps) == 0 {
 		steps = buildInitialSteps(&plan)
-		markStep(steps, "ocp:create", "success", "已由 OCP 创建")
+	}
+
+	if ok, reason := EvaluateResumeEligibility(rec, steps, nowFunc()); !ok {
+		return nil, fmt.Errorf("任务 %s 不可续跑: %s", jobID, reason)
 	}
 
 	cluster, err := st.GetClusterByName(rec.ClusterName)
@@ -305,7 +312,7 @@ func Resume(ctx context.Context, st *store.Store, v *vault.Vault, opener SQLOpen
 	}
 
 	initStart := time.Now()
-	initErr := runInitSteps(ctx, st, v, opener, *cluster, tenant.ID, jobID, rec.OCPTaskID, &plan, steps, pwds, routeRetries, routeWait)
+	initErr := runInitSteps(ctx, st, v, opener, *cluster, tenant.ID, jobID, rec.OCPTaskID, &plan, steps, pwds, routeRetries, routeWait, true)
 	initDur := time.Since(initStart).Round(time.Millisecond).String()
 
 	updatedRec, _ := st.GetProvisionJob(jobID)
@@ -339,6 +346,7 @@ func runInitSteps(
 	pwds map[string]string,
 	routeRetries int,
 	routeWait time.Duration,
+	precheckBeforeWrite bool,
 ) error {
 	_ = saveJobState(st, jobID, ocpTaskID, "initializing", steps, "")
 	adminAcc := findPlannedAdmin(plan)
@@ -365,6 +373,13 @@ func runInitSteps(
 	}
 	defer conn.Close()
 	markStep(steps, "route:ping", "success", fmt.Sprintf("%s:%d", cluster.OBProxyHost, cluster.OBProxyPort))
+
+	if precheckBeforeWrite {
+		if perr := preflightCheckBeforeResume(ctx, conn, plan, steps); perr != nil {
+			_ = saveJobState(st, jobID, ocpTaskID, "failed", steps, perr.Error())
+			return perr
+		}
+	}
 
 	roleTpls, _ := st.ListRoleTemplates()
 	roleMap := make(map[string]protocol.RoleTemplateInfo, len(roleTpls))
@@ -739,22 +754,142 @@ func toJobInfo(rec *store.ProvisionJobRecord, plan *protocol.ProvisionPlanResp, 
 	if len(steps) == 0 && rec.StepsJSON != "" {
 		_ = json.Unmarshal([]byte(rec.StepsJSON), &steps)
 	}
+	canResume, blockReason := EvaluateResumeEligibility(rec, steps, nowFunc())
 	return protocol.ProvisionJobInfo{
-		ID:           rec.ID,
-		OSUser:       rec.OSUser,
-		ClusterName:  rec.ClusterName,
-		TenantName:   rec.TenantName,
-		SystemAlias:  rec.SystemAlias,
-		CompatMode:   rec.CompatMode,
-		WorkloadType: rec.WorkloadType,
-		OCPTaskID:    rec.OCPTaskID,
-		Stage:        rec.Stage,
-		Plan:         plan,
-		Steps:        steps,
-		ErrorMessage: rec.ErrorMessage,
-		CreatedAt:    rec.CreatedAt,
-		UpdatedAt:    rec.UpdatedAt,
+		ID:                rec.ID,
+		OSUser:            rec.OSUser,
+		ClusterName:       rec.ClusterName,
+		TenantName:        rec.TenantName,
+		SystemAlias:       rec.SystemAlias,
+		CompatMode:        rec.CompatMode,
+		WorkloadType:      rec.WorkloadType,
+		OCPTaskID:         rec.OCPTaskID,
+		Stage:             rec.Stage,
+		CanResume:         canResume,
+		ResumeBlockReason: blockReason,
+		Plan:              plan,
+		Steps:             steps,
+		ErrorMessage:      rec.ErrorMessage,
+		CreatedAt:         rec.CreatedAt,
+		UpdatedAt:         rec.UpdatedAt,
 	}
+}
+
+// EvaluateResumeEligibility 判断部署任务是否允许续跑并返回阻断原因。
+func EvaluateResumeEligibility(rec *store.ProvisionJobRecord, steps []protocol.ProvisionStepStatus, now time.Time) (bool, string) {
+	if rec == nil {
+		return false, "任务不存在"
+	}
+	if len(steps) == 0 && rec.StepsJSON != "" {
+		_ = json.Unmarshal([]byte(rec.StepsJSON), &steps)
+	}
+	switch rec.Stage {
+	case "completed":
+		return false, "任务已完成"
+	case "abandoned":
+		return false, "任务已标记人工接管/作废，禁止续跑"
+	}
+	if !isStepDone(steps, "ocp:create") {
+		return false, fmt.Sprintf("阶段 1 租户未创建成功（OCP 任务 #%d），请核查 OCP 后重新发起新建", rec.OCPTaskID)
+	}
+	if !rec.CreatedAt.IsZero() && now.Sub(rec.CreatedAt) > ResumeTTL {
+		return false, "已超过 8 小时可续跑窗口，请核实后标记关单或转老租户纳管"
+	}
+	return true, ""
+}
+
+// preflightCheckBeforeResume 在阶段 2 续跑前探测远端 OB 现状，发现外部已建表或已建目标账号时硬阻断。
+func preflightCheckBeforeResume(ctx context.Context, conn SQLConn, plan *protocol.ProvisionPlanResp, steps []protocol.ProvisionStepStatus) error {
+	var conflicts []string
+	isOracle := strings.EqualFold(plan.CompatMode, "oracle")
+
+	if isOracle {
+		var bizOwners []string
+		for _, pa := range plan.Accounts {
+			if pa.RoleType == "biz" && pa.Username != "" {
+				bizOwners = append(bizOwners, "'"+escapeSQLQuote(strings.ToUpper(pa.Username))+"'")
+			}
+		}
+		if len(bizOwners) > 0 {
+			q := fmt.Sprintf("SELECT OWNER, TABLE_NAME FROM DBA_TABLES WHERE OWNER IN (%s) AND ROWNUM <= 10", strings.Join(bizOwners, ","))
+			res, err := conn.QueryContext(ctx, q)
+			if err != nil {
+				return fmt.Errorf("续跑前远端现状预检失败（为防误伤已投产租户已中止）: %w", err)
+			}
+			for _, row := range res.Rows {
+				if len(row) >= 2 {
+					conflicts = append(conflicts, fmt.Sprintf("已存在业务表: %s.%s", row[0].String(), row[1].String()))
+				}
+			}
+		}
+	} else if len(plan.BizDatabases) > 0 {
+		var dbLiterals []string
+		for _, db := range plan.BizDatabases {
+			if db != "" {
+				dbLiterals = append(dbLiterals, "'"+escapeSQLQuote(db)+"'")
+			}
+		}
+		if len(dbLiterals) > 0 {
+			q := fmt.Sprintf("SELECT table_schema, table_name FROM information_schema.tables WHERE table_schema IN (%s) AND table_type IN ('BASE TABLE', 'VIEW') LIMIT 10", strings.Join(dbLiterals, ","))
+			res, err := conn.QueryContext(ctx, q)
+			if err != nil {
+				return fmt.Errorf("续跑前远端现状预检失败（为防误伤已投产租户已中止）: %w", err)
+			}
+			for _, row := range res.Rows {
+				if len(row) >= 2 {
+					conflicts = append(conflicts, fmt.Sprintf("已存在业务表: %s.%s", row[0].String(), row[1].String()))
+				}
+			}
+		}
+	}
+
+	pendingUsers := make(map[string]string) // normalized -> display
+	for _, pa := range plan.Accounts {
+		if pa.RoleType == "admin" {
+			continue
+		}
+		key := fmt.Sprintf("acc:%s:%s", pa.RoleType, pa.Username)
+		if isStepDone(steps, key) {
+			continue
+		}
+		if isOracle {
+			pendingUsers[strings.ToUpper(pa.Username)] = pa.Username
+		} else {
+			pendingUsers[pa.Username] = pa.Username
+		}
+	}
+	if len(pendingUsers) > 0 {
+		var q string
+		if isOracle {
+			q = "SELECT USERNAME FROM DBA_USERS"
+		} else {
+			q = "SELECT user FROM mysql.user"
+		}
+		res, err := conn.QueryContext(ctx, q)
+		if err != nil {
+			return fmt.Errorf("续跑前远端账号预检失败（为防覆盖外部已建账号已中止）: %w", err)
+		}
+		seen := make(map[string]bool)
+		for _, row := range res.Rows {
+			if len(row) == 0 {
+				continue
+			}
+			u := row[0].String()
+			norm := u
+			if isOracle {
+				norm = strings.ToUpper(u)
+			}
+			if orig, hit := pendingUsers[norm]; hit && !seen[norm] {
+				seen[norm] = true
+				conflicts = append(conflicts, fmt.Sprintf("待建账号已存在于远端 OB: %s", orig))
+			}
+		}
+	}
+
+	if len(conflicts) > 0 {
+		return fmt.Errorf("续跑预检命中冲突，禁止继续执行（可能已被外部手工完成或已投产）：%s；请确认后标记关单 (obx tenant close-job) 并转「老租户纳管 + 基线巡检」收口", strings.Join(conflicts, "；"))
+	}
+	return nil
 }
 
 func isAlreadyExistsErr(err error) bool {

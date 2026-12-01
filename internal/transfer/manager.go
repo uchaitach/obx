@@ -5,7 +5,6 @@ import (
 	"context"
 	"crypto/rand"
 	"encoding/hex"
-	"encoding/json"
 	"fmt"
 	"io"
 	"os"
@@ -88,12 +87,6 @@ func (rs *runningState) snapshot() (engine, line string, rows, bytes int64) {
 	return rs.engine, rs.progressLine, rs.rows, rs.bytes
 }
 
-type SavedTaskRequest struct {
-	TaskType string                    `json:"task_type"` // dump | load
-	Dump     *protocol.TransferDumpReq `json:"dump,omitempty"`
-	Load     *protocol.TransferLoadReq `json:"load,omitempty"`
-}
-
 type StartContext struct {
 	OSUID       uint32
 	OSGID       uint32
@@ -106,7 +99,6 @@ type StartContext struct {
 	SysUser     string
 	SysPassword string
 	HasSysCred  bool
-	Retry       bool
 }
 
 type Manager struct {
@@ -199,7 +191,6 @@ func (m *Manager) StartDump(sc StartContext, req protocol.TransferDumpReq) (*pro
 		Tool:        tool,
 		Role:        sc.Role,
 		Cfg:         m.cfg,
-		Retry:       sc.Retry,
 	})
 	if err != nil {
 		return nil, err
@@ -214,9 +205,6 @@ func (m *Manager) StartDump(sc StartContext, req protocol.TransferDumpReq) (*pro
 		return nil, fmt.Errorf("创建任务工作目录失败: %w", err)
 	}
 	logPath := filepath.Join(taskDir, "task.log")
-	if err := saveTaskRequest(taskDir, SavedTaskRequest{TaskType: "dump", Dump: &req}); err != nil {
-		return nil, err
-	}
 
 	rec := store.TransferTaskRecord{
 		ID:            taskID,
@@ -298,7 +286,6 @@ func (m *Manager) StartLoad(sc StartContext, req protocol.TransferLoadReq) (*pro
 		Tool:        tv,
 		Role:        sc.Role,
 		Cfg:         m.cfg,
-		Retry:       sc.Retry,
 	})
 	if err != nil {
 		return nil, err
@@ -313,9 +300,6 @@ func (m *Manager) StartLoad(sc StartContext, req protocol.TransferLoadReq) (*pro
 		return nil, fmt.Errorf("创建任务工作目录失败: %w", err)
 	}
 	logPath := filepath.Join(taskDir, "task.log")
-	if err := saveTaskRequest(taskDir, SavedTaskRequest{TaskType: "load", Load: &req}); err != nil {
-		return nil, err
-	}
 
 	rec := store.TransferTaskRecord{
 		ID:            taskID,
@@ -725,17 +709,87 @@ func (m *Manager) CancelTask(taskID string) error {
 	return nil
 }
 
-func (m *Manager) LoadSavedRequest(taskID string) (*SavedTaskRequest, error) {
-	p := filepath.Join(m.taskWorkRoot(), taskID, "request.json")
-	b, err := os.ReadFile(p)
-	if err != nil {
-		return nil, fmt.Errorf("未找到任务 %s 的原始参数记录，无法续导: %w", taskID, err)
+// CleanupExpiredTaskDirs 清理超过保留天数的已结束导数任务磁盘工作目录及孤儿目录（保留数据库摘要与审计日志）。
+func (m *Manager) CleanupExpiredTaskDirs(now time.Time) (int, error) {
+	days := m.cfg.Daemon.TaskRetentionDays
+	if days < 0 {
+		return 0, nil
 	}
-	var req SavedTaskRequest
-	if err := json.Unmarshal(b, &req); err != nil {
-		return nil, err
+	if days == 0 {
+		days = 30
 	}
-	return &req, nil
+	cutoff := now.AddDate(0, 0, -days)
+	workRoot := m.taskWorkRoot()
+
+	isRunning := func(taskID string) bool {
+		m.mu.RLock()
+		_, ok := m.running[taskID]
+		m.mu.RUnlock()
+		return ok
+	}
+
+	removed := 0
+	seen := make(map[string]bool)
+	if m.st != nil {
+		expired, err := m.st.ListExpiredTransferTasks(cutoff)
+		if err != nil {
+			return 0, err
+		}
+		for _, rec := range expired {
+			if rec.ID == "" || isRunning(rec.ID) {
+				continue
+			}
+			taskDir := filepath.Join(workRoot, rec.ID)
+			if _, statErr := os.Stat(taskDir); statErr == nil {
+				if err := os.RemoveAll(taskDir); err == nil {
+					removed++
+				}
+			}
+			seen[rec.ID] = true
+		}
+	}
+
+	entries, err := os.ReadDir(workRoot)
+	if err == nil {
+		for _, ent := range entries {
+			if !ent.IsDir() {
+				continue
+			}
+			name := ent.Name()
+			if seen[name] || isRunning(name) {
+				continue
+			}
+			if m.st != nil {
+				if rec, gerr := m.st.GetTransferTask(name); gerr == nil && rec != nil {
+					continue
+				}
+			}
+			info, ierr := ent.Info()
+			if ierr == nil && info.ModTime().Before(cutoff) {
+				if err := os.RemoveAll(filepath.Join(workRoot, name)); err == nil {
+					removed++
+				}
+			}
+		}
+	}
+	return removed, nil
+}
+
+// StartCleanupLoop 启动定期后台清理协程，每 12 小时清理一次过期导数任务工作目录。
+func (m *Manager) StartCleanupLoop(ctx context.Context) {
+	go func() {
+		_, _ = m.CleanupExpiredTaskDirs(time.Now())
+		ticker := time.NewTicker(12 * time.Hour)
+		defer ticker.Stop()
+		for {
+			select {
+			case <-ctx.Done():
+				return
+			case <-ticker.C:
+				_, _ = m.CleanupExpiredTaskDirs(time.Now())
+			}
+		}
+	}()
 }
 
 func (m *Manager) GetTaskInfo(rec store.TransferTaskRecord) *protocol.TransferTaskInfo {
@@ -788,9 +842,14 @@ func (m *Manager) ReadTaskLogs(rec store.TransferTaskRecord, tailLines int) (*pr
 	data, err := os.ReadFile(rec.LogPath)
 	if err != nil {
 		if os.IsNotExist(err) {
+			content := ""
+			if rec.Status == "success" || rec.Status == "failed" || rec.Status == "canceled" {
+				content = "[历史任务日志文件已超过保留期并被自动清理，或尚未生成日志]"
+			}
 			return &protocol.TransferTaskLogsResp{
-				TaskID: rec.ID,
-				Status: rec.Status,
+				TaskID:  rec.ID,
+				Status:  rec.Status,
+				Content: content,
 			}, nil
 		}
 		return nil, err
@@ -809,12 +868,4 @@ func (m *Manager) ReadTaskLogs(rec store.TransferTaskRecord, tailLines int) (*pr
 		Content:      strings.Join(lines, "\n"),
 		Truncated:    truncated,
 	}, nil
-}
-
-func saveTaskRequest(taskDir string, req SavedTaskRequest) error {
-	b, err := json.MarshalIndent(req, "", "  ")
-	if err != nil {
-		return err
-	}
-	return os.WriteFile(filepath.Join(taskDir, "request.json"), b, 0o600)
 }

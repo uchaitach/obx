@@ -16,11 +16,12 @@ const (
 )
 
 type DaemonConfig struct {
-	SocketPath    string `yaml:"socket_path"`
-	DBPath        string `yaml:"db_path"`
-	MasterKeyPath string `yaml:"master_key_path"`
-	RunnerUser    string `yaml:"runner_user"`
-	TaskWorkDir   string `yaml:"task_work_dir"`
+	SocketPath        string `yaml:"socket_path"`
+	DBPath            string `yaml:"db_path"`
+	MasterKeyPath     string `yaml:"master_key_path"`
+	RunnerUser        string `yaml:"runner_user"`
+	TaskWorkDir       string `yaml:"task_work_dir"`
+	TaskRetentionDays int    `yaml:"task_retention_days,omitempty"` // 导数历史日志目录保留天数（默认 30，负数禁用自动清理）
 }
 
 type VaultGuardsConfig struct {
@@ -124,11 +125,12 @@ func DefaultConfig(env string) (*Config, error) {
 	return &Config{
 		Env: env,
 		Daemon: DaemonConfig{
-			SocketPath:    "/run/obx/obxd.sock",
-			DBPath:        "/var/lib/obx/obx.db",
-			MasterKeyPath: "/etc/obx/master.key",
-			RunnerUser:    "_obxrunner",
-			TaskWorkDir:   "/var/lib/obx/jobs",
+			SocketPath:        "/run/obx/obxd.sock",
+			DBPath:            "/var/lib/obx/obx.db",
+			MasterKeyPath:     "/etc/obx/master.key",
+			RunnerUser:        "_obxrunner",
+			TaskWorkDir:       "/var/lib/obx/jobs",
+			TaskRetentionDays: 30,
 		},
 		Security: SecurityConfig{
 			RequireVaultPassphraseForReveal: true,
@@ -179,6 +181,9 @@ func Load(path string) (*Config, error) {
 	}
 	if cfg.Security.QuickExportMaxRows <= 0 {
 		cfg.Security.QuickExportMaxRows = 100000
+	}
+	if cfg.Daemon.TaskRetentionDays == 0 {
+		cfg.Daemon.TaskRetentionDays = 30
 	}
 	return &cfg, nil
 }

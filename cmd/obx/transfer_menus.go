@@ -126,7 +126,7 @@ func runDumpWizard(ctx context.Context, cli *client.Client, prof *protocol.Sessi
 			}
 			opts := []tui.Option{
 				{ID: "quick", Label: "轻量所见即所得快导（推荐日常备份/拉数）", Detail: fmt.Sprintf("Excel(.xlsx)/CSV/SQL/MD/TXT/JSON，零JVM，上限 %d 行", maxRows)},
-				{ID: "obdumper", Label: "专业大导数引擎（obdumper）", Detail: "百万级流式分片、DDL结构、整库/视图/存储过程、支持断点续导"},
+				{ID: "obdumper", Label: "专业大导数引擎（obdumper）", Detail: "百万级流式分片、DDL结构、整库/视图/存储过程"},
 			}
 			sel, err := tui.SelectOne("数据导出向导 — 选择导出模式", "[1/5] 按 Enter 下一步，Esc 退出", opts, false)
 			if err != nil {
@@ -1129,7 +1129,7 @@ func watchTransferTask(ctx context.Context, cli *client.Client, taskID string, v
 				}
 			}
 			if info.Status == "failed" {
-				return fmt.Errorf("导数任务 %s 执行失败（可使用 obx task retry %s 续导）", info.ID, info.ID)
+				return fmt.Errorf("导数任务 %s 执行失败（请先排查日志后重新发起导出/导入）", info.ID)
 			}
 			return nil
 		}
@@ -1244,8 +1244,6 @@ func runTaskCenterMenu(ctx context.Context, cli *client.Client, prof *protocol.S
 				tui.Option{ID: "watch", Label: "接入前台实时进度观察"},
 				tui.Option{ID: "cancel", Label: "中止并清理该运行中任务"},
 			)
-		} else {
-			actOpts = append(actOpts, tui.Option{ID: "retry", Label: "断点续导 / 重新执行 (obx task retry)"})
 		}
 		actOpts = append(actOpts, tui.Option{ID: "back", Label: "返回任务列表"})
 		act, _ := tui.SelectOne("任务详情: "+task.ID, fmt.Sprintf("状态: %s | 引擎: %s | 路径: %s", task.Status, task.Engine, task.OutputOrInput), actOpts, false)
@@ -1271,16 +1269,6 @@ func runTaskCenterMenu(ctx context.Context, cli *client.Client, prof *protocol.S
 				fmt.Fprintf(os.Stderr, "✓ 已发送取消信号给任务 %s\n", task.ID)
 			}
 			pauseBeforeMenu()
-		case "retry":
-			newTask, err := cli.RetryTransferTask(ctx, task.ID)
-			if err != nil {
-				fmt.Fprintf(os.Stderr, "续导失败: %v\n", err)
-				pauseBeforeMenu()
-			} else {
-				fmt.Fprintf(os.Stderr, "✓ 已发起续导任务: %s\n", newTask.ID)
-				_ = watchTransferTask(ctx, cli, newTask.ID, false)
-				pauseBeforeMenu()
-			}
 		}
 	}
 }

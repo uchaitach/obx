@@ -773,3 +773,30 @@ func (s *Store) ListProvisionJobs(limit int) ([]ProvisionJobRecord, error) {
 	}
 	return out, rows.Err()
 }
+
+// CloseProvisionJob 将未完成部署任务标记为不可逆终态 abandoned（已人工接管/作废），永久禁止续跑。
+func (s *Store) CloseProvisionJob(id, reason string) error {
+	rec, err := s.GetProvisionJob(id)
+	if err != nil {
+		return err
+	}
+	if rec == nil {
+		return fmt.Errorf("部署任务 %q 不存在", id)
+	}
+	if rec.Stage == "completed" {
+		return fmt.Errorf("部署任务 %s 已完成，无需关闭", id)
+	}
+	if rec.Stage == "abandoned" {
+		return fmt.Errorf("部署任务 %s 已处于人工接管/作废状态", id)
+	}
+	msg := strings.TrimSpace(reason)
+	if msg == "" {
+		msg = "已人工接管/作废"
+	}
+	_, err = s.db.Exec(`
+		UPDATE provision_jobs
+		SET stage = 'abandoned', error_message = ?, updated_at = CURRENT_TIMESTAMP
+		WHERE id = ?
+	`, msg, id)
+	return err
+}

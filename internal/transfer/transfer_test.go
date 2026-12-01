@@ -5,10 +5,12 @@ import (
 	"path/filepath"
 	"strings"
 	"testing"
+	"time"
 
 	"obtool/internal/auth"
 	"obtool/internal/config"
 	"obtool/internal/protocol"
+	"obtool/internal/store"
 )
 
 func TestCompilerVersionAdaptationAndQuotas(t *testing.T) {
@@ -258,5 +260,108 @@ func TestForbiddenFlagsAndSourceMeta(t *testing.T) {
 	}
 	if _, err := os.Stat(filepath.Join(dir, DumpMetaFilename)); err != nil {
 		t.Fatalf("meta file missing: %v", err)
+	}
+}
+
+func TestCleanupExpiredTaskDirsAndCleanedLogHint(t *testing.T) {
+	dir := t.TempDir()
+	workRoot := filepath.Join(dir, "jobs")
+	cfg, _ := config.DefaultConfig(config.EnvProd)
+	cfg.Daemon.TaskWorkDir = workRoot
+	cfg.Daemon.TaskRetentionDays = 30
+
+	st, err := store.Open(filepath.Join(dir, "obx.db"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer st.Close()
+
+	cid, _ := st.UpsertCluster(store.ClusterRecord{
+		ClusterName: "cl1", SourceType: "direct", OBVersion: "4.3.5.0", OBProxyHost: "127.0.0.1", OBProxyPort: 2883,
+	})
+	tid, _ := st.UpsertTenant(store.TenantRecord{
+		ClusterID: cid, TenantName: "t1", CompatMode: "mysql", OnboardSource: "onboarded",
+	})
+
+	createTaskWithFinishedAt := func(id, status string, ageDays int) store.TransferTaskRecord {
+		taskDir := filepath.Join(workRoot, id)
+		if err := os.MkdirAll(taskDir, 0o700); err != nil {
+			t.Fatal(err)
+		}
+		logPath := filepath.Join(taskDir, "task.log")
+		if err := os.WriteFile(logPath, []byte("sample log"), 0o600); err != nil {
+			t.Fatal(err)
+		}
+		rec := store.TransferTaskRecord{
+			ID: id, TaskType: "dump", OSUID: 0, OSUser: "root", TenantID: tid,
+			ToolVersion: "quick-builtin", ParamsSummary: "obx dump", OutputOrInput: "/tmp/out",
+			Status: status, LogPath: logPath,
+		}
+		if err := st.CreateTransferTask(rec); err != nil {
+			t.Fatal(err)
+		}
+		if err := st.UpdateTransferTaskStatus(id, status, ""); err != nil {
+			t.Fatal(err)
+		}
+		// 通过 UpdateTransferTaskStatus 已写入 finished_at，再将 mtime 设为对应天数前并借用外部过期时间测试
+		ts := time.Now().AddDate(0, 0, -ageDays)
+		_ = os.Chtimes(taskDir, ts, ts)
+		return rec
+	}
+
+	expiredDone := createTaskWithFinishedAt("dump-expired-1", "success", 35)
+	recentDone := createTaskWithFinishedAt("dump-recent-1", "failed", 5)
+	runningTask := createTaskWithFinishedAt("dump-running-1", "running", 40)
+
+	// 构造一个已超期的孤儿目录（DB 无记录）
+	orphanDir := filepath.Join(workRoot, "dump-orphan-old")
+	if err := os.MkdirAll(orphanDir, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	oldTS := time.Now().AddDate(0, 0, -35)
+	_ = os.Chtimes(orphanDir, oldTS, oldTS)
+
+	mgr := NewManager(cfg, st)
+	mgr.mu.Lock()
+	mgr.running[runningTask.ID] = &runningState{engine: "quick"}
+	mgr.mu.Unlock()
+
+	// 将时间基准设为 35 天前任务已过期：利用 now = time.Now().AddDate(0, 0, 31) 让今天创建的 35天目录相对判定?
+	// 更准确：recentDone 5 天前才建（DB finished_at 为当前），为了精确测试 DB cutoff，这里分别用 now=+31天（均清理）前先测孤儿，或者直接测试：
+	// 等价验证：recentDone 在当前 now 下的 CleanupExpiredTaskDirs 不会被删除（因为 DB finished_at 是当前，mtime 仅 5 天前），
+	// 而 orphanDir mtime 是 35 天前应被清理；接着把 now 前推 31 天，expiredDone 与 recentDone 的 DB 记录均超过 30 天，此时 runningTask 因在 running map 中必须保留！
+	removed1, err := mgr.CleanupExpiredTaskDirs(time.Now())
+	if err != nil {
+		t.Fatalf("CleanupExpiredTaskDirs failed: %v", err)
+	}
+	if removed1 != 1 {
+		t.Fatalf("expected 1 orphan dir cleaned at now, got %d", removed1)
+	}
+	if _, err := os.Stat(orphanDir); !os.IsNotExist(err) {
+		t.Fatal("orphanDir should be deleted")
+	}
+	if _, err := os.Stat(filepath.Join(workRoot, recentDone.ID)); err != nil {
+		t.Fatal("recentDone dir should remain")
+	}
+
+	// 推进到 31 天后：已完成的 expiredDone 应被删除，runningTask 因正在运行必须保留
+	removed2, err := mgr.CleanupExpiredTaskDirs(time.Now().AddDate(0, 0, 31))
+	if err != nil {
+		t.Fatalf("CleanupExpiredTaskDirs(+31d) failed: %v", err)
+	}
+	if removed2 < 1 {
+		t.Fatalf("expected expired task dir removed at +31d, got %d", removed2)
+	}
+	if _, err := os.Stat(filepath.Join(workRoot, expiredDone.ID)); !os.IsNotExist(err) {
+		t.Fatal("expiredDone dir should be deleted")
+	}
+	if _, err := os.Stat(filepath.Join(workRoot, runningTask.ID)); err != nil {
+		t.Fatal("running task dir must NOT be deleted")
+	}
+
+	// 验证清理后查看任务日志返回友好提示
+	logsResp, err := mgr.ReadTaskLogs(expiredDone, 50)
+	if err != nil || !strings.Contains(logsResp.Content, "已超过保留期并被自动清理") {
+		t.Fatalf("expected friendly cleaned log hint, got %+v err=%v", logsResp, err)
 	}
 }

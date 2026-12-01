@@ -722,7 +722,7 @@ func buildLoadCmd() *cobra.Command {
 func buildTaskCmd() *cobra.Command {
 	taskCmd := &cobra.Command{
 		Use:   "task",
-		Short: "导数任务中心（进度查看、日志、中止与断点续导）",
+		Short: "导数任务中心（进度查看、日志与取消中止）",
 		RunE: func(cmd *cobra.Command, args []string) error {
 			ctx := context.Background()
 			cli := newClient()
@@ -802,28 +802,7 @@ func buildTaskCmd() *cobra.Command {
 		},
 	}
 
-	var retryBG bool
-	retryCmd := &cobra.Command{
-		Use:   "retry <task_id>",
-		Short: "基于原参数断点续导 / 重试失败或中止的任务",
-		Args:  cobra.ExactArgs(1),
-		RunE: func(cmd *cobra.Command, args []string) error {
-			ctx := context.Background()
-			cli := newClient()
-			task, err := cli.RetryTransferTask(ctx, args[0])
-			if err != nil {
-				return err
-			}
-			if retryBG {
-				fmt.Printf("task_id=%s\nstatus=%s\n", task.ID, task.Status)
-				return nil
-			}
-			return watchTransferTask(ctx, cli, task.ID, false)
-		},
-	}
-	retryCmd.Flags().BoolVar(&retryBG, "bg", false, "后台静默执行续导任务")
-
-	taskCmd.AddCommand(listCmd, logsCmd, cancelCmd, retryCmd)
+	taskCmd.AddCommand(listCmd, logsCmd, cancelCmd)
 	return taskCmd
 }
 
@@ -1013,14 +992,34 @@ func buildTenantCmd() *cobra.Command {
 				return err
 			}
 			w := tabwriter.NewWriter(os.Stdout, 0, 2, 2, ' ', 0)
-			fmt.Fprintln(w, "JOB_ID\tTARGET\tSYSTEM\tMODE/WL\tSTAGE\tOCP_TASK\tUPDATED_AT")
+			fmt.Fprintln(w, "JOB_ID\tTARGET\tSYSTEM\tMODE/WL\tSTAGE\tCAN_RESUME\tOCP_TASK\tUPDATED_AT")
 			for _, j := range list {
-				fmt.Fprintf(w, "%s\t%s/%s\t%s\t%s/%s\t%s\t%d\t%s\n",
-					j.ID, j.ClusterName, j.TenantName, j.SystemAlias, j.CompatMode, strings.ToUpper(j.WorkloadType), j.Stage, j.OCPTaskID, j.UpdatedAt.Format("2006-01-02 15:04:05"))
+				resState := "no"
+				if j.CanResume {
+					resState = "yes"
+				}
+				fmt.Fprintf(w, "%s\t%s/%s\t%s\t%s/%s\t%s\t%s\t%d\t%s\n",
+					j.ID, j.ClusterName, j.TenantName, j.SystemAlias, j.CompatMode, strings.ToUpper(j.WorkloadType), j.Stage, resState, j.OCPTaskID, j.UpdatedAt.Format("2006-01-02 15:04:05"))
 			}
 			return w.Flush()
 		},
 	}
+
+	var closeReason string
+	closeJobCmd := &cobra.Command{
+		Use:   "close-job <job_id>",
+		Short: "将未完成建租户任务标记为已人工接管/作废（永久禁止续跑，不影响已纳管租户）",
+		Args:  cobra.ExactArgs(1),
+		RunE: func(cmd *cobra.Command, args []string) error {
+			info, err := newClient().CloseProvisionJob(context.Background(), args[0], closeReason)
+			if err != nil {
+				return err
+			}
+			fmt.Printf("✓ 已关闭部署任务 %s (%s/%s)，当前状态: %s\n", info.ID, info.ClusterName, info.TenantName, info.Stage)
+			return nil
+		},
+	}
+	closeJobCmd.Flags().StringVar(&closeReason, "reason", "", "关闭/作废原因（可选，记入审计日志）")
 
 	setWLCmd := &cobra.Command{
 		Use:   "set-workload <cluster/tenant> <tp|ap|common>",
@@ -1043,7 +1042,7 @@ func buildTenantCmd() *cobra.Command {
 		},
 	}
 
-	tenantCmd.AddCommand(listCmd, createCmd, resumeCmd, jobsCmd, setWLCmd, delCmd)
+	tenantCmd.AddCommand(listCmd, createCmd, resumeCmd, closeJobCmd, jobsCmd, setWLCmd, delCmd)
 	return tenantCmd
 }
 

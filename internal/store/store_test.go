@@ -1,6 +1,7 @@
 package store
 
 import (
+	"database/sql"
 	"path/filepath"
 	"testing"
 	"time"
@@ -423,5 +424,63 @@ func TestGovernanceRulesAndNoReviveAfterRestart(t *testing.T) {
 	}
 	if err := st2.DeleteGlobalFilterRule(custom.ID); err != nil {
 		t.Fatalf("custom filter rule delete failed: %v", err)
+	}
+}
+
+func TestMigrateProvisionJobsAbandonedStageIdempotent(t *testing.T) {
+	dir := t.TempDir()
+	dbPath := filepath.Join(dir, "legacy.db")
+
+	// 1. 构造老版本不含 'abandoned' CHECK 约束的 provision_jobs 表与一条存量失败任务
+	rawDB, err := sql.Open("sqlite", dbPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	legacyDDL := `
+	CREATE TABLE meta_kv (k TEXT PRIMARY KEY, v TEXT NOT NULL, updated_at DATETIME NOT NULL DEFAULT CURRENT_TIMESTAMP);
+	CREATE TABLE provision_jobs (
+		id TEXT PRIMARY KEY, os_uid INTEGER NOT NULL, os_user TEXT NOT NULL,
+		cluster_name TEXT NOT NULL, tenant_name TEXT NOT NULL, system_alias TEXT NOT NULL DEFAULT '',
+		compat_mode TEXT NOT NULL CHECK (compat_mode IN ('mysql', 'oracle')),
+		workload_type TEXT NOT NULL CHECK (workload_type IN ('tp', 'ap')),
+		ocp_task_id INTEGER NOT NULL DEFAULT 0,
+		stage TEXT NOT NULL CHECK (stage IN ('ocp_creating', 'ocp_ready', 'initializing', 'completed', 'failed')),
+		plan_json TEXT NOT NULL, steps_json TEXT NOT NULL DEFAULT '[]', error_message TEXT NOT NULL DEFAULT '',
+		created_at DATETIME NOT NULL DEFAULT CURRENT_TIMESTAMP, updated_at DATETIME NOT NULL DEFAULT CURRENT_TIMESTAMP
+	);
+	INSERT INTO provision_jobs (id, os_uid, os_user, cluster_name, tenant_name, compat_mode, workload_type, stage, plan_json)
+	VALUES ('legacy-job-1', 0, 'root', 'c1', 't1', 'mysql', 'tp', 'failed', '{}');
+	`
+	if _, err := rawDB.Exec(legacyDDL); err != nil {
+		t.Fatal(err)
+	}
+	_ = rawDB.Close()
+
+	// 2. 通过 store.Open 触发一次性版本迁移
+	st, err := Open(dbPath)
+	if err != nil {
+		t.Fatalf("Open legacy db failed: %v", err)
+	}
+	rec, err := st.GetProvisionJob("legacy-job-1")
+	if err != nil || rec == nil || rec.TenantName != "t1" {
+		t.Fatalf("legacy provision job lost after migration: %+v err=%v", rec, err)
+	}
+	if err := st.CloseProvisionJob("legacy-job-1", "已手工完成"); err != nil {
+		t.Fatalf("CloseProvisionJob after migration failed: %v", err)
+	}
+	if done, ok, _ := st.GetMeta(metaKeyMigrationProvisionAbandonedV1); !ok || done != "done" {
+		t.Fatalf("expected migration marker recorded in meta_kv, got (%q, %v)", done, ok)
+	}
+	_ = st.Close()
+
+	// 3. 再次打开幂等且保持 abandoned 状态
+	st2, err := Open(dbPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer st2.Close()
+	rec2, _ := st2.GetProvisionJob("legacy-job-1")
+	if rec2 == nil || rec2.Stage != "abandoned" {
+		t.Fatalf("expected legacy-job-1 to stay abandoned, got %+v", rec2)
 	}
 }

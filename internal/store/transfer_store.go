@@ -111,6 +111,53 @@ func (s *Store) GetTransferTask(id string) (*TransferTaskRecord, error) {
 	return &r, nil
 }
 
+func (s *Store) ListExpiredTransferTasks(cutoff time.Time) ([]TransferTaskRecord, error) {
+	rows, err := s.db.Query(`
+		SELECT tt.id, tt.task_type, tt.os_uid, tt.os_user, tt.tenant_id, tt.account_id,
+		       c.cluster_name, t.tenant_name, ta.username,
+		       tt.tool_version, tt.params_summary, tt.output_or_input, tt.status, tt.log_path,
+		       tt.started_at, tt.finished_at
+		FROM transfer_tasks tt
+		JOIN tenants t ON tt.tenant_id = t.id
+		JOIN clusters c ON t.cluster_id = c.id
+		LEFT JOIN tenant_accounts ta ON tt.account_id = ta.id
+		WHERE tt.status IN ('success', 'failed', 'canceled')
+		  AND COALESCE(tt.finished_at, tt.started_at) < ?
+	`, cutoff.UTC().Format("2006-01-02 15:04:05"))
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+
+	var out []TransferTaskRecord
+	for rows.Next() {
+		var r TransferTaskRecord
+		var accID sql.NullInt64
+		var accUser sql.NullString
+		var fin sql.NullTime
+		if err := rows.Scan(
+			&r.ID, &r.TaskType, &r.OSUID, &r.OSUser, &r.TenantID, &accID,
+			&r.ClusterName, &r.TenantName, &accUser,
+			&r.ToolVersion, &r.ParamsSummary, &r.OutputOrInput, &r.Status, &r.LogPath,
+			&r.StartedAt, &fin,
+		); err != nil {
+			return nil, err
+		}
+		if accID.Valid {
+			r.AccountID = accID.Int64
+		}
+		if accUser.Valid {
+			r.AccountUser = accUser.String
+		}
+		if fin.Valid {
+			t := fin.Time
+			r.FinishedAt = &t
+		}
+		out = append(out, r)
+	}
+	return out, rows.Err()
+}
+
 func (s *Store) ListTransferTasks(osUID uint32, isAdmin bool, status string, limit int) ([]TransferTaskRecord, error) {
 	if limit <= 0 {
 		limit = 50

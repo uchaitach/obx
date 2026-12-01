@@ -30,13 +30,13 @@ func runProvisionHubMenu(ctx context.Context, cli *client.Client) error {
 		jobs, _ := cli.ListProvisionJobs(ctx, 30)
 		pendingCnt := 0
 		for _, j := range jobs {
-			if j.Stage != "completed" {
+			if j.CanResume {
 				pendingCnt++
 			}
 		}
-		resumeDetail := "仅针对 obx 自建但中途失败的任务幂等续跑（绝不误伤外部已投产租户）"
+		resumeDetail := "仅针对 obx 阶段 1 已建租户且 8 小时内未完成的任务（含远端现状预检，绝不误伤已投产租户）"
 		if pendingCnt > 0 {
-			resumeDetail = fmt.Sprintf("当前有 %d 个未完成任务可安全断点续跑", pendingCnt)
+			resumeDetail = fmt.Sprintf("当前有 %d 个未完成任务在有效窗口内可安全断点续跑", pendingCnt)
 		}
 
 		opts := []tui.Option{
@@ -752,21 +752,21 @@ func runProvisionResumeMenu(ctx context.Context, cli *client.Client) error {
 	}
 	var opts []tui.Option
 	for _, j := range jobs {
-		if j.Stage == "completed" {
+		if !j.CanResume {
 			continue
 		}
 		opts = append(opts, tui.Option{
 			ID:     j.ID,
 			Label:  fmt.Sprintf("%s/%s (%s) [%s]", j.ClusterName, j.TenantName, j.CompatMode, j.Stage),
-			Detail: fmt.Sprintf("Job=%s | %s", j.ID, j.ErrorMessage),
+			Detail: fmt.Sprintf("Job=%s | 创建于 %s | %s", j.ID, j.CreatedAt.Format("01-02 15:04"), j.ErrorMessage),
 		})
 	}
 	if len(opts) == 0 {
-		fmt.Println("当前没有需要断点续跑的未完成部署任务。")
+		fmt.Println("当前没有满足条件的可续跑部署任务（阶段 1 失败、超过 8 小时或已关单任务请在历史部署记录查看）。")
 		pauseBeforeMenu()
 		return nil
 	}
-	sel, err := tui.SelectOne("选择要断点续跑的部署任务", "将跳过已完成步骤，仅幂等重放失败/未完成步骤（Esc 返回）", opts, false)
+	sel, err := tui.SelectOne("选择要断点续跑的部署任务", "将先探测远端 OB 现状防误续跑，再重放未完成步骤（Esc 返回）", opts, false)
 	if err != nil || sel == nil {
 		return err
 	}
@@ -808,15 +808,67 @@ func runProvisionJobsHistoryMenu(ctx context.Context, cli *client.Client, prof *
 			SearchText: j.ID + " " + j.ClusterName + " " + j.TenantName + " " + j.SystemAlias + " " + j.Stage,
 		})
 	}
-	sel, err := tui.SelectTable("历史标准化部署记录", "选择一条任务查看详情、重打双交付单或断点续跑（Esc 返回）", []string{"任务ID", "集群/租户", "系统名", "模式/场景", "状态", "时间"}, opts, true)
+	sel, err := tui.SelectTable("历史标准化部署记录", "选择一条任务查看详情、重打双交付单、断点续跑或标记关单（Esc 返回）", []string{"任务ID", "集群/租户", "系统名", "模式/场景", "状态", "时间"}, opts, true)
 	if err != nil || sel == nil {
 		return err
 	}
 
-	act, err := tui.SelectOne("任务操作 — "+sel.ID, "", []tui.Option{
-		{ID: "handoff", Label: "打印安全部门 & 研发人员双交付单", Detail: "纯文本可复制（安全单仅含业务用户；研发单不含业务密码）"},
-		{ID: "resume", Label: "断点续跑该任务", Detail: "仅未完成任务可用"},
-	}, false)
+	var selectedJob *protocol.ProvisionJobInfo
+	for i := range jobs {
+		if jobs[i].ID == sel.ID {
+			selectedJob = &jobs[i]
+			break
+		}
+	}
+	if selectedJob == nil {
+		return nil
+	}
+
+	ocpDone := false
+	for _, st := range selectedJob.Steps {
+		if st.StepKey == "ocp:create" && (st.Status == "success" || st.Status == "skipped") {
+			ocpDone = true
+			break
+		}
+	}
+
+	var actOpts []tui.Option
+	if ocpDone {
+		actOpts = append(actOpts, tui.Option{
+			ID:     "handoff",
+			Label:  "打印安全部门 & 研发人员双交付单",
+			Detail: "纯文本可复制（安全单仅含业务用户；研发单不含业务密码）",
+		})
+	}
+	if selectedJob.CanResume {
+		actOpts = append(actOpts, tui.Option{
+			ID:     "resume",
+			Label:  "断点续跑该任务",
+			Detail: "先执行远端 OB 现状预检，确认未外部接管后再续跑剩余步骤",
+		})
+	}
+	if selectedJob.Stage != "completed" && selectedJob.Stage != "abandoned" {
+		actOpts = append(actOpts, tui.Option{
+			ID:     "close",
+			Label:  "标记已人工接管 / 作废（永久禁止续跑）",
+			Detail: "外部已手工补齐或不再需要该任务时锁定关闭，不影响本地租户台账",
+		})
+	}
+	if len(actOpts) == 0 {
+		msg := fmt.Sprintf("任务 %s 当前状态: %s", selectedJob.ID, selectedJob.Stage)
+		if selectedJob.ResumeBlockReason != "" {
+			msg += "（" + selectedJob.ResumeBlockReason + "）"
+		}
+		fmt.Println(msg)
+		pauseBeforeMenu()
+		return nil
+	}
+
+	sub := fmt.Sprintf("状态: %s | OCP任务: #%d", selectedJob.Stage, selectedJob.OCPTaskID)
+	if selectedJob.ResumeBlockReason != "" {
+		sub += " | " + selectedJob.ResumeBlockReason
+	}
+	act, err := tui.SelectOne("任务操作 — "+sel.ID, sub, actOpts, false)
 	if err != nil || act == nil {
 		return err
 	}
@@ -848,6 +900,22 @@ func runProvisionJobsHistoryMenu(ctx context.Context, cli *client.Client, prof *
 			return err
 		}
 		printProvisionExecSummary(ctx, cli, resp, false)
+		pauseBeforeMenu()
+	case "close":
+		reason, cancelled, rerr := askInput("输入关闭/作废原因（可选）", "例如：已由 DBA 手工补齐，按 Esc 取消", "可回车留空", "", nil)
+		if rerr != nil || cancelled {
+			return rerr
+		}
+		yes, cancelled, cerr := askConfirm("确认永久关闭该部署任务?", "标记为已人工接管/作废后不可再续跑，本地已纳管租户台账不受影响", false)
+		if cerr != nil || cancelled || !yes {
+			return cerr
+		}
+		info, err := cli.CloseProvisionJob(ctx, sel.ID, reason)
+		if err != nil {
+			return err
+		}
+		fmt.Printf("✓ 任务 %s 已标记关闭（当前状态: %s）\n", info.ID, info.Stage)
+		printCLITip("obx tenant close-job " + sel.ID)
 		pauseBeforeMenu()
 	}
 	return nil

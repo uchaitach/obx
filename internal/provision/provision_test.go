@@ -9,6 +9,7 @@ import (
 	"testing"
 	"time"
 
+	"obtool/internal/ob"
 	"obtool/internal/ocp"
 	"obtool/internal/protocol"
 	"obtool/internal/store"
@@ -31,9 +32,12 @@ func (f *fakeOCP) WaitTask(_ context.Context, taskID int64, _ time.Duration) (*o
 }
 
 type fakeSQLConn struct {
-	execed      []string
-	failOnSub   string
-	failOnceHit bool
+	execed         []string
+	failOnSub      string
+	failOnceHit    bool
+	existingTables [][2]string // [schema, table]
+	existingUsers  []string
+	queryErr       error
 }
 
 func (c *fakeSQLConn) ExecContext(_ context.Context, query string, _ ...any) (sql.Result, error) {
@@ -43,6 +47,31 @@ func (c *fakeSQLConn) ExecContext(_ context.Context, query string, _ ...any) (sq
 		return nil, errors.New("injected transient parameter error")
 	}
 	return nil, nil
+}
+func (c *fakeSQLConn) QueryContext(_ context.Context, query string) (*ob.QueryResult, error) {
+	if c.queryErr != nil {
+		return nil, c.queryErr
+	}
+	res := &ob.QueryResult{}
+	low := strings.ToLower(query)
+	if strings.Contains(low, "information_schema.tables") || strings.Contains(low, "dba_tables") {
+		res.Columns = []string{"schema", "table"}
+		for _, tb := range c.existingTables {
+			res.Rows = append(res.Rows, []ob.Cell{
+				{Valid: true, Text: tb[0]},
+				{Valid: true, Text: tb[1]},
+			})
+		}
+		return res, nil
+	}
+	if strings.Contains(low, "mysql.user") || strings.Contains(low, "dba_users") {
+		res.Columns = []string{"user"}
+		for _, u := range c.existingUsers {
+			res.Rows = append(res.Rows, []ob.Cell{{Valid: true, Text: u}})
+		}
+		return res, nil
+	}
+	return res, nil
 }
 func (c *fakeSQLConn) Close() error { return nil }
 
@@ -245,5 +274,132 @@ func TestExecuteFailResumeAndDualHandoff(t *testing.T) {
 				t.Fatalf("dev handoff leaked business password %q!\n%s", fields[1], dev)
 			}
 		}
+	}
+}
+
+func TestResumeFourGuardrails(t *testing.T) {
+	dir := t.TempDir()
+	st, err := store.Open(filepath.Join(dir, "obx.db"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer st.Close()
+
+	key, err := vault.GenerateMasterKey(filepath.Join(dir, "master.key"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	v, err := vault.New(key)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer v.Close()
+
+	if _, err := st.UpsertCluster(store.ClusterRecord{
+		ClusterName: "apv4", SourceType: "ocp", OCPClusterID: 102, OBVersion: "4.3.5.3",
+		OBProxyHost: "170.130.99.171", OBProxyPort: 2883, SysUser: "root",
+	}); err != nil {
+		t.Fatal(err)
+	}
+
+	// 护栏 1：阶段 1 ocp:create 失败的任务禁止续跑
+	if err := st.CreateProvisionJob(store.ProvisionJobRecord{
+		ID: "prov-phase1-fail", OSUID: 0, OSUser: "root", ClusterName: "apv4", TenantName: "t_fail1",
+		CompatMode: "mysql", WorkloadType: "tp", OCPTaskID: 99, Stage: "failed",
+		PlanJSON:  `{"cluster_name":"apv4","tenant_name":"t_fail1","compat_mode":"mysql"}`,
+		StepsJSON: `[{"step_key":"ocp:create","category":"ocp","status":"failed"}]`,
+	}); err != nil {
+		t.Fatal(err)
+	}
+	p1Rec, _ := st.GetProvisionJob("prov-phase1-fail")
+	if info := JobRecordToInfo(p1Rec); info.CanResume || !strings.Contains(info.ResumeBlockReason, "阶段 1 租户未创建成功") {
+		t.Fatalf("phase 1 failed job must NOT be resumable, got %+v", info)
+	}
+	if _, err := Resume(context.Background(), st, v, &fakeSQLOpener{conn: &fakeSQLConn{}}, "prov-phase1-fail", "prod", 1, time.Millisecond); err == nil || !strings.Contains(err.Error(), "阶段 1") {
+		t.Fatalf("expected phase 1 rejection on Resume, got %v", err)
+	}
+
+	// 准备一个阶段 2 在建账号 pay_rw 时中断的任务
+	req := protocol.ProvisionReq{
+		ClusterName:      "apv4",
+		TenantName:       "t_guard",
+		SystemAlias:      "护栏测试系统",
+		CompatMode:       "mysql",
+		WorkloadType:     "tp",
+		UnitSpecName:     "4C16G",
+		PrimaryZone:      "zone1;zone2",
+		BizDatabases:     []string{"orderdb"},
+		AdminPwdStrategy: "random",
+		BizUsers: []protocol.ProvisionBizUserSpec{
+			{Username: "pay_rw", Databases: []string{"orderdb"}, PasswordStrategy: "random"},
+		},
+	}
+	failConn := &fakeSQLConn{failOnSub: "CREATE USER IF NOT EXISTS 'pay_rw'"}
+	_, execErr := Execute(context.Background(), ExecuteInput{
+		Store: st, Vault: v, OCPClient: &fakeOCP{}, SQLOpener: &fakeSQLOpener{conn: failConn},
+		Cluster: store.ClusterRecord{ID: 1, ClusterName: "apv4", OCPClusterID: 102, OBVersion: "4.3.5.3", OBProxyHost: "127.0.0.1", OBProxyPort: 2883},
+		Zones:   []string{"zone1", "zone2"}, Request: req, OSUser: "root", Env: "prod",
+		PollInterval: time.Millisecond, RouteWaitStep: time.Millisecond, RouteRetries: 2,
+	})
+	if execErr == nil {
+		t.Fatal("expected Execute to fail on pay_rw creation")
+	}
+	jobs, err := st.ListProvisionJobs(10)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var jobID string
+	for _, j := range jobs {
+		if j.TenantName == "t_guard" {
+			jobID = j.ID
+			break
+		}
+	}
+	if jobID == "" {
+		t.Fatal("missing t_guard job")
+	}
+
+	// 护栏 3a：远端预检发现业务库已存在业务表 -> 硬阻断且未执行任何建账号 SQL
+	tableConn := &fakeSQLConn{existingTables: [][2]string{{"orderdb", "orders"}}}
+	if _, err := Resume(context.Background(), st, v, &fakeSQLOpener{conn: tableConn}, jobID, "prod", 1, time.Millisecond); err == nil || !strings.Contains(err.Error(), "已存在业务表: orderdb.orders") {
+		t.Fatalf("expected existing table conflict block, got %v", err)
+	}
+	if len(tableConn.execed) != 0 {
+		t.Fatalf("expected zero SQL writes after preflight table block, got %v", tableConn.execed)
+	}
+
+	// 护栏 3b：远端预检发现未完成账号 pay_rw 已存在 -> 硬阻断且 Vault 不写入假密码
+	userConn := &fakeSQLConn{existingUsers: []string{"pay_rw"}}
+	if _, err := Resume(context.Background(), st, v, &fakeSQLOpener{conn: userConn}, jobID, "prod", 1, time.Millisecond); err == nil || !strings.Contains(err.Error(), "待建账号已存在于远端 OB: pay_rw") {
+		t.Fatalf("expected existing user conflict block, got %v", err)
+	}
+	if acc, _ := st.GetTenantAccount("apv4", "t_guard", "pay_rw"); acc != nil {
+		t.Fatalf("expected pay_rw NOT persisted into Vault when blocked by preflight, got %+v", acc)
+	}
+
+	// 护栏 2：超过 8 小时窗口禁止续跑
+	oldNow := nowFunc
+	nowFunc = func() time.Time { return time.Now().Add(9 * time.Hour) }
+	recNow, _ := st.GetProvisionJob(jobID)
+	if info := JobRecordToInfo(recNow); info.CanResume || !strings.Contains(info.ResumeBlockReason, "8 小时") {
+		nowFunc = oldNow
+		t.Fatalf("expected job expired after 8h, got %+v", info)
+	}
+	if _, err := Resume(context.Background(), st, v, &fakeSQLOpener{conn: &fakeSQLConn{}}, jobID, "prod", 1, time.Millisecond); err == nil || !strings.Contains(err.Error(), "8 小时") {
+		nowFunc = oldNow
+		t.Fatalf("expected 8h expiry error on Resume, got %v", err)
+	}
+	nowFunc = oldNow
+
+	// 护栏 4：标记人工接管/作废后状态为 abandoned 且永久禁止续跑
+	if err := st.CloseProvisionJob(jobID, "已由 DBA 手工补齐账号与基线"); err != nil {
+		t.Fatalf("CloseProvisionJob failed: %v", err)
+	}
+	closedRec, _ := st.GetProvisionJob(jobID)
+	if info := JobRecordToInfo(closedRec); info.Stage != "abandoned" || info.CanResume {
+		t.Fatalf("expected abandoned non-resumable job, got %+v", info)
+	}
+	if _, err := Resume(context.Background(), st, v, &fakeSQLOpener{conn: &fakeSQLConn{}}, jobID, "prod", 1, time.Millisecond); err == nil || !strings.Contains(err.Error(), "人工接管/作废") {
+		t.Fatalf("expected abandoned error on Resume, got %v", err)
 	}
 }

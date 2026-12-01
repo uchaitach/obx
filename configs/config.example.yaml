@@ -6,6 +6,7 @@ daemon:
   master_key_path: /etc/obx/master.key
   runner_user: _obxrunner            # 用于降权拉起 obclient / obdumper / obloader
   task_work_dir: /var/lib/obx/jobs
+  task_retention_days: 30            # 导数任务历史日志目录保留天数（默认 30，负数禁用自动清理）
 
 security:
   require_vault_passphrase_for_reveal: true   # 是否启用独立 Vault 密码安全门禁

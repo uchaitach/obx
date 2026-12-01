@@ -17,8 +17,9 @@ import (
 )
 
 const (
-	MetaKeyRevealPassphraseHash = "vault_reveal_passphrase_hash"
-	MetaKeyVaultPolicyOverride  = "vault_guard_policy_override"
+	MetaKeyRevealPassphraseHash          = "vault_reveal_passphrase_hash"
+	MetaKeyVaultPolicyOverride           = "vault_guard_policy_override"
+	metaKeyMigrationProvisionAbandonedV1 = "schema_migration_provision_jobs_abandoned_v1"
 )
 
 type Store struct {
@@ -96,7 +97,80 @@ func migrateSchema(db *sql.DB) error {
 			return fmt.Errorf("add column tenants.workload_type: %w", err)
 		}
 	}
+	if err := migrateProvisionJobsAbandonedStage(db); err != nil {
+		return err
+	}
 	return nil
+}
+
+// migrateProvisionJobsAbandonedStage 为存量数据库一次性升级 provision_jobs.stage 约束，支持 'abandoned' 终态。
+func migrateProvisionJobsAbandonedStage(db *sql.DB) error {
+	var done string
+	err := db.QueryRow(`SELECT v FROM meta_kv WHERE k = ?`, metaKeyMigrationProvisionAbandonedV1).Scan(&done)
+	if err == nil && done != "" {
+		return nil
+	}
+	if err != nil && !errors.Is(err, sql.ErrNoRows) {
+		return fmt.Errorf("check migration %s: %w", metaKeyMigrationProvisionAbandonedV1, err)
+	}
+
+	var ddl string
+	err = db.QueryRow(`SELECT COALESCE(sql, '') FROM sqlite_master WHERE type = 'table' AND name = 'provision_jobs'`).Scan(&ddl)
+	if err != nil {
+		return fmt.Errorf("inspect provision_jobs schema: %w", err)
+	}
+	if !strings.Contains(ddl, "'abandoned'") {
+		tx, err := db.Begin()
+		if err != nil {
+			return err
+		}
+		defer tx.Rollback()
+
+		stmts := []string{
+			`CREATE TABLE provision_jobs_new (
+				id              TEXT PRIMARY KEY,
+				os_uid          INTEGER NOT NULL,
+				os_user         TEXT NOT NULL,
+				cluster_name    TEXT NOT NULL,
+				tenant_name     TEXT NOT NULL,
+				system_alias    TEXT NOT NULL DEFAULT '',
+				compat_mode     TEXT NOT NULL CHECK (compat_mode IN ('mysql', 'oracle')),
+				workload_type   TEXT NOT NULL CHECK (workload_type IN ('tp', 'ap')),
+				ocp_task_id     INTEGER NOT NULL DEFAULT 0,
+				stage           TEXT NOT NULL CHECK (stage IN ('ocp_creating', 'ocp_ready', 'initializing', 'completed', 'failed', 'abandoned')),
+				plan_json       TEXT NOT NULL,
+				steps_json      TEXT NOT NULL DEFAULT '[]',
+				error_message   TEXT NOT NULL DEFAULT '',
+				created_at      DATETIME NOT NULL DEFAULT CURRENT_TIMESTAMP,
+				updated_at      DATETIME NOT NULL DEFAULT CURRENT_TIMESTAMP
+			)`,
+			`INSERT INTO provision_jobs_new (
+				id, os_uid, os_user, cluster_name, tenant_name, system_alias,
+				compat_mode, workload_type, ocp_task_id, stage, plan_json, steps_json, error_message,
+				created_at, updated_at
+			) SELECT
+				id, os_uid, os_user, cluster_name, tenant_name, system_alias,
+				compat_mode, workload_type, ocp_task_id, stage, plan_json, steps_json, error_message,
+				created_at, updated_at
+			FROM provision_jobs`,
+			`DROP TABLE provision_jobs`,
+			`ALTER TABLE provision_jobs_new RENAME TO provision_jobs`,
+		}
+		for _, q := range stmts {
+			if _, err := tx.Exec(q); err != nil {
+				return fmt.Errorf("migrate provision_jobs schema: %w", err)
+			}
+		}
+		if err := tx.Commit(); err != nil {
+			return err
+		}
+	}
+
+	_, err = db.Exec(`
+		INSERT INTO meta_kv (k, v, updated_at) VALUES (?, 'done', CURRENT_TIMESTAMP)
+		ON CONFLICT(k) DO UPDATE SET v = excluded.v, updated_at = CURRENT_TIMESTAMP
+	`, metaKeyMigrationProvisionAbandonedV1)
+	return err
 }
 
 func tableColumns(db *sql.DB, table string) (map[string]bool, error) {

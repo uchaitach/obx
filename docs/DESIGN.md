@@ -266,7 +266,11 @@ obtool/
    - 按方言适配器幂等创建**业务库 / Schema**、**业务主账号**，以及勾选启用的标准化运维账号（`readonly`、`sync`、`monitor`、`archive`，自动补齐 MySQL `SELECT ON oceanbase.*` / Oracle `SELECT ON "SYS".*` 导数权限）；
    - 按 **`OB 版本 × 兼容模式 × 场景（TP / AP）`** 加载数据库中的租户基线，逐项执行 `ALTER SYSTEM SET` 与 `SET GLOBAL`；
    - 将全部新建账号加密写入 Vault，新租户即刻按 RBAC 角色生效可用；
-   - **安全风控边界**：仅允许对 `obx` 自身发起且未完成的 `provision_jobs` 执行**幂等断点续跑初始化**；**不做「接管外部手工建的空租户全量初始化」**，杜绝误伤已投产生产租户（外部手工建的租户统一走「老租户纳管」流程按需纳管）。
+   - **安全风控边界与防误续跑四道硬护栏**：仅允许对 `obx` 自身发起且未完成的 `provision_jobs` 执行**幂等断点续跑初始化**；**不做「接管外部手工建的空租户全量初始化」**，杜绝误伤已投产生产租户（外部手工建的租户统一走「老租户纳管」流程按需纳管）。为避免任务中断后被外部手工处理完毕再误触续跑，强制执行四重防护：
+     1. **阶段 1 失败硬隔离**：阶段 1（`ocp:create`）未成功建出租户的任务禁止 `resume`，修正后需重新发起新建或查 OCP 后走老租户纳管；
+     2. **8 小时硬过期窗口**：超过 8 小时的未完成任务自动锁死禁止续跑；
+     3. **续跑前远端现状预检**：每次 `resume` 写入前先连入目标租户探测业务库/Schema 是否已存在用户表以及未完成目标账号是否已存在，一旦发现外部变更信号一律硬阻断并引导关单转纳管；
+     4. **不可逆关单终态（`abandoned`）**：支持通过历史记录面板或 `obx tenant close-job <job_id>` 将任务标记为「已人工接管/作废」，永久禁止续跑且不影响本地台账。
 6. **双对象可复制纯文本交付单**：
    - 建完后直接在当前终端滚屏按**无边框纯文本块**分上下两段输出（清晰分割线区分，零花哨表格边框干扰鼠标划词复制粘贴，全程写审计）：
      - **【给安全部门】**：系统名（`alias`）、**仅业务用户**的 OB 三段式用户名（`user@tenant#cluster`）及用户密码（不含管理员及运维用户）；
@@ -385,7 +389,7 @@ obtool/
    - **防磁盘导满多层防护与路径隔离（支持 SQLite 在线热配置）**：
      - **导出路径与角色隔离**：支持配置默认导出根目录 `transfer.default_export_dir`（支持 `{user}` 按系统账号隔离，如 `/data/obx_exports/{user}`；留空则默认当前工作目录）；启用 `enforce_export_dir_for_non_admin`（默认 `true`）时，`viewer`/`operator` 强制锁定仅可导出至专属根目录内（解析至最深已存在祖先节点校验软链接，防 `../` 与 symlink 逃逸），`admin` 可自由指定任意安全路径。
      - **双分区水位预检与运行期熔断**：支持配置最小剩余空间红线 `min_free_disk_mb`（默认 `2048` MB）、最大磁盘使用率红线 `max_disk_usage_percent`（默认 `90%`）以及按角色单任务体积上限 `max_file_size`（默认 `viewer=2G`、`operator=10G`、`admin=50G`，支持 `0` 不限）。Pre-flight 与 `StartDump` 启动前同时检查目标输出分区与 `task_work_dir` 暂存分区水位；运行期轻量快导通过字节/水位拦截写入器实时防护，专业引擎通过 1.5s Watchdog 持续巡检累计产出体积与分区水位并监听底层 `No space left on device` 报错。
-     - **按终止原因区分半成品清理**：因磁盘水位红线、角色体积上限或设备空间不足触发熔断时，立即终止进程并彻底删除本次新建的半成品输出目录/暂存目录与 `.obx.tmp` 临时文件立即释放磁盘；用户主动执行 `cancel` 取消时，暂存模式自动清理暂存区，直写模式则保留断点文件并递归 `chown` 归属发起用户以支持 `obx task retry` 断点续导。
+     - **按终止原因区分半成品清理**：因磁盘水位红线、角色体积上限或设备空间不足触发熔断时，立即终止进程并彻底删除本次新建的半成品输出目录/暂存目录与 `.obx.tmp` 临时文件立即释放磁盘；用户主动执行 `cancel` 取消时，暂存模式自动清理暂存区，直写模式则保留现场文件并递归 `chown` 归属发起用户。为防范中断后外部已手工完成导入导致误覆盖或重复写，不提供一键 `task retry`，排障后统一重新走 `obx load`/`obx dump` 完整预检与手打确认。
      - **在线热更新**：全部防爆阈值与路径策略以覆盖层持久化在 SQLite `meta_kv`，管理员可通过管理中心「导数与磁盘保护策略」面板或 `obx transfer-policy` CLI 免重启 `obxd` 即时调整或一键 `reset` 回退 `config.yaml` 默认值，并全程记录操作审计。
 
 #### 4.5.2 渐进式可回退交互向导与两道前置预检（Preflight Check）
@@ -411,7 +415,7 @@ obtool/
 - **直觉化防误杀键位**：
   - 按 **`b`**：无损转入后台继续运行并立即返回命令行；
   - 按 **`Ctrl-C`**：弹出三选一确认（中止并杀死任务 / 仅断开终端留后台继续跑 / 继续观察），避免误杀大导数任务。
-- **任务中心（`obx task list | logs | cancel | retry`）**：`obuser`/`obtest`/`view` 仅查看与管理本人任务，`root` 可全局管控全部用户任务；支持列表过滤、实时/历史日志追踪、一键强杀取消（清理子进程树与临时凭据）及一键断点续导（`--retry`）。
+- **任务中心（`obx task list | logs | cancel`）与日志目录定期清理**：`obuser`/`obtest`/`view` 仅查看与管理本人任务，`root` 可全局管控全部用户任务；支持列表过滤、实时/历史日志追踪与一键强杀取消（清理子进程树与临时凭据）；`obxd` 后台定期按 `daemon.task_retention_days`（默认 30 天）自动清理过期的已结束导数任务磁盘工作目录（保留数据库摘要与审计日志）。
 
 #### 4.5.5 架构级明确不集成清单（安全硬边界）
 为从根源杜绝误操作与功能膨胀，工具在**架构层面永久不集成**以下两类功能：
@@ -670,7 +674,7 @@ CREATE TABLE IF NOT EXISTS provision_jobs (
     compat_mode     TEXT NOT NULL CHECK (compat_mode IN ('mysql', 'oracle')),
     workload_type   TEXT NOT NULL CHECK (workload_type IN ('tp', 'ap')),
     ocp_task_id     INTEGER NOT NULL DEFAULT 0,
-    stage           TEXT NOT NULL CHECK (stage IN ('ocp_creating', 'ocp_ready', 'initializing', 'completed', 'failed')),
+    stage           TEXT NOT NULL CHECK (stage IN ('ocp_creating', 'ocp_ready', 'initializing', 'completed', 'failed', 'abandoned')),
     plan_json       TEXT NOT NULL,                    -- 脱敏部署计划快照（严禁存明文密码）
     steps_json      TEXT NOT NULL DEFAULT '[]',       -- 各子步骤执行状态（建库/各账号/参数/变量）
     error_message   TEXT NOT NULL DEFAULT '',
@@ -743,9 +747,9 @@ CREATE TABLE IF NOT EXISTS account_role_rules (
 | `obx exec <cluster/tenant> [-u user] (-e sql \| -f file) [-o out.xlsx\|csv\|sql\|md\|json]` | 免密执行单条 SQL/脚本文件，支持 `-o` 一键另存为所见即所得表格文件 | 全角色（受账号读写范围约束） |
 | `obx dump [cluster/tenant] [flags]` | 数据/结构导出（支持轻量所见即所得快导与专业 `obdumper` 双引擎、Preflight 预检、静默紧凑进度区） | 全角色（受配额与弱读约束） |
 | `obx load [cluster/tenant] [flags]` | 安全数据/结构导入（支持 `obx dump` 目录 / 第三方 CSV / SQL、`--remap-table`、手打目标强确认与防跨租户误导） | 生产默认 `admin`；测试 `admin`/`operator` |
-| `obx task [list \| logs \| cancel \| retry]` | 任务中心：查看进度与日志、强杀中止运行中任务与一键断点续导（非 admin 仅看本人任务） | 全角色 |
+| `obx task [list \| logs \| cancel]` | 任务中心：查看进度与日志、强杀中止运行中任务（非 admin 仅看本人任务；失败后重新走 `dump`/`load` 完整校验流程） | 全角色 |
 | `obx tenant [list \| delete <cluster/tenant>]` | 无参进入租户资源列表交互菜单；`list` 查清单；`delete` 本地安全下线（仅 `admin`，绝不动远端 OB） | 列表/直连全角色；`delete` 仅 `admin` |
-| `obx tenant create [--dry-run]` / `resume <job_id>` | 通过 OCP API 标准化新建租户（Unit 规格/PrimaryZone/TP-AP 联动）+ 租户内初始化 + 断点续跑 + 双交付单 | `admin` |
+| `obx tenant create [--dry-run]` / `resume <job_id>` / `close-job <job_id>` | 通过 OCP API 标准化新建租户 + 租户内初始化 + 受护栏约束的断点续跑 + 关单作废 + 双交付单 | `admin` |
 | `obx tenant set-workload <cluster/tenant> <tp\|ap\|common>` | 设置租户独立的业务负载场景（用于 OB 4.4+ 基线巡检精确匹配） | `admin` |
 | `obx onboard [scan \| apply \| add-account]` | 无参进入纳管交互菜单；`scan`/`apply`/`add-account` 批量渐进纳管老租户 | `admin` |
 | `obx filter [list \| add \| enable \| disable \| delete \| reset \| role \| reconcile]` | 无参进入治理菜单；在线管理全局过滤与角色匹配规则，支持存量台账预览清理与重算 | `admin` |
@@ -772,6 +776,7 @@ daemon:
   master_key_path: /etc/obx/master.key
   runner_user: _obxrunner            # 用于降权拉起 obclient / obdumper / obloader
   task_work_dir: /var/lib/obx/jobs
+  task_retention_days: 30            # 导数任务历史日志目录保留天数（默认 30，负数禁用自动清理）
 
 security:
   require_vault_passphrase_for_reveal: true   # 是否启用独立 Vault 密码安全门禁

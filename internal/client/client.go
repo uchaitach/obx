@@ -495,6 +495,12 @@ func (c *Client) RenderProvisionHandoff(ctx context.Context, jobID string, req p
 	return &out, err
 }
 
+func (c *Client) CloseProvisionJob(ctx context.Context, jobID, reason string) (*protocol.ProvisionJobInfo, error) {
+	var out protocol.ProvisionJobInfo
+	err := c.doJSON(ctx, http.MethodPost, "/v1/provision/jobs/"+url.PathEscape(jobID)+"/close", protocol.CloseProvisionJobReq{Reason: reason}, &out)
+	return &out, err
+}
+
 func (c *Client) InspectDatabases(ctx context.Context, req protocol.InspectDatabasesReq) (*protocol.InspectDatabasesResp, error) {
 	var out protocol.InspectDatabasesResp
 	err := c.doJSON(ctx, http.MethodPost, "/v1/transfer/inspect/databases", req, &out)
@@ -566,12 +572,6 @@ func (c *Client) GetTransferTaskLogs(ctx context.Context, taskID string, tailLin
 
 func (c *Client) CancelTransferTask(ctx context.Context, taskID string) error {
 	return c.doJSON(ctx, http.MethodPost, "/v1/transfer/tasks/"+url.PathEscape(taskID)+"/cancel", nil, nil)
-}
-
-func (c *Client) RetryTransferTask(ctx context.Context, taskID string) (*protocol.TransferTaskInfo, error) {
-	var out protocol.TransferTaskInfo
-	err := c.doJSON(ctx, http.MethodPost, "/v1/transfer/tasks/"+url.PathEscape(taskID)+"/retry", nil, &out)
-	return &out, err
 }
 
 func (c *Client) GetTransferPolicy(ctx context.Context) (*protocol.TransferPolicyInfo, error) {

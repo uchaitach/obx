@@ -972,7 +972,7 @@ priv_load_log="$(docker exec -u obtest obx-lab-test obx --non-interactive task l
 assert_contains "$priv_load_log" "已启用隔离暂存副本" "0700 源目录导入应启用隔离暂存副本"
 pass "11.4 受控 obloader 导入 (生产拦obuser / 测试放行obtest / 0700暂存读取 / 跨租户告警 / 手打确认 / remap校验) 验证通过"
 
-# 11.5 任务中心跨用户隔离 + 慢任务 cancel 杀进程树 + retry 断点续导
+# 11.5 任务中心跨用户隔离 + 慢任务 cancel 杀进程树
 op_tasks="$(docker exec -u obuser obx-lab-prod obx --non-interactive task list)"
 assert_not_contains "$op_tasks" "$view_task_id" "obuser 不应看到 view 的任务"
 assert_not_contains "$op_tasks" "$load_task_id" "obuser 不应看到 root 的任务"
@@ -992,14 +992,7 @@ docker exec obx-lab-prod obx --non-interactive task cancel "$slow_id" >/dev/null
 sleep 0.8
 slow_log_after="$(docker exec obx-lab-prod obx --non-interactive task logs "$slow_id")"
 assert_contains "$slow_log_after" "Status: canceled" "取消运行中任务后状态应更新为 canceled"
-
-docker exec obx-lab-prod obx --non-interactive task retry "$slow_id" >/dev/null
-retry_id="$(docker exec obx-lab-prod obx --non-interactive task list | awk -v old="$slow_id" '!found && /pro_slow_dump/ && $1 != old {print $1; found=1}')"
-[ -n "$retry_id" ] || fail "obx task retry 应生成新的续导任务"
-retry_log="$(docker exec obx-lab-prod obx --non-interactive task logs "$retry_id")"
-assert_contains "$retry_log" "--retry" "续导任务必须自动附加 --retry 断点续导参数"
-assert_contains "$retry_log" "Status: success" "续导任务应执行成功"
-pass "11.5 任务中心 (跨用户隔离 / cancel杀进程树 / retry断点续导) 验证通过"
+pass "11.5 任务中心 (跨用户隔离 / cancel杀进程树) 验证通过"
 
 # 11.6 真实 PTY 验证主工作台 9 入口 + obx dump / obx load / obx task 零 Panic
 docker exec obx-lab-prod obpty --timeout 12s \

@@ -709,6 +709,18 @@ func (s *Server) handleProvisionJobAction(w http.ResponseWriter, r *http.Request
 			writeError(w, http.StatusNotFound, fmt.Sprintf("job %q not found", jobID))
 			return
 		}
+		info := provision.JobRecordToInfo(rec)
+		ocpDone := false
+		for _, st := range info.Steps {
+			if st.StepKey == "ocp:create" && (st.Status == "success" || st.Status == "skipped") {
+				ocpDone = true
+				break
+			}
+		}
+		if !ocpDone {
+			writeError(w, http.StatusBadRequest, fmt.Sprintf("部署任务 %s 阶段 1 租户尚未创建成功，无法生成双交付单", jobID))
+			return
+		}
 
 		// Enforce Vault reveal passphrase when generating plaintext security handoff
 		if _, ok := s.requireVaultPassphrase(w, r, pc, vaultGuardReveal, req.VaultPassphrase, "secret.reveal", rec.ClusterName, rec.TenantName, ""); !ok {
@@ -727,6 +739,30 @@ func (s *Server) handleProvisionJobAction(w http.ResponseWriter, r *http.Request
 			Result:     "success",
 		})
 		writeJSON(w, http.StatusOK, handoff)
+
+	case "close":
+		pc, ok := s.requireRole(w, r, auth.ActionTenantCreate, "", "", "")
+		if !ok {
+			return
+		}
+		var req protocol.CloseProvisionJobReq
+		_ = json.NewDecoder(r.Body).Decode(&req)
+		if err := s.st.CloseProvisionJob(jobID, req.Reason); err != nil {
+			writeError(w, http.StatusBadRequest, err.Error())
+			return
+		}
+		rec, err := s.st.GetProvisionJob(jobID)
+		if err != nil || rec == nil {
+			writeError(w, http.StatusInternalServerError, "读取已关闭任务失败")
+			return
+		}
+		_ = s.st.InsertAuditLog(protocol.AuditLogEntry{
+			OSUID: pc.Identity.UID, OSUser: pc.Identity.Username, Role: string(pc.Role),
+			Action: "tenant.provision.close", TargetCluster: rec.ClusterName, TargetTenant: rec.TenantName,
+			DetailJSON: fmt.Sprintf(`{"job_id":%q,"reason":%q}`, jobID, req.Reason),
+			Result:     "success",
+		})
+		writeJSON(w, http.StatusOK, provision.JobRecordToInfo(rec))
 
 	default:
 		writeError(w, http.StatusNotFound, "unknown provision job action: "+action)

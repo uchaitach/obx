@@ -169,7 +169,6 @@ type CompileDumpInput struct {
 	Tool        *protocol.ToolVersionInfo
 	Role        auth.Role
 	Cfg         *config.Config
-	Retry       bool
 }
 
 func CompileDumpCommand(in CompileDumpInput) (*CompiledCommand, error) {
@@ -297,9 +296,6 @@ func CompileDumpCommand(in CompileDumpInput) (*CompiledCommand, error) {
 	// ALWAYS explicitly inject conservative --thread (never rely on CPU*2 default)
 	args = append(args, "--thread", strconv.Itoa(quota.Thread))
 	args = append(args, "-f", req.OutputPath)
-	if in.Retry {
-		args = append(args, "--retry")
-	}
 
 	if err := CheckForbiddenArgs(args); err != nil {
 		return nil, err
@@ -330,7 +326,6 @@ type CompileLoadInput struct {
 	Tool        *protocol.ToolVersionInfo
 	Role        auth.Role
 	Cfg         *config.Config
-	Retry       bool
 }
 
 func CompileLoadCommand(in CompileLoadInput) (*CompiledCommand, error) {
@@ -435,9 +430,6 @@ func CompileLoadCommand(in CompileLoadInput) (*CompiledCommand, error) {
 
 	args = append(args, "--thread", strconv.Itoa(quota.Thread))
 	args = append(args, "-f", req.InputPath)
-	if in.Retry {
-		args = append(args, "--retry")
-	}
 
 	if err := CheckForbiddenArgs(args); err != nil {
 		return nil, err

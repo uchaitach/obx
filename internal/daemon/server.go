@@ -48,8 +48,9 @@ type Server struct {
 	vaultMu sync.RWMutex
 	vault   *vault.Vault
 
-	httpSrv  *http.Server
-	listener net.Listener
+	httpSrv       *http.Server
+	listener      net.Listener
+	cleanupCancel context.CancelFunc
 }
 
 func NewServer(cfg *config.Config, st *store.Store, v *vault.Vault) *Server {
@@ -165,6 +166,9 @@ func (s *Server) Start() error {
 		return fmt.Errorf("chmod socket %s: %w", sock, err)
 	}
 	s.listener = ln
+	cleanupCtx, cleanupCancel := context.WithCancel(context.Background())
+	s.cleanupCancel = cleanupCancel
+	s.transferMgr.StartCleanupLoop(cleanupCtx)
 	err = s.httpSrv.Serve(ln)
 	if errors.Is(err, http.ErrServerClosed) {
 		return nil
@@ -173,6 +177,9 @@ func (s *Server) Start() error {
 }
 
 func (s *Server) Shutdown(ctx context.Context) error {
+	if s.cleanupCancel != nil {
+		s.cleanupCancel()
+	}
 	err := s.httpSrv.Shutdown(ctx)
 	_ = os.Remove(s.cfg.Daemon.SocketPath)
 	return err

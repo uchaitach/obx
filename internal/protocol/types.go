@@ -652,13 +652,19 @@ type ProvisionJobInfo struct {
 	SystemAlias  string                `json:"system_alias"`
 	CompatMode   string                `json:"compat_mode"`
 	WorkloadType string                `json:"workload_type"`
-	OCPTaskID    int64                 `json:"ocp_task_id"`
-	Stage        string                `json:"stage"` // ocp_creating | ocp_ready | initializing | completed | failed
-	Plan         *ProvisionPlanResp    `json:"plan,omitempty"`
-	Steps        []ProvisionStepStatus `json:"steps,omitempty"`
-	ErrorMessage string                `json:"error_message,omitempty"`
-	CreatedAt    time.Time             `json:"created_at"`
-	UpdatedAt    time.Time             `json:"updated_at"`
+	OCPTaskID         int64                 `json:"ocp_task_id"`
+	Stage             string                `json:"stage"` // ocp_creating | ocp_ready | initializing | completed | failed | abandoned
+	CanResume         bool                  `json:"can_resume"`
+	ResumeBlockReason string                `json:"resume_block_reason,omitempty"`
+	Plan              *ProvisionPlanResp    `json:"plan,omitempty"`
+	Steps             []ProvisionStepStatus `json:"steps,omitempty"`
+	ErrorMessage      string                `json:"error_message,omitempty"`
+	CreatedAt         time.Time             `json:"created_at"`
+	UpdatedAt         time.Time             `json:"updated_at"`
+}
+
+type CloseProvisionJobReq struct {
+	Reason string `json:"reason,omitempty"`
 }
 
 type ProvisionHandoffReq struct {

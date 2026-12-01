@@ -201,7 +201,7 @@ CREATE TABLE IF NOT EXISTS provision_jobs (
     compat_mode     TEXT NOT NULL CHECK (compat_mode IN ('mysql', 'oracle')),
     workload_type   TEXT NOT NULL CHECK (workload_type IN ('tp', 'ap')),
     ocp_task_id     INTEGER NOT NULL DEFAULT 0,
-    stage           TEXT NOT NULL CHECK (stage IN ('ocp_creating', 'ocp_ready', 'initializing', 'completed', 'failed')),
+    stage           TEXT NOT NULL CHECK (stage IN ('ocp_creating', 'ocp_ready', 'initializing', 'completed', 'failed', 'abandoned')),
     plan_json       TEXT NOT NULL,
     steps_json      TEXT NOT NULL DEFAULT '[]',
     error_message   TEXT NOT NULL DEFAULT '',

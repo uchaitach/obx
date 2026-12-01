@@ -529,63 +529,6 @@ func (s *Server) handleTransferTaskAction(w http.ResponseWriter, r *http.Request
 		}
 		writeJSON(w, http.StatusOK, map[string]string{"status": "canceling"})
 
-	case action == "retry" && r.Method == http.MethodPost:
-		saved, err := s.transferMgr.LoadSavedRequest(taskID)
-		if err != nil {
-			writeError(w, http.StatusBadRequest, err.Error())
-			return
-		}
-		var newTask *protocol.TransferTaskInfo
-		if saved.TaskType == "load" && saved.Load != nil {
-			if !auth.CanLoadInEnv(pc.Role, s.cfg.Env, s.cfg.Security.AllowOperatorLoadInProd) {
-				writeError(w, http.StatusForbidden, fmt.Sprintf("当前环境 (%s) 禁止角色 %s 执行导入续导", s.cfg.Env, pc.Role))
-				return
-			}
-			t, c, acc, pwd, err := s.resolveSessionCredential(pc, saved.Load.ClusterName, saved.Load.TenantName, saved.Load.AccountTarget, "")
-			if err != nil {
-				writeError(w, http.StatusBadRequest, err.Error())
-				return
-			}
-			sysUser, sysPwd, hasSys := s.resolveClusterSysCred(c)
-			newTask, err = s.transferMgr.StartLoad(transfer.StartContext{
-				OSUID: pc.Identity.UID, OSGID: pc.Identity.GID, OSUser: pc.Identity.Username, Role: pc.Role,
-				Cluster: c, Tenant: t, Account: acc, Password: pwd,
-				SysUser: sysUser, SysPassword: sysPwd, HasSysCred: hasSys, Retry: true,
-			}, *saved.Load)
-			pwd, sysPwd = "", ""
-			if err != nil {
-				writeError(w, http.StatusBadRequest, err.Error())
-				return
-			}
-		} else if saved.Dump != nil {
-			t, c, acc, pwd, err := s.resolveSessionCredential(pc, saved.Dump.ClusterName, saved.Dump.TenantName, saved.Dump.AccountTarget, "")
-			if err != nil {
-				writeError(w, http.StatusBadRequest, err.Error())
-				return
-			}
-			sysUser, sysPwd, hasSys := s.resolveClusterSysCred(c)
-			newTask, err = s.transferMgr.StartDump(transfer.StartContext{
-				OSUID: pc.Identity.UID, OSGID: pc.Identity.GID, OSUser: pc.Identity.Username, Role: pc.Role,
-				Cluster: c, Tenant: t, Account: acc, Password: pwd,
-				SysUser: sysUser, SysPassword: sysPwd, HasSysCred: hasSys, Retry: true,
-			}, *saved.Dump)
-			pwd, sysPwd = "", ""
-			if err != nil {
-				writeError(w, http.StatusBadRequest, err.Error())
-				return
-			}
-		} else {
-			writeError(w, http.StatusBadRequest, "原任务参数损坏，无法续导")
-			return
-		}
-		_ = s.st.InsertAuditLog(protocol.AuditLogEntry{
-			OSUID: pc.Identity.UID, OSUser: pc.Identity.Username, Role: string(pc.Role),
-			Action: "transfer.retry", TargetCluster: rec.ClusterName, TargetTenant: rec.TenantName, TargetUser: rec.AccountUser,
-			DetailJSON: fmt.Sprintf(`{"orig_task_id":%q,"new_task_id":%q}`, taskID, newTask.ID),
-			Result:     "success",
-		})
-		writeJSON(w, http.StatusOK, newTask)
-
 	default:
 		writeError(w, http.StatusMethodNotAllowed, "unsupported task action")
 	}
