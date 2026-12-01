@@ -712,7 +712,7 @@ fi
 jobs_list="$(docker exec obx-lab-prod obx --non-interactive tenant jobs)"
 assert_contains "$jobs_list" "apv4/t_ora_ap" "失败任务应记录在 provision_jobs 列表"
 assert_contains "$jobs_list" "failed" "任务状态应为 failed"
-fail_job_id="$(printf '%s\n' "$jobs_list" | awk '/apv4\/t_ora_ap/{print $1; exit}')"
+fail_job_id="$(printf '%s\n' "$jobs_list" | awk '!found && /apv4\/t_ora_ap/{print $1; found=1}')"
 [ -n "$fail_job_id" ] || fail "未能提取待续跑任务 ID"
 
 res_43="$(docker exec obx-lab-prod obx --non-interactive tenant resume "$fail_job_id")"
@@ -888,7 +888,7 @@ pro_owner="$(docker exec obx-lab-prod stat -c '%U' /tmp/pro_view_dump)"
 meta_json="$(docker exec obx-lab-prod cat /tmp/pro_view_dump/.obx_dump_meta.json)"
 assert_contains "$meta_json" '"cluster_name": "aptv4"' "导出目录应包含 .obx_dump_meta.json 来源指纹"
 assert_contains "$meta_json" '"exported_by": "view"' "来源指纹应记录导出发起人 view"
-view_task_id="$(docker exec -u view obx-lab-prod obx --non-interactive task list | awk '/pro_view_dump/{print $1; exit}')"
+view_task_id="$(docker exec -u view obx-lab-prod obx --non-interactive task list | awk '!found && /pro_view_dump/{print $1; found=1}')"
 view_task_log="$(docker exec -u view obx-lab-prod obx --non-interactive task logs "$view_task_id")"
 assert_contains "$view_task_log" "--weak-read" "prod 下 view 专业导出必须强制注入 --weak-read"
 assert_contains "$view_task_log" "--thread 4" "view 请求 --thread 16 必须被配额封顶至 4"
@@ -898,7 +898,7 @@ assert_not_contains "$view_task_log" "--sys-user" "OB 4.x 应自动省略 --sys-
 # root 显式指定 v4.2.8 测试旧版本参数编译 (--column-quote -> --column-delimiter)
 docker exec obx-lab-prod obx --non-interactive dump aptv4/t_pay_01 \
   -u root -D test_app --engine obdumper --tool-version v4.2.8 --tables t_orders --column-quote '"' -o /tmp/pro_v428_dump >/dev/null
-v428_task_id="$(docker exec obx-lab-prod obx --non-interactive task list | awk '/pro_v428_dump/{print $1; exit}')"
+v428_task_id="$(docker exec obx-lab-prod obx --non-interactive task list | awk '!found && /pro_v428_dump/{print $1; found=1}')"
 v428_log="$(docker exec obx-lab-prod obx --non-interactive task logs "$v428_task_id")"
 assert_contains "$v428_log" "--column-delimiter" "v4.2.8 (< V4.3.5) 应自动编译为 --column-delimiter"
 
@@ -910,7 +910,7 @@ priv_owner="$(docker exec obx-lab-prod stat -c '%U' /home/view/priv_0700/dump_pr
 [ "$priv_owner" = "view" ] || fail "0700 家目录导出产物应归属 view，实际: ${priv_owner}"
 priv_meta="$(docker exec obx-lab-prod cat /home/view/priv_0700/dump_priv/.obx_dump_meta.json)"
 assert_contains "$priv_meta" '"cluster_name": "cs_dev_v3"' "0700 目录导出应携带 .obx_dump_meta.json"
-priv_task_id="$(docker exec -u view obx-lab-prod obx --non-interactive task list | awk '/dump_priv/{print $1; exit}')"
+priv_task_id="$(docker exec -u view obx-lab-prod obx --non-interactive task list | awk '!found && /dump_priv/{print $1; found=1}')"
 priv_log="$(docker exec -u view obx-lab-prod obx --non-interactive task logs "$priv_task_id")"
 assert_contains "$priv_log" "已启用隔离暂存落盘" "0700 父目录不可穿越时应启用隔离暂存落盘"
 assert_contains "$priv_log" "--no-sys" "OB 3.x + >=3.3.2 应自动启用 --no-sys 免 sys 凭据"
@@ -940,7 +940,7 @@ fi
 docker exec obx-lab-prod obx --non-interactive load apv4/t_shared \
   -u root -D test_app --mode ddl_data --tables t_orders --remap-table t_orders:t_orders_new \
   -f /tmp/pro_view_dump --confirm-target apv4/t_shared >/dev/null
-load_task_id="$(docker exec obx-lab-prod obx --non-interactive task list | awk '/load-/{print $1; exit}')"
+load_task_id="$(docker exec obx-lab-prod obx --non-interactive task list | awk '!found && /load-/{print $1; found=1}')"
 load_log="$(docker exec obx-lab-prod obx --non-interactive task logs "$load_task_id")"
 assert_contains "$load_log" "--skip-existing-object" "DDL 导入必须强制附加 --skip-existing-object"
 assert_contains "$load_log" "--remap-table t_orders:t_orders_new" "v5.0.0 导入应正确传递 --remap-table"
@@ -960,7 +960,7 @@ docker exec -u obtest obx-lab-test obx --non-interactive dump aptv4/t_pay_01 \
   -u ro_app -D test_app --engine obdumper --tables t_orders -o /home/obtest/priv_load/dump_in >/dev/null
 docker exec -u obtest obx-lab-test obx --non-interactive load aptv4/t_pay_01 \
   -u app_rw -D test_app --mode data --tables t_orders -f /home/obtest/priv_load/dump_in --confirm-target aptv4/t_pay_01 >/dev/null
-priv_load_id="$(docker exec -u obtest obx-lab-test obx --non-interactive task list | awk '/priv_load\/dump_in/ && /load-/{print $1; exit}')"
+priv_load_id="$(docker exec -u obtest obx-lab-test obx --non-interactive task list | awk '!found && /priv_load\/dump_in/ && /load-/{print $1; found=1}')"
 priv_load_log="$(docker exec -u obtest obx-lab-test obx --non-interactive task logs "$priv_load_id")"
 assert_contains "$priv_load_log" "已启用隔离暂存副本" "0700 源目录导入应启用隔离暂存副本"
 pass "11.4 受控 obloader 导入 (生产拦obuser / 测试放行obtest / 0700暂存读取 / 跨租户告警 / 手打确认 / remap校验) 验证通过"
@@ -987,7 +987,7 @@ slow_log_after="$(docker exec obx-lab-prod obx --non-interactive task logs "$slo
 assert_contains "$slow_log_after" "Status: canceled" "取消运行中任务后状态应更新为 canceled"
 
 docker exec obx-lab-prod obx --non-interactive task retry "$slow_id" >/dev/null
-retry_id="$(docker exec obx-lab-prod obx --non-interactive task list | awk -v old="$slow_id" '/pro_slow_dump/ && $1 != old {print $1; exit}')"
+retry_id="$(docker exec obx-lab-prod obx --non-interactive task list | awk -v old="$slow_id" '!found && /pro_slow_dump/ && $1 != old {print $1; found=1}')"
 [ -n "$retry_id" ] || fail "obx task retry 应生成新的续导任务"
 retry_log="$(docker exec obx-lab-prod obx --non-interactive task logs "$retry_id")"
 assert_contains "$retry_log" "--retry" "续导任务必须自动附加 --retry 断点续导参数"
@@ -1014,6 +1014,74 @@ docker exec obx-lab-prod obpty --timeout 12s \
   -- obx task
 
 pass "11.6 真实 PTY 驱动 obx dump / obx load / obx task 交互界面零 Panic 通过"
+
+# 11.7 防磁盘导满保护与在线策略热配置 (transfer-policy)
+pol_show_view="$(docker exec -u view obx-lab-prod obx --non-interactive transfer-policy show)"
+assert_contains "$pol_show_view" "2048 MB" "默认磁盘最小剩余空间红线应为 2048 MB"
+assert_contains "$pol_show_view" "90%" "默认磁盘最大使用率红线应为 90%"
+if docker exec -u obuser obx-lab-prod obx --non-interactive transfer-policy set --min-free-mb 100 >/dev/null 2>&1; then
+  fail "非管理员 (obuser) 必须禁止修改导数保护策略"
+fi
+if docker exec -u view obx-lab-prod obx --non-interactive transfer-policy set --min-free-mb 100 >/dev/null 2>&1; then
+  fail "非管理员 (view) 必须禁止修改导数保护策略"
+fi
+
+docker exec obx-lab-prod obx --non-interactive transfer-policy set \
+  --default-export-dir '/tmp/obx_exports/{user}' \
+  --enforce-export-dir=true \
+  --min-free-mb 100 \
+  --max-usage-percent 95 \
+  --viewer-max-size 16B >/dev/null
+
+pol_show_after="$(docker exec -u view obx-lab-prod obx --non-interactive transfer-policy show)"
+assert_contains "$pol_show_after" "/tmp/obx_exports/view" "策略展开 {user} 后对 view 应映射为 /tmp/obx_exports/view"
+assert_contains "$pol_show_after" "16B" "在线修改 viewer_max_file_size=16B 应即时生效"
+
+# 路径隔离越权与 ../ 逃逸拦截
+if docker exec -u view obx-lab-prod obx --non-interactive dump aptv4/t_pay_01 \
+  -u ro_app -D test_app --engine quick --tables t_orders -o /tmp/outside_escape.csv >/dev/null 2>&1; then
+  fail "开启默认目录锁定后，view 导出到 /tmp/outside_escape.csv 必须被拦截"
+fi
+if docker exec -u view obx-lab-prod obx --non-interactive dump aptv4/t_pay_01 \
+  -u ro_app -D test_app --engine quick --tables t_orders -o /tmp/obx_exports/view/../escape.csv >/dev/null 2>&1; then
+  fail "开启默认目录锁定后，view 使用 ../ 路径逃逸必须被拦截"
+fi
+
+# 单任务体积上限 (16B) 熔断与 .obx.tmp 半成品清理验证
+docker exec obx-lab-prod sh -c 'mkdir -p /tmp/obx_exports/view && chmod 0777 /tmp/obx_exports /tmp/obx_exports/view'
+if docker exec -u view obx-lab-prod obx --non-interactive dump aptv4/t_pay_01 \
+  -u ro_app -D test_app --engine quick --tables t_orders -o /tmp/obx_exports/view/over_limit.csv >/dev/null 2>&1; then
+  fail "viewer 单任务体积超过 16B 上限时必须触发熔断失败"
+fi
+over_task_id="$(docker exec -u view obx-lab-prod obx --non-interactive task list | awk '!found && /over_limit\.csv/{print $1; found=1}')"
+[ -n "$over_task_id" ] || fail "未找到因超体积上限失败的任务记录"
+over_task_log="$(docker exec -u view obx-lab-prod obx --non-interactive task logs "$over_task_id")"
+assert_contains "$over_task_log" "超过角色单任务上限" "超限失败任务日志必须明确记录超过角色单任务上限"
+if docker exec obx-lab-prod sh -c 'test -e /tmp/obx_exports/view/over_limit.csv || test -e /tmp/obx_exports/view/over_limit.csv.obx.tmp'; then
+  fail "超限熔断后必须彻底清理目标文件及 .obx.tmp 半成品"
+fi
+
+# 磁盘剩余空间红线启动前硬阻断验证
+docker exec obx-lab-prod obx --non-interactive transfer-policy set --min-free-mb 10485760 >/dev/null
+if docker exec obx-lab-prod obx --non-interactive dump aptv4/t_pay_01 \
+  -u ro_app -D test_app --engine quick --tables t_orders -o /tmp/min_free_block.csv >/dev/null 2>&1; then
+  fail "目标分区低于 min_free_disk_mb 红线时必须在启动前被硬拦截"
+fi
+
+# 还原默认策略（保证不污染后续 12.x 测试用例）+ PTY 交互零 Panic 验证
+pol_reset_out="$(docker exec obx-lab-prod obx --non-interactive transfer-policy reset)"
+docker exec obx-lab-prod rm -rf /tmp/obx_exports >/dev/null 2>&1 || true
+assert_contains "$pol_reset_out" "2048 MB" "transfer-policy reset 后应恢复默认 2048 MB"
+assert_contains "$pol_reset_out" "90%" "transfer-policy reset 后应恢复默认 90%"
+assert_not_contains "$pol_reset_out" "在线热配置" "reset 后不应再标为在线热配置"
+
+docker exec obx-lab-prod obpty --timeout 12s \
+  --step "wait:导数与磁盘保护策略配置" \
+  --step "key:esc" \
+  --step "wait-exit:0" \
+  -- obx transfer-policy
+
+pass "11.7 防磁盘导满保护 (路径隔离锁定 / 16B熔断清半成品 / 空间红线拦截 / transfer-policy热配与reset) 验证通过"
 
 # ==============================================================================
 step "12. 基线漂移巡检 (单租户/集群级/批量汇总)、报告与SQL导出及受控对齐修复"
@@ -1159,7 +1227,7 @@ assert_not_contains "$db_def" "__recyclebin" "默认 system_db 规则应隐藏 _
 db_all="$(docker exec -u obuser obx-lab-prod obuds POST /v1/transfer/inspect/databases '{"cluster_name":"aptv4","tenant_name":"t_pay_01","account_target":"ro_app","include_filtered":true}')"
 assert_contains "$db_all" '"test"' "传入 include_filtered=true 应展示被过滤的 test 库"
 
-test_rule_id="$(docker exec obx-lab-prod obx --non-interactive filter list --kind system_db | awk '$4 == "test" {print $1; exit}')"
+test_rule_id="$(docker exec obx-lab-prod obx --non-interactive filter list --kind system_db | awk '!found && $4 == "test" {print $1; found=1}')"
 [ -n "$test_rule_id" ] || fail "未在 obx filter list 中找到内置 system_db 规则 test"
 docker exec obx-lab-prod obx --non-interactive filter disable "$test_rule_id" >/dev/null
 db_after_dis="$(docker exec -u obuser obx-lab-prod obuds POST /v1/transfer/inspect/databases '{"cluster_name":"aptv4","tenant_name":"t_pay_01","account_target":"ro_app"}')"

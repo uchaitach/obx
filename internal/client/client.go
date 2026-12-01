@@ -531,6 +531,24 @@ func (c *Client) RetryTransferTask(ctx context.Context, taskID string) (*protoco
 	return &out, err
 }
 
+func (c *Client) GetTransferPolicy(ctx context.Context) (*protocol.TransferPolicyInfo, error) {
+	var out protocol.TransferPolicyInfo
+	err := c.doJSON(ctx, http.MethodGet, "/v1/transfer/policy", nil, &out)
+	return &out, err
+}
+
+func (c *Client) UpdateTransferPolicy(ctx context.Context, req protocol.TransferPolicyUpdateReq) (*protocol.TransferPolicyInfo, error) {
+	var out protocol.TransferPolicyInfo
+	err := c.doJSON(ctx, http.MethodPut, "/v1/transfer/policy", req, &out)
+	return &out, err
+}
+
+func (c *Client) ResetTransferPolicy(ctx context.Context) (*protocol.TransferPolicyInfo, error) {
+	var out protocol.TransferPolicyInfo
+	err := c.doJSON(ctx, http.MethodPost, "/v1/transfer/policy/reset", nil, &out)
+	return &out, err
+}
+
 // ConnectPTY opens an interactive PTY bridge over the UDS socket.
 func (c *Client) ConnectPTY(req protocol.ConnectPTYReq) (int, error) {
 	fd := int(os.Stdin.Fd())

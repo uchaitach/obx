@@ -53,6 +53,7 @@ func runAdminCenterMenu(ctx context.Context, cli *client.Client, prof *protocol.
 			{ID: "ocp", Label: "OCP 4.x 数据源 (obx ocp)", Detail: "接入 OCP、测试连通性、勾选同步集群、删除数据源"},
 			{ID: "secret", Label: "凭据与预设密码 (obx secret)", Detail: "单账号阅后即焚查密、管理 vault_preset 预设密码"},
 			{ID: "tool", Label: "多版本工具管理 (obx tool)", Detail: "注册与健康检查 ob-loader-dumper / obclient"},
+			{ID: "transfer_policy", Label: "导数与磁盘保护策略 (obx transfer-policy)", Detail: "在线热配默认导出根目录、非管理员隔离锁定、磁盘水位红线与单任务体积配额"},
 			{ID: "audit", Label: "操作审计日志 (obx audit)", Detail: "按动作类型筛选查看安全审计记录"},
 			{ID: "template", Label: "角色模板与基线管理 (obx template / baseline)", Detail: "工具内定制运维角色、预存密码绑定、集群与租户基线及导入导出"},
 			{ID: "key_rotate", Label: "在线轮换主密钥 (obx key rotate)", Detail: "原子重加密全部 Vault 凭证并替换 master.key"},
@@ -88,6 +89,11 @@ func runAdminCenterMenu(ctx context.Context, cli *client.Client, prof *protocol.
 		case "tool":
 			if err := runToolInteractiveMenu(ctx, cli); err != nil {
 				fmt.Fprintf(os.Stderr, "操作提示: %v\n", err)
+				pauseBeforeMenu()
+			}
+		case "transfer_policy":
+			if err := runTransferPolicyMenu(ctx, cli); err != nil {
+				fmt.Fprintf(os.Stderr, "策略配置提示: %v\n", err)
 				pauseBeforeMenu()
 			}
 		case "audit":

@@ -42,15 +42,16 @@ func validateSafePath(p string) error {
 }
 
 type PreflightContext struct {
-	Cfg         *config.Config
-	Store       *store.Store
-	Role        auth.Role
-	Cluster     *store.ClusterRecord
-	Tenant      *store.TenantRecord
-	Account     *store.AccountRecord
-	Password    string
-	SysUser     string
-	HasSysCred  bool
+	Cfg        *config.Config
+	Store      *store.Store
+	Role       auth.Role
+	OSUser     string
+	Cluster    *store.ClusterRecord
+	Tenant     *store.TenantRecord
+	Account    *store.AccountRecord
+	Password   string
+	SysUser    string
+	HasSysCred bool
 }
 
 func RunDumpPreflight(ctx context.Context, pc PreflightContext, req protocol.TransferDumpReq) (*protocol.TransferPreflightResp, error) {
@@ -70,25 +71,34 @@ func RunDumpPreflight(ctx context.Context, pc PreflightContext, req protocol.Tra
 	}
 	req.Engine = engine
 
-	// 1. Path & Disk space check
-	if err := validateSafePath(req.OutputPath); err != nil {
-		addCheck("路径与磁盘空间", "error", err.Error())
+	policy, perr := ResolveTransferPolicy(pc.Cfg, pc.Store)
+	if perr != nil {
+		addCheck("导出保护策略", "warn", fmt.Sprintf("读取在线策略失败（已回退默认配置）: %v", perr))
+	}
+
+	// 1. Path isolation & Disk watermark check
+	if err := ValidateExportPathPolicy(req.OutputPath, pc.Role, pc.OSUser, policy, engine != "quick"); err != nil {
+		addCheck("路径与权限隔离", "error", err.Error())
 	} else {
 		checkDir := req.OutputPath
 		if engine == "quick" {
 			checkDir = filepath.Dir(req.OutputPath)
 		}
-		freeBytes, err := diskFreeBytes(checkDir)
+		stat, err := checkDiskGuard(checkDir, policy)
 		if err != nil {
-			addCheck("路径与磁盘空间", "warn", fmt.Sprintf("目标路径 %s 合法（无法读取磁盘剩余空间: %v）", req.OutputPath, err))
+			addCheck("路径与磁盘空间", "error", fmt.Sprintf("输出目标未通过磁盘水位安全检查: %v", err))
 		} else {
-			freeMB := freeBytes / (1024 * 1024)
-			if freeMB < 50 {
-				addCheck("路径与磁盘空间", "error", fmt.Sprintf("目标分区剩余空间不足 (%d MB < 50 MB)", freeMB))
-			} else if freeMB < 512 {
-				addCheck("路径与磁盘空间", "warn", fmt.Sprintf("目标分区剩余空间偏低 (%d MB)，请注意导出体积", freeMB))
-			} else {
-				addCheck("路径与磁盘空间", "ok", fmt.Sprintf("路径安全，所在分区可用空间 %.1f GB", float64(freeMB)/1024.0))
+			freeGB := float64(stat.FreeBytes) / (1024 * 1024 * 1024)
+			addCheck("路径与磁盘空间", "ok", fmt.Sprintf("路径合规，目标分区可用 %.1f GB（使用率 %d%%；下限 %d MB / 红线 %d%%）",
+				freeGB, stat.UsedPercent, policy.MinFreeDiskMB, policy.MaxDiskUsagePercent))
+		}
+		if engine != "quick" {
+			taskWorkDir := "/var/lib/obx/jobs"
+			if pc.Cfg != nil && strings.TrimSpace(pc.Cfg.Daemon.TaskWorkDir) != "" {
+				taskWorkDir = pc.Cfg.Daemon.TaskWorkDir
+			}
+			if _, werr := checkDiskGuard(taskWorkDir, policy); werr != nil {
+				addCheck("暂存工作区磁盘水位", "error", fmt.Sprintf("暂存工作区 (%s) 未通过磁盘水位安全检查: %v", taskWorkDir, werr))
 			}
 		}
 	}
@@ -103,7 +113,7 @@ func RunDumpPreflight(ctx context.Context, pc PreflightContext, req protocol.Tra
 		if !quickexport.SupportedFormat(fmtName) {
 			addCheck("导出格式与引擎", "error", fmt.Sprintf("轻量快导不支持格式 %q（支持 xlsx/csv/sql/md/txt/json）", fmtName))
 		} else {
-			addCheck("导出格式与引擎", "ok", fmt.Sprintf("内置纯 Go 所见即所得引擎（%s 格式，零 JVM 开销，安全上限 %d 行）", strings.ToUpper(fmtName), pc.Cfg.Security.QuickExportMaxRows))
+			addCheck("导出格式与引擎", "ok", fmt.Sprintf("内置纯 Go 所见即所得引擎（%s 格式，零 JVM 开销，安全上限 %d 行）", strings.ToUpper(fmtName), policy.QuickExportMaxRows))
 		}
 		resp.ResolvedToolTag = "quick-builtin"
 	} else {
@@ -161,6 +171,13 @@ func RunDumpPreflight(ctx context.Context, pc PreflightContext, req protocol.Tra
 		if compiled.Quota.WeakRead {
 			quotaMsg += "，已强制开启弱一致性读 (--weak-read)"
 		}
+		if sizeExpr, limitBytes, rerr := RoleMaxFileSize(policy, pc.Role); rerr != nil {
+			addCheck("单任务体积配额", "error", rerr.Error())
+		} else if limitBytes > 0 {
+			quotaMsg += fmt.Sprintf("，单任务体积上限 %s", sizeExpr)
+		} else {
+			quotaMsg += "，单任务体积不限"
+		}
 		addCheck("并发配额与安全参数", "ok", quotaMsg)
 	}
 
@@ -198,9 +215,9 @@ func RunDumpPreflight(ctx context.Context, pc PreflightContext, req protocol.Tra
 			}
 			resp.EstimatedRows = estTotal
 			addCheck("对象存在与权限预检", "ok", fmt.Sprintf("全部 %d 个对象存在且有权限访问（预估总行数约 %d 行）", len(val.Valid), estTotal))
-			if engine == "quick" && estTotal > int64(pc.Cfg.Security.QuickExportMaxRows) {
+			if engine == "quick" && estTotal > int64(policy.QuickExportMaxRows) {
 				resp.SuggestSwitchToPro = true
-				addCheck("轻量快导规模评估", "warn", fmt.Sprintf("预估行数 (%d) 超过轻量快导上限 (%d 行)，建议切换专业大导数模式 (obdumper)", estTotal, pc.Cfg.Security.QuickExportMaxRows))
+				addCheck("轻量快导规模评估", "warn", fmt.Sprintf("预估行数 (%d) 超过轻量快导上限 (%d 行)，建议切换专业大导数模式 (obdumper)", estTotal, policy.QuickExportMaxRows))
 			}
 			if engine == "quick" && ob.IsOracleCompat(pc.Tenant.CompatMode) {
 				if lobCols, lerr := InspectOracleLOBColumns(ctx, connP, req.Database, req.ObjectNames); lerr == nil && len(lobCols) > 0 {

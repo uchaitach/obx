@@ -218,6 +218,7 @@ func (s *Server) handleTransferPreflight(w http.ResponseWriter, r *http.Request)
 			Cfg:        s.cfg,
 			Store:      s.st,
 			Role:       pc.Role,
+			OSUser:     pc.Identity.Username,
 			Cluster:    c,
 			Tenant:     t,
 			Account:    acc,
@@ -258,6 +259,7 @@ func (s *Server) handleTransferPreflight(w http.ResponseWriter, r *http.Request)
 		Cfg:        s.cfg,
 		Store:      s.st,
 		Role:       pc.Role,
+		OSUser:     pc.Identity.Username,
 		Cluster:    c,
 		Tenant:     t,
 		Account:    acc,
@@ -587,4 +589,78 @@ func (s *Server) handleTransferTaskAction(w http.ResponseWriter, r *http.Request
 	default:
 		writeError(w, http.StatusMethodNotAllowed, "unsupported task action")
 	}
+}
+
+func (s *Server) handleTransferPolicy(w http.ResponseWriter, r *http.Request) {
+	switch r.Method {
+	case http.MethodGet:
+		pc, ok := s.requireRole(w, r, auth.ActionDump, "", "", "")
+		if !ok {
+			return
+		}
+		policy, err := transfer.ResolveTransferPolicy(s.cfg, s.st)
+		if err != nil {
+			writeError(w, http.StatusInternalServerError, err.Error())
+			return
+		}
+		writeJSON(w, http.StatusOK, policy.ToProtocolInfo(pc.Identity.Username))
+
+	case http.MethodPut, http.MethodPatch, http.MethodPost:
+		pc, ok := s.requireRole(w, r, auth.ActionConfigManage, "", "", "")
+		if !ok {
+			return
+		}
+		var req protocol.TransferPolicyUpdateReq
+		if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
+			writeError(w, http.StatusBadRequest, "请求 JSON 无效")
+			return
+		}
+		if err := transfer.ValidatePolicyUpdate(req); err != nil {
+			writeError(w, http.StatusBadRequest, err.Error())
+			return
+		}
+		if err := s.st.SaveTransferPolicyOverride(req); err != nil {
+			writeError(w, http.StatusInternalServerError, err.Error())
+			return
+		}
+		policy, err := transfer.ResolveTransferPolicy(s.cfg, s.st)
+		if err != nil {
+			writeError(w, http.StatusInternalServerError, err.Error())
+			return
+		}
+		detail, _ := json.Marshal(req)
+		_ = s.st.InsertAuditLog(protocol.AuditLogEntry{
+			OSUID: pc.Identity.UID, OSUser: pc.Identity.Username, Role: string(pc.Role),
+			Action: "transfer.policy.update", DetailJSON: string(detail), Result: "success",
+		})
+		writeJSON(w, http.StatusOK, policy.ToProtocolInfo(pc.Identity.Username))
+
+	default:
+		writeError(w, http.StatusMethodNotAllowed, "method not allowed")
+	}
+}
+
+func (s *Server) handleTransferPolicyReset(w http.ResponseWriter, r *http.Request) {
+	if r.Method != http.MethodPost {
+		writeError(w, http.StatusMethodNotAllowed, "method not allowed")
+		return
+	}
+	pc, ok := s.requireRole(w, r, auth.ActionConfigManage, "", "", "")
+	if !ok {
+		return
+	}
+	if err := s.st.ResetTransferPolicyOverride(); err != nil {
+		writeError(w, http.StatusInternalServerError, err.Error())
+		return
+	}
+	policy, err := transfer.ResolveTransferPolicy(s.cfg, s.st)
+	if err != nil {
+		writeError(w, http.StatusInternalServerError, err.Error())
+		return
+	}
+	_ = s.st.InsertAuditLog(protocol.AuditLogEntry{
+		OSUID: pc.Identity.UID, OSUser: pc.Identity.Username, Role: string(pc.Role),
+		Action: "transfer.policy.reset", DetailJSON: `{"reset_to":"config.yaml"}`, Result: "success",
+	})
+	writeJSON(w, http.StatusOK, policy.ToProtocolInfo(pc.Identity.Username))
 }

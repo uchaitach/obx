@@ -731,3 +731,93 @@ func TestGovernanceAPIsAndInventoryReconcile(t *testing.T) {
 		t.Fatalf("unexpected post-reconcile roles: %+v", roleByUser)
 	}
 }
+
+func TestTransferPolicyHotConfigAndRBAC(t *testing.T) {
+	ctx := context.Background()
+	_, admCli, _, _ := startTestServer(t, "admin", false)
+	_, opCli, _, _ := startTestServer(t, "operator", false)
+	_, vwCli, _, _ := startTestServer(t, "viewer", false)
+
+	// 1. viewer / operator 可查询当前策略，但禁止修改或重置
+	if _, err := vwCli.GetTransferPolicy(ctx); err != nil {
+		t.Fatalf("viewer GetTransferPolicy failed: %v", err)
+	}
+	if _, err := opCli.GetTransferPolicy(ctx); err != nil {
+		t.Fatalf("operator GetTransferPolicy failed: %v", err)
+	}
+	testDir := "/tmp/obx_test_exports/{user}"
+	if _, err := vwCli.UpdateTransferPolicy(ctx, protocol.TransferPolicyUpdateReq{DefaultExportDir: &testDir}); err == nil || !strings.Contains(err.Error(), "403") {
+		t.Fatalf("expected 403 for viewer UpdateTransferPolicy, got: %v", err)
+	}
+	if _, err := opCli.UpdateTransferPolicy(ctx, protocol.TransferPolicyUpdateReq{DefaultExportDir: &testDir}); err == nil || !strings.Contains(err.Error(), "403") {
+		t.Fatalf("expected 403 for operator UpdateTransferPolicy, got: %v", err)
+	}
+	if _, err := opCli.ResetTransferPolicy(ctx); err == nil || !strings.Contains(err.Error(), "403") {
+		t.Fatalf("expected 403 for operator ResetTransferPolicy, got: %v", err)
+	}
+
+	// 2. admin 查询基线默认值
+	basePol, err := admCli.GetTransferPolicy(ctx)
+	if err != nil {
+		t.Fatalf("admin GetTransferPolicy failed: %v", err)
+	}
+	if basePol.HasOverrides || basePol.MinFreeDiskMB != 2048 || basePol.MaxDiskUsagePercent != 90 {
+		t.Fatalf("unexpected base policy: %+v", basePol)
+	}
+
+	// 3. admin 在线更新后 GetTransferPolicy 与 SessionProfile 同步实时更新
+	enforce := true
+	minFree := uint64(4096)
+	maxPct := 85
+	vMax := "512M"
+	qRows := 50000
+	updPol, err := admCli.UpdateTransferPolicy(ctx, protocol.TransferPolicyUpdateReq{
+		DefaultExportDir:         &testDir,
+		EnforceExportDirNonAdmin: &enforce,
+		MinFreeDiskMB:            &minFree,
+		MaxDiskUsagePercent:      &maxPct,
+		ViewerMaxFileSize:        &vMax,
+		QuickExportMaxRows:       &qRows,
+	})
+	if err != nil {
+		t.Fatalf("admin UpdateTransferPolicy failed: %v", err)
+	}
+	if !updPol.HasOverrides || updPol.DefaultExportDir != testDir || updPol.MinFreeDiskMB != 4096 || updPol.MaxDiskUsagePercent != 85 || updPol.ViewerMaxFileSize != "512M" || updPol.QuickExportMaxRows != 50000 {
+		t.Fatalf("unexpected updated policy: %+v", updPol)
+	}
+
+	profAfterUpd, err := admCli.SessionProfile(ctx)
+	if err != nil {
+		t.Fatalf("SessionProfile after policy update failed: %v", err)
+	}
+	wantExpanded := strings.ReplaceAll(testDir, "{user}", profAfterUpd.OSUser)
+	if profAfterUpd.DefaultExportDir != wantExpanded || !profAfterUpd.EnforceExportDir || profAfterUpd.QuickExportMaxRows != 50000 {
+		t.Fatalf("SessionProfile not synced with hot policy (want dir=%q): %+v", wantExpanded, profAfterUpd)
+	}
+
+	// 4. 非法配置必须被服务端拒绝
+	badDir := "/etc/obx/bad"
+	if _, err := admCli.UpdateTransferPolicy(ctx, protocol.TransferPolicyUpdateReq{DefaultExportDir: &badDir}); err == nil || !strings.Contains(err.Error(), "400") {
+		t.Fatalf("expected 400 for sensitive default_export_dir, got: %v", err)
+	}
+	badPct := 100
+	if _, err := admCli.UpdateTransferPolicy(ctx, protocol.TransferPolicyUpdateReq{MaxDiskUsagePercent: &badPct}); err == nil || !strings.Contains(err.Error(), "400") {
+		t.Fatalf("expected 400 for percent=100, got: %v", err)
+	}
+
+	// 5. admin 重置恢复默认配置
+	rstPol, err := admCli.ResetTransferPolicy(ctx)
+	if err != nil {
+		t.Fatalf("ResetTransferPolicy failed: %v", err)
+	}
+	if rstPol.HasOverrides || rstPol.DefaultExportDir != "" || rstPol.MinFreeDiskMB != 2048 || rstPol.MaxDiskUsagePercent != 90 || rstPol.ViewerMaxFileSize != "2G" {
+		t.Fatalf("reset policy did not restore baseline: %+v", rstPol)
+	}
+	profAfterRst, err := admCli.SessionProfile(ctx)
+	if err != nil {
+		t.Fatalf("SessionProfile after reset failed: %v", err)
+	}
+	if profAfterRst.DefaultExportDir != "" || profAfterRst.QuickExportMaxRows != 100000 {
+		t.Fatalf("SessionProfile did not restore defaults: %+v", profAfterRst)
+	}
+}

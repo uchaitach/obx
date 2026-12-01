@@ -23,6 +23,7 @@ type SessionProfile struct {
 	CanLoad               bool            `json:"can_load"`
 	QuickExportMaxRows    int             `json:"quick_export_max_rows"`
 	DefaultExportDir      string          `json:"default_export_dir,omitempty"`
+	EnforceExportDir      bool            `json:"enforce_export_dir"`
 }
 
 type ClusterInfo struct {
@@ -1019,4 +1020,31 @@ type ReconcileAccountsResp struct {
 	PrunedCount     int                       `json:"pruned_count"`
 	UpdatedCount    int                       `json:"updated_count"`
 	Warnings        []string                  `json:"warnings,omitempty"`
+}
+
+// --- 导数与磁盘保护策略配置 ---
+
+type TransferPolicyInfo struct {
+	DefaultExportDir         string `json:"default_export_dir"`
+	EffectiveExportDir       string `json:"effective_export_dir,omitempty"`
+	EnforceExportDirNonAdmin bool   `json:"enforce_export_dir_for_non_admin"`
+	MinFreeDiskMB            uint64 `json:"min_free_disk_mb"`
+	MaxDiskUsagePercent      int    `json:"max_disk_usage_percent"`
+	ViewerMaxFileSize        string `json:"viewer_max_file_size"`
+	OperatorMaxFileSize      string `json:"operator_max_file_size"`
+	AdminMaxFileSize         string `json:"admin_max_file_size"`
+	QuickExportMaxRows       int    `json:"quick_export_max_rows"`
+	HasOverrides             bool   `json:"has_overrides"`
+	UpdatedAt                string `json:"updated_at,omitempty"`
+}
+
+type TransferPolicyUpdateReq struct {
+	DefaultExportDir         *string `json:"default_export_dir,omitempty"`
+	EnforceExportDirNonAdmin *bool   `json:"enforce_export_dir_for_non_admin,omitempty"`
+	MinFreeDiskMB            *uint64 `json:"min_free_disk_mb,omitempty"`
+	MaxDiskUsagePercent      *int    `json:"max_disk_usage_percent,omitempty"`
+	ViewerMaxFileSize        *string `json:"viewer_max_file_size,omitempty"`
+	OperatorMaxFileSize      *string `json:"operator_max_file_size,omitempty"`
+	AdminMaxFileSize         *string `json:"admin_max_file_size,omitempty"`
+	QuickExportMaxRows       *int    `json:"quick_export_max_rows,omitempty"`
 }

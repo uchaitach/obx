@@ -30,6 +30,7 @@ type runningState struct {
 	rows         int64
 	bytes        int64
 	canceled     bool
+	abortReason  string
 	mu           sync.Mutex
 }
 
@@ -45,6 +46,40 @@ func (rs *runningState) setProgress(line string, rows, bytes int64) {
 	if bytes > 0 {
 		rs.bytes = bytes
 	}
+}
+
+func (rs *runningState) triggerAbort(reason string) bool {
+	if reason == "" {
+		return false
+	}
+	rs.mu.Lock()
+	if rs.abortReason != "" {
+		rs.mu.Unlock()
+		return false
+	}
+	rs.abortReason = reason
+	rs.progressLine = reason
+	pid := rs.pid
+	cancel := rs.cancel
+	rs.mu.Unlock()
+	if cancel != nil {
+		cancel()
+	}
+	if pid > 0 {
+		killProcessGroup(pid)
+	}
+	return true
+}
+
+func (rs *runningState) abortStatus() (reason string, canceled bool) {
+	rs.mu.Lock()
+	defer rs.mu.Unlock()
+	return rs.abortReason, rs.canceled
+}
+
+func isNoSpaceLine(line string) bool {
+	low := strings.ToLower(line)
+	return strings.Contains(low, "no space left on device") || strings.Contains(low, "errno: 28") || strings.Contains(low, "enospc")
 }
 
 func (rs *runningState) snapshot() (engine, line string, rows, bytes int64) {
@@ -110,8 +145,29 @@ func (m *Manager) StartDump(sc StartContext, req protocol.TransferDumpReq) (*pro
 	}
 	req.Engine = engine
 
-	if err := validateSafePath(req.OutputPath); err != nil {
+	policy, err := ResolveTransferPolicy(m.cfg, m.st)
+	if err != nil {
+		return nil, fmt.Errorf("读取导出保护策略失败: %w", err)
+	}
+	if err := ValidateExportPathPolicy(req.OutputPath, sc.Role, sc.OSUser, policy, engine != "quick"); err != nil {
 		return nil, err
+	}
+	maxExpr, maxBytes, err := RoleMaxFileSize(policy, sc.Role)
+	if err != nil {
+		return nil, err
+	}
+
+	outCheckDir := req.OutputPath
+	if engine == "quick" {
+		outCheckDir = filepath.Dir(req.OutputPath)
+	}
+	if _, err := checkDiskGuard(outCheckDir, policy); err != nil {
+		return nil, fmt.Errorf("输出分区未通过磁盘水位安全检查: %w", err)
+	}
+	if engine != "quick" {
+		if _, err := checkDiskGuard(m.taskWorkRoot(), policy); err != nil {
+			return nil, fmt.Errorf("暂存工作区 (%s) 未通过磁盘水位安全检查: %w", m.taskWorkRoot(), err)
+		}
 	}
 
 	var tool *protocol.ToolVersionInfo
@@ -194,9 +250,9 @@ func (m *Manager) StartDump(sc StartContext, req protocol.TransferDumpReq) (*pro
 	m.mu.Unlock()
 
 	if engine == "quick" {
-		go m.runQuickDump(ctx, taskID, logPath, rs, sc, req, compiled)
+		go m.runQuickDump(ctx, taskID, logPath, rs, sc, req, compiled, policy, maxBytes)
 	} else {
-		go m.runProProcess(ctx, taskID, taskDir, logPath, rs, sc, compiled, &req, nil, true)
+		go m.runProProcess(ctx, taskID, taskDir, logPath, rs, sc, compiled, &req, nil, true, policy, maxExpr, maxBytes)
 	}
 
 	return m.buildTaskInfo(rec), nil
@@ -292,11 +348,11 @@ func (m *Manager) StartLoad(sc StartContext, req protocol.TransferLoadReq) (*pro
 	m.running[taskID] = rs
 	m.mu.Unlock()
 
-	go m.runProProcess(ctx, taskID, taskDir, logPath, rs, sc, compiled, nil, &req, false)
+	go m.runProProcess(ctx, taskID, taskDir, logPath, rs, sc, compiled, nil, &req, false, EffectiveTransferPolicy{}, "", 0)
 	return m.buildTaskInfo(rec), nil
 }
 
-func (m *Manager) runQuickDump(ctx context.Context, taskID, logPath string, rs *runningState, sc StartContext, req protocol.TransferDumpReq, compiled *CompiledCommand) {
+func (m *Manager) runQuickDump(ctx context.Context, taskID, logPath string, rs *runningState, sc StartContext, req protocol.TransferDumpReq, compiled *CompiledCommand, policy EffectiveTransferPolicy, maxBytes int64) {
 	defer func() {
 		m.mu.Lock()
 		delete(m.running, taskID)
@@ -330,7 +386,12 @@ func (m *Manager) runQuickDump(ctx context.Context, taskID, logPath string, rs *
 		ExcludeColumns:  req.ExcludeColumns,
 		IncludeDDLInSQL: req.IncludeDDLInSQL,
 		OutputPath:      req.OutputPath,
-		MaxRows:         m.cfg.Security.QuickExportMaxRows,
+		MaxRows:         policy.QuickExportMaxRows,
+		MaxBytes:        maxBytes,
+		DiskCheckFn: func() error {
+			_, derr := checkDiskGuard(filepath.Dir(req.OutputPath), policy)
+			return derr
+		},
 		OwnerUID:        int(sc.OSUID),
 		OwnerGID:        int(sc.OSGID),
 		LogWriter:       lf,
@@ -349,6 +410,7 @@ func (m *Manager) runQuickDump(ctx context.Context, taskID, logPath string, rs *
 			fmt.Fprintf(lf, "\n[CANCELED] 任务已被用户中止\n")
 			_ = m.st.UpdateTransferTaskStatus(taskID, "canceled", "")
 		} else {
+			rs.setProgress(runErr.Error(), 0, 0)
 			fmt.Fprintf(lf, "\n[FAILED] %v\n", runErr)
 			_ = m.st.UpdateTransferTaskStatus(taskID, "failed", "")
 		}
@@ -359,7 +421,7 @@ func (m *Manager) runQuickDump(ctx context.Context, taskID, logPath string, rs *
 	_ = m.st.UpdateTransferTaskStatus(taskID, "success", "")
 }
 
-func (m *Manager) runProProcess(ctx context.Context, taskID, taskDir, logPath string, rs *runningState, sc StartContext, compiled *CompiledCommand, dumpReq *protocol.TransferDumpReq, loadReq *protocol.TransferLoadReq, isDump bool) {
+func (m *Manager) runProProcess(ctx context.Context, taskID, taskDir, logPath string, rs *runningState, sc StartContext, compiled *CompiledCommand, dumpReq *protocol.TransferDumpReq, loadReq *protocol.TransferLoadReq, isDump bool, policy EffectiveTransferPolicy, maxExpr string, maxBytes int64) {
 	defer func() {
 		m.mu.Lock()
 		delete(m.running, taskID)
@@ -419,6 +481,7 @@ func (m *Manager) runProProcess(ctx context.Context, taskID, taskDir, logPath st
 	execArgs := append([]string(nil), compiled.Args...)
 
 	var stageOutDir string
+	createdOutputDir := false
 	needStageOut := isDump && dumpReq != nil && hasRunner && !canUserTraverseDir(filepath.Dir(dumpReq.OutputPath), rUID, rGID)
 	if needStageOut {
 		stageOutDir = filepath.Join(taskDir, "staging_out")
@@ -433,6 +496,9 @@ func (m *Manager) runProProcess(ctx context.Context, taskID, taskDir, logPath st
 		execArgs = replaceFlagValue(execArgs, "-f", stageOutDir)
 		fmt.Fprintf(lf, "[%s] 目标父目录受限，已启用隔离暂存落盘: %s\n", time.Now().Format("15:04:05"), stageOutDir)
 	} else if isDump && dumpReq != nil {
+		if _, statErr := os.Stat(dumpReq.OutputPath); os.IsNotExist(statErr) {
+			createdOutputDir = true
+		}
 		if err := mkdirAllWithOwner(dumpReq.OutputPath, 0o755, int(sc.OSUID), int(sc.OSGID)); err != nil {
 			fmt.Fprintf(lf, "[FAILED] 创建导出目录失败: %v\n", err)
 			_ = m.st.UpdateTransferTaskStatus(taskID, "failed", "")
@@ -506,6 +572,46 @@ func (m *Manager) runProProcess(ctx context.Context, taskID, taskDir, logPath st
 		}
 	}()
 
+	// 启动 1.5s 磁盘水位与单任务体积上限看门狗（仅导出任务启用）
+	if isDump && dumpReq != nil {
+		watchDir := dumpReq.OutputPath
+		if needStageOut {
+			watchDir = stageOutDir
+		}
+		go func() {
+			ticker := time.NewTicker(1500 * time.Millisecond)
+			defer ticker.Stop()
+			for {
+				select {
+				case <-doneCh:
+					return
+				case <-ctx.Done():
+					return
+				case <-ticker.C:
+					sz, _ := dirSizeBytes(watchDir)
+					if sz > 0 {
+						rs.setProgress("", 0, sz)
+					}
+					if maxBytes > 0 && sz > maxBytes {
+						rs.triggerAbort(fmt.Sprintf("导出目录累计体积 (%s) 超过角色 %s 上限 (%s)，已触发防爆熔断并清理半成品",
+							FormatBytesHuman(sz), sc.Role, maxExpr))
+						return
+					}
+					if _, gerr := checkDiskGuard(watchDir, policy); gerr != nil {
+						rs.triggerAbort(fmt.Sprintf("磁盘安全水位触发防爆熔断，已自动终止任务并清理半成品: %v", gerr))
+						return
+					}
+					if needStageOut {
+						if _, gerr := checkDiskGuard(dumpReq.OutputPath, policy); gerr != nil {
+							rs.triggerAbort(fmt.Sprintf("目标输出分区安全水位触发防爆熔断，已自动终止任务并清理半成品: %v", gerr))
+							return
+						}
+					}
+				}
+			}
+		}()
+	}
+
 	// Stream child output silently to log file while updating compact progress line
 	scanDone := make(chan struct{})
 	go func() {
@@ -518,6 +624,9 @@ func (m *Manager) runProProcess(ctx context.Context, taskID, taskDir, logPath st
 			trimmed := strings.TrimSpace(line)
 			if trimmed != "" {
 				rs.setProgress(trimmed, 0, 0)
+				if isDump && isNoSpaceLine(trimmed) {
+					rs.triggerAbort("底层导数进程报告设备剩余空间不足 (No space left on device)，已自动终止并清理半成品")
+				}
 			}
 		}
 	}()
@@ -528,17 +637,33 @@ func (m *Manager) runProProcess(ctx context.Context, taskID, taskDir, logPath st
 	<-scanDone
 	_ = pr.Close()
 
-	rs.mu.Lock()
-	wasCanceled := rs.canceled || ctx.Err() != nil
-	rs.mu.Unlock()
-
-	if wasCanceled {
+	abortReason, wasCanceled := rs.abortStatus()
+	if abortReason != "" {
+		fmt.Fprintf(lf, "\n[ABORTED] %s\n", abortReason)
+		if isDump && dumpReq != nil {
+			if needStageOut {
+				fmt.Fprintf(lf, "[CLEANUP] 已自动清理隔离暂存导出目录释放空间\n")
+			} else if createdOutputDir {
+				_ = os.RemoveAll(dumpReq.OutputPath)
+				fmt.Fprintf(lf, "[CLEANUP] 已自动删除本次新建的半成品导出目录释放空间: %s\n", dumpReq.OutputPath)
+			}
+		}
+		_ = m.st.UpdateTransferTaskStatus(taskID, "failed", "")
+		return
+	}
+	if wasCanceled || ctx.Err() != nil {
 		fmt.Fprintf(lf, "\n[CANCELED] 任务已被用户中止\n")
+		if isDump && dumpReq != nil && !needStageOut {
+			chownRecursive(dumpReq.OutputPath, int(sc.OSUID), int(sc.OSGID))
+		}
 		_ = m.st.UpdateTransferTaskStatus(taskID, "canceled", "")
 		return
 	}
 	if waitErr != nil {
 		fmt.Fprintf(lf, "\n[FAILED] 进程退出异常: %v\n", waitErr)
+		if isDump && dumpReq != nil && !needStageOut {
+			chownRecursive(dumpReq.OutputPath, int(sc.OSUID), int(sc.OSGID))
+		}
 		_ = m.st.UpdateTransferTaskStatus(taskID, "failed", "")
 		return
 	}

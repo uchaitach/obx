@@ -33,10 +33,44 @@ type Options struct {
 	IncludeDDLInSQL bool
 	OutputPath      string
 	MaxRows         int
+	MaxBytes        int64
+	DiskCheckFn     func() error
 	OwnerUID        int
 	OwnerGID        int
 	LogWriter       io.Writer
 	ProgressCb      func(rows int64, line string)
+}
+
+type guardedWriter struct {
+	ctx         context.Context
+	w           io.Writer
+	maxBytes    int64
+	diskCheckFn func() error
+	written     int64
+	sinceCheck  int64
+}
+
+func (gw *guardedWriter) Write(p []byte) (int, error) {
+	if err := gw.ctx.Err(); err != nil {
+		return 0, err
+	}
+	if gw.maxBytes > 0 && gw.written+int64(len(p)) > gw.maxBytes {
+		return 0, fmt.Errorf("导出体积已超过角色单任务上限 (%d 字节)，已中止写入并清理半成品", gw.maxBytes)
+	}
+	n, err := gw.w.Write(p)
+	gw.written += int64(n)
+	gw.sinceCheck += int64(n)
+	if err != nil {
+		return n, err
+	}
+	const checkIntervalBytes = 4 * 1024 * 1024
+	if gw.diskCheckFn != nil && gw.sinceCheck >= checkIntervalBytes {
+		gw.sinceCheck = 0
+		if derr := gw.diskCheckFn(); derr != nil {
+			return n, fmt.Errorf("触发磁盘安全水位熔断: %w", derr)
+		}
+	}
+	return n, nil
 }
 
 type Result struct {
@@ -170,13 +204,24 @@ func Run(ctx context.Context, opts Options) (*Result, error) {
 	if err := os.MkdirAll(parentDir, 0o755); err != nil {
 		return nil, fmt.Errorf("创建输出目录失败: %w", err)
 	}
+	if opts.DiskCheckFn != nil {
+		if derr := opts.DiskCheckFn(); derr != nil {
+			return nil, fmt.Errorf("写入前磁盘水位检查未通过: %w", derr)
+		}
+	}
 
 	tmpPath := opts.OutputPath + ".obx.tmp"
 	f, err := os.OpenFile(tmpPath, os.O_CREATE|os.O_TRUNC|os.O_WRONLY, 0o640)
 	if err != nil {
 		return nil, fmt.Errorf("创建输出文件失败: %w", err)
 	}
-	writeErr := WriteTables(f, format, results, opts.IncludeDDLInSQL)
+	gw := &guardedWriter{
+		ctx:         ctx,
+		w:           f,
+		maxBytes:    opts.MaxBytes,
+		diskCheckFn: opts.DiskCheckFn,
+	}
+	writeErr := WriteTables(gw, format, results, opts.IncludeDDLInSQL)
 	closeErr := f.Close()
 	if writeErr != nil {
 		_ = os.Remove(tmpPath)
@@ -185,6 +230,12 @@ func Run(ctx context.Context, opts Options) (*Result, error) {
 	if closeErr != nil {
 		_ = os.Remove(tmpPath)
 		return nil, fmt.Errorf("关闭导出文件失败: %w", closeErr)
+	}
+	if opts.DiskCheckFn != nil {
+		if derr := opts.DiskCheckFn(); derr != nil {
+			_ = os.Remove(tmpPath)
+			return nil, fmt.Errorf("写入完成校验磁盘水位未通过（已清理半成品）: %w", derr)
+		}
 	}
 	if err := os.Rename(tmpPath, opts.OutputPath); err != nil {
 		_ = os.Remove(tmpPath)

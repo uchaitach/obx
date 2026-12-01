@@ -122,6 +122,8 @@ func NewServer(cfg *config.Config, st *store.Store, v *vault.Vault) *Server {
 	mux.HandleFunc("/v1/transfer/load", s.handleTransferLoad)
 	mux.HandleFunc("/v1/transfer/tasks", s.handleTransferTasks)
 	mux.HandleFunc("/v1/transfer/tasks/", s.handleTransferTaskAction)
+	mux.HandleFunc("/v1/transfer/policy", s.handleTransferPolicy)
+	mux.HandleFunc("/v1/transfer/policy/reset", s.handleTransferPolicyReset)
 	mux.HandleFunc("/v1/governance/filters", s.handleGovernanceFilters)
 	mux.HandleFunc("/v1/governance/filters/", s.handleGovernanceFilterAction)
 	mux.HandleFunc("/v1/governance/role-rules", s.handleGovernanceRoleRules)
@@ -218,6 +220,7 @@ func (s *Server) handleSessionProfile(w http.ResponseWriter, r *http.Request) {
 	}
 	_, hasPassHash, _ := s.st.GetMeta(store.MetaKeyRevealPassphraseHash)
 	canLoad := auth.CanLoadInEnv(pc.Role, s.cfg.Env, s.cfg.Security.AllowOperatorLoadInProd)
+	policy, _ := transfer.ResolveTransferPolicy(s.cfg, s.st)
 	resp := protocol.SessionProfile{
 		Env:                   s.cfg.Env,
 		OSUser:                pc.Identity.Username,
@@ -229,8 +232,9 @@ func (s *Server) handleSessionProfile(w http.ResponseWriter, r *http.Request) {
 		RevealBurnSeconds:     s.cfg.Security.RevealBurnSeconds,
 		AllowManualPwdInTest:  s.cfg.Env == config.EnvTest && s.cfg.Security.AllowManualPwdForUnmanagedTest,
 		CanLoad:               canLoad,
-		QuickExportMaxRows:    s.cfg.Security.QuickExportMaxRows,
-		DefaultExportDir:      s.cfg.ResolveDefaultExportDir(pc.Identity.Username),
+		QuickExportMaxRows:    policy.QuickExportMaxRows,
+		DefaultExportDir:      transfer.ExpandExportDir(policy.DefaultExportDir, pc.Identity.Username),
+		EnforceExportDir:      policy.EnforceExportDirNonAdmin,
 	}
 	writeJSON(w, http.StatusOK, resp)
 }

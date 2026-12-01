@@ -62,7 +62,18 @@ type TemplatesConfig struct {
 }
 
 type TransferConfig struct {
-	DefaultExportDir string `yaml:"default_export_dir,omitempty"`
+	DefaultExportDir            string `yaml:"default_export_dir,omitempty"`
+	EnforceExportDirForNonAdmin *bool  `yaml:"enforce_export_dir_for_non_admin,omitempty"`
+	MinFreeDiskMB               uint64 `yaml:"min_free_disk_mb,omitempty"`
+	MaxDiskUsagePercent         int    `yaml:"max_disk_usage_percent,omitempty"`
+}
+
+// EnforceExportDirEnabled 返回非管理员导出路径锁定是否启用（配置了默认导出目录时默认启用）。
+func (c *Config) EnforceExportDirEnabled() bool {
+	if c == nil || c.Transfer.EnforceExportDirForNonAdmin == nil {
+		return true
+	}
+	return *c.Transfer.EnforceExportDirForNonAdmin
 }
 
 type Config struct {
@@ -128,6 +139,10 @@ func DefaultConfig(env string) (*Config, error) {
 			Viewer:   QuotaConfig{ForceWeakRead: true, MaxThread: 4, MaxMem: "2G", MaxFileSize: "2G"},
 			Operator: QuotaConfig{ForceWeakRead: false, MaxThread: 8, MaxMem: "4G", MaxFileSize: "10G"},
 			Admin:    QuotaConfig{ForceWeakRead: false, MaxThread: 16, MaxMem: "8G", MaxFileSize: "50G"},
+		},
+		Transfer: TransferConfig{
+			MinFreeDiskMB:       2048,
+			MaxDiskUsagePercent: 90,
 		},
 		Templates: TemplatesConfig{
 			BaselinesDir: "/etc/obx/templates/baselines",

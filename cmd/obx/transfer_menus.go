@@ -550,7 +550,11 @@ func wizardDumpStepFormatAndPath(req *protocol.TransferDumpReq, prof *protocol.S
 	if req.OutputPath == "" {
 		req.OutputPath = defaultDumpOutputPath(prof, *req)
 	}
-	outPath, back := promptLineValidated("请输入导出保存路径", crumb, "输入导出文件或目录路径", req.OutputPath, validateNonEmpty("导出保存路径"))
+	pathSubtitle := crumb
+	if prof != nil && prof.EnforceExportDir && prof.DefaultExportDir != "" && prof.Role != auth.RoleAdmin {
+		pathSubtitle = fmt.Sprintf("%s | 安全策略锁定仅可导出到 %s 内", crumb, prof.DefaultExportDir)
+	}
+	outPath, back := promptLineValidated("请输入导出保存路径", pathSubtitle, "输入导出文件或目录路径", req.OutputPath, validateNonEmpty("导出保存路径"))
 	if back {
 		return false, nil
 	}

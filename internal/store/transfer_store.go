@@ -2,6 +2,7 @@ package store
 
 import (
 	"database/sql"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"strings"
@@ -264,4 +265,86 @@ func matchOBRange(obVersion, rangeExpr string) bool {
 		}
 	}
 	return false
+}
+
+const metaKeyTransferPolicy = "transfer_policy_override"
+
+// GetTransferPolicyOverride 读取 SQLite 中持久化的导数与磁盘策略覆写项（若未配置则返回 nil）。
+func (s *Store) GetTransferPolicyOverride() (*protocol.TransferPolicyUpdateReq, string, error) {
+	if s == nil || s.db == nil {
+		return nil, "", nil
+	}
+	var raw, updatedAt string
+	err := s.db.QueryRow(`SELECT v, COALESCE(updated_at, '') FROM meta_kv WHERE k = ?`, metaKeyTransferPolicy).Scan(&raw, &updatedAt)
+	if errors.Is(err, sql.ErrNoRows) {
+		return nil, "", nil
+	}
+	if err != nil {
+		return nil, "", err
+	}
+	var ov protocol.TransferPolicyUpdateReq
+	if err := json.Unmarshal([]byte(raw), &ov); err != nil {
+		return nil, "", fmt.Errorf("解析导数策略配置失败: %w", err)
+	}
+	return &ov, updatedAt, nil
+}
+
+// SaveTransferPolicyOverride 合并非 nil 字段并持久化导数与磁盘策略覆写项到 SQLite。
+func (s *Store) SaveTransferPolicyOverride(patch protocol.TransferPolicyUpdateReq) error {
+	if s == nil || s.db == nil {
+		return errors.New("store 未初始化")
+	}
+	cur, _, err := s.GetTransferPolicyOverride()
+	if err != nil {
+		return err
+	}
+	if cur == nil {
+		cur = &protocol.TransferPolicyUpdateReq{}
+	}
+	if patch.DefaultExportDir != nil {
+		v := strings.TrimSpace(*patch.DefaultExportDir)
+		cur.DefaultExportDir = &v
+	}
+	if patch.EnforceExportDirNonAdmin != nil {
+		v := *patch.EnforceExportDirNonAdmin
+		cur.EnforceExportDirNonAdmin = &v
+	}
+	if patch.MinFreeDiskMB != nil {
+		v := *patch.MinFreeDiskMB
+		cur.MinFreeDiskMB = &v
+	}
+	if patch.MaxDiskUsagePercent != nil {
+		v := *patch.MaxDiskUsagePercent
+		cur.MaxDiskUsagePercent = &v
+	}
+	if patch.ViewerMaxFileSize != nil {
+		v := strings.TrimSpace(*patch.ViewerMaxFileSize)
+		cur.ViewerMaxFileSize = &v
+	}
+	if patch.OperatorMaxFileSize != nil {
+		v := strings.TrimSpace(*patch.OperatorMaxFileSize)
+		cur.OperatorMaxFileSize = &v
+	}
+	if patch.AdminMaxFileSize != nil {
+		v := strings.TrimSpace(*patch.AdminMaxFileSize)
+		cur.AdminMaxFileSize = &v
+	}
+	if patch.QuickExportMaxRows != nil {
+		v := *patch.QuickExportMaxRows
+		cur.QuickExportMaxRows = &v
+	}
+	data, err := json.Marshal(cur)
+	if err != nil {
+		return fmt.Errorf("序列化导数策略失败: %w", err)
+	}
+	return s.SetMeta(metaKeyTransferPolicy, string(data))
+}
+
+// ResetTransferPolicyOverride 清空在线覆写策略，使全部参数恢复为 config.yaml 基线配置。
+func (s *Store) ResetTransferPolicyOverride() error {
+	if s == nil || s.db == nil {
+		return errors.New("store 未初始化")
+	}
+	_, err := s.db.Exec(`DELETE FROM meta_kv WHERE k = ?`, metaKeyTransferPolicy)
+	return err
 }

@@ -103,3 +103,43 @@ func TestReplaceFlagValue(t *testing.T) {
 		t.Fatalf("unexpected replaced arg: %v", upd)
 	}
 }
+
+func TestDirSizeBytesAndCheckDiskGuard(t *testing.T) {
+	tmp := t.TempDir()
+	sub := filepath.Join(tmp, "sub")
+	if err := os.MkdirAll(sub, 0o755); err != nil {
+		t.Fatalf("mkdir: %v", err)
+	}
+	if err := os.WriteFile(filepath.Join(tmp, "a.bin"), make([]byte, 1234), 0o644); err != nil {
+		t.Fatalf("write a: %v", err)
+	}
+	if err := os.WriteFile(filepath.Join(sub, "b.bin"), make([]byte, 4321), 0o644); err != nil {
+		t.Fatalf("write b: %v", err)
+	}
+	sz, err := dirSizeBytes(tmp)
+	if err != nil {
+		t.Fatalf("dirSizeBytes err: %v", err)
+	}
+	if sz != 5555 {
+		t.Fatalf("dirSizeBytes got %d, want 5555", sz)
+	}
+
+	// 验证极高剩余空间红线或极低使用率红线会准确触发拦截
+	stat, err := diskUsageStat(tmp)
+	if err != nil {
+		t.Fatalf("diskUsageStat err: %v", err)
+	}
+	overMinPolicy := EffectiveTransferPolicy{
+		MinFreeDiskMB: (stat.FreeBytes/(1024*1024)) + 1024,
+	}
+	if _, err := checkDiskGuard(tmp, overMinPolicy); err == nil {
+		t.Fatal("expected checkDiskGuard failure when min_free_disk_mb exceeds actual free MB")
+	}
+
+	if stat.UsedPercent >= 1 {
+		overPctPolicy := EffectiveTransferPolicy{MaxDiskUsagePercent: 1}
+		if _, err := checkDiskGuard(tmp, overPctPolicy); err == nil {
+			t.Fatal("expected checkDiskGuard failure when max_disk_usage_percent is 1%")
+		}
+	}
+}
