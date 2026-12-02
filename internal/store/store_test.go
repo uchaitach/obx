@@ -484,3 +484,82 @@ func TestMigrateProvisionJobsAbandonedStageIdempotent(t *testing.T) {
 		t.Fatalf("expected legacy-job-1 to stay abandoned, got %+v", rec2)
 	}
 }
+
+func TestGovernanceRuleListSortEnabledFirst(t *testing.T) {
+	st, err := Open(filepath.Join(t.TempDir(), "sort.db"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer st.Close()
+
+	// 1. 禁用第一条 system_db 规则，验证列表返回中禁用项沉底
+	filters, err := st.ListGlobalFilterRules("system_db")
+	if err != nil || len(filters) < 2 {
+		t.Fatalf("expected >=2 system_db rules, got len=%d err=%v", len(filters), err)
+	}
+	disabledFilterID := filters[0].ID
+	if err := st.SetGlobalFilterRuleEnabled(disabledFilterID, false); err != nil {
+		t.Fatal(err)
+	}
+	filtersAfter, err := st.ListGlobalFilterRules("system_db")
+	if err != nil {
+		t.Fatal(err)
+	}
+	seenDisabled := false
+	foundTarget := false
+	for _, f := range filtersAfter {
+		if f.ID == disabledFilterID {
+			foundTarget = true
+			if f.Enabled {
+				t.Fatalf("expected filter #%d to be disabled", disabledFilterID)
+			}
+		}
+		if !f.Enabled {
+			seenDisabled = true
+		} else if seenDisabled {
+			t.Fatalf("found enabled filter #%d (%s) after a disabled filter", f.ID, f.Pattern)
+		}
+	}
+	if !foundTarget {
+		t.Fatalf("disabled filter #%d missing from ListGlobalFilterRules", disabledFilterID)
+	}
+
+	// 2. 禁用第一条最高优先级角色规则，验证启用组在前（且保持 priority 升序）、禁用项在后
+	roles, err := st.ListAccountRoleRules()
+	if err != nil || len(roles) < 2 {
+		t.Fatalf("expected >=2 role rules, got len=%d err=%v", len(roles), err)
+	}
+	disabledRoleID := roles[0].ID
+	if err := st.SetAccountRoleRuleEnabled(disabledRoleID, false); err != nil {
+		t.Fatal(err)
+	}
+	rolesAfter, err := st.ListAccountRoleRules()
+	if err != nil {
+		t.Fatal(err)
+	}
+	seenDisabled = false
+	foundTarget = false
+	prevPriority := -1
+	for _, r := range rolesAfter {
+		if r.ID == disabledRoleID {
+			foundTarget = true
+			if r.Enabled {
+				t.Fatalf("expected role rule #%d to be disabled", disabledRoleID)
+			}
+		}
+		if !r.Enabled {
+			seenDisabled = true
+			continue
+		}
+		if seenDisabled {
+			t.Fatalf("found enabled role rule #%d (%s) after a disabled rule", r.ID, r.Pattern)
+		}
+		if prevPriority > r.Priority {
+			t.Fatalf("enabled role rules not sorted by priority ASC: prev=%d curr=%d", prevPriority, r.Priority)
+		}
+		prevPriority = r.Priority
+	}
+	if !foundTarget {
+		t.Fatalf("disabled role rule #%d missing from ListAccountRoleRules", disabledRoleID)
+	}
+}

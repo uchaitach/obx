@@ -124,7 +124,7 @@ func (s *Store) ListGlobalFilterRules(ruleKind string) ([]protocol.GlobalFilterR
 		q += ` WHERE rule_kind = ?`
 		args = append(args, k)
 	}
-	q += ` ORDER BY rule_kind, compat_mode, is_builtin DESC, id ASC`
+	q += ` ORDER BY rule_kind, enabled DESC, compat_mode, is_builtin DESC, id ASC`
 
 	rows, err := s.db.Query(q, args...)
 	if err != nil {
@@ -257,7 +257,7 @@ func (s *Store) ListAccountRoleRules() ([]protocol.AccountRoleRuleInfo, error) {
 	rows, err := s.db.Query(`
 		SELECT id, role_type, pattern, priority, enabled, is_builtin, remark, updated_at
 		FROM account_role_rules
-		ORDER BY priority ASC, is_builtin DESC, id ASC
+		ORDER BY enabled DESC, priority ASC, is_builtin DESC, id ASC
 	`)
 	if err != nil {
 		return nil, err

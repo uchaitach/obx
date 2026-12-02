@@ -433,7 +433,7 @@ func runFilterKindMenu(ctx context.Context, cli *client.Client, kind string) err
 				Detail: fmt.Sprintf("#%d | %s | %s", it.ID, src, it.Remark),
 			})
 		}
-		sel, err := tui.SelectOne(title, "选择一条规则可切换启停/删除 | Esc 返回", opts, true)
+		sel, err := tui.SelectOne(title, "启用规则靠前，禁用自动沉底；内置规则仅可禁用，自定义规则可删除 | Esc 返回", opts, true)
 		if err != nil {
 			return err
 		}
@@ -476,17 +476,22 @@ func runFilterKindMenu(ctx context.Context, cli *client.Client, kind string) err
 			if !it.IsBuiltin {
 				actOpts = append(actOpts, tui.Option{ID: "delete", Label: "删除此自定义规则"})
 			}
-			act, err := tui.SelectOne(fmt.Sprintf("规则 #%d: %s", it.ID, it.Pattern), "选择操作", actOpts, false)
+			act, err := tui.SelectOne(fmt.Sprintf("规则 #%d: %s", it.ID, it.Pattern), ruleActionSubtitle(it.IsBuiltin), actOpts, false)
 			if err != nil || act == nil {
 				continue
 			}
+			var opErr error
 			switch act.ID {
 			case "enable":
-				_ = cli.ToggleGlobalFilterRule(ctx, it.ID, true)
+				opErr = cli.ToggleGlobalFilterRule(ctx, it.ID, true)
 			case "disable":
-				_ = cli.ToggleGlobalFilterRule(ctx, it.ID, false)
+				opErr = cli.ToggleGlobalFilterRule(ctx, it.ID, false)
 			case "delete":
-				_ = cli.DeleteGlobalFilterRule(ctx, it.ID)
+				opErr = cli.DeleteGlobalFilterRule(ctx, it.ID)
+			}
+			if opErr != nil {
+				fmt.Fprintf(os.Stderr, "操作失败: %v\n", opErr)
+				pauseBeforeMenu()
 			}
 		}
 	}
@@ -520,7 +525,7 @@ func runRoleRulesMenu(ctx context.Context, cli *client.Client) error {
 				Detail: fmt.Sprintf("#%d | %s | %s", it.ID, src, it.Remark),
 			})
 		}
-		sel, err := tui.SelectOne("账号角色分类规则 (account_role_rules)", "选择一条规则可切换启停/删除 | Esc 返回", opts, true)
+		sel, err := tui.SelectOne("账号角色分类规则 (account_role_rules)", "启用规则靠前，禁用自动沉底；内置规则仅可禁用，自定义规则可删除 | Esc 返回", opts, true)
 		if err != nil {
 			return err
 		}
@@ -568,20 +573,32 @@ func runRoleRulesMenu(ctx context.Context, cli *client.Client) error {
 			if !it.IsBuiltin {
 				actOpts = append(actOpts, tui.Option{ID: "delete", Label: "删除此自定义规则"})
 			}
-			act, err := tui.SelectOne(fmt.Sprintf("角色规则 #%d: %s -> %s", it.ID, it.Pattern, it.RoleType), "选择操作", actOpts, false)
+			act, err := tui.SelectOne(fmt.Sprintf("角色规则 #%d: %s -> %s", it.ID, it.Pattern, it.RoleType), ruleActionSubtitle(it.IsBuiltin), actOpts, false)
 			if err != nil || act == nil {
 				continue
 			}
+			var opErr error
 			switch act.ID {
 			case "enable":
-				_ = cli.ToggleAccountRoleRule(ctx, it.ID, true)
+				opErr = cli.ToggleAccountRoleRule(ctx, it.ID, true)
 			case "disable":
-				_ = cli.ToggleAccountRoleRule(ctx, it.ID, false)
+				opErr = cli.ToggleAccountRoleRule(ctx, it.ID, false)
 			case "delete":
-				_ = cli.DeleteAccountRoleRule(ctx, it.ID)
+				opErr = cli.DeleteAccountRoleRule(ctx, it.ID)
+			}
+			if opErr != nil {
+				fmt.Fprintf(os.Stderr, "操作失败: %v\n", opErr)
+				pauseBeforeMenu()
 			}
 		}
 	}
+}
+
+func ruleActionSubtitle(isBuiltin bool) string {
+	if isBuiltin {
+		return "内置规则不可删除，禁用即不生效 | Esc 返回"
+	}
+	return "自定义规则支持启停或删除 | Esc 返回"
 }
 
 func runInteractiveReconcile(ctx context.Context, cli *client.Client) error {
