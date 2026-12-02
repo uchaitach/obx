@@ -1058,7 +1058,15 @@ func runBaselineManagerMenu(ctx context.Context, cli *client.Client) error {
 		if err != nil {
 			return err
 		}
-		var opts []tui.Option
+		opts := []tui.Option{
+			{ID: "action:diff_tenant", Label: "[▶ 单租户基线漂移巡检与受控修复]", Detail: "只读对比 + 复选框多选修复 + 导出修复/回滚 SQL 与 Excel 报告", IsAction: true},
+			{ID: "action:diff_cluster", Label: "[▶ 集群级参数漂移巡检与受控修复]", Detail: "通过 sys 租户核对集群参数基线（含静态/只读参数护栏）", IsAction: true},
+			{ID: "action:diff_batch", Label: "[▶ 整集群 / 全量租户批量巡检与导出报告]", Detail: "并发巡检汇总表 + 一键导出多 Sheet Excel + 钻取单目标修复", IsAction: true},
+			{ID: "action:new", Label: "[+ 新建集群或租户基线模板]", Detail: "按 OB版本 / 作用域(cluster|tenant) / 模式 / TP-AP 创建", IsAction: true},
+			{ID: "action:capture", Label: "[+ 从现网标杆租户一键抓取基线]", Detail: "自动读取租户当前参数与全局变量存入元库", IsAction: true},
+			{ID: "action:export", Label: "[导出全部角色与基线模板为 YAML]", Detail: "用于备份或迁移至其他跳板机（零明文）", IsAction: true},
+			{ID: "action:import", Label: "[从 YAML 文件导入角色与基线模板]", Detail: "自动做零明文安全校验后写入元库", IsAction: true},
+		}
 		for _, b := range list {
 			opts = append(opts, tui.Option{
 				ID:    "bp:" + b.Name,
@@ -1074,16 +1082,6 @@ func runBaselineManagerMenu(ctx context.Context, cli *client.Client) error {
 				SearchText: b.Name + " " + b.Scope + " " + b.OBVersion + " " + b.CompatMode + " " + b.WorkloadType,
 			})
 		}
-		opts = append(opts,
-			tui.Option{ID: "action:diff_tenant", Label: "[▶ 单租户基线漂移巡检与受控修复]", Detail: "只读对比 + 复选框多选修复 + 导出修复/回滚 SQL 与 Excel 报告", IsAction: true},
-			tui.Option{ID: "action:diff_cluster", Label: "[▶ 集群级参数漂移巡检与受控修复]", Detail: "通过 sys 租户核对集群参数基线（含静态/只读参数护栏）", IsAction: true},
-			tui.Option{ID: "action:diff_batch", Label: "[▶ 整集群 / 全量租户批量巡检与导出报告]", Detail: "并发巡检汇总表 + 一键导出多 Sheet Excel + 钻取单目标修复", IsAction: true},
-			tui.Option{ID: "action:new", Label: "[+ 新建集群或租户基线模板]", Detail: "按 OB版本 / 作用域(cluster|tenant) / 模式 / TP-AP 创建", IsAction: true},
-			tui.Option{ID: "action:capture", Label: "[+ 从现网标杆租户一键抓取基线]", Detail: "自动读取租户当前参数与全局变量存入元库", IsAction: true},
-			tui.Option{ID: "action:export", Label: "[导出全部角色与基线模板为 YAML]", Detail: "用于备份或迁移至其他跳板机（零明文）", IsAction: true},
-			tui.Option{ID: "action:import", Label: "[从 YAML 文件导入角色与基线模板]", Detail: "自动做零明文安全校验后写入元库", IsAction: true},
-		)
-
 		sel, err := tui.SelectTable("参数与变量基线管理 (obx baseline)", "不区分 prod/test；支持集群/租户基线管理、漂移巡检与受控对齐修复（Esc 返回）",
 			[]string{"基线名", "作用域", "OB版本", "模式/场景", "loadType", "条目数"}, opts, true)
 		if err != nil || sel == nil {

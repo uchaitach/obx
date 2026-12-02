@@ -12,3 +12,6 @@ description: "在编写或修改 obx 交互菜单、配置面板或 internal/tui
 2. **全仓交互输入统一走 `internal/tui` 原语**：
    - 文本、密码、确认与危险操作二次确认统一使用 `tui.PromptInput` / `tui.PromptPassword` / `tui.PromptConfirm` / `tui.PromptTypedConfirm`（或 `cmd/obx/prompt_helpers.go` 中的 `askInput` / `askPassword` / `askConfirm`），禁止新增裸 `bufio.ReadString` 或无 `Esc` 退出通道的阻塞输入。
    - 使用 `bubbles/textinput` v0.20.0 配合中文 `Placeholder` 时必须保持 `ti.Width = 0`，避免宽字符切片越界 panic。
+3. **资源列表页操作项统一置顶**：
+   - 资源列表页（`tui.SelectTable` / `tui.SelectOne` 展示动态数据行 + 全局操作项）中的 `IsAction: true` 操作入口必须统一置于 `opts` 顶部（先操作区、后分割线与数据行），避免列表数据较多时用户必须滚动到底部。
+   - 固定短表单底部的最终确认/提交按钮（如 `[✓ 确认保存...]`、`[✓ 完成高级配置]`）保持在底部。

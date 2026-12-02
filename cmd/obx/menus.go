@@ -130,7 +130,11 @@ func runClusterInteractiveMenu(ctx context.Context, cli *client.Client) error {
 		if err != nil {
 			return err
 		}
-		var opts []tui.Option
+		opts := []tui.Option{
+			{ID: "action:add", Label: "[+ 手动注册集群]", Detail: "直连方式登记 OBProxy 地址与可选 sys 密码", IsAction: true},
+			{ID: "action:ocp_sync", Label: "[+ 从 OCP 导入/同步集群]", Detail: "通过 OCP 4.x 接口发现并勾选同步集群", IsAction: true},
+			{ID: "action:probe_sys", Label: "[+ 批量探测未纳管 sys 密码]", Detail: "内存候选密码池批量探活并纳管 sys 凭证", IsAction: true},
+		}
 		for _, c := range clusters {
 			sysBadge := fmt.Sprintf("%s:未纳管", c.SysUser)
 			if c.HasSysPwd {
@@ -161,13 +165,8 @@ func runClusterInteractiveMenu(ctx context.Context, cli *client.Client) error {
 				SearchText: c.ClusterName + " " + c.OBVersion + " " + c.OBProxyHost + " " + c.SourceType,
 			})
 		}
-		opts = append(opts,
-			tui.Option{ID: "action:add", Label: "[+ 手动注册集群]", Detail: "直连方式登记 OBProxy 地址与可选 sys 密码", IsAction: true},
-			tui.Option{ID: "action:ocp_sync", Label: "[+ 从 OCP 导入/同步集群]", Detail: "通过 OCP 4.x 接口发现并勾选同步集群", IsAction: true},
-			tui.Option{ID: "action:probe_sys", Label: "[+ 批量探测未纳管 sys 密码]", Detail: "内存候选密码池批量探活并纳管 sys 凭证", IsAction: true},
-		)
 
-		subtitle := fmt.Sprintf("已注册 %d 个集群 - 选择集群进行操作，或选择底部新增入口（Esc 返回）", len(clusters))
+		subtitle := fmt.Sprintf("已注册 %d 个集群 - 选择集群进行操作，或选择顶部新增入口（Esc 返回）", len(clusters))
 		headers := []string{"集群名", "版本", "OBProxy 接入", "租户", "sys 凭证", "来源"}
 		sel, err := tui.SelectTable("集群管理 (obx cluster)", subtitle, headers, opts, len(clusters) > 5)
 		if err != nil {
@@ -644,6 +643,12 @@ func runTenantInteractiveMenu(ctx context.Context, cli *client.Client, prof *pro
 			return err
 		}
 		var opts []tui.Option
+		if prof.Role == auth.RoleAdmin {
+			opts = append(opts,
+				tui.Option{ID: "action:scan", Label: "[+ 扫描集群纳管业务租户]", Detail: "自动发现未纳管租户并生成 onboard_plan.yaml", IsAction: true},
+				tui.Option{ID: "action:add_acc", Label: "[+ 手动登记租户/账号凭证]", Detail: "按需补录租户及账号密码 (onboard add-account)", IsAction: true},
+			)
+		}
 		for i, t := range tenants {
 			nameCol := t.ClusterName + "/" + t.TenantName
 			if t.IsSystem {
@@ -677,12 +682,6 @@ func runTenantInteractiveMenu(ctx context.Context, cli *client.Client, prof *pro
 				},
 				SearchText: t.ClusterName + " " + t.TenantName + " " + t.Alias + " " + t.CompatMode + " " + t.Tags,
 			})
-		}
-		if prof.Role == auth.RoleAdmin {
-			opts = append(opts,
-				tui.Option{ID: "action:scan", Label: "[+ 扫描集群纳管业务租户]", Detail: "自动发现未纳管租户并生成 onboard_plan.yaml", IsAction: true},
-				tui.Option{ID: "action:add_acc", Label: "[+ 手动登记租户/账号凭证]", Detail: "按需补录租户及账号密码 (onboard add-account)", IsAction: true},
-			)
 		}
 		if len(opts) == 0 {
 			fmt.Println("当前没有可访问的已纳管租户。")
@@ -935,7 +934,14 @@ func runOCPInteractiveMenu(ctx context.Context, cli *client.Client) error {
 		if err != nil {
 			return err
 		}
-		var opts []tui.Option
+		opts := []tui.Option{
+			{
+				ID:       "action:add",
+				Label:    "[+ 添加 OCP 4.x 数据源]",
+				Detail:   "配置 AK/SK 或 Basic 凭证，校验连通并同步集群",
+				IsAction: true,
+			},
+		}
 		for _, s := range sources {
 			ls := "尚未同步"
 			if s.LastSyncAt != nil {
@@ -947,12 +953,6 @@ func runOCPInteractiveMenu(ctx context.Context, cli *client.Client) error {
 				Columns: []string{s.Name, s.Endpoint, s.AuthType, s.AKOrUser, ls},
 			})
 		}
-		opts = append(opts, tui.Option{
-			ID:       "action:add",
-			Label:    "[+ 添加 OCP 4.x 数据源]",
-			Detail:   "配置 AK/SK 或 Basic 凭证，校验连通并同步集群",
-			IsAction: true,
-		})
 
 		subtitle := fmt.Sprintf("已配置 %d 个 OCP 数据源 - 选择进行操作或新增（Esc 返回）", len(sources))
 		headers := []string{"数据源名", "OCP 地址", "鉴权", "账号/AK", "最近同步"}
@@ -1394,7 +1394,14 @@ func runPresetInteractiveMenu(ctx context.Context, cli *client.Client) error {
 		if err != nil {
 			return err
 		}
-		var opts []tui.Option
+		opts := []tui.Option{
+			{
+				ID:       "action:set",
+				Label:    "[+ 新增 / 更新预设密码]",
+				Detail:   "加密写入 Vault，供模板 vault_preset 策略引用",
+				IsAction: true,
+			},
+		}
 		for _, p := range list {
 			opts = append(opts, tui.Option{
 				ID:     "preset:" + p.Name,
@@ -1402,12 +1409,6 @@ func runPresetInteractiveMenu(ctx context.Context, cli *client.Client) error {
 				Detail: fmt.Sprintf("%s (更新于 %s)", p.Description, p.UpdatedAt.Format("2006-01-02 15:04")),
 			})
 		}
-		opts = append(opts, tui.Option{
-			ID:       "action:set",
-			Label:    "[+ 新增 / 更新预设密码]",
-			Detail:   "加密写入 Vault，供模板 vault_preset 策略引用",
-			IsAction: true,
-		})
 		sel, err := tui.SelectOne("Vault 预设密码列表 (obx secret preset)", fmt.Sprintf("当前 %d 个预设（Esc 返回）", len(list)), opts, false)
 		if err != nil {
 			return err
@@ -1580,7 +1581,10 @@ func runToolInteractiveMenu(ctx context.Context, cli *client.Client) error {
 		if err != nil {
 			return err
 		}
-		var opts []tui.Option
+		opts := []tui.Option{
+			{ID: "action:check", Label: "[检查全部工具与 JDK 健康度]", Detail: "校验二进制文件与 JAVA_HOME 是否就绪", IsAction: true},
+			{ID: "action:register", Label: "[+ 注册新版本工具]", Detail: "登记多版本 ob-loader-dumper 或 obclient 路径", IsAction: true},
+		}
 		for _, tv := range tools {
 			defMark := ""
 			if tv.IsDefault {
@@ -1596,10 +1600,6 @@ func runToolInteractiveMenu(ctx context.Context, cli *client.Client) error {
 				Columns: []string{tv.ToolKind, tv.VersionTag, defMark, tv.OBVersionRange, tv.InstallDir, jh},
 			})
 		}
-		opts = append(opts,
-			tui.Option{ID: "action:check", Label: "[检查全部工具与 JDK 健康度]", Detail: "校验二进制文件与 JAVA_HOME 是否就绪", IsAction: true},
-			tui.Option{ID: "action:register", Label: "[+ 注册新版本工具]", Detail: "登记多版本 ob-loader-dumper 或 obclient 路径", IsAction: true},
-		)
 
 		headers := []string{"工具类型", "版本标签", "默认", "OB范围", "安装目录", "JAVA_HOME"}
 		sel, err := tui.SelectTable("多版本工具注册表 (obx tool)", fmt.Sprintf("已注册 %d 项工具（Esc 返回）", len(tools)), headers, opts, false)

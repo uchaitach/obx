@@ -757,7 +757,7 @@ func runLayer3AccountGovernanceMenu(ctx context.Context, cli *client.Client, pro
 			}
 		}
 
-		var opts []tui.Option
+		var rowOpts []tui.Option
 		gapCount := 0
 		for _, t := range businessTenants {
 			hasRO := false
@@ -790,7 +790,7 @@ func runLayer3AccountGovernanceMenu(ctx context.Context, cli *client.Client, pro
 				roLabel = "缺只读"
 			}
 			key := t.ClusterName + "/" + t.TenantName
-			opts = append(opts, tui.Option{
+			rowOpts = append(rowOpts, tui.Option{
 				ID:         "tenant:" + key,
 				Label:      key,
 				Columns:    []string{key, t.CompatMode, "v" + t.OBVersion, roLabel, fmt.Sprintf("共%d账号 / 未纳管%d", len(t.Accounts), unmanagedCnt)},
@@ -798,11 +798,12 @@ func runLayer3AccountGovernanceMenu(ctx context.Context, cli *client.Client, pro
 			})
 		}
 
-		opts = append(opts,
-			tui.Option{ID: "filter:all_gaps", Label: "[筛选: 全部存在账号缺口租户]", Detail: fmt.Sprintf("缺只读或存在 unmanaged 账号 (%d 个)", gapCount), IsAction: true},
-			tui.Option{ID: "filter:missing_ro", Label: "[筛选: 仅看缺只读账号/只读未纳管]", Detail: "优先补齐只读观测账号", IsAction: true},
-			tui.Option{ID: "filter:all", Label: "[显示全部已纳管业务租户]", Detail: fmt.Sprintf("全量 %d 个租户，支持重扫新增用户与调整角色", len(businessTenants)), IsAction: true},
-		)
+		opts := []tui.Option{
+			{ID: "filter:all_gaps", Label: "[筛选: 全部存在账号缺口租户]", Detail: fmt.Sprintf("缺只读或存在 unmanaged 账号 (%d 个)", gapCount), IsAction: true},
+			{ID: "filter:missing_ro", Label: "[筛选: 仅看缺只读账号/只读未纳管]", Detail: "优先补齐只读观测账号", IsAction: true},
+			{ID: "filter:all", Label: "[显示全部已纳管业务租户]", Detail: fmt.Sprintf("全量 %d 个租户，支持重扫新增用户与调整角色", len(businessTenants)), IsAction: true},
+		}
+		opts = append(opts, rowOpts...)
 
 		sub := fmt.Sprintf("已纳管业务租户 %d 个（存在账号缺口 %d 个）| 选中租户可重扫用户/补密/修正角色（Esc 返回）", len(businessTenants), gapCount)
 		headers := []string{"集群/租户", "模式", "版本", "只读状态", "账号明细"}
@@ -846,7 +847,10 @@ func runLayer3SingleTenantGovMenu(ctx context.Context, cli *client.Client, prof 
 			}
 		}
 
-		var opts []tui.Option
+		opts := []tui.Option{
+			{ID: "action:rescan", Label: "[+ 重扫租户内新增用户并补探只读池]", Detail: "自动发现租户内后来新建的数据库账号", IsAction: true},
+			{ID: "action:add_acc", Label: "[+ 登记/补充新账号凭证]", Detail: "手工新增或覆盖账号密码", IsAction: true},
+		}
 		for _, a := range t.Accounts {
 			stLabel := "已纳管(OK)"
 			if a.CredentialStatus != "managed" {
@@ -862,10 +866,6 @@ func runLayer3SingleTenantGovMenu(ctx context.Context, cli *client.Client, prof 
 				Columns: []string{a.Username, a.RoleType, stLabel, defMark},
 			})
 		}
-		opts = append(opts,
-			tui.Option{ID: "action:rescan", Label: "[+ 重扫租户内新增用户并补探只读池]", Detail: "自动发现租户内后来新建的数据库账号", IsAction: true},
-			tui.Option{ID: "action:add_acc", Label: "[+ 登记/补充新账号凭证]", Detail: "手工新增或覆盖账号密码", IsAction: true},
-		)
 
 		sub := fmt.Sprintf("选择某个账号以补录密码/修正角色归属，或重扫该租户新增用户（Esc 返回）")
 		sel, err := tui.SelectTable("租户账号治理 - "+key, sub, []string{"用户名", "角色归属", "凭证状态", "默认"}, opts, false)
