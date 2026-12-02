@@ -116,12 +116,30 @@ func ResolveEffectiveQuota(cfg *config.Config, role auth.Role, reqThread int, re
 		mem = q.MaxMem
 	}
 
-	weakRead := reqWeakRead || q.ForceWeakRead
+	weakRead := resolveDumpWeakRead(cfg, role, "", reqWeakRead, nil, q.ForceWeakRead)
 	return EffectiveQuota{
 		Thread:   thread,
 		Mem:      mem,
 		WeakRead: weakRead,
 	}
+}
+
+// resolveDumpWeakRead 按环境、OS 角色、显式覆盖参数与目标账号角色类型综合判定是否开启弱读。
+func resolveDumpWeakRead(cfg *config.Config, role auth.Role, accountRoleType string, reqWeakRead bool, override *bool, forceWeakReadCfg bool) bool {
+	isProd := cfg != nil && cfg.Env == config.EnvProd
+	if isProd && (role == auth.RoleViewer || forceWeakReadCfg) {
+		return true
+	}
+	if override != nil {
+		return *override
+	}
+	if reqWeakRead {
+		return true
+	}
+	if isProd && strings.EqualFold(strings.TrimSpace(accountRoleType), "readonly") {
+		return true
+	}
+	return false
 }
 
 func parseMemMB(s string) int64 {
@@ -157,24 +175,37 @@ type CompiledCommand struct {
 }
 
 type CompileDumpInput struct {
-	Req         protocol.TransferDumpReq
-	Host        string
-	Port        int
-	ClusterName string
-	TenantName  string
-	CompatMode  string
-	OBVersion   string
-	AccountUser string
-	SysUser     string
-	Tool        *protocol.ToolVersionInfo
-	Role        auth.Role
-	Cfg         *config.Config
+	Req             protocol.TransferDumpReq
+	Host            string
+	Port            int
+	ClusterName     string
+	TenantName      string
+	CompatMode      string
+	OBVersion       string
+	AccountUser     string
+	AccountRoleType string
+	SysUser         string
+	Tool            *protocol.ToolVersionInfo
+	Role            auth.Role
+	Cfg             *config.Config
 }
 
 func CompileDumpCommand(in CompileDumpInput) (*CompiledCommand, error) {
 	req := in.Req
 	isMultiDDL := (req.ContentMode == "ddl" || req.ContentMode == "ddl_data") && (req.AllObjects || len(req.ObjectNames) > 1 || len(req.ObjectTypes) > 1)
 	quota := ResolveEffectiveQuota(in.Cfg, in.Role, req.Thread, req.Mem, req.WeakRead, isMultiDDL)
+	var forceWeakCfg bool
+	if in.Cfg != nil {
+		switch in.Role {
+		case auth.RoleAdmin:
+			forceWeakCfg = in.Cfg.TransferQuotas.Admin.ForceWeakRead
+		case auth.RoleOperator:
+			forceWeakCfg = in.Cfg.TransferQuotas.Operator.ForceWeakRead
+		default:
+			forceWeakCfg = in.Cfg.TransferQuotas.Viewer.ForceWeakRead
+		}
+	}
+	quota.WeakRead = resolveDumpWeakRead(in.Cfg, in.Role, in.AccountRoleType, req.WeakRead, req.WeakReadOverride, forceWeakCfg)
 
 	if strings.EqualFold(req.Engine, "quick") {
 		return &CompiledCommand{

@@ -431,12 +431,16 @@ sec_pty="$(docker exec -u obuser obx-lab-prod obpty --timeout 20s --dump \
   --step "wait:1" \
   --step "sendln:\\! id" \
   --step "wait:_obxrunner" \
+  --step "sendln:\\! sh -c 'ls -d /tmp/obx-conn-* 2>/dev/null || echo NO_RESIDUAL_CONN_CNF'" \
+  --step "wait:NO_RESIDUAL_CONN_CNF" \
   --step "sendln:\\! cat /etc/obx/master.key" \
   --step "wait:Permission denied" \
   --step "sendln:\\q" \
   --step "wait-exit:0" \
   -- obx conn aptv4/t_pay_01 -u ro_app)"
 assert_contains "$sec_pty" "_obxrunner" "obclient 与 \! 转义子进程必须以低权 _obxrunner 运行"
+assert_contains "$sec_pty" "NO_RESIDUAL_CONN_CNF" "匿名 fd 传密并擦除后 /tmp/obx-conn-* 不得残留任何凭据文件"
+assert_contains "$sec_pty" "[WEAK]>" "prod 下 operator 使用只读账号连库应默认显示 [WEAK]> 提示符"
 assert_not_contains "$sec_pty" "uid=0(root)" "绝不能以 root 权限执行 shell 转义"
 pass "6.3 实时 /proc 零明文参数检查与 _obxrunner 降权防提权验证通过"
 
@@ -488,6 +492,29 @@ view_pty_ro="$(docker exec -u view obx-lab-prod obpty --timeout 15s --dump \
   --step "wait-exit:0" \
   -- obx conn aptv4/t_pay_01 -u ro_app)"
 assert_contains "$view_pty_ro" "READ ONLY" "viewer PTY 连库写 SQL 必须被 session read-only 拦截"
+assert_contains "$view_pty_ro" "[WEAK]>" "prod viewer PTY 连库必须显示 [WEAK]> 弱读提示符"
+
+# admin 使用管理员账号连库默认强读（无 [WEAK]>），使用 readonly 账号默认带 [WEAK]> 与切强读提示，exec 支持 --strong-read
+admin_strong_pty="$(docker exec obx-lab-prod obpty --timeout 15s --dump \
+  --step "wait:Connected to aptv4/t_pay_01 as root" \
+  --step "sendln:SELECT 1;" \
+  --step "wait:1" \
+  --step "sendln:\\q" \
+  --step "wait-exit:0" \
+  -- obx conn aptv4/t_pay_01 -u root)"
+assert_not_contains "$admin_strong_pty" "[WEAK]>" "admin 使用管理账号连库不应显示 [WEAK]>"
+
+admin_ro_pty="$(docker exec obx-lab-prod obpty --timeout 15s --dump \
+  --step "wait:Connected to aptv4/t_pay_01 as ro_app" \
+  --step "sendln:SELECT 1;" \
+  --step "wait:1" \
+  --step "sendln:\\q" \
+  --step "wait-exit:0" \
+  -- obx conn aptv4/t_pay_01 -u ro_app)"
+assert_contains "$admin_ro_pty" "[WEAK]>" "prod 下 admin 使用 readonly 账号连库默认开启 [WEAK]>"
+assert_contains "$admin_ro_pty" "SET ob_read_consistency = 'STRONG'" "非 viewer 使用 readonly 账号应提示可切换强一致读"
+admin_exec_strong="$(docker exec obx-lab-prod obx --non-interactive exec aptv4/t_pay_01 -u ro_app --strong-read -e "SELECT 1")"
+assert_contains "$admin_exec_strong" "1" "obx exec --strong-read 应正常执行返回"
 
 # 未映射用户 nobody 访问必须全部被拒 (auth.denied)
 if docker exec -u nobody obx-lab-prod obx --non-interactive tenant list >/dev/null 2>&1; then
@@ -908,6 +935,19 @@ docker exec obx-lab-prod obx --non-interactive dump aptv4/t_pay_01 \
 v428_task_id="$(docker exec obx-lab-prod obx --non-interactive task list | awk '!found && /pro_v428_dump/{print $1; found=1}')"
 v428_log="$(docker exec obx-lab-prod obx --non-interactive task logs "$v428_task_id")"
 assert_contains "$v428_log" "--column-delimiter" "v4.2.8 (< V4.3.5) 应自动编译为 --column-delimiter"
+
+# prod 下 root 使用 readonly 账号默认带 --weak-read，传 --weak-read=false 可显式关闭
+docker exec obx-lab-prod obx --non-interactive dump aptv4/t_pay_01 \
+  -u ro_app -D test_app --engine obdumper --tables t_orders -o /tmp/pro_adm_ro_weak >/dev/null
+adm_ro_weak_id="$(docker exec obx-lab-prod obx --non-interactive task list | awk '!found && /pro_adm_ro_weak/{print $1; found=1}')"
+adm_ro_weak_log="$(docker exec obx-lab-prod obx --non-interactive task logs "$adm_ro_weak_id")"
+assert_contains "$adm_ro_weak_log" "--weak-read" "prod 下 admin 用 readonly 账号导出应默认开启 --weak-read"
+
+docker exec obx-lab-prod obx --non-interactive dump aptv4/t_pay_01 \
+  -u ro_app -D test_app --engine obdumper --tables t_orders --weak-read=false -o /tmp/pro_adm_ro_strong >/dev/null
+adm_ro_strong_id="$(docker exec obx-lab-prod obx --non-interactive task list | awk '!found && /pro_adm_ro_strong/{print $1; found=1}')"
+adm_ro_strong_log="$(docker exec obx-lab-prod obx --non-interactive task logs "$adm_ro_strong_id")"
+assert_not_contains "$adm_ro_strong_log" "--weak-read" "显式传 --weak-read=false 时应关闭 admin 用 readonly 账号的弱读"
 
 # view 0700 家目录自适应暂存落盘 + OB 3.x (cs_dev_v3 未纳管 sys) 使用 >=3.3.2 (v4.2.8) 自动 --no-sys 导出
 docker exec -u view obx-lab-prod sh -c 'mkdir -p /home/view/priv_0700 && chmod 0700 /home/view/priv_0700'

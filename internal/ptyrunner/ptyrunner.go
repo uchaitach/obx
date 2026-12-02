@@ -10,6 +10,7 @@ import (
 	"os/exec"
 	"os/user"
 	"path/filepath"
+	"runtime"
 	"strconv"
 	"strings"
 	"sync"
@@ -74,8 +75,187 @@ type ConnectParams struct {
 	Username    string
 	Password    string
 	IsViewer    bool
+	WeakRead    bool
 	Rows        uint16
 	Cols        uint16
+}
+
+var sandboxSupportCache sync.Map
+
+// supportsSandboxFlag 按二进制路径探测并缓存 obclient 是否支持 --sandbox 防命令逃逸参数。
+func supportsSandboxFlag(bin string) bool {
+	if bin == "" {
+		return false
+	}
+	if cached, ok := sandboxSupportCache.Load(bin); ok {
+		if b, ok2 := cached.(bool); ok2 {
+			return b
+		}
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel()
+	out, _ := exec.CommandContext(ctx, bin, "--help").CombinedOutput()
+	supported := strings.Contains(string(out), "--sandbox")
+	if ctx.Err() == nil {
+		sandboxSupportCache.Store(bin, supported)
+	}
+	return supported
+}
+
+func buildOBClientPrompt(env, clusterName, tenantName, username string, weakRead bool) string {
+	tag := fmt.Sprintf("[%s][%s/%s][%s]", strings.ToUpper(env), clusterName, tenantName, username)
+	if weakRead {
+		tag += "[WEAK]"
+	}
+	return tag + "> "
+}
+
+func buildOBClientInitCommand(compatMode string, isViewer, weakRead bool) string {
+	var stmts []string
+	if ob.IsOracleCompat(compatMode) {
+		if weakRead {
+			stmts = append(stmts, "SET ob_read_consistency = 'WEAK'")
+		}
+		if isViewer {
+			stmts = append(stmts, "SET TRANSACTION READ ONLY")
+		}
+	} else {
+		if isViewer {
+			stmts = append(stmts, "SET SESSION transaction_read_only = 1")
+		}
+		if weakRead {
+			stmts = append(stmts, "SET SESSION ob_read_consistency = 'WEAK'")
+		}
+	}
+	return strings.Join(stmts, "; ")
+}
+
+func buildOBClientArgs(defaultsPath, host string, port int, fullUser, promptTag, initCmd string, useSandbox bool) []string {
+	args := []string{
+		"--defaults-extra-file=" + defaultsPath,
+		"-h", host,
+		"-P", strconv.Itoa(port),
+		"-u", fullUser,
+		"-A",
+		"--local-infile=0",
+		"--prompt=" + promptTag,
+	}
+	if useSandbox {
+		args = append(args, "--sandbox")
+	}
+	if initCmd != "" {
+		args = append(args, "--init-command="+initCmd)
+	}
+	return args
+}
+
+func buildConnectBanner(p ConnectParams) string {
+	color := "\x1b[36m" // cyan for TEST
+	if p.Env == "prod" {
+		color = "\x1b[31m" // red for PROD
+	}
+	weakBadge := ""
+	weakHint := ""
+	if p.WeakRead {
+		weakBadge = " \x1b[33m[WEAK 弱读]\x1b[0m"
+		if !p.IsViewer {
+			weakHint = "（如需强一致读请执行: SET ob_read_consistency = 'STRONG'）"
+		}
+	}
+	return fmt.Sprintf("%s[obx %s]\x1b[0m%s Connected to %s/%s as %s (%s)%s\r\n",
+		color, strings.ToUpper(p.Env), weakBadge, p.ClusterName, p.TenantName, p.Username, p.CompatMode, weakHint)
+}
+
+func shouldWipeAuthOutput(output, promptTag string) bool {
+	if promptTag != "" && strings.Contains(output, promptTag) {
+		return true
+	}
+	return strings.Contains(output, "Welcome to") || strings.Contains(output, "ERROR ")
+}
+
+type ephemeralAuthFile struct {
+	defaultsArg string
+	extraFile   *os.File
+	wipe        func()
+	cleanupAll  func()
+}
+
+// prepareEphemeralDefaultsFile 生成一次性凭据配置；Linux 下优先传入匿名 fd 并立刻 unlink 路径，
+// 配合 wipe 在首包建立或超限时清零截断文件内容，杜绝交互会话中通过 \! 窃取密码。
+func prepareEphemeralDefaultsFile(password, runnerUser string) (*ephemeralAuthFile, error) {
+	tmpDir, err := os.MkdirTemp("", "obx-conn-*")
+	if err != nil {
+		return nil, fmt.Errorf("create temp dir failed: %w", err)
+	}
+	_ = os.Chmod(tmpDir, 0o700)
+
+	defaultsFile := filepath.Join(tmpDir, "my.cnf")
+	cnfContent := fmt.Sprintf("[client]\npassword=%s\n", ob.FormatMyCNFPassword(password))
+	if err := os.WriteFile(defaultsFile, []byte(cnfContent), 0o600); err != nil {
+		_ = os.RemoveAll(tmpDir)
+		return nil, fmt.Errorf("write temp auth failed: %w", err)
+	}
+
+	if os.Geteuid() == 0 && runnerUser != "" {
+		if u, err := user.Lookup(runnerUser); err == nil {
+			uid, _ := strconv.ParseUint(u.Uid, 10, 32)
+			gid, _ := strconv.ParseUint(u.Gid, 10, 32)
+			_ = os.Chown(tmpDir, int(uid), int(gid))
+			_ = os.Chown(defaultsFile, int(uid), int(gid))
+		}
+	}
+
+	contentLen := len(cnfContent)
+	if runtime.GOOS == "linux" {
+		readFH, rerr := os.Open(defaultsFile)
+		wipeFH, werr := os.OpenFile(defaultsFile, os.O_RDWR, 0)
+		if rerr == nil && werr == nil {
+			// 先删除目录项，仅凭匿名 inode fd 与子进程 ExtraFiles 传递凭据，/tmp 下零可见文件
+			_ = os.Remove(defaultsFile)
+			_ = os.Remove(tmpDir)
+			var once sync.Once
+			wipeFn := func() {
+				once.Do(func() {
+					zeros := make([]byte, contentLen)
+					_, _ = wipeFH.WriteAt(zeros, 0)
+					_ = wipeFH.Truncate(0)
+					_ = wipeFH.Close()
+				})
+			}
+			return &ephemeralAuthFile{
+				defaultsArg: "/dev/fd/3",
+				extraFile:   readFH,
+				wipe:        wipeFn,
+				cleanupAll: func() {
+					_ = readFH.Close()
+					wipeFn()
+				},
+			}, nil
+		}
+		if readFH != nil {
+			_ = readFH.Close()
+		}
+		if wipeFH != nil {
+			_ = wipeFH.Close()
+		}
+	}
+
+	var once sync.Once
+	wipeFn := func() {
+		once.Do(func() {
+			if fh, ferr := os.OpenFile(defaultsFile, os.O_WRONLY, 0); ferr == nil {
+				_, _ = fh.WriteAt(make([]byte, contentLen), 0)
+				_ = fh.Truncate(0)
+				_ = fh.Close()
+			}
+			_ = os.RemoveAll(tmpDir)
+		})
+	}
+	return &ephemeralAuthFile{
+		defaultsArg: defaultsFile,
+		wipe:        wipeFn,
+		cleanupAll:  wipeFn,
+	}, nil
 }
 
 // RunOBClientPTY spawns obclient inside a PTY (dropping privileges to runnerUser when daemon runs as root)
@@ -92,39 +272,23 @@ func RunOBClientPTY(conn net.Conn, p ConnectParams) int {
 	}
 
 	fullUser := ob.BuildOBProxyUser(p.Username, p.TenantName, p.ClusterName)
-	promptTag := fmt.Sprintf("[%s][%s/%s][%s]> ", strings.ToUpper(p.Env), p.ClusterName, p.TenantName, p.Username)
+	promptTag := buildOBClientPrompt(p.Env, p.ClusterName, p.TenantName, p.Username, p.WeakRead)
+	initCmd := buildOBClientInitCommand(p.CompatMode, p.IsViewer, p.WeakRead)
+	useSandbox := supportsSandboxFlag(bin)
 
-	tmpDir, err := os.MkdirTemp("", "obx-conn-*")
+	authFile, err := prepareEphemeralDefaultsFile(p.Password, p.RunnerUser)
 	if err != nil {
-		_ = WriteFrame(conn, FrameData, []byte(fmt.Sprintf("create temp dir failed: %v\r\n", err)))
+		_ = WriteFrame(conn, FrameData, []byte(fmt.Sprintf("%v\r\n", err)))
 		return 1
 	}
-	defer os.RemoveAll(tmpDir)
+	defer authFile.cleanupAll()
 
-	defaultsFile := filepath.Join(tmpDir, "my.cnf")
-	cnfContent := fmt.Sprintf("[client]\npassword=%s\n", ob.FormatMyCNFPassword(p.Password))
-	if err := os.WriteFile(defaultsFile, []byte(cnfContent), 0o600); err != nil {
-		_ = WriteFrame(conn, FrameData, []byte(fmt.Sprintf("write temp auth failed: %v\r\n", err)))
-		return 1
-	}
-
-	args := []string{
-		"--defaults-extra-file=" + defaultsFile,
-		"-h", p.Host,
-		"-P", strconv.Itoa(p.Port),
-		"-u", fullUser,
-		"-A",
-		"--prompt=" + promptTag,
-	}
-	if p.IsViewer {
-		if ob.IsOracleCompat(p.CompatMode) {
-			args = append(args, "--init-command=SET TRANSACTION READ ONLY")
-		} else {
-			args = append(args, "--init-command=SET SESSION transaction_read_only = 1")
-		}
-	}
+	args := buildOBClientArgs(authFile.defaultsArg, p.Host, p.Port, fullUser, promptTag, initCmd, useSandbox)
 
 	cmd := exec.Command(bin, args...)
+	if authFile.extraFile != nil {
+		cmd.ExtraFiles = []*os.File{authFile.extraFile}
+	}
 	cmd.Env = []string{
 		"PATH=" + os.Getenv("PATH"),
 		"TERM=xterm-256color",
@@ -135,9 +299,6 @@ func RunOBClientPTY(conn net.Conn, p ConnectParams) int {
 		if u, err := user.Lookup(p.RunnerUser); err == nil {
 			uid, _ := strconv.ParseUint(u.Uid, 10, 32)
 			gid, _ := strconv.ParseUint(u.Gid, 10, 32)
-			_ = os.Chown(tmpDir, int(uid), int(gid))
-			_ = os.Chown(defaultsFile, int(uid), int(gid))
-			_ = os.Chmod(tmpDir, 0o700)
 			cmd.SysProcAttr = &syscall.SysProcAttr{
 				Credential: &syscall.Credential{
 					Uid: uint32(uid),
@@ -157,20 +318,20 @@ func RunOBClientPTY(conn net.Conn, p ConnectParams) int {
 	}
 
 	ptmx, err := pty.StartWithSize(cmd, &pty.Winsize{Rows: rows, Cols: cols})
+	if authFile.extraFile != nil {
+		_ = authFile.extraFile.Close()
+	}
 	if err != nil {
 		_ = WriteFrame(conn, FrameData, []byte(fmt.Sprintf("failed to start obclient PTY: %v\r\n", err)))
 		return 1
 	}
 	defer ptmx.Close()
 
-	// Print connection banner before interactive prompt
-	color := "\x1b[36m" // cyan for TEST
-	if p.Env == "prod" {
-		color = "\x1b[31m" // red for PROD
-	}
-	banner := fmt.Sprintf("%s[obx %s]\x1b[0m Connected to %s/%s as %s (%s)\r\n",
-		color, strings.ToUpper(p.Env), p.ClusterName, p.TenantName, p.Username, p.CompatMode)
-	_ = WriteFrame(conn, FrameData, []byte(banner))
+	// 兜底定时器：确保即使首包延迟，凭据也会在极短窗口后立即清零截断
+	wipeTimer := time.AfterFunc(2*time.Second, authFile.wipe)
+	defer wipeTimer.Stop()
+
+	_ = WriteFrame(conn, FrameData, []byte(buildConnectBanner(p)))
 
 	var writeMu sync.Mutex
 	sendFrame := func(typ byte, data []byte) {
@@ -184,10 +345,24 @@ func RunOBClientPTY(conn net.Conn, p ConnectParams) int {
 	go func() {
 		defer wg.Done()
 		buf := make([]byte, 32*1024)
+		var outWindow string
+		wiped := false
 		for {
 			n, rerr := ptmx.Read(buf)
 			if n > 0 {
-				sendFrame(FrameData, buf[:n])
+				chunk := buf[:n]
+				if !wiped {
+					outWindow += string(chunk)
+					if len(outWindow) > 4096 {
+						outWindow = outWindow[len(outWindow)-4096:]
+					}
+					if shouldWipeAuthOutput(outWindow, promptTag) {
+						wiped = true
+						outWindow = ""
+						authFile.wipe()
+					}
+				}
+				sendFrame(FrameData, chunk)
 			}
 			if rerr != nil {
 				break
@@ -230,7 +405,7 @@ func RunOBClientPTY(conn net.Conn, p ConnectParams) int {
 	return exitCode
 }
 
-func ExecSQL(ctx context.Context, host string, port int, clusterName, tenantName, compatMode, username, password, database, rawSQL string, isViewer bool) (*protocol.ExecResp, error) {
+func ExecSQL(ctx context.Context, host string, port int, clusterName, tenantName, compatMode, username, password, database, rawSQL string, isViewer, weakRead bool) (*protocol.ExecResp, error) {
 	start := time.Now()
 	trimmed := strings.TrimSpace(rawSQL)
 	if trimmed == "" {
@@ -256,8 +431,13 @@ func ExecSQL(ctx context.Context, host string, port int, clusterName, tenantName
 	}
 	defer sess.Close()
 
-	if isViewer && !ob.IsOracleCompat(compatMode) {
-		_, _ = sess.Exec(ctx, `SET SESSION transaction_read_only = 1`)
+	if !ob.IsOracleCompat(compatMode) {
+		if isViewer {
+			_, _ = sess.Exec(ctx, `SET SESSION transaction_read_only = 1`)
+		}
+		if weakRead {
+			_, _ = sess.Exec(ctx, `SET SESSION ob_read_consistency = 'WEAK'`)
+		}
 	}
 
 	upper := strings.ToUpper(trimmed)
@@ -269,8 +449,17 @@ func ExecSQL(ctx context.Context, host string, port int, clusterName, tenantName
 
 	if isQuery {
 		querySQL := trimmed
-		if isViewer && ob.IsOracleCompat(compatMode) && (strings.HasPrefix(upper, "SELECT") || strings.HasPrefix(upper, "WITH")) {
-			querySQL = "SET TRANSACTION READ ONLY;\n" + trimmed
+		if ob.IsOracleCompat(compatMode) && (strings.HasPrefix(upper, "SELECT") || strings.HasPrefix(upper, "WITH")) {
+			var pre []string
+			if weakRead {
+				pre = append(pre, "SET ob_read_consistency = 'WEAK';")
+			}
+			if isViewer {
+				pre = append(pre, "SET TRANSACTION READ ONLY;")
+			}
+			if len(pre) > 0 {
+				querySQL = strings.Join(pre, "\n") + "\n" + trimmed
+			}
 		}
 		res, err := sess.Query(ctx, querySQL)
 		if err != nil {

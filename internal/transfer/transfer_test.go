@@ -365,3 +365,70 @@ func TestCleanupExpiredTaskDirsAndCleanedLogHint(t *testing.T) {
 		t.Fatalf("expected friendly cleaned log hint, got %+v err=%v", logsResp, err)
 	}
 }
+
+func TestCompileDumpWeakReadPolicy(t *testing.T) {
+	cfgProd, _ := config.DefaultConfig(config.EnvProd)
+	cfgTest, _ := config.DefaultConfig(config.EnvTest)
+	tvNew := &protocol.ToolVersionInfo{
+		ToolKind:   "obdumper",
+		VersionTag: "v5.0.0",
+		InstallDir: "/opt/ob-loader-dumper-5.0.0",
+	}
+
+	falseVal := false
+	trueVal := true
+	compile := func(cfg *config.Config, role auth.Role, accRoleType string, reqWeak bool, override *bool) *CompiledCommand {
+		c, err := CompileDumpCommand(CompileDumpInput{
+			Req: protocol.TransferDumpReq{
+				Engine: "obdumper", ClusterName: "c1", TenantName: "t1", Database: "db1",
+				ContentMode: "data", Format: "csv", ObjectNames: []string{"t_orders"},
+				OutputPath: "/tmp/out_wr", WeakRead: reqWeak, WeakReadOverride: override,
+			},
+			Host: "127.0.0.1", Port: 2883, ClusterName: "c1", TenantName: "t1", CompatMode: "mysql",
+			OBVersion: "4.3.5.0", AccountUser: "u1", AccountRoleType: accRoleType,
+			Tool: tvNew, Role: role, Cfg: cfg,
+		})
+		if err != nil {
+			t.Fatalf("CompileDumpCommand err: %v", err)
+		}
+		return c
+	}
+
+	// 1. prod 下 viewer 强制 weak-read，即使显式覆盖 false 仍强制开启
+	cViewer := compile(cfgProd, auth.RoleViewer, "readonly", false, &falseVal)
+	if !cViewer.Quota.WeakRead || !strings.Contains(strings.Join(cViewer.Args, " "), "--weak-read") {
+		t.Fatalf("prod viewer must force --weak-read, got args=%v", cViewer.Args)
+	}
+
+	// 2. prod 下 admin/operator 使用 readonly 账号默认开启 weak-read
+	cAdminRO := compile(cfgProd, auth.RoleAdmin, "readonly", false, nil)
+	if !cAdminRO.Quota.WeakRead || !strings.Contains(strings.Join(cAdminRO.Args, " "), "--weak-read") {
+		t.Fatalf("prod admin with readonly account should default to --weak-read, got args=%v", cAdminRO.Args)
+	}
+	cOpRO := compile(cfgProd, auth.RoleOperator, "readonly", false, nil)
+	if !cOpRO.Quota.WeakRead {
+		t.Fatalf("prod operator with readonly account should default to weak-read")
+	}
+
+	// 3. prod 下 admin/operator 显式传入 WeakReadOverride=false 可关闭
+	cAdminROOverride := compile(cfgProd, auth.RoleAdmin, "readonly", false, &falseVal)
+	if cAdminROOverride.Quota.WeakRead || strings.Contains(strings.Join(cAdminROOverride.Args, " "), "--weak-read") {
+		t.Fatalf("prod admin explicit weak-read=false override should disable --weak-read, got args=%v", cAdminROOverride.Args)
+	}
+
+	// 4. prod 下 admin 使用 biz 账号默认强一致读
+	cAdminBiz := compile(cfgProd, auth.RoleAdmin, "biz", false, nil)
+	if cAdminBiz.Quota.WeakRead {
+		t.Fatalf("prod admin with biz account should default to strong read")
+	}
+
+	// 5. test 环境默认强一致读，仅显式开启时触发
+	cTestViewer := compile(cfgTest, auth.RoleViewer, "readonly", false, nil)
+	if cTestViewer.Quota.WeakRead {
+		t.Fatalf("test env viewer should default to strong read unless explicitly enabled")
+	}
+	cTestExplicit := compile(cfgTest, auth.RoleOperator, "biz", false, &trueVal)
+	if !cTestExplicit.Quota.WeakRead {
+		t.Fatalf("test env explicit weak-read=true should enable weak read")
+	}
+}

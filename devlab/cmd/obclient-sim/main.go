@@ -25,6 +25,9 @@ func main() {
 	for i := 0; i < len(args); i++ {
 		a := args[i]
 		switch {
+		case a == "--help" || a == "-?":
+			fmt.Println("obclient-sim: OceanBase lab CLI simulator (--defaults-extra-file, -h, -P, -u, -D, -e, -B, --quick, --local-infile, --prompt, --init-command)")
+			os.Exit(0)
 		case strings.HasPrefix(a, "--defaults-extra-file="):
 			defaultsFile = strings.TrimPrefix(a, "--defaults-extra-file=")
 		case a == "--defaults-extra-file" && i+1 < len(args):
@@ -61,7 +64,7 @@ func main() {
 			batchMode = true
 		case a == "-B" || a == "--batch":
 			batchMode = true
-		case a == "--quick" || a == "-q" || a == "-A":
+		case a == "--quick" || a == "-q" || a == "-A" || a == "--sandbox" || a == "--local-infile" || strings.HasPrefix(a, "--local-infile="):
 		case a == "-N" || a == "--skip-column-names":
 			skipColNames = true
 		case strings.HasPrefix(a, "--prompt="):
@@ -125,9 +128,11 @@ func main() {
 		defer conn.Close()
 
 		if initCmd != "" {
-			if _, err := conn.ExecContext(ctx, initCmd); err != nil {
-				fmt.Fprintf(os.Stderr, "ERROR init-command: %v\n", err)
-				os.Exit(1)
+			for _, st := range splitSQLStatements(initCmd) {
+				if _, err := conn.ExecContext(ctx, st); err != nil {
+					fmt.Fprintf(os.Stderr, "ERROR init-command: %v\n", err)
+					os.Exit(1)
+				}
 			}
 		}
 		for _, stmt := range splitSQLStatements(sqlInput) {
@@ -139,10 +144,19 @@ func main() {
 		return
 	}
 
+	conn, cerr := db.Conn(ctx)
+	if cerr != nil {
+		fmt.Fprintf(os.Stderr, "ERROR acquiring connection: %v\n", cerr)
+		os.Exit(1)
+	}
+	defer conn.Close()
+
 	if initCmd != "" {
-		if _, err := db.ExecContext(ctx, initCmd); err != nil {
-			fmt.Fprintf(os.Stderr, "ERROR init-command: %v\n", err)
-			os.Exit(1)
+		for _, st := range splitSQLStatements(initCmd) {
+			if _, err := conn.ExecContext(ctx, st); err != nil {
+				fmt.Fprintf(os.Stderr, "ERROR init-command: %v\n", err)
+				os.Exit(1)
+			}
 		}
 	}
 
@@ -173,7 +187,7 @@ func main() {
 			continue
 		}
 
-		execInteractiveSQL(ctx, db, line)
+		execInteractiveSQL(ctx, conn, line)
 	}
 }
 
@@ -333,11 +347,11 @@ func escapeBatchField(s string) string {
 	return b.String()
 }
 
-func execInteractiveSQL(ctx context.Context, db *sql.DB, query string) {
+func execInteractiveSQL(ctx context.Context, conn *sql.Conn, query string) {
 	q := strings.TrimRight(strings.TrimSpace(query), ";")
 	upper := strings.ToUpper(q)
 	if strings.HasPrefix(upper, "SELECT") || strings.HasPrefix(upper, "SHOW") || strings.HasPrefix(upper, "DESC") {
-		rows, err := db.QueryContext(ctx, q)
+		rows, err := conn.QueryContext(ctx, q)
 		if err != nil {
 			fmt.Printf("ERROR: %v\n", err)
 			return
@@ -373,7 +387,7 @@ func execInteractiveSQL(ctx context.Context, db *sql.DB, query string) {
 		return
 	}
 
-	res, err := db.ExecContext(ctx, q)
+	res, err := conn.ExecContext(ctx, q)
 	if err != nil {
 		fmt.Printf("ERROR: %v\n", err)
 		return

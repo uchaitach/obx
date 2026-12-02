@@ -30,9 +30,9 @@
 | 联动维度 | `env: prod`（生产跳板机） | `env: test`（测试跳板机） |
 | :--- | :--- | :--- |
 | **默认 OS 角色映射** | `root` → `admin`；`obuser` → `operator`；`view` → `viewer` | `root` → `admin`；`obtest` → `operator` |
-| **终端防误操作强提醒** | TUI 顶栏与 `obclient` 提示符显示**红色 `[PROD]`** 警示标签 | TUI 顶栏与 `obclient` 提示符显示**青绿色 `[TEST]`** 标签 |
+| **终端防误操作强提醒** | TUI 顶栏与 `obclient` 首行 Banner 显示**红色 `[PROD]`** 警示标签；`obclient` 提示符保持纯文本防止宽字符错位，弱读会话标注 `[WEAK]>` | TUI 顶栏与 `obclient` 首行 Banner 显示**青绿色 `[TEST]`** 标签；`obclient` 提示符保持纯文本 `[TEST][cluster/tenant][user]>` |
 | **老租户未纳管业务账号** | **禁止手输密码绕过**，提示联系 DBA 纳管或零侵入补建运维读写账号 | 允许 `obtest` **本次临时手输密码**（不落盘、记审计） |
-| **导数默认路由与配额** | `viewer` 默认强制 `--weak-read`；收紧并发线程、JVM 内存与最大导出体积上限 | 配额更宽松，优先保障开发测试迭代效率 |
+| **导数与连库弱读策略** | `viewer` 强制 `--weak-read` 与只读事务；`admin`/`operator` 选用 `readonly` 账号时默认开启 `ob_read_consistency = 'WEAK'` / `--weak-read`（支持显式切换强一致），收紧并发、内存与体积上限 | 默认强一致读（可显式开启弱读）；配额更宽松，优先保障开发测试迭代效率 |
 | **YAML 参数基线继承** | 自动匹配 `版本 × 兼容模式 × prod` 基线 | 自动匹配 `版本 × 兼容模式 × test` 基线 |
 
 ---
@@ -79,8 +79,8 @@ flowchart TD
     VAULT --> STORE
     XFER --> STORE
 
-    PTY -->|"受限环境 + 终端桥接"| OBCLI["多版本 obclient"]
-    XFER -->|"security.properties 加密凭据"| OBDUMP["多版本 obdumper / obloader"]
+    PTY -->|"匿名 fd 传密 + PTY 桥接"| OBCLI["多版本 obclient"]
+    XFER -->|"隔离工作目录 / 降权调度"| OBDUMP["多版本 obdumper / obloader"]
     ADAPT -->|"SQL 建租户 / 建账号 / 巡检"| OBP["OBProxy / OBServer (2.x / 3.x / 4.x)"]
     OBCLI --> OBP
     OBDUMP --> OBP
@@ -166,7 +166,7 @@ obtool/
 
 | 功能菜单 / 操作域 | `viewer`（`view`） | `operator`（`obuser` / `obtest`） | `admin`（`root`） | 可见数据库账号范围 |
 | :--- | :---: | :---: | :---: | :--- |
-| **1. 免密连库 / SQL 执行** | 可见（默认弱读） | 可见 | 可见 | `viewer`: 仅 `readonly`<br>`operator`: `biz` + `readonly`<br>`admin`: 全部（含管理员与4类运维） |
+| **1. 免密连库 / SQL 执行** | 可见（`prod` 强制只读与弱读） | 可见（`prod` 选 `readonly` 默认弱读，可切强读） | 可见（`prod` 选 `readonly` 默认弱读，可切强读） | `viewer`: 仅 `readonly`<br>`operator`: `biz` + `readonly`<br>`admin`: 全部（含管理员与4类运维） |
 | **2. 数据导出（轻量快导 + `obdumper`）** | 可见（安全子集 + 配额） | 可见（安全子集 + 配额） | 可见（安全子集） | 同上 |
 | **3. 数据导入（`obloader`）** | **隐藏 & 拦截** | 生产默认隐藏&拦截 / 测试可见（安全子集 + 配额） | 可见（安全子集） | `operator`: `biz`<br>`admin`: `biz` + `admin` |
 | **4. 导数任务列表与日志** | 仅看本人发起任务 | 仅看本人发起任务 | 查看全部用户任务 | — |
@@ -183,13 +183,14 @@ obtool/
    - 每次连接建立时，`obxd` 调用 Linux `getsockopt(..., SOL_SOCKET, SO_PEERCRED, ...)` 直接向内核索取对端进程真实 `PID / UID / GID`，客户端传参中的用户名仅作展示，**无法通过环境变量或参数伪造身份**。
    - 配置文件 `/etc/obx/`、主密钥 `/etc/obx/master.key`、数据库 `/var/lib/obx/obx.db` 对 `obuser`/`view`/`obtest` 物理不可读。
 
-2. **连库零明文与防 Shell 逃逸（`obclient` PTY 桥接）**：
+2. **连库零明文与防逃逸加固（`obclient` PTY 桥接）**：
    - `obxd` 不把数据库密码下发给 `obx` 进程，而是由 `obxd` 侧代为拉起 `obclient`，并通过 PTY 伪终端（同步 `SIGWINCH` 窗口大小、信号与输入输出流）桥接至用户终端。
-   - **关键加固**：`obxd` 本身以 `root` 运行，若直接由 `root` `exec` `obclient`，`obuser`/`view` 可在交互客户端内执行 `\!`（或 `system` 命令）直接获得 `root` shell！因此 **`obxd` 必须先降权切换至专用无特权非登录系统用户 `_obxrunner`**（`nologin`，无 sudo 权限），再通过临时安全配置或隔离管道传入凭据（非命令行明文 `-p`）拉起 `obclient`，同时在受限场景禁止高危客户端本地文件读写与外部命令逃逸。
+   - **降权防提权**：`obxd` 以 `root` 运行，拉起 `obclient` 前强制降权切换至专用无特权非登录系统用户 `_obxrunner`（`nologin`，无 sudo 权限），杜绝交互客户端内执行 `\!` 获得 `root` shell。
+   - **匿名 fd 传密与首包即擦除**：Linux 下生成一次性 `my.cnf` 并归属 `_obxrunner` 后立即 `unlink` 文件路径（`/tmp` 零可见文件），通过 `ExtraFiles` 传入 `--defaults-extra-file=/dev/fd/3`；一旦 `obclient` 吐出首包或触发超短兜底定时器，立刻对其文件句柄覆写全 0 并 `Truncate(0)` 截断释放，确保用户即便在会话内执行 `\!` 也无法窃取任何在线用户的数据库密码。
+   - **客户端执行边界加固**：所有 `obclient` 启动默认注入 `--local-infile=0` 禁止客户端本地文件加载；启动前自动探测并缓存 `obclient --help`，若目标版本支持 `--sandbox` 则自动启用沙箱模式禁用系统命令转义。
 
-3. **导数零明文暴露（对接导数工具 V5.0.0 加密机制）**：
-   - 导数工具 V4.2.0+ / V5.0.0 原生支持 `conf/security.properties` 指定 RSA 加密凭据文件（`encrypt.filePath` + `secretKey.filePath`），命令行无需出现 `-p` 与 `--sys-password`。
-   - 每个导数任务启动前，`obxd` 在私有隔离工作目录（`0700` 归 `_obxrunner`）生成仅本次任务有效的单次加密凭据或受控运行配置，以 `_obxrunner` 身份运行 `obdumper` / `obloader`，任务结束或中断立即清理凭据文件；普通用户既看不到密码，也无法从 `ps -ef` 或 `/proc/<pid>/cmdline` 中嗅探。
+3. **导数隔离执行与全链路零明文审计**：
+   - 每个导数任务启动前，`obxd` 在私有隔离工作目录（`0700` 归 `_obxrunner`）准备任务执行环境，并降权以 `_obxrunner` 身份运行 `obdumper` / `obloader`；任务日志、SQLite 台账、审计记录与等价命令行全链路严格零明文密码（真实工具运行期局部密码变量在进程启动后立即擦除）；建议跳板机 `/proc` 挂载 `hidepid=2` 配合隔离。
    - 导出的目标目录输出文件需归属或可读于发起任务的 OS 用户（`obxd` 在安全沙箱校验目标路径合法后，处理目录属主与权限映射）。
 
 ### 3.4 底层密码学存储与主密钥管理
@@ -278,11 +279,11 @@ obtool/
 
 #### 4.2.2 数据库化角色模板与参数/变量基线（免手工改文件）
 
-##### 1. 存储定位与维护方式（元库优先 + 兼容未来 OB 4.4 元库）
+##### 1. 存储定位与维护方式（本地 SQLite 元库优先）
 - **全数据库管理**：角色模板（`role_templates`）、集群参数基线与租户参数/变量基线（`baseline_profiles` / `baseline_items`）全部存入 `obxd` 元数据库，初始化时自动写入开箱即用的默认数据。
 - **工具内交互定制为主**：DBA 直接在 `obx` 交互菜单中完成增、删、改、启停、绑定预存密码与从现网标杆租户抓取基线，**日常无需用 `vi` 手改本地 YAML 文件**。
 - **可选 YAML 导入/导出**：保留 `obx template export` / `import`（零明文校验），用于将测试跳板机调优好的模板一键备份或迁移到生产跳板机。
-- **元库多后端前瞻约束**：开发测试阶段使用轻量单文件 SQLite；所有新增表结构与 DAO 层遵循标准 ANSI/MySQL 兼容语法并通过存储接口隔离，支持后续投产时将 `obxd` 元库平滑切换为 **OceanBase 4.4 MySQL 模式**。
+- **本地 SQLite WAL 高可靠持久化**：单跳板机独占本地 SQLite（WAL 模式 + `MasterKey` 分离存放），彻底消除“救火工具反向依赖外部数据库集群”的可用性风险；配合一致性快照备份与 `/etc/obx/master.key` 异机分离保管即可满足跳板机灾备恢复需求。
 
 ##### 2. 账号命名与按类预存密码策略（零明文红线）
 - **命名规则可配**：每类运维账号在角色模板中支持配置固定用户名（如全集群统一叫 `ro_user` / `view`）或带租户占位符（如 `ro_{tenant}`）。
@@ -349,15 +350,19 @@ obtool/
 #### 4.4.1 重名租户识别与 `fzf` 模糊检索
 测试与多集群环境下经常出现同名租户（如 `ob_test_01/t_pay` 与 `ob_test_02/t_pay`）：
 - **全局唯一键**：严格使用 **`集群名/租户名`**（支持附加中文业务别名 `alias` 与标签 `tags`，如 `核心支付测试`）。
-- **模糊检索技术**：本地 SQLite 租户元数据加载到轻量内存索引，执行 **`fzf` 风格多字段有序子序列匹配**（同时匹配 `cluster_name`、`tenant_name`、`alias`、拼音首字母、`tags`、`compat_mode`、`env`），并叠加 **Frecency 算法**（综合使用频次 + 时间指数衰减）对候选结果排序，高频常用租户自动置顶。
+- **模糊检索技术**：本地 SQLite 租户元数据加载到轻量内存索引，执行 **`fzf` 风格多字段有序子序列匹配**（同时匹配 `cluster_name`、`tenant_name`、`alias`、`tags`、`compat_mode`、`env`），并叠加 **Frecency 算法**（综合使用频次 + 时间指数衰减）对候选结果排序，高频常用租户自动置顶。
 - **防误连拦截**：命令行执行 `obx conn t_pay` 若模糊匹配或精确命中多个同名租户，**绝不默认选第一个**，而是自动弹出终端选择列表（清楚展示 `集群名 | 租户名 | 模式 | OB版本 | 别名`）由用户确认；明确指定 `obx conn ob_test_02/t_pay` 则一步直连。
 
 #### 4.4.2 终端连库与脚本化体验
-- **高辨识度防手滑提示符**：拉起 `obclient` 时自动注入环境/身份前缀提示符（支持 `--prompt` 参数）：
-  - 生产红色强警示：`[PROD][ob_prod_01/t_pay][ro]>`
-  - 测试青绿色提醒：`[TEST][ob_test_02/t_pay][biz]>`
-- **角色默认路由**：`viewer`（`view`）连库时默认注入弱读会话提示或路由参数，减少对生产主副本的读写干扰。
-- **命令行非交互执行（`obx exec`）**：支持 `obx exec <cluster/tenant> -u <role_or_user> -e "SELECT ..."` 或 `-f ./script.sql`，同样走 `obxd` 凭据隔离、权限校验与审计日志，便于跳板机日常巡检与批量脚本调用。
+- **高辨识度防手滑提示符与首行彩色 Banner**：首行 Banner 按环境显示醒目颜色（生产红色 `[obx PROD]`、测试青色 `[obx TEST]`，弱读会话附带 `[WEAK 弱读]` 与切换提示）；`obclient --prompt` 保持纯文本防止老版 readline 光标错位，并以标准前缀清晰标注状态：
+  - 生产强一致读：`[PROD][ob_prod_01/t_pay][root]> `
+  - 生产弱读会话：`[PROD][ob_prod_01/t_pay][ro_app][WEAK]> `
+  - 测试会话：`[TEST][ob_test_02/t_pay][biz]> `
+- **全链路弱读保护策略（`obx conn` / `obx exec` / `obx dump`）**：
+  - **`prod` + `viewer`（`view`）**：强制开启会话只读事务（`SET SESSION transaction_read_only = 1` / `SET TRANSACTION READ ONLY`）与会话弱读（`SET SESSION ob_read_consistency = 'WEAK'` / `SET ob_read_consistency = 'WEAK'`），导数强制 `--weak-read`，不可关闭；
+  - **`prod` + `admin` / `operator` 选用 `readonly` 数据库账号**：默认开启 `ob_read_consistency = 'WEAK'` 与 `--weak-read`，同时允许按需切回强一致读——交互连库内可执行 `SET ob_read_consistency = 'STRONG'`，`obx exec` 支持 `--strong-read`，`obx dump` 支持 `--weak-read=false` 或在向导高级面板关闭；
+  - **`prod` 选用读写/管理账号及 `test` 全角色**：默认强一致读，可显式开启弱读。
+- **命令行非交互执行（`obx exec`）**：支持 `obx exec <cluster/tenant> -u <role_or_user> -e "SELECT ..."` 或 `-f ./script.sql`（支持 `--strong-read` 与 `-o` 轻量快导直出），同样走 `obxd` 凭据隔离、权限校验与审计日志，便于跳板机日常巡检与批量脚本调用。
 
 ---
 
@@ -851,4 +856,4 @@ templates:
 | :--- | :--- | :--- |
 | **Phase 1：MVP（安全基座 + 一站式引导 + OCP 同步 + 老租户纳管 + 免密连库）** | 1. `obxd` + `obx` 双进程通信、`SO_PEERCRED`、三级 RBAC 动态菜单裁剪<br>2. 一站式交互引导初始化 `obx init`（二进制安装、`_obxrunner`、配置/密钥、`systemd` 启动与 OCP 引导）<br>3. OCP 4.x（AK/SK HMACSHA1 & Basic）集群发现、OBProxy 匹配、勾选同步与免 `sys` 密码 `onboard scan`<br>4. AES-256-GCM Vault、`master.key` 分离存放与 `obx secret reveal` 阅后即焚<br>5. `_obxrunner` + PTY 免密连库、`fzf` 模糊搜索与 Frecency、操作审计 | • `view`/`obuser`/`root` 登录看到严格不同的菜单且密码零明文暴露<br>• 拷贝 `obx`/`obxd` 到跳板机后单条 `obx init` 交互完成部署并同步 OCP 集群<br>• 同名租户 `cluster/tenant` 不误连，100+ 租户模糊检索毫秒级响应<br>• 重启 `obxd` 后免密服务自动恢复，单账号解密全程可审计 |
 | **Phase 2：运维闭环（标准化建租户 + 基线巡检 + 安全导数）** | 1. **租户标准化创建闭环（优先）**：OCP 4.x 拓扑/Unit 规格拉取与建租户、Primary Zone 分号排序、`TP/AP` 与 OB 4.3+ `loadType` 联动、数据库化角色模板（按类预存固定密码）与集群/租户基线管理、两阶段落库与 `provision_jobs` 断点续跑、安全/研发双对象交付单<br>2. **基线管理与漂移巡检修复**：集群与租户（OB `< 4.4` 通用 / `>= 4.4` 独立场景）漂移巡检、多 Sheet `.xlsx`/`.csv` 报告与修复/回滚 SQL 导出、多选动态项受控对齐修复、标杆租户一键抓取<br>3. **安全通用导数**：双引擎导出（纯 Go 所见即所得轻量快导 + 多版本 `obdumper`/`obloader` 三级路由）、两道前置预检、可回退向导、导入安全子集、配额控制与任务中心 | • 通过 OCP API 全程“以选代填”建租户，建完即完成库/账号/参数初始化与自动纳管<br>• 失败后可对自建任务幂等续跑，绝不误伤外部已投产租户；输出安全/研发两份可复制交付单<br>• 基线巡检支持静态/只读参数拦截与在线动态项验证；导数命令行零明文，高危参数不可触发 |
-| **Phase 3：生态与生产元库深化** | 1. 元数据库多后端支持：生产环境从 SQLite 平滑切换至 **OceanBase 4.4 MySQL 模式**元库<br>2. 新建集群参数标准化下发（启用已录入的集群参数基线）<br>3. 主备集群联动与远端数据库账号批量密码轮换 | • 生产投产支持 OB 4.4 MySQL 元库高可用运行，开发测试保持 SQLite 零依赖体验<br>• 集群与租户全生命周期均具备标准化巡检与治理闭环 |
+| **Phase 3：运维治理与容灾备份增强（后续按需迭代）** | 1. **SQLite 在线一致性热备（`obx db backup`）**：基于 `VACUUM INTO` 原子生成单文件元库快照供 `crontab` 异机同步（与 `/etc/obx/master.key` 分离保管）<br>2. **新建集群参数基线一键标准化下发**：启用已录入的集群级参数基线批量初始化新集群<br>3. **审计多维筛选导出与老租户运维号辅助创建**：支持 `obx audit` 按时间/租户筛选与 CSV/JSON 导出，以及针对未纳管老租户一键在远端创建独立运维读写账号（含 Oracle `CURRENT_SCHEMA` 绑定） | • 定时任务在不停止 `obxd` 的前提下生成 100% 一致的离线快照，恢复演练通过<br>• 新建集群与存量审计报表形成完整合规与初始化闭环 |

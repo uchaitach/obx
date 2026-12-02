@@ -178,19 +178,24 @@ func (m *Manager) StartDump(sc StartContext, req protocol.TransferDumpReq) (*pro
 		tool = tv
 	}
 
+	accRoleType := ""
+	if sc.Account != nil {
+		accRoleType = sc.Account.RoleType
+	}
 	compiled, err := CompileDumpCommand(CompileDumpInput{
-		Req:         req,
-		Host:        sc.Cluster.OBProxyHost,
-		Port:        sc.Cluster.OBProxyPort,
-		ClusterName: sc.Cluster.ClusterName,
-		TenantName:  sc.Tenant.TenantName,
-		CompatMode:  sc.Tenant.CompatMode,
-		OBVersion:   sc.Cluster.OBVersion,
-		AccountUser: sc.Account.Username,
-		SysUser:     sc.SysUser,
-		Tool:        tool,
-		Role:        sc.Role,
-		Cfg:         m.cfg,
+		Req:             req,
+		Host:            sc.Cluster.OBProxyHost,
+		Port:            sc.Cluster.OBProxyPort,
+		ClusterName:     sc.Cluster.ClusterName,
+		TenantName:      sc.Tenant.TenantName,
+		CompatMode:      sc.Tenant.CompatMode,
+		OBVersion:       sc.Cluster.OBVersion,
+		AccountUser:     sc.Account.Username,
+		AccountRoleType: accRoleType,
+		SysUser:         sc.SysUser,
+		Tool:            tool,
+		Role:            sc.Role,
+		Cfg:             m.cfg,
 	})
 	if err != nil {
 		return nil, err

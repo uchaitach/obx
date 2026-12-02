@@ -210,6 +210,7 @@ func (s *obclientSession) runBatch(ctx context.Context, sqlStr string, onRow fun
 		"-A",
 		"-B",
 		"--quick",
+		"--local-infile=0",
 	}
 	if s.cfg.Database != "" {
 		args = append(args, "-D", s.cfg.Database)

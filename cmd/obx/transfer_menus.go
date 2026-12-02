@@ -177,6 +177,8 @@ func runDumpWizard(ctx context.Context, cli *client.Client, prof *protocol.Sessi
 				cachedObjs = nil
 				req.Database = ""
 				req.ObjectNames = nil
+				req.WeakReadOverride = nil
+				req.WeakRead = prof.Env == "prod" && (prof.Role == auth.RoleViewer || strings.EqualFold(acc.RoleType, "readonly"))
 			}
 			selectedTenant = t
 			req.ClusterName = t.ClusterName
@@ -695,6 +697,8 @@ func editDumpAdvancedOptions(req *protocol.TransferDumpReq, prof *protocol.Sessi
 			}
 		case "weak_read":
 			req.WeakRead = !req.WeakRead
+			v := req.WeakRead
+			req.WeakReadOverride = &v
 		case "thread":
 			if tStr, b := promptLineValidated("并发线程数 --thread", "Ctrl+U 清空恢复角色安全默认配额", "输入正整数，如 4", intStrOrEmpty(req.Thread), validateOptionalInt(1, "并发线程数")); !b {
 				if tStr == "" {

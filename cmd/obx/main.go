@@ -363,6 +363,7 @@ func doConnectInteractive(ctx context.Context, cli *client.Client, prof *protoco
 
 func buildExecCmd() *cobra.Command {
 	var userFlag, dbFlag, sqlFlag, fileFlag, outFlag string
+	var strongReadFlag bool
 	cmd := &cobra.Command{
 		Use:   "exec <cluster/tenant>",
 		Short: "免密执行单条 SQL 或 SQL 文件（支持 -o 直出 Excel/CSV/SQL/MD/TXT/JSON）",
@@ -405,7 +406,7 @@ func buildExecCmd() *cobra.Command {
 				if err != nil {
 					return err
 				}
-				task, err := cli.StartDump(ctx, protocol.TransferDumpReq{
+				dumpReq := protocol.TransferDumpReq{
 					Engine:        "quick",
 					ClusterName:   target.ClusterName,
 					TenantName:    target.TenantName,
@@ -415,7 +416,12 @@ func buildExecCmd() *cobra.Command {
 					Format:        fmtName,
 					QuerySQL:      sqlText,
 					OutputPath:    absOut,
-				})
+				}
+				if strongReadFlag {
+					f := false
+					dumpReq.WeakReadOverride = &f
+				}
+				task, err := cli.StartDump(ctx, dumpReq)
 				if err != nil {
 					return err
 				}
@@ -427,6 +433,7 @@ func buildExecCmd() *cobra.Command {
 				AccountTarget: userFlag,
 				Database:      dbFlag,
 				SQL:           sqlText,
+				StrongRead:    strongReadFlag,
 			})
 			if err != nil {
 				return err
@@ -450,6 +457,7 @@ func buildExecCmd() *cobra.Command {
 	cmd.Flags().StringVarP(&sqlFlag, "execute", "e", "", "要执行的 SQL")
 	cmd.Flags().StringVarP(&fileFlag, "file", "f", "", "SQL 脚本文件")
 	cmd.Flags().StringVarP(&outFlag, "out", "o", "", "将查询结果直出为所见即所得文件 (.xlsx/.csv/.sql/.md/.txt/.json)")
+	cmd.Flags().BoolVar(&strongReadFlag, "strong-read", false, "强制强一致性读（仅对 admin/operator 显式覆盖 readonly 账号默认弱读生效）")
 	return cmd
 }
 
@@ -546,6 +554,10 @@ func buildDumpCmd() *cobra.Command {
 				IncludeDDLInSQL: includeDDLFlag,
 				Background:      bgFlag,
 				Verbose:         verboseFlag,
+			}
+			if cmd.Flags().Changed("weak-read") {
+				v := weakReadFlag
+				req.WeakReadOverride = &v
 			}
 			if !skipPreflightFlag {
 				pf, err := cli.TransferPreflight(ctx, protocol.TransferPreflightReq{TaskType: "dump", Dump: &req})

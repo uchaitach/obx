@@ -841,6 +841,7 @@ func (s *Server) handleConnectPTY(w http.ResponseWriter, r *http.Request) {
 	})
 
 	obclientBin := s.resolveOBClientBin(c.OBVersion)
+	weakRead := shouldDefaultWeakRead(s.cfg.Env, pc.Role, acc.RoleType)
 	exitCode := ptyrunner.RunOBClientPTY(conn, ptyrunner.ConnectParams{
 		Env:         s.cfg.Env,
 		RunnerUser:  s.cfg.Daemon.RunnerUser,
@@ -853,6 +854,7 @@ func (s *Server) handleConnectPTY(w http.ResponseWriter, r *http.Request) {
 		Username:    acc.Username,
 		Password:    pwd,
 		IsViewer:    pc.Role == auth.RoleViewer,
+		WeakRead:    weakRead,
 		Rows:        req.Rows,
 		Cols:        req.Cols,
 	})
@@ -882,6 +884,13 @@ func (s *Server) resolveOBClientBin(_ string) string {
 	return ""
 }
 
+func shouldDefaultWeakRead(env string, role auth.Role, accountRoleType string) bool {
+	if env != config.EnvProd {
+		return false
+	}
+	return role == auth.RoleViewer || strings.EqualFold(strings.TrimSpace(accountRoleType), "readonly")
+}
+
 func (s *Server) handleExec(w http.ResponseWriter, r *http.Request) {
 	if r.Method != http.MethodPost {
 		writeError(w, http.StatusMethodNotAllowed, "method not allowed")
@@ -906,7 +915,11 @@ func (s *Server) handleExec(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	resp, err := ptyrunner.ExecSQL(r.Context(), c.OBProxyHost, c.OBProxyPort, c.ClusterName, t.TenantName, t.CompatMode, acc.Username, pwd, req.Database, req.SQL, pc.Role == auth.RoleViewer)
+	weakRead := shouldDefaultWeakRead(s.cfg.Env, pc.Role, acc.RoleType)
+	if pc.Role != auth.RoleViewer && req.StrongRead {
+		weakRead = false
+	}
+	resp, err := ptyrunner.ExecSQL(r.Context(), c.OBProxyHost, c.OBProxyPort, c.ClusterName, t.TenantName, t.CompatMode, acc.Username, pwd, req.Database, req.SQL, pc.Role == auth.RoleViewer, weakRead)
 	pwd = ""
 	res := "success"
 	errMsg := ""

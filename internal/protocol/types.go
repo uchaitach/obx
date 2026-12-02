@@ -270,6 +270,7 @@ type ExecReq struct {
 	ManualPassword string `json:"manual_password,omitempty"`
 	Database       string `json:"database,omitempty"`
 	SQL            string `json:"sql"`
+	StrongRead     bool   `json:"strong_read,omitempty"`
 }
 
 type ExecResp struct {
@@ -779,6 +780,7 @@ type TransferDumpReq struct {
 	SkipHeader          bool     `json:"skip_header,omitempty"`
 	Compress            bool     `json:"compress,omitempty"`
 	WeakRead            bool     `json:"weak_read,omitempty"`
+	WeakReadOverride    *bool    `json:"weak_read_override,omitempty"`
 	Thread              int      `json:"thread,omitempty"`
 	Mem                 string   `json:"mem,omitempty"`
 	ToolVersion         string   `json:"tool_version,omitempty"`        // admin override only

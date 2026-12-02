@@ -146,19 +146,24 @@ func RunDumpPreflight(ctx context.Context, pc PreflightContext, req protocol.Tra
 	}
 
 	// 3. Compile & Quota
+	accRoleType := ""
+	if pc.Account != nil {
+		accRoleType = pc.Account.RoleType
+	}
 	compiled, err := CompileDumpCommand(CompileDumpInput{
-		Req:         req,
-		Host:        pc.Cluster.OBProxyHost,
-		Port:        pc.Cluster.OBProxyPort,
-		ClusterName: pc.Cluster.ClusterName,
-		TenantName:  pc.Tenant.TenantName,
-		CompatMode:  pc.Tenant.CompatMode,
-		OBVersion:   pc.Cluster.OBVersion,
-		AccountUser: pc.Account.Username,
-		SysUser:     pc.SysUser,
-		Tool:        resolvedTool,
-		Role:        pc.Role,
-		Cfg:         pc.Cfg,
+		Req:             req,
+		Host:            pc.Cluster.OBProxyHost,
+		Port:            pc.Cluster.OBProxyPort,
+		ClusterName:     pc.Cluster.ClusterName,
+		TenantName:      pc.Tenant.TenantName,
+		CompatMode:      pc.Tenant.CompatMode,
+		OBVersion:       pc.Cluster.OBVersion,
+		AccountUser:     pc.Account.Username,
+		AccountRoleType: accRoleType,
+		SysUser:         pc.SysUser,
+		Tool:            resolvedTool,
+		Role:            pc.Role,
+		Cfg:             pc.Cfg,
 	})
 	if err != nil {
 		addCheck("参数编译与安全校验", "error", err.Error())
@@ -169,7 +174,11 @@ func RunDumpPreflight(ctx context.Context, pc PreflightContext, req protocol.Tra
 		resp.EquivalentCLI = compiled.EquivalentCLI
 		quotaMsg := fmt.Sprintf("并发 --thread %d，内存 %s", compiled.Quota.Thread, compiled.Quota.Mem)
 		if compiled.Quota.WeakRead {
-			quotaMsg += "，已强制开启弱一致性读 (--weak-read)"
+			if pc.Role == auth.RoleViewer {
+				quotaMsg += "，已强制开启弱一致性读 (--weak-read)"
+			} else {
+				quotaMsg += "，已启用弱一致性读 (--weak-read)"
+			}
 		}
 		if sizeExpr, limitBytes, rerr := RoleMaxFileSize(policy, pc.Role); rerr != nil {
 			addCheck("单任务体积配额", "error", rerr.Error())
