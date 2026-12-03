@@ -443,7 +443,7 @@ func ValidateAndNormalizeBaselineProfile(bp *protocol.BaselineProfileInfo) error
 
 	var normItems []protocol.BaselineItemInfo
 	for _, it := range bp.Items {
-		pname := strings.TrimSpace(it.ParamName)
+		pname := StripParamNameQuotes(it.ParamName)
 		if pname == "" {
 			continue
 		}
@@ -470,6 +470,19 @@ func ValidateAndNormalizeBaselineProfile(bp *protocol.BaselineProfileInfo) error
 	}
 	bp.Items = normItems
 	return nil
+}
+
+// StripParamNameQuotes 剥离参数名外层成对的双引号、单引号或反引号，统一存为干净裸名。
+func StripParamNameQuotes(raw string) string {
+	s := strings.TrimSpace(raw)
+	if len(s) >= 2 {
+		if (s[0] == '"' && s[len(s)-1] == '"') ||
+			(s[0] == '\'' && s[len(s)-1] == '\'') ||
+			(s[0] == '`' && s[len(s)-1] == '`') {
+			return strings.TrimSpace(s[1 : len(s)-1])
+		}
+	}
+	return s
 }
 
 func (s *Store) UpsertBaselineProfile(bp protocol.BaselineProfileInfo) (*protocol.BaselineProfileInfo, error) {

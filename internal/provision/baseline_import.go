@@ -53,7 +53,7 @@ var (
 	reSetGlobal      = regexp.MustCompile(`(?is)^SET\s+(?:GLOBAL\s+|@@GLOBAL\.)(.+)$`)
 	reSetSession     = regexp.MustCompile(`(?is)^SET\s+(?:SESSION\s+|@@SESSION\.)`)
 	reSetBare        = regexp.MustCompile(`(?is)^SET\s+(.+)$`)
-	reKVAssign       = regexp.MustCompile(`^([A-Za-z_][A-Za-z0-9_.]*)\s*=\s*(.+)$`)
+	reKVAssign       = regexp.MustCompile(`^(?:"([A-Za-z_][A-Za-z0-9_.]*)"|'([A-Za-z_][A-Za-z0-9_.]*)'|` + "`" + `([A-Za-z_][A-Za-z0-9_.]*)` + "`" + `|([A-Za-z_][A-Za-z0-9_.]*))\s*=\s*(.+)$`)
 	reIdentifiedBy   = regexp.MustCompile(`(?i)\bIDENTIFIED\s+BY\b`)
 	reAlterClause    = regexp.MustCompile(`(?is)\s+(?:TENANT\s*=\s*(?:'[^']*'|"[^"]*"|\S+)|SERVER\s*=\s*(?:'[^']*'|"[^"]*"|\S+)|ZONE\s*=\s*(?:'[^']*'|"[^"]*"|\S+)|SCOPE\s*=\s*(?:BOTH|MEMORY|SPFILE))\s*$`)
 	reAlterComment   = regexp.MustCompile(`(?is)\s+COMMENT\s*=\s*'((?:''|[^'])*)'\s*$|\s+COMMENT\s+'((?:''|[^'])*)'\s*$`)
@@ -307,7 +307,7 @@ func parseSingleTableRows(rows [][]string, headerIdx int, colMap map[string]int,
 		}
 		lineNo := i + 1
 		kind := strings.ToLower(cellAt(r, colMap, "item_kind"))
-		pname := cellAt(r, colMap, "param_name")
+		pname := store.StripParamNameQuotes(cellAt(r, colMap, "param_name"))
 		pval := cellAt(r, colMap, "param_value")
 		comment := cellAt(r, colMap, "comment")
 
@@ -399,7 +399,7 @@ func parseMultiTableRows(rows [][]string, headerIdx int, colMap map[string]int) 
 			wl = ""
 		}
 		kind := strings.ToLower(cellAt(r, colMap, "item_kind"))
-		pname := cellAt(r, colMap, "param_name")
+		pname := store.StripParamNameQuotes(cellAt(r, colMap, "param_name"))
 		pval := cellAt(r, colMap, "param_value")
 		comment := cellAt(r, colMap, "comment")
 
@@ -603,8 +603,10 @@ func ParseBaselineText(content string, target protocol.BaselineProfileInfo, defa
 				}
 				break
 			}
-			kv := reKVAssign.FindStringSubmatch(body)
-			if len(kv) != 3 {
+			var rawVal string
+			var ok bool
+			pname, rawVal, ok = parseKVAssign(body)
+			if !ok {
 				errs = append(errs, fmt.Sprintf("第 %d 行: 无法解析 ALTER SYSTEM SET 语句 %q", lineNo, line))
 				continue
 			}
@@ -613,34 +615,34 @@ func ParseBaselineText(content string, target protocol.BaselineProfileInfo, defa
 			} else {
 				itemKind = "tenant_param"
 			}
-			pname = kv[1]
-			pval = unquoteParamValue(kv[2])
+			pval = unquoteParamValue(rawVal)
 		} else if m := reSetGlobal.FindStringSubmatch(stmt); len(m) == 2 {
 			if target.Scope == "cluster" {
 				errs = append(errs, fmt.Sprintf("第 %d 行: 集群基线不支持全局变量语句 SET GLOBAL", lineNo))
 				continue
 			}
-			kv := reKVAssign.FindStringSubmatch(strings.TrimSpace(m[1]))
-			if len(kv) != 3 {
+			var rawVal string
+			var ok bool
+			pname, rawVal, ok = parseKVAssign(strings.TrimSpace(m[1]))
+			if !ok {
 				errs = append(errs, fmt.Sprintf("第 %d 行: 无法解析 SET GLOBAL 语句 %q", lineNo, line))
 				continue
 			}
 			itemKind = "global_var"
-			pname = kv[1]
-			pval = unquoteParamValue(kv[2])
+			pval = unquoteParamValue(rawVal)
 		} else if reSetSession.MatchString(stmt) {
 			errs = append(errs, fmt.Sprintf("第 %d 行: 基线仅管理全局变量，不支持会话变量 %q", lineNo, line))
 			continue
 		} else if reSetBare.MatchString(stmt) {
 			errs = append(errs, fmt.Sprintf("第 %d 行: 请显式使用 SET GLOBAL <name> = <val> 或裸 key = value，当前语句存在歧义: %q", lineNo, line))
 			continue
-		} else if kv := reKVAssign.FindStringSubmatch(stmt); len(kv) == 3 {
+		} else if kName, rawVal, ok := parseKVAssign(stmt); ok {
 			itemKind = currentSection
 			if itemKind == "" {
 				itemKind = defaultKind
 			}
-			pname = kv[1]
-			pval = unquoteParamValue(kv[2])
+			pname = kName
+			pval = unquoteParamValue(rawVal)
 		} else {
 			errs = append(errs, fmt.Sprintf("第 %d 行: 无法识别的语法 %q", lineNo, line))
 			continue
@@ -776,6 +778,19 @@ func splitQuoteSafeComment(line string) (string, string) {
 		}
 	}
 	return strings.TrimSpace(line), ""
+}
+
+func parseKVAssign(s string) (name, rawVal string, ok bool) {
+	m := reKVAssign.FindStringSubmatch(strings.TrimSpace(s))
+	if len(m) != 6 {
+		return "", "", false
+	}
+	for i := 1; i <= 4; i++ {
+		if m[i] != "" {
+			return m[i], m[5], true
+		}
+	}
+	return "", "", false
 }
 
 func unquoteParamValue(raw string) string {

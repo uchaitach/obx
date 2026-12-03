@@ -488,7 +488,7 @@ func runInitSteps(
 		if isStepDone(steps, key) {
 			continue
 		}
-		q := fmt.Sprintf("ALTER SYSTEM SET %s = '%s'", p.ParamName, escapeSQLQuote(p.ParamValue))
+		q := fmt.Sprintf("ALTER SYSTEM SET %s = '%s'", formatOBParamIdent(p.ParamName), escapeSQLQuote(p.ParamValue))
 		if _, err := conn.ExecContext(ctx, q); err != nil {
 			recordFail(key, err)
 			continue

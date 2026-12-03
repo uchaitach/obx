@@ -230,3 +230,50 @@ ALTER USER root IDENTIFIED BY 'secret';
 		t.Fatalf("expected aggregated line numbers in error, got:\n%s", err.Error())
 	}
 }
+
+func TestParseHiddenUnderscoreParameters(t *testing.T) {
+	target := protocol.BaselineProfileInfo{
+		Name: "ob4.3-mysql", Scope: "tenant", OBVersion: "4.3", CompatMode: "mysql",
+	}
+	text := `
+alter system set "_enable_parallel_minor_merge"=FALSE;
+alter system set "_stream_rpc_max_wait_timeout"='1200s';
+alter system set "_px_join_skew_handling"=TRUE;
+alter system set "_pushdown_storage_level"=4;
+alter system set '_single_quoted_hidden' = '1';
+alter system set ` + "`_backtick_hidden`" + ` = 2;
+_bare_hidden_param = ON
+`
+	parsed, err := ParseBaselineText(text, target, "tenant_param")
+	if err != nil {
+		t.Fatalf("ParseBaselineText hidden params failed: %v", err)
+	}
+	if len(parsed.Items) != 7 {
+		t.Fatalf("expected 7 hidden param items, got %d: %+v", len(parsed.Items), parsed.Items)
+	}
+	wantNames := []string{
+		"_enable_parallel_minor_merge",
+		"_stream_rpc_max_wait_timeout",
+		"_px_join_skew_handling",
+		"_pushdown_storage_level",
+		"_single_quoted_hidden",
+		"_backtick_hidden",
+		"_bare_hidden_param",
+	}
+	wantVals := []string{"FALSE", "1200s", "TRUE", "4", "1", "2", "ON"}
+	for i := range wantNames {
+		if parsed.Items[i].ItemKind != "tenant_param" || parsed.Items[i].ParamName != wantNames[i] || parsed.Items[i].ParamValue != wantVals[i] {
+			t.Fatalf("item %d mismatch: got %+v, want (%s=%s)", i, parsed.Items[i], wantNames[i], wantVals[i])
+		}
+	}
+
+	// 表格中同时出现带引号与不带引号的同一隐藏参数时，必须识别为重复并整批拒绝
+	dupRows := [][]string{
+		{"item_kind", "param_name", "param_value", "comment"},
+		{"tenant_param", `"_enable_parallel_minor_merge"`, "FALSE", ""},
+		{"tenant_param", `_enable_parallel_minor_merge`, "TRUE", ""},
+	}
+	if _, _, err := ParseBaselineTableRows(dupRows, &target); err == nil || !strings.Contains(err.Error(), "重复") {
+		t.Fatalf("expected duplicate error for quoted vs unquoted hidden param, got: %v", err)
+	}
+}

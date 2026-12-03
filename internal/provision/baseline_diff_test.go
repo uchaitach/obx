@@ -72,6 +72,13 @@ func TestEvaluateDiffItemAndEditLevelGuards(t *testing.T) {
 	if sql := buildParamFixSQL("global_var", "wait_timeout", "28800"); sql != "SET GLOBAL wait_timeout = 28800;" {
 		t.Fatalf("unexpected wait_timeout SQL: %s", sql)
 	}
+	// Hidden underscore parameter quoting
+	if sql := buildParamFixSQL("tenant_param", "_enable_parallel_minor_merge", "FALSE"); sql != `ALTER SYSTEM SET "_enable_parallel_minor_merge" = 'FALSE';` {
+		t.Fatalf("unexpected hidden tenant_param SQL: %s", sql)
+	}
+	if sql := buildParamFixSQL("cluster_param", `"_stream_rpc_max_wait_timeout"`, "1200s"); sql != `ALTER SYSTEM SET "_stream_rpc_max_wait_timeout" = '1200s';` {
+		t.Fatalf("unexpected hidden cluster_param SQL: %s", sql)
+	}
 }
 
 func TestVersionBasedBaselineMatchingRules(t *testing.T) {

@@ -392,7 +392,7 @@ func BuildPlan(st *store.Store, cluster store.ClusterRecord, zones []string, req
 			switch it.ItemKind {
 			case "tenant_param":
 				tenantParams = append(tenantParams, it)
-				sqlPreview = append(sqlPreview, fmt.Sprintf("ALTER SYSTEM SET %s = '%s';", it.ParamName, escapeSQLQuote(it.ParamValue)))
+				sqlPreview = append(sqlPreview, fmt.Sprintf("ALTER SYSTEM SET %s = '%s';", formatOBParamIdent(it.ParamName), escapeSQLQuote(it.ParamValue)))
 			case "global_var":
 				globalVars = append(globalVars, it)
 				sqlPreview = append(sqlPreview, fmt.Sprintf("SET GLOBAL %s = '%s';", it.ParamName, escapeSQLQuote(it.ParamValue)))

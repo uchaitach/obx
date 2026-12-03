@@ -63,16 +63,17 @@ func TestProvisionStoreTemplatesBaselinesAndJobs(t *testing.T) {
 		t.Fatalf("match 4.4 oracle htap mismatch: %+v err=%v", matched44HTAP, err)
 	}
 
-	// Custom cluster baseline upsert & delete
+	// Custom cluster baseline upsert & delete (including quoted hidden param normalization)
 	custom, err := st.UpsertBaselineProfile(protocol.BaselineProfileInfo{
 		Name:      "ob4.4-cluster-custom",
 		Scope:     "cluster",
 		OBVersion: "4.4",
 		Items: []protocol.BaselineItemInfo{
 			{ItemKind: "cluster_param", ParamName: "memory_limit_percentage", ParamValue: "80"},
+			{ItemKind: "cluster_param", ParamName: `"_enable_parallel_minor_merge"`, ParamValue: "FALSE"},
 		},
 	})
-	if err != nil || custom == nil || len(custom.Items) != 1 {
+	if err != nil || custom == nil || len(custom.Items) != 2 || custom.Items[0].ParamName != "_enable_parallel_minor_merge" {
 		t.Fatalf("upsert custom cluster baseline failed: %+v err=%v", custom, err)
 	}
 	if err := st.DeleteBaselineProfile("ob4.4-cluster-custom"); err != nil {

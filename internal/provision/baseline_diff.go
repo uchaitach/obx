@@ -701,7 +701,7 @@ func accumulateDiffCounters(resp *protocol.BaselineDiffResp, item protocol.Basel
 }
 
 func buildParamFixSQL(itemKind, name, val string) string {
-	safeName := strings.ReplaceAll(strings.TrimSpace(name), ";", "")
+	safeName := strings.ReplaceAll(store.StripParamNameQuotes(name), ";", "")
 	safeVal := strings.ReplaceAll(strings.TrimSpace(val), "'", "''")
 	if itemKind == "global_var" {
 		// Numeric values (non-empty, parseable as int/float without leading +) can be unquoted, otherwise single-quoted
@@ -710,7 +710,16 @@ func buildParamFixSQL(itemKind, name, val string) string {
 		}
 		return fmt.Sprintf("SET GLOBAL %s = '%s';", safeName, safeVal)
 	}
-	return fmt.Sprintf("ALTER SYSTEM SET %s = '%s';", safeName, safeVal)
+	return fmt.Sprintf("ALTER SYSTEM SET %s = '%s';", formatOBParamIdent(safeName), safeVal)
+}
+
+// formatOBParamIdent 格式化 OceanBase 参数标识符：以下划线开头的隐藏参数必须使用双引号包裹。
+func formatOBParamIdent(name string) string {
+	clean := strings.ReplaceAll(store.StripParamNameQuotes(name), ";", "")
+	if strings.HasPrefix(clean, "_") {
+		return fmt.Sprintf("%q", clean)
+	}
+	return clean
 }
 
 func isPlainNumericVar(s string) bool {
@@ -854,23 +863,40 @@ func queryOBParameter(ctx context.Context, sess ob.Session, obMajor int, compatM
 	if err != nil || len(res.Columns) == 0 || len(res.Rows) == 0 {
 		return liveParamValue{}
 	}
-	valIdx, editIdx := -1, -1
+	nameIdx, valIdx, editIdx := -1, -1, -1
 	for i, c := range res.Columns {
 		lc := strings.ToLower(c)
-		if lc == "value" {
+		if lc == "name" {
+			nameIdx = i
+		} else if lc == "value" {
 			valIdx = i
 		} else if lc == "edit_level" {
 			editIdx = i
 		}
 	}
-	if valIdx < 0 || valIdx >= len(res.Rows[0]) || !res.Rows[0][valIdx].Valid {
+	// _ 开头的隐藏参数在 SQL LIKE 中会被当作单字符通配符，按 name 列做精确匹配过滤。
+	targetRow := res.Rows[0]
+	if nameIdx >= 0 {
+		matched := false
+		for _, row := range res.Rows {
+			if nameIdx < len(row) && row[nameIdx].Valid && strings.EqualFold(strings.TrimSpace(row[nameIdx].Text), strings.TrimSpace(name)) {
+				targetRow = row
+				matched = true
+				break
+			}
+		}
+		if !matched {
+			return liveParamValue{}
+		}
+	}
+	if valIdx < 0 || valIdx >= len(targetRow) || !targetRow[valIdx].Valid {
 		return liveParamValue{}
 	}
 	el := "DYNAMIC_EFFECTIVE"
-	if editIdx >= 0 && editIdx < len(res.Rows[0]) && res.Rows[0][editIdx].Valid && strings.TrimSpace(res.Rows[0][editIdx].Text) != "" {
-		el = strings.TrimSpace(res.Rows[0][editIdx].Text)
+	if editIdx >= 0 && editIdx < len(targetRow) && targetRow[editIdx].Valid && strings.TrimSpace(targetRow[editIdx].Text) != "" {
+		el = strings.TrimSpace(targetRow[editIdx].Text)
 	}
-	return liveParamValue{Value: res.Rows[0][valIdx].Text, EditLevel: el, Found: true}
+	return liveParamValue{Value: targetRow[valIdx].Text, EditLevel: el, Found: true}
 }
 
 func queryGlobalVar(ctx context.Context, sess ob.Session, name string) liveParamValue {
