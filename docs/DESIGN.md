@@ -50,41 +50,147 @@
 
 ### 2.2 总体分层架构
 
+#### 2.2.1 总体分层与核心引擎架构
+
 ```mermaid
 flowchart TD
-    U_ADMIN["管理员终端 (root)"] --> OBX["obx 客户端 (CLI / Bubble Tea TUI)"]
-    U_OP["运维/开发终端 (obuser / obtest)"] --> OBX
-    U_VIEW["只读终端 (view)"] --> OBX
+    U_ADMIN["管理员 (root -> admin)"] --> OBX["obx 非特权客户端 (Cobra CLI / Inline TUI / Shell 降级 / fzf 检索)"]
+    U_OP["运维/开发 (obuser / obtest -> operator)"] --> OBX
+    U_VIEW["只读用户 (view -> viewer)"] --> OBX
 
-    OBX <-->|"Unix Domain Socket + SO_PEERCRED 内核鉴权"| OBXD["obxd 本地特权守护进程 (root)"]
+    OBX <-->|"Unix Domain Socket (/run/obx/obxd.sock) + SO_PEERCRED 内核鉴权"| OBXD_ENTRY["obxd 特权守护进程 (root / HTTP-over-UDS & PTY 升级流)"]
 
-    subgraph OBXD_CORE["obxd 核心引擎"]
-        AUTH["三级 RBAC 鉴权与动态菜单裁剪"]
-        VAULT["AES-256-GCM 凭证加解密引擎 + Argon2id"]
-        ADAPT["OB 版本适配层 (2.x/3.x vs 4.x) + 方言适配层 (MySQL vs Oracle)"]
-        PTY["PTY 伪终端桥接 + _obxrunner 低权隔离执行器"]
-        XFER["多版本导数路由与任务调度器"]
-        SYNC["OCP OpenAPI / sys 租户混合资产引擎"]
-        STORE[("SQLite WAL (/var/lib/obx/obx.db)")]
+    subgraph OBXD_CORE["obxd 核心服务层"]
+        subgraph CTRL["安全鉴权与策略控制面"]
+            AUTH["三级 RBAC 与动态裁剪 / 不可篡改审计"]
+            VPOLICY["4 组分级 Vault 门禁 (reveal / secret_mutate / remote_change / local_admin)"]
+            GUARD["生产连接护栏 (obx guard: 跨用户并发闸门 / auth_circuit_breakers 冷却熔断)"]
+            POLICY["在线策略单源管理 (transfer-policy / secret policy / guard policy)"]
+        end
+
+        subgraph ENGINE["核心运维业务引擎"]
+            ONBOARD["资产同步与三层纳管引擎 (OCP 读写双凭证 / 5 类候选密码池 / obx filter 过滤治理)"]
+            PROVISION["租户标准化部署引擎 (provision_jobs 状态机 / 四道续跑护栏 / 角色模板 / 双交付单)"]
+            BASELINE["版本化基线与巡检修复引擎 (标杆抓取 / 语义 Diff / EDIT_LEVEL 分级修复)"]
+            TRANSFER["双引擎安全导数与任务中心 (纯 Go 轻量快导 + 多版本 obdumper/obloader + Watchdog 防爆盘)"]
+        end
+
+        subgraph ACCESS["统一数据库访问与会话托管层 (零 CGO)"]
+            SESSION["ob.OpenSession 双适配层 (OB 2.x/3.x/4.x 版本适配 + MySQL/Oracle 方言 + prod 弱读)"]
+            PTY["ptyrunner 伪终端桥接器 (SIGWINCH 同步 / 空闲超时与断连进程组回收)"]
+        end
+
+        subgraph STORAGE["密钥体系与本地持久化层"]
+            VAULT["AES-256-GCM 行级加密引擎 (AAD 绑定 / Argon2id / 在线 key rotate)"]
+            KEY[("/etc/obx/master.key (0400)")]
+            CFG[("/etc/obx/config.yaml (0600)")]
+            DB[("SQLite WAL (/var/lib/obx/obx.db)")]
+        end
     end
 
-    OBXD --> AUTH
-    OBXD --> VAULT
-    OBXD --> ADAPT
-    OBXD --> PTY
-    OBXD --> XFER
-    OBXD --> SYNC
-    AUTH --> STORE
-    VAULT --> KEY[("/etc/obx/master.key (0400)")]
-    VAULT --> STORE
-    XFER --> STORE
+    subgraph SANDBOX["_obxrunner 低权隔离执行沙箱 (nologin / 无 sudo)"]
+        OBCLI_PTY["多版本 obclient (交互式: 匿名 unlink fd /dev/fd/3 传密 + --local-infile=0 / --sandbox)"]
+        OBCLI_BATCH["obclient -B --quick 管道 (Oracle 批处理: 0600 临时 my.cnf + stdin 传 SQL + Setpgid)"]
+        OBDUMP["多版本 obdumper / obloader (自动探测 JAVA_HOME / 私有工作区 / 0700 自适应暂存)"]
+    end
 
-    PTY -->|"匿名 fd 传密 + PTY 桥接"| OBCLI["多版本 obclient"]
-    XFER -->|"隔离工作目录 / 降权调度"| OBDUMP["多版本 obdumper / obloader"]
-    ADAPT -->|"SQL 建租户 / 建账号 / 巡检"| OBP["OBProxy / OBServer (2.x / 3.x / 4.x)"]
-    OBCLI --> OBP
+    subgraph EXTERNAL["外部受管系统"]
+        OBP["OBProxy / OBServer (OB 2.x / 3.x / 4.x | MySQL & Oracle 模式)"]
+        OCP["OCP OpenAPI (V4.1+ / V4.5 | 只读发现 + 建租户写凭证 | AK/SK HMACSHA1 / Basic)"]
+    end
+
+    OBXD_ENTRY --> CTRL
+    CTRL --> ENGINE
+    CTRL --> ACCESS
+    CTRL --> STORAGE
+
+    ENGINE --> SESSION
+    ENGINE --> STORAGE
+    ACCESS --> GUARD
+    ACCESS --> STORAGE
+
+    VAULT --> KEY
+    VAULT --> DB
+    POLICY --> DB
+    POLICY --> CFG
+    GUARD --> DB
+
+    SESSION -->|"MySQL 模式: go-sql-driver/mysql 单连接直连"| OBP
+    SESSION -->|"Oracle 模式: 透明路由零 CGO"| OBCLI_BATCH
+    PTY -->|"匿名 fd 传密 + PTY 桥接"| OBCLI_PTY
+    TRANSFER -->|"轻量快导: 流式游标直出 5 种格式"| SESSION
+    TRANSFER -->|"专业导数: 降权隔离 + 保守 --thread/--mem"| OBDUMP
+
+    OBCLI_PTY --> OBP
+    OBCLI_BATCH --> OBP
     OBDUMP --> OBP
-    SYNC -->|"HTTP + AK/SK (HMACSHA1)"| OCP["OCP 平台 OpenAPI"]
+    ONBOARD -->|"只读凭证 + 429 退避"| OCP
+    PROVISION -->|"写凭证建租户 + 异步轮询"| OCP
+```
+
+#### 2.2.2 零明文连库与安全导数链路时序
+
+```mermaid
+sequenceDiagram
+    participant User as obx 客户端
+    participant Daemon as obxd 守护进程
+    participant Vault as Vault 与 SQLite
+    participant Runner as _obxrunner 子进程
+    participant OB as OBProxy / OBServer
+
+    User->>Daemon: 经 UDS 发起连库或导数请求
+    Daemon->>Daemon: SO_PEERCRED 提取内核 UID/GID 并校验 RBAC / Vault 门禁 / obx guard 闸门与冷却状态
+    Daemon->>Vault: 按需瞬时解密单条目标凭据
+
+    alt 交互式免密连库 (obx conn)
+        Daemon->>Runner: 创建一次性 my.cnf 并立即 unlink，通过 /dev/fd/3 降权拉起 obclient (prod 只读注入只读与弱读设置)
+        Runner->>OB: 建立会话连接并返回首包输出
+        Runner-->>Daemon: 返回真实首包输出 (或触发短定时兜底)
+        Daemon->>Daemon: 立即全 0 覆写并 Truncate(0) 擦除凭据 fd，同时清零内存明文
+        User<-->Daemon: 全双工 PTY 交互与 SIGWINCH 同步 (支持空闲超时与断连强杀进程组)
+        Daemon<-->Runner: 伪终端流量桥接
+        Daemon->>Vault: 会话结束记录耗时与 audit_logs
+    else 安全导数与导入 (obx dump / load)
+        Daemon->>Daemon: 执行两道预检 (对象权限 + 路径隔离 + 双分区水位 + 角色配额)
+        alt 轻量快导
+            Daemon->>OB: 经 ob.OpenSession 只读/弱读流式查询并写字节/水位保护文件
+        else 专业导数 (obdumper / obloader)
+            Daemon->>Runner: 在私有隔离工作目录降权拉起工具 (0700 家目录自动启用暂存区)
+            Runner->>OB: 执行受控并发与内存封顶的导出或导入
+            Daemon->>Daemon: 1.5s Watchdog 持续巡检体积与磁盘水位 (超限中止并清理半成品)
+        end
+        Daemon->>Daemon: 任务完成后移交输出并 chown 给发起 OS 用户
+        Daemon->>Vault: 更新任务状态并写入脱敏 audit_logs
+    end
+```
+
+#### 2.2.3 生产与测试物理隔离部署拓扑
+
+```mermaid
+flowchart LR
+    subgraph PROD_ZONE["生产隔离域 (env: prod)"]
+        subgraph PROD_BOX["生产跳板机 (独立部署)"]
+            P_USERS["OS 角色: root(admin) / obuser(operator) / view(viewer)"]
+            P_BIN["obx (0755) + obxd (0700, systemd)"]
+            P_FS["隔离目录: /etc/obx (0700) | /var/lib/obx (0750 root:_obxrunner) | /proc hidepid=2"]
+            P_POLICY["强管控: Vault 4 组默认全开 / viewer 强制弱读 / 禁止未纳管手输密码 / 默认禁 operator 导入"]
+        end
+        P_TARGET["生产 OCP + 生产 OB 集群"]
+        PROD_BOX <-->|"生产网段受控接入"| P_TARGET
+    end
+
+    subgraph TEST_ZONE["测试隔离域 (env: test)"]
+        subgraph TEST_BOX["测试跳板机 (独立部署)"]
+            T_USERS["OS 角色: root(admin) / obtest(operator)"]
+            T_BIN["obx (0755) + obxd (0700, systemd)"]
+            T_FS["独立元库与主密钥: /etc/obx/master.key + /var/lib/obx/obx.db"]
+            T_POLICY["开发友好: 默认强一致读 / 允许未纳管临时输密 / 开放 obtest 导入 / 宽松并发配额"]
+        end
+        T_TARGET["测试 OCP + 测试 OB 集群"]
+        TEST_BOX <-->|"测试网段受控接入"| T_TARGET
+    end
+
+    PROD_ZONE x--x|"物理隔离: 不共享元库/主密钥/凭证 (仅支持脱敏 YAML/Excel 基线与角色模板离线迁移)"| TEST_ZONE
 ```
 
 ### 2.3 双适配层设计（跨版本 & 双模式）
