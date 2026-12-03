@@ -52,81 +52,9 @@
 
 #### 2.2.1 总体分层与核心引擎架构
 
-```mermaid
-flowchart TD
-    U_ADMIN["管理员 (root -> admin)"] --> OBX["obx 非特权客户端 (Cobra CLI / Inline TUI / Shell 降级 / fzf 检索)"]
-    U_OP["运维/开发 (obuser / obtest -> operator)"] --> OBX
-    U_VIEW["只读用户 (view -> viewer)"] --> OBX
+系统采用标准横向六层架构配合双侧纵贯治理支柱：`obx` 客户端与 `obxd` 守护进程通过 `UDS + SO_PEERCRED` 物理隔离，所有业务引擎经由统一的 `ob.OpenSession` 双适配层和 `_obxrunner` 低权沙箱访问 OceanBase 与 OCP 平台，安全治理与连接护栏纵贯全链路。
 
-    OBX <-->|"Unix Domain Socket (/run/obx/obxd.sock) + SO_PEERCRED 内核鉴权"| OBXD_ENTRY["obxd 特权守护进程 (root / HTTP-over-UDS & PTY 升级流)"]
-
-    subgraph OBXD_CORE["obxd 核心服务层"]
-        subgraph CTRL["安全鉴权与策略控制面"]
-            AUTH["三级 RBAC 与动态裁剪 / 不可篡改审计"]
-            VPOLICY["4 组分级 Vault 门禁 (reveal / secret_mutate / remote_change / local_admin)"]
-            GUARD["生产连接护栏 (obx guard: 跨用户并发闸门 / auth_circuit_breakers 冷却熔断)"]
-            POLICY["在线策略单源管理 (transfer-policy / secret policy / guard policy)"]
-        end
-
-        subgraph ENGINE["核心运维业务引擎"]
-            ONBOARD["资产同步与三层纳管引擎 (OCP 读写双凭证 / 5 类候选密码池 / obx filter 过滤治理)"]
-            PROVISION["租户标准化部署引擎 (provision_jobs 状态机 / 四道续跑护栏 / 角色模板 / 双交付单)"]
-            BASELINE["版本化基线与巡检修复引擎 (标杆抓取 / 语义 Diff / EDIT_LEVEL 分级修复)"]
-            TRANSFER["双引擎安全导数与任务中心 (纯 Go 轻量快导 + 多版本 obdumper/obloader + Watchdog 防爆盘)"]
-        end
-
-        subgraph ACCESS["统一数据库访问与会话托管层 (零 CGO)"]
-            SESSION["ob.OpenSession 双适配层 (OB 2.x/3.x/4.x 版本适配 + MySQL/Oracle 方言 + prod 弱读)"]
-            PTY["ptyrunner 伪终端桥接器 (SIGWINCH 同步 / 空闲超时与断连进程组回收)"]
-        end
-
-        subgraph STORAGE["密钥体系与本地持久化层"]
-            VAULT["AES-256-GCM 行级加密引擎 (AAD 绑定 / Argon2id / 在线 key rotate)"]
-            KEY[("/etc/obx/master.key (0400)")]
-            CFG[("/etc/obx/config.yaml (0600)")]
-            DB[("SQLite WAL (/var/lib/obx/obx.db)")]
-        end
-    end
-
-    subgraph SANDBOX["_obxrunner 低权隔离执行沙箱 (nologin / 无 sudo)"]
-        OBCLI_PTY["多版本 obclient (交互式: 匿名 unlink fd /dev/fd/3 传密 + --local-infile=0 / --sandbox)"]
-        OBCLI_BATCH["obclient -B --quick 管道 (Oracle 批处理: 0600 临时 my.cnf + stdin 传 SQL + Setpgid)"]
-        OBDUMP["多版本 obdumper / obloader (自动探测 JAVA_HOME / 私有工作区 / 0700 自适应暂存)"]
-    end
-
-    subgraph EXTERNAL["外部受管系统"]
-        OBP["OBProxy / OBServer (OB 2.x / 3.x / 4.x | MySQL & Oracle 模式)"]
-        OCP["OCP OpenAPI (V4.1+ / V4.5 | 只读发现 + 建租户写凭证 | AK/SK HMACSHA1 / Basic)"]
-    end
-
-    OBXD_ENTRY --> CTRL
-    CTRL --> ENGINE
-    CTRL --> ACCESS
-    CTRL --> STORAGE
-
-    ENGINE --> SESSION
-    ENGINE --> STORAGE
-    ACCESS --> GUARD
-    ACCESS --> STORAGE
-
-    VAULT --> KEY
-    VAULT --> DB
-    POLICY --> DB
-    POLICY --> CFG
-    GUARD --> DB
-
-    SESSION -->|"MySQL 模式: go-sql-driver/mysql 单连接直连"| OBP
-    SESSION -->|"Oracle 模式: 透明路由零 CGO"| OBCLI_BATCH
-    PTY -->|"匿名 fd 传密 + PTY 桥接"| OBCLI_PTY
-    TRANSFER -->|"轻量快导: 流式游标直出 5 种格式"| SESSION
-    TRANSFER -->|"专业导数: 降权隔离 + 保守 --thread/--mem"| OBDUMP
-
-    OBCLI_PTY --> OBP
-    OBCLI_BATCH --> OBP
-    OBDUMP --> OBP
-    ONBOARD -->|"只读凭证 + 429 退避"| OCP
-    PROVISION -->|"写凭证建租户 + 异步轮询"| OCP
-```
+![obx / obxd 系统分层技术架构图](assets/architecture-layered.svg)
 
 #### 2.2.2 零明文连库与安全导数链路时序
 
@@ -253,7 +181,9 @@ obtool/
 │   └── obxd.service            # systemd 单元文件与目录初始化脚本
 ├── devlab/                     # 3 容器 Docker 离线仿真实验室（obsim + test/prod 跳板机与 E2E 矩阵）
 └── docs/
-    └── DESIGN.md               # 本文档
+    ├── assets/
+    │   └── architecture-layered.svg  # 系统分层技术架构图（矢量 SVG）
+    └── DESIGN.md                     # 本文档
 ```
 
 ---
