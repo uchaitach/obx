@@ -402,7 +402,7 @@ func runInitSteps(
 			if isStepDone(steps, key) {
 				continue
 			}
-			q := fmt.Sprintf("CREATE DATABASE IF NOT EXISTS `%s` DEFAULT CHARACTER SET %s", dbName, plan.Charset)
+			q := buildCreateDatabaseSQL(dbName, plan.Charset, plan.Collation)
 			if _, err := conn.ExecContext(ctx, q); err != nil {
 				recordFail(key, err)
 				continue

@@ -771,27 +771,49 @@ docker exec obx-lab-prod obx --non-interactive baseline delete custom-4.3-mysql 
 docker exec obx-lab-prod obx --non-interactive baseline delete custom-4.4-oracle-htap >/dev/null
 pass "9.1 数据库化角色模板(按类预存密)、Excel/CSV 与 SQL/k=v 批量导入导出及原子校验通过"
 
-# 9.2 Primary Zone 双主 Zone 均衡推荐 + OB 4.2 MySQL (不传 workload 与 loadType) 完整建租户 + 双交付单安全边界
+# 9.2 Primary Zone 双主 Zone 均衡推荐 + OB 4.2 MySQL (字符序 / --no-baseline / 不传 loadType) 完整建租户 + 双交付单安全边界
 meta_42="$(docker exec obx-lab-prod obuds GET '/v1/provision/meta?cluster=aptv4')"
 assert_contains "$meta_42" '"ocp_admin_configured":true' "provision meta 应标记管理凭证已配置"
 assert_contains "$meta_42" '"supports_load_type":false' "OB 4.2 集群不应启用 loadType"
 assert_contains "$meta_42" '"primary_zone":"zone2;zone1","recommended":true' "Primary Zone 应按 zone1/zone2 业务租户数均衡置顶推荐 zone2;zone1"
 
+# 验证字符序/字符集非法组合拦截与显式跳过标志
+if docker exec obx-lab-prod obx --non-interactive tenant create \
+     --cluster aptv4 --name t_bad_col --mode mysql --unit-spec 4C16G \
+     --charset gbk --collation utf8mb4_bin --dry-run >/dev/null 2>&1; then
+  fail "字符集 gbk 与字符序 utf8mb4_bin 不匹配时必须报错"
+fi
+if docker exec obx-lab-prod obx --non-interactive tenant create \
+     --cluster aptv4 --name t_bad_ora --mode oracle --unit-spec 4C16G \
+     --charset utf8mb4 --collation utf8mb4_bin --dry-run >/dev/null 2>&1; then
+  fail "Oracle 模式传 --collation 时必须报错"
+fi
+
 dry_42="$(docker exec obx-lab-prod obx --non-interactive tenant create \
   --cluster aptv4 --name t_std_42 --system 核心清算系统 --mode mysql \
-  --unit-spec 4C16G --biz-dbs db_clear,db_settle --biz-users clear_rw,settle_rw \
+  --unit-spec 4C16G --charset utf8mb4 --collation utf8mb4_bin \
+  --biz-dbs db_clear,db_settle --biz-users clear_rw,settle_rw \
   --admin-pwd-strategy vault_preset --admin-pwd-preset admin_default --dry-run)"
 assert_contains "$dry_42" "Dry-Run 部署确认卡片" "Dry-Run 应输出部署确认卡片"
 assert_contains "$dry_42" "PrimaryZone=zone2;zone1" "未传 primary-zone 时应自动采用均衡推荐值 zone2;zone1"
+assert_contains "$dry_42" "utf8mb4 / utf8mb4_bin" "Dry-Run 卡片应展示显式指定的字符序 utf8mb4_bin"
 assert_contains "$dry_42" "SELECT ON *.*" "MySQL 业务用户应默认包含全租户只读权限"
 assert_not_contains "$dry_42" "FixedAdm#2026" "Dry-Run 卡片绝不能输出明文密码"
 
+dry_42_nobase="$(docker exec obx-lab-prod obx --non-interactive tenant create \
+  --cluster aptv4 --name t_std_nobase --mode mysql --unit-spec 4C16G \
+  --no-baseline --dry-run)"
+assert_contains "$dry_42_nobase" "基线=(暂不套用)" "--no-baseline 时 Dry-Run 应显示基线=(暂不套用)"
+assert_contains "$dry_42_nobase" "参数 0 项, 变量 0 项" "--no-baseline 时不应再回填默认基线"
+
 cr_42="$(docker exec obx-lab-prod obx --non-interactive tenant create \
   --cluster aptv4 --name t_std_42 --system 核心清算系统 --mode mysql \
-  --unit-spec 4C16G --biz-dbs db_clear,db_settle --biz-users clear_rw,settle_rw \
-  --admin-pwd-strategy vault_preset --admin-pwd-preset admin_default)"
+  --unit-spec 4C16G --charset utf8mb4 --collation utf8mb4_bin \
+  --biz-dbs db_clear,db_settle --biz-users clear_rw,settle_rw \
+  --admin-pwd-strategy vault_preset --admin-pwd-preset admin_default --verbose)"
 assert_contains "$cr_42" "[阶段 1/2] OCP 创建租户本体" "应输出简洁分区进度流阶段 1"
 assert_contains "$cr_42" "[阶段 2/2] 租户内标准化初始化" "应输出简洁分区进度流阶段 2"
+assert_contains "$cr_42" "COLLATE utf8mb4_bin" "MySQL 建业务库语句应显式携带 COLLATE utf8mb4_bin"
 assert_contains "$cr_42" "【交付信息 · 给安全部门】" "应输出安全部门交付单"
 assert_contains "$cr_42" "【交付信息 · 给研发人员】" "应输出研发人员交付单"
 
@@ -819,21 +841,27 @@ std_biz_exec="$(docker exec obx-lab-prod obx --non-interactive exec aptv4/t_std_
 assert_contains "$std_biz_exec" "4.2.5.3" "新创建的随机密码业务账号应可直接免密执行 SQL"
 std_ro_exec="$(docker exec obx-lab-prod obx --non-interactive exec aptv4/t_std_42 -u ro_t_std_42 -e 'SELECT VERSION()')"
 assert_contains "$std_ro_exec" "4.2.5.3" "按类预存密码创建的只读账号应可直接免密执行 SQL"
-pass "9.2 OB 4.2 MySQL TP 标准化创建(PrimaryZone均衡/无loadType/双交付单安全边界)验证通过"
+pass "9.2 OB 4.2 MySQL TP 标准化创建(字符序/no-baseline/PrimaryZone均衡/双交付单安全边界)验证通过"
 
-# 9.3 OB 4.3 Oracle (带显式 loadType=OLAP) + 阶段二故障注入 + obx tenant resume 断点续跑闭环
+# 9.3 OB 4.3 Oracle (--no-load-type Dry-Run + 显式 loadType=OLAP + 阶段二故障注入返回 job_id + resume)
+dry_43_nolt="$(docker exec obx-lab-prod obx --non-interactive tenant create \
+  --cluster apv4 --name t_ora_nolt --mode oracle --unit-spec 8C32G --no-load-type --dry-run)"
+assert_contains "$dry_43_nolt" "OCP loadType : (不传)" "OB 4.3 传 --no-load-type 时 Dry-Run 应显示 (不传)"
+assert_contains "$dry_43_nolt" "(OCP默认)" "Oracle 模式 Dry-Run 应标识字符序为 (OCP默认)"
+
 curl -sf -X POST http://127.0.0.1:18080/_sim/inject-param-fail -d '{"match":"undo_retention"}' >/dev/null
-if docker exec obx-lab-prod obx --non-interactive tenant create \
-     --cluster apv4 --name t_ora_ap --system 报表分析系统 --mode oracle --load-type OLAP \
-     --unit-spec 8C32G --biz-users RPT_APP \
-     --admin-pwd-strategy vault_preset --admin-pwd-preset admin_default >/dev/null 2>&1; then
-  fail "注入阶段二参数失败时，建租户应返回错误并保留失败任务供续跑"
-fi
+fail_43_out="$(docker exec obx-lab-prod obx --non-interactive tenant create \
+  --cluster apv4 --name t_ora_ap --system 报表分析系统 --mode oracle --load-type OLAP \
+  --unit-spec 8C32G --biz-users RPT_APP \
+  --admin-pwd-strategy vault_preset --admin-pwd-preset admin_default 2>&1)" && fail "注入阶段二参数失败时，建租户应返回错误并保留失败任务供续跑"
+assert_contains "$fail_43_out" "obx tenant resume" "阶段二失败报错应直接包含续跑命令与任务号"
+
 jobs_list="$(docker exec obx-lab-prod obx --non-interactive tenant jobs)"
 assert_contains "$jobs_list" "apv4/t_ora_ap" "失败任务应记录在 provision_jobs 列表"
 assert_contains "$jobs_list" "failed" "任务状态应为 failed"
 fail_job_id="$(printf '%s\n' "$jobs_list" | awk '!found && /apv4\/t_ora_ap/{print $1; found=1}')"
 [ -n "$fail_job_id" ] || fail "未能提取待续跑任务 ID"
+assert_contains "$fail_43_out" "$fail_job_id" "阶段二失败报错应包含真实任务编号 $fail_job_id"
 
 res_43="$(docker exec obx-lab-prod obx --non-interactive tenant resume "$fail_job_id")"
 assert_contains "$res_43" "loadType=OLAP" "OB 4.3 AP 场景应联动 OCP loadType=OLAP"
@@ -841,9 +869,9 @@ assert_contains "$res_43" "状态: completed" "断点续跑后任务状态应转
 assert_contains "$res_43" "RPT_APP@t_ora_ap#apv4" "续跑完成后应输出 Oracle 业务用户交付信息"
 ora_ap_exec="$(docker exec obx-lab-prod obx --non-interactive exec apv4/t_ora_ap -u RPT_APP -e 'SELECT VERSION()')"
 assert_contains "$ora_ap_exec" "4.3.5.3" "续跑完成的 Oracle AP 租户业务账号应可直接免密连库"
-pass "9.3 OB 4.3 Oracle AP (loadType=OLAP) 故障注入与 obx tenant resume 断点续跑通过"
+pass "9.3 OB 4.3 Oracle AP (no-load-type/loadType=OLAP/失败直出job_id) 故障注入与 obx tenant resume 断点续跑通过"
 
-# 9.4 真实 PTY 验证新增交互菜单 (obx baseline / obx template / obx tenant create) 零 Panic
+# 9.4 真实 PTY 验证新增交互菜单与建租户向导字符序/逐级Esc回退零 Panic
 docker exec obx-lab-prod obpty --timeout 12s \
   --step "wait:参数与变量基线管理" \
   --step "key:esc" \
@@ -856,12 +884,32 @@ docker exec obx-lab-prod obpty --timeout 12s \
   --step "wait-exit:0" \
   -- obx template
 
-docker exec obx-lab-prod obpty --timeout 12s \
+docker exec obx-lab-prod obpty --timeout 20s \
+  --step "wait:选择目标集群" \
+  --step "key:enter" \
+  --step "wait:选择租户兼容模式" \
+  --step "key:enter" \
+  --step "wait:选择 OCP Unit 规格" \
+  --step "key:enter" \
+  --step "wait:选择 Primary Zone" \
+  --step "key:enter" \
+  --step "wait:选择租户字符集" \
+  --step "key:enter" \
+  --step "wait:选择 MySQL 字符序" \
+  --step "key:esc" \
+  --step "wait:选择租户字符集" \
+  --step "key:esc" \
+  --step "wait:选择 Primary Zone" \
+  --step "key:esc" \
+  --step "wait:选择 OCP Unit 规格" \
+  --step "key:esc" \
+  --step "wait:选择租户兼容模式" \
+  --step "key:esc" \
   --step "wait:选择目标集群" \
   --step "key:esc" \
   --step "wait-exit:0" \
   -- obx tenant create
-pass "9.4 真实 PTY 驱动建租户向导、基线与角色模板交互菜单零 Panic 通过"
+pass "9.4 真实 PTY 驱动建租户向导(含字符序与逐级 Esc 回退)、基线与角色模板交互菜单零 Panic 通过"
 
 # ==============================================================================
 step "10. 多版本工具健康检查、YAML 模板安全校验、下线删除与无损升级"

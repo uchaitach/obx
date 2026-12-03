@@ -120,19 +120,29 @@ func filterOptions(opts []Option, query string) []Option {
 
 // SelectOne renders a 2-column (Label + Detail) inline selector with exact display-width alignment.
 func SelectOne(title, subtitle string, opts []Option, searchable bool) (*Option, error) {
-	return SelectTable(title, subtitle, nil, opts, searchable)
+	return SelectTableDefault(title, subtitle, nil, opts, searchable, "")
+}
+
+// SelectOneDefault renders a 2-column inline selector and pre-positions the cursor on defaultID if present.
+func SelectOneDefault(title, subtitle string, opts []Option, searchable bool, defaultID string) (*Option, error) {
+	return SelectTableDefault(title, subtitle, nil, opts, searchable, defaultID)
 }
 
 // SelectTable renders a multi-column aligned inline table selector (or pure Shell fallback).
 // Returns (nil, nil) if the user cancels / goes back via Esc/q/0.
 func SelectTable(title, subtitle string, headers []string, opts []Option, searchable bool) (*Option, error) {
+	return SelectTableDefault(title, subtitle, headers, opts, searchable, "")
+}
+
+// SelectTableDefault renders a multi-column aligned inline table selector with optional defaultID pre-selection.
+func SelectTableDefault(title, subtitle string, headers []string, opts []Option, searchable bool, defaultID string) (*Option, error) {
 	if len(opts) == 0 {
 		return nil, nil
 	}
 	if IsShellMode() {
-		return selectTableShell(os.Stdin, os.Stderr, title, subtitle, headers, opts, searchable)
+		return selectTableShellDefault(os.Stdin, os.Stderr, title, subtitle, headers, opts, searchable, defaultID)
 	}
-	return selectTableTUI(title, subtitle, headers, opts, searchable)
+	return selectTableTUIDefault(title, subtitle, headers, opts, searchable, defaultID)
 }
 
 func computeSelectorLayout(headers []string, opts []Option, maxRowWidth int, withNumPrefix bool) (isTable bool, colWidths []int, labelWidth int) {
@@ -187,10 +197,14 @@ func computeSelectorLayout(headers []string, opts []Option, maxRowWidth int, wit
 }
 
 func selectOneShell(in io.Reader, out io.Writer, title, subtitle string, opts []Option, searchable bool) (*Option, error) {
-	return selectTableShell(in, out, title, subtitle, nil, opts, searchable)
+	return selectTableShellDefault(in, out, title, subtitle, nil, opts, searchable, "")
 }
 
 func selectTableShell(in io.Reader, out io.Writer, title, subtitle string, headers []string, opts []Option, searchable bool) (*Option, error) {
+	return selectTableShellDefault(in, out, title, subtitle, headers, opts, searchable, "")
+}
+
+func selectTableShellDefault(in io.Reader, out io.Writer, title, subtitle string, headers []string, opts []Option, searchable bool, defaultID string) (*Option, error) {
 	reader := bufio.NewReader(in)
 	query := ""
 	termW := TerminalWidth()
@@ -246,10 +260,24 @@ func selectTableShell(in io.Reader, out io.Writer, title, subtitle string, heade
 				}
 			}
 		}
+		defaultIdx := -1
+		if defaultID != "" {
+			for i, o := range visible {
+				if o.ID == defaultID {
+					defaultIdx = i
+					break
+				}
+			}
+		}
 		fmt.Fprintln(out, "   0) 返回 / 退出")
-		if searchable {
+		switch {
+		case defaultIdx >= 0 && searchable:
+			fmt.Fprintf(out, "请输入编号 [默认 %d] (或输入关键字筛选，0/q 返回): ", defaultIdx+1)
+		case defaultIdx >= 0:
+			fmt.Fprintf(out, "请输入编号 [默认 %d] (0/q 返回): ", defaultIdx+1)
+		case searchable:
 			fmt.Fprint(out, "请输入编号 (或输入关键字筛选，0/q 返回): ")
-		} else {
+		default:
 			fmt.Fprint(out, "请输入编号 (0/q 返回): ")
 		}
 		line, err := reader.ReadString('\n')
@@ -257,7 +285,14 @@ func selectTableShell(in io.Reader, out io.Writer, title, subtitle string, heade
 			return nil, nil
 		}
 		ans := strings.TrimSpace(line)
-		if ans == "" || ans == "0" || strings.EqualFold(ans, "q") || strings.EqualFold(ans, "quit") || strings.EqualFold(ans, "back") {
+		if ans == "" {
+			if defaultIdx >= 0 {
+				chosen := visible[defaultIdx]
+				return &chosen, nil
+			}
+			return nil, nil
+		}
+		if ans == "0" || strings.EqualFold(ans, "q") || strings.EqualFold(ans, "quit") || strings.EqualFold(ans, "back") {
 			return nil, nil
 		}
 		if idx, convErr := strconv.Atoi(ans); convErr == nil {
@@ -298,13 +333,17 @@ type selectorModel struct {
 }
 
 func newSelectorModel(title, subtitle string, headers []string, opts []Option, searchable bool) selectorModel {
+	return newSelectorModelDefault(title, subtitle, headers, opts, searchable, "")
+}
+
+func newSelectorModelDefault(title, subtitle string, headers []string, opts []Option, searchable bool, defaultID string) selectorModel {
 	ti := textinput.New()
 	ti.Placeholder = "输入关键字实时过滤..."
 	// Leave ti.Width = 0 to avoid bubbles v0.20.0 placeholderView slice panic with multi-cell CJK text.
 	if searchable {
 		ti.Focus()
 	}
-	return selectorModel{
+	m := selectorModel{
 		title:      title,
 		subtitle:   subtitle,
 		headers:    headers,
@@ -315,6 +354,16 @@ func newSelectorModel(title, subtitle string, headers []string, opts []Option, s
 		width:      TerminalWidth(),
 		height:     TerminalHeight(),
 	}
+	if defaultID != "" {
+		for i, o := range m.filtered {
+			if o.ID == defaultID {
+				m.cursor = i
+				m.ensureVisible(m.pageSize())
+				break
+			}
+		}
+	}
+	return m
 }
 
 func (m selectorModel) pageSize() int {
@@ -586,7 +635,11 @@ func (m selectorModel) View() string {
 }
 
 func selectTableTUI(title, subtitle string, headers []string, opts []Option, searchable bool) (*Option, error) {
-	m := newSelectorModel(title, subtitle, headers, opts, searchable)
+	return selectTableTUIDefault(title, subtitle, headers, opts, searchable, "")
+}
+
+func selectTableTUIDefault(title, subtitle string, headers []string, opts []Option, searchable bool, defaultID string) (*Option, error) {
+	m := newSelectorModelDefault(title, subtitle, headers, opts, searchable, defaultID)
 	fm, err := tea.NewProgram(m).Run()
 	if err != nil {
 		return nil, err

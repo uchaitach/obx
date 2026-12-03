@@ -16,6 +16,32 @@ func askPassword(title, subtitle string) (string, bool, error) {
 	return tui.PromptPassword(title, subtitle, "")
 }
 
+func askPasswordValidated(title, subtitle string, validate func(string) error) (string, bool, error) {
+	return tui.PromptPasswordValidated(title, subtitle, "", validate)
+}
+
+func askPasswordConfirmed(title, subtitle string) (string, bool, error) {
+	for {
+		first, cancelled, err := askPasswordValidated(title, subtitle, validateNonEmpty("密码"))
+		if err != nil || cancelled {
+			return "", true, err
+		}
+		second, cancelled, err := askPasswordValidated("再次输入确认密码", "需与上次输入一致（按 Esc 重新输入密码）", func(s string) error {
+			if s != first {
+				return fmt.Errorf("两次输入的密码不一致，请重试或按 Esc 重输首遍密码")
+			}
+			return nil
+		})
+		if err != nil {
+			return "", true, err
+		}
+		if cancelled {
+			continue
+		}
+		return second, false, nil
+	}
+}
+
 func askConfirm(title, subtitle string, defaultYes bool) (bool, bool, error) {
 	return tui.PromptConfirm(title, subtitle, defaultYes)
 }

@@ -11,13 +11,84 @@ import (
 )
 
 var validIdentRe = regexp.MustCompile(`^[A-Za-z][A-Za-z0-9_]{0,63}$`)
+var validCollationRe = regexp.MustCompile(`^[a-z0-9_]+$`)
 
-func validateIdent(kind, val string) error {
+var supportedCharsets = []string{"utf8mb4", "gbk", "gb18030"}
+
+var presetCollationsByCharset = map[string][]string{
+	"utf8mb4": {"utf8mb4_general_ci", "utf8mb4_bin", "utf8mb4_unicode_ci", "utf8mb4_0900_ai_ci"},
+	"gbk":     {"gbk_chinese_ci", "gbk_bin"},
+	"gb18030": {"gb18030_chinese_ci", "gb18030_bin"},
+}
+
+// ValidateIdentifier 校验租户名、业务库名或用户名的标识符规范。
+func ValidateIdentifier(kind, val string) error {
 	val = strings.TrimSpace(val)
 	if !validIdentRe.MatchString(val) {
 		return fmt.Errorf("%s %q 不合法（须以字母开头，仅含字母/数字/下划线且不超过 64 字符）", kind, val)
 	}
 	return nil
+}
+
+// SupportedCharsets 返回租户标准化创建支持的字符集列表。
+func SupportedCharsets() []string {
+	return append([]string(nil), supportedCharsets...)
+}
+
+// PresetCollations 返回指定字符集对应的常用 MySQL 字符序列表（首项为推荐默认）。
+func PresetCollations(charset string) []string {
+	cs := strings.ToLower(strings.TrimSpace(charset))
+	cols := presetCollationsByCharset[cs]
+	return append([]string(nil), cols...)
+}
+
+// DefaultCollation 返回指定兼容模式与字符集对应的默认字符序（Oracle 返回空字符串）。
+func DefaultCollation(compatMode, charset string) string {
+	if strings.EqualFold(strings.TrimSpace(compatMode), "oracle") {
+		return ""
+	}
+	cols := PresetCollations(charset)
+	if len(cols) > 0 {
+		return cols[0]
+	}
+	return ""
+}
+
+// ValidateCharsetCollation 校验并规范化兼容模式下的字符集与字符序组合。
+func ValidateCharsetCollation(compatMode, charset, collation string) (string, string, error) {
+	mode := strings.ToLower(strings.TrimSpace(compatMode))
+	cs := strings.ToLower(strings.TrimSpace(charset))
+	if cs == "" {
+		cs = "utf8mb4"
+	}
+	supported := false
+	for _, item := range supportedCharsets {
+		if cs == item {
+			supported = true
+			break
+		}
+	}
+	if !supported {
+		return "", "", fmt.Errorf("不支持的字符集 %q（仅支持 %s）", cs, strings.Join(supportedCharsets, ", "))
+	}
+
+	col := strings.ToLower(strings.TrimSpace(collation))
+	if mode == "oracle" {
+		if col != "" {
+			return "", "", fmt.Errorf("Oracle 兼容模式不支持指定字符序 %q，请留空由 OCP 自动使用默认配置", collation)
+		}
+		return cs, "", nil
+	}
+	if col == "" {
+		return cs, DefaultCollation(mode, cs), nil
+	}
+	if !validCollationRe.MatchString(col) {
+		return "", "", fmt.Errorf("字符序 %q 不合法（仅支持小写字母、数字和下划线）", collation)
+	}
+	if !strings.HasPrefix(col, cs+"_") {
+		return "", "", fmt.Errorf("字符序 %q 与字符集 %q 不匹配（须以 %s_ 开头）", col, cs, cs)
+	}
+	return cs, col, nil
 }
 
 // BuildPlan validates the provisioning request and generates a plaintext-free dry-run plan + SQL preview.
@@ -29,7 +100,7 @@ func BuildPlan(st *store.Store, cluster store.ClusterRecord, zones []string, req
 	req.UnitSpecName = strings.TrimSpace(req.UnitSpecName)
 	req.PrimaryZone = strings.TrimSpace(req.PrimaryZone)
 
-	if err := validateIdent("租户名", req.TenantName); err != nil {
+	if err := ValidateIdentifier("租户名", req.TenantName); err != nil {
 		return nil, err
 	}
 	if strings.EqualFold(req.TenantName, "sys") {
@@ -81,13 +152,9 @@ func BuildPlan(st *store.Store, cluster store.ClusterRecord, zones []string, req
 		}
 	}
 
-	charset := strings.TrimSpace(req.Charset)
-	if charset == "" {
-		charset = "utf8mb4"
-	}
-	collation := strings.TrimSpace(req.Collation)
-	if collation == "" && req.CompatMode == "mysql" && strings.EqualFold(charset, "utf8mb4") {
-		collation = "utf8mb4_general_ci"
+	charset, collation, err := ValidateCharsetCollation(req.CompatMode, req.Charset, req.Collation)
+	if err != nil {
+		return nil, err
 	}
 
 	// Normalize business databases & business users
@@ -99,7 +166,7 @@ func BuildPlan(st *store.Store, cluster store.ClusterRecord, zones []string, req
 			if db == "" || seenDB[db] {
 				continue
 			}
-			if err := validateIdent("业务库名", db); err != nil {
+			if err := ValidateIdentifier("业务库名", db); err != nil {
 				return nil, err
 			}
 			seenDB[db] = true
@@ -131,7 +198,7 @@ func BuildPlan(st *store.Store, cluster store.ClusterRecord, zones []string, req
 			if req.CompatMode == "oracle" {
 				u = strings.ToUpper(u)
 			}
-			if err := validateIdent("业务用户名", u); err != nil {
+			if err := ValidateIdentifier("业务用户名", u); err != nil {
 				return nil, err
 			}
 			if seenU[strings.ToLower(u)] {
@@ -183,23 +250,31 @@ func BuildPlan(st *store.Store, cluster store.ClusterRecord, zones []string, req
 
 	// Match baseline profile
 	var baseline *protocol.BaselineProfileInfo
-	if strings.TrimSpace(req.BaselineName) != "" {
-		baseline, err = st.GetBaselineProfileByName(strings.TrimSpace(req.BaselineName))
-		if err != nil {
-			return nil, err
-		}
-		if baseline == nil {
-			return nil, fmt.Errorf("基线模板 %q 不存在", req.BaselineName)
-		}
-	} else {
-		baseline, err = st.MatchTenantBaseline(cluster.OBVersion, req.CompatMode, req.WorkloadType)
-		if err != nil {
-			return nil, err
+	if req.SkipBaseline && strings.TrimSpace(req.BaselineName) != "" {
+		return nil, fmt.Errorf("不能同时指定 baseline_name 与 skip_baseline=true")
+	}
+	if !req.SkipBaseline {
+		if strings.TrimSpace(req.BaselineName) != "" {
+			baseline, err = st.GetBaselineProfileByName(strings.TrimSpace(req.BaselineName))
+			if err != nil {
+				return nil, err
+			}
+			if baseline == nil {
+				return nil, fmt.Errorf("基线模板 %q 不存在", req.BaselineName)
+			}
+		} else {
+			baseline, err = st.MatchTenantBaseline(cluster.OBVersion, req.CompatMode, req.WorkloadType)
+			if err != nil {
+				return nil, err
+			}
 		}
 	}
 
 	ocpLoadType := ""
-	if SupportsLoadType(cluster.OBVersion) {
+	if req.SkipLoadType && strings.TrimSpace(req.OCPLoadType) != "" {
+		return nil, fmt.Errorf("不能同时指定 ocp_load_type 与 skip_load_type=true")
+	}
+	if SupportsLoadType(cluster.OBVersion) && !req.SkipLoadType {
 		if strings.TrimSpace(req.OCPLoadType) != "" {
 			ocpLoadType = strings.ToUpper(strings.TrimSpace(req.OCPLoadType))
 		} else if baseline != nil && strings.TrimSpace(baseline.OCPLoadType) != "" {
@@ -233,7 +308,7 @@ func BuildPlan(st *store.Store, cluster store.ClusterRecord, zones []string, req
 	// 2) Business databases (MySQL)
 	if req.CompatMode == "mysql" {
 		for _, dbName := range bizDBs {
-			sqlPreview = append(sqlPreview, fmt.Sprintf("CREATE DATABASE IF NOT EXISTS `%s` DEFAULT CHARACTER SET %s;", dbName, charset))
+			sqlPreview = append(sqlPreview, buildCreateDatabaseSQL(dbName, charset, collation)+";")
 		}
 	}
 
@@ -291,7 +366,7 @@ func BuildPlan(st *store.Store, cluster store.ClusterRecord, zones []string, req
 		if req.CompatMode == "oracle" {
 			uname = strings.ToUpper(uname)
 		}
-		if err := validateIdent("运维账号名("+rt.RoleKey+")", uname); err != nil {
+		if err := ValidateIdentifier("运维账号名("+rt.RoleKey+")", uname); err != nil {
 			return nil, err
 		}
 
@@ -410,4 +485,11 @@ func firstNonEmpty(vals ...string) string {
 
 func escapeSQLQuote(s string) string {
 	return strings.ReplaceAll(s, "'", "''")
+}
+
+func buildCreateDatabaseSQL(dbName, charset, collation string) string {
+	if collation != "" {
+		return fmt.Sprintf("CREATE DATABASE IF NOT EXISTS `%s` DEFAULT CHARACTER SET %s COLLATE %s", dbName, charset, collation)
+	}
+	return fmt.Sprintf("CREATE DATABASE IF NOT EXISTS `%s` DEFAULT CHARACTER SET %s", dbName, charset)
 }

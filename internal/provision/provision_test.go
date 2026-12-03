@@ -413,3 +413,111 @@ func TestResumeFourGuardrails(t *testing.T) {
 		t.Fatalf("expected abandoned error on Resume, got %v", err)
 	}
 }
+
+func TestCharsetCollationValidationAndSkipFlags(t *testing.T) {
+	dir := t.TempDir()
+	st, err := store.Open(filepath.Join(dir, "obx.db"))
+	if err != nil {
+		t.Fatalf("open store: %v", err)
+	}
+	defer st.Close()
+
+	key, err := vault.GenerateMasterKey(filepath.Join(dir, "master.key"))
+	if err != nil {
+		t.Fatalf("gen key: %v", err)
+	}
+	v, err := vault.New(key)
+	if err != nil {
+		t.Fatalf("new vault: %v", err)
+	}
+	defer v.Close()
+
+	if _, err := st.UpsertCluster(store.ClusterRecord{
+		ClusterName: "apv43", SourceType: "ocp", OCPClusterID: 201, OBVersion: "4.3.5.3",
+		OBProxyHost: "127.0.0.1", OBProxyPort: 2883, SysUser: "root",
+	}); err != nil {
+		t.Fatalf("upsert cluster: %v", err)
+	}
+	cl, _ := st.GetClusterByName("apv43")
+
+	// 1) 不再允许 utf8
+	if _, err := BuildPlan(st, *cl, []string{"zone1"}, protocol.ProvisionReq{
+		ClusterName: "apv43", TenantName: "t_utf8", CompatMode: "mysql",
+		UnitSpecName: "4C16G", PrimaryZone: "zone1", Charset: "utf8",
+	}); err == nil {
+		t.Fatalf("expected error on unsupported charset utf8")
+	}
+
+	// 2) MySQL 字符序与字符集前缀不匹配应报错
+	if _, err := BuildPlan(st, *cl, []string{"zone1"}, protocol.ProvisionReq{
+		ClusterName: "apv43", TenantName: "t_badcol", CompatMode: "mysql",
+		UnitSpecName: "4C16G", PrimaryZone: "zone1", Charset: "gbk", Collation: "utf8mb4_bin",
+	}); err == nil {
+		t.Fatalf("expected error on mismatched charset/collation")
+	}
+
+	// 3) Oracle 模式禁止传 collation
+	if _, err := BuildPlan(st, *cl, []string{"zone1"}, protocol.ProvisionReq{
+		ClusterName: "apv43", TenantName: "t_oracol", CompatMode: "oracle",
+		UnitSpecName: "4C16G", PrimaryZone: "zone1", Charset: "gbk", Collation: "gbk_bin",
+	}); err == nil {
+		t.Fatalf("expected error when Oracle mode specifies collation")
+	}
+
+	// 4) MySQL 默认补齐 collation，显式指定 collation 时 CREATE DATABASE SQL 同步带 COLLATE
+	planCustomCol, err := BuildPlan(st, *cl, []string{"zone1"}, protocol.ProvisionReq{
+		ClusterName: "apv43", TenantName: "t_col", CompatMode: "mysql",
+		UnitSpecName: "4C16G", PrimaryZone: "zone1", Charset: "gb18030", Collation: "gb18030_bin",
+		BizDatabases: []string{"app_db"},
+	})
+	if err != nil {
+		t.Fatalf("BuildPlan custom collation failed: %v", err)
+	}
+	if planCustomCol.Charset != "gb18030" || planCustomCol.Collation != "gb18030_bin" {
+		t.Fatalf("unexpected charset/collation: %s/%s", planCustomCol.Charset, planCustomCol.Collation)
+	}
+	previewJoined := strings.Join(planCustomCol.DryRunSQLPreview, "\n")
+	if !strings.Contains(previewJoined, "CREATE DATABASE IF NOT EXISTS `app_db` DEFAULT CHARACTER SET gb18030 COLLATE gb18030_bin;") {
+		t.Fatalf("expected COLLATE in CREATE DATABASE SQL preview, got:\n%s", previewJoined)
+	}
+
+	// 5) SkipBaseline & SkipLoadType 必须阻止自动回填
+	planSkipped, err := BuildPlan(st, *cl, []string{"zone1"}, protocol.ProvisionReq{
+		ClusterName: "apv43", TenantName: "t_skip", CompatMode: "mysql",
+		UnitSpecName: "4C16G", PrimaryZone: "zone1",
+		SkipBaseline: true, SkipLoadType: true,
+	})
+	if err != nil {
+		t.Fatalf("BuildPlan skip flags failed: %v", err)
+	}
+	if planSkipped.BaselineName != "" || len(planSkipped.TenantParams) != 0 || len(planSkipped.GlobalVars) != 0 {
+		t.Fatalf("expected empty baseline when SkipBaseline=true, got %+v", planSkipped)
+	}
+	if planSkipped.OCPLoadType != "" {
+		t.Fatalf("expected empty OCPLoadType when SkipLoadType=true, got %q", planSkipped.OCPLoadType)
+	}
+
+	// 6) Execute 阶段透传 Collation 给 OCP 并在建业务库 SQL 带 COLLATE
+	fOCP := &fakeOCP{}
+	fConn := &fakeSQLConn{}
+	if _, err := Execute(context.Background(), ExecuteInput{
+		Store: st, Vault: v, OCPClient: fOCP, SQLOpener: &fakeSQLOpener{conn: fConn},
+		Cluster: *cl, Zones: []string{"zone1"},
+		Request: protocol.ProvisionReq{
+			ClusterName: "apv43", TenantName: "t_exec_col", CompatMode: "mysql",
+			UnitSpecName: "4C16G", PrimaryZone: "zone1",
+			Charset: "utf8mb4", Collation: "utf8mb4_bin",
+			BizDatabases: []string{"db_col"},
+			SkipBaseline: true, SkipLoadType: true,
+		},
+		PollInterval: time.Millisecond, RouteWaitStep: time.Millisecond,
+	}); err != nil {
+		t.Fatalf("Execute custom collation failed: %v", err)
+	}
+	if fOCP.lastReq.Charset != "utf8mb4" || fOCP.lastReq.Collation != "utf8mb4_bin" || fOCP.lastReq.LoadType != "" {
+		t.Fatalf("unexpected OCP payload: %+v", fOCP.lastReq)
+	}
+	if !strings.Contains(strings.Join(fConn.execed, "\n"), "CREATE DATABASE IF NOT EXISTS `db_col` DEFAULT CHARACTER SET utf8mb4 COLLATE utf8mb4_bin") {
+		t.Fatalf("expected live CREATE DATABASE with COLLATE, got:\n%v", fConn.execed)
+	}
+}

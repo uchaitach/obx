@@ -438,6 +438,12 @@ func (s *Server) handleProvisionMeta(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	pzOpts, zoneCounts := provision.RecommendPrimaryZones(zoneNames, tenants)
+	existingNames := make([]string, 0, len(tenants))
+	for _, t := range tenants {
+		if n := strings.TrimSpace(t.Name); n != "" {
+			existingNames = append(existingNames, n)
+		}
+	}
 	roleTpls, _ := s.st.ListRoleTemplates()
 	baselines, _ := s.st.ListBaselineProfiles("tenant", "", "", "")
 	presets, _ := s.st.ListSecretPresets()
@@ -450,6 +456,7 @@ func (s *Server) handleProvisionMeta(w http.ResponseWriter, r *http.Request) {
 		OCPSourceName:      src.Name,
 		OCPAdminConfigured: src.HasAdminCredential(),
 		Zones:              zones,
+		ExistingTenants:    existingNames,
 		PrimaryZoneOptions: pzOpts,
 		ZoneTenantCounts:   zoneCounts,
 		UnitSpecs:          specs,
@@ -560,10 +567,10 @@ func (s *Server) handleProvisionExecute(w http.ResponseWriter, r *http.Request) 
 			Result:     "failed", ErrorMessage: execErr.Error(),
 		})
 		if resp != nil {
-			// Return structured job info with error message so caller can display failed steps & resume ID
+			errMsg := formatProvisionFailureMessage(resp, execErr)
 			w.Header().Set("Content-Type", "application/json")
 			w.WriteHeader(http.StatusInternalServerError)
-			_ = json.NewEncoder(w).Encode(protocol.ErrorResponse{Error: execErr.Error()})
+			_ = json.NewEncoder(w).Encode(protocol.ErrorResponse{Error: errMsg})
 			return
 		}
 		writeError(w, http.StatusBadRequest, execErr.Error())
@@ -578,6 +585,35 @@ func (s *Server) handleProvisionExecute(w http.ResponseWriter, r *http.Request) 
 		Result:     "success",
 	})
 	writeJSON(w, http.StatusOK, resp)
+}
+
+func formatProvisionFailureMessage(resp *protocol.ProvisionExecResp, execErr error) string {
+	if resp == nil || resp.Job.ID == "" {
+		return execErr.Error()
+	}
+	var b strings.Builder
+	b.WriteString(execErr.Error())
+	b.WriteString(fmt.Sprintf(" (任务编号: %s", resp.Job.ID))
+	var failedParts []string
+	for _, st := range resp.Job.Steps {
+		if st.Status == "failed" {
+			detail := strings.TrimSpace(st.Detail)
+			if detail != "" {
+				failedParts = append(failedParts, fmt.Sprintf("%s: %s", st.StepKey, detail))
+			} else {
+				failedParts = append(failedParts, st.StepKey)
+			}
+		}
+	}
+	if len(failedParts) > 0 {
+		b.WriteString(" | 失败步骤: ")
+		b.WriteString(strings.Join(failedParts, "; "))
+	}
+	if resp.Job.CanResume {
+		b.WriteString(fmt.Sprintf(" | 可执行续跑: obx tenant resume %s", resp.Job.ID))
+	}
+	b.WriteString(")")
+	return b.String()
 }
 
 func (s *Server) handleProvisionJobs(w http.ResponseWriter, r *http.Request) {

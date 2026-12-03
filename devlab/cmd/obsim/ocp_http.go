@@ -344,6 +344,7 @@ func (s *SimState) handleOCPCreateTenant(w http.ResponseWriter, r *http.Request,
 		Name         string `json:"name"`
 		Mode         string `json:"mode"`
 		Charset      string `json:"charset"`
+		Collation    string `json:"collation"`
 		PrimaryZone  string `json:"primaryZone"`
 		Whitelist    string `json:"whitelist"`
 		RootPassword string `json:"rootPassword"`
@@ -383,6 +384,10 @@ func (s *SimState) handleOCPCreateTenant(w http.ResponseWriter, r *http.Request,
 	// Strictly reject loadType on OB < 4.3 to enforce version compatibility
 	if req.LoadType != "" && !strings.HasPrefix(target.OBVersion, "4.3") && !strings.HasPrefix(target.OBVersion, "4.4") {
 		writeJSONResp(w, http.StatusBadRequest, map[string]any{"successful": false, "status": 400, "error": map[string]any{"code": 400, "message": fmt.Sprintf("loadType %q not supported on OB %s", req.LoadType, target.OBVersion)}})
+		return
+	}
+	if strings.EqualFold(req.Mode, "ORACLE") && strings.TrimSpace(req.Collation) != "" {
+		writeJSONResp(w, http.StatusBadRequest, map[string]any{"successful": false, "status": 400, "error": map[string]any{"code": 400, "message": fmt.Sprintf("collation %q not supported in ORACLE mode", req.Collation)}})
 		return
 	}
 	if _, exists := target.Tenants[req.Name]; exists {

@@ -84,17 +84,474 @@ func runProvisionHubMenu(ctx context.Context, cli *client.Client) error {
 	}
 }
 
-// runProvisionWizard implements the 6-step select-first wizard with confirmation-page partial edits.
+type provWizardStep int
+
+const (
+	pwStepCluster provWizardStep = iota
+	pwStepMode
+	pwStepWorkload
+	pwStepUnitSpec
+	pwStepPrimaryZone
+	pwStepCharset
+	pwStepCollation
+	pwStepLoadType
+	pwStepTenantName
+	pwStepSystemAlias
+	pwStepBizDBs
+	pwStepBizUsers
+	pwStepBizPwdStrategy
+	pwStepBizDBMapping
+	pwStepBizPwdInput
+	pwStepAdminPwdStrategy
+	pwStepAdminPwdInput
+	pwStepOpsRoles
+	pwStepOpsPwdInput
+	pwStepBaseline
+	pwStepDryRun
+)
+
+var provWizardOrder = []provWizardStep{
+	pwStepCluster,
+	pwStepMode,
+	pwStepWorkload,
+	pwStepUnitSpec,
+	pwStepPrimaryZone,
+	pwStepCharset,
+	pwStepCollation,
+	pwStepLoadType,
+	pwStepTenantName,
+	pwStepSystemAlias,
+	pwStepBizDBs,
+	pwStepBizUsers,
+	pwStepBizPwdStrategy,
+	pwStepBizDBMapping,
+	pwStepBizPwdInput,
+	pwStepAdminPwdStrategy,
+	pwStepAdminPwdInput,
+	pwStepOpsRoles,
+	pwStepOpsPwdInput,
+	pwStepBaseline,
+	pwStepDryRun,
+}
+
+const (
+	provIDSkip = "__skip__"
+)
+
+type provisionWizardState struct {
+	prof             *protocol.SessionProfile
+	preCluster       string
+	clusters         []protocol.ClusterInfo
+	meta             *protocol.ProvisionMetaResp
+	existingTenants  map[string]string // lower(name) -> original name
+	req              protocol.ProvisionReq
+	bizDBNames       []string
+	bizUsernames     []string
+	bizPwdStrategy   string
+	adminChoiceID    string
+	hasRoleSelection bool
+}
+
+func newProvisionWizardState(prof *protocol.SessionProfile, preCluster string) *provisionWizardState {
+	return &provisionWizardState{
+		prof:            prof,
+		preCluster:      strings.TrimSpace(preCluster),
+		existingTenants: make(map[string]string),
+		req: protocol.ProvisionReq{
+			ClusterName: strings.TrimSpace(preCluster),
+			CompatMode:  "mysql",
+			Charset:     "utf8mb4",
+			Collation:   provision.DefaultCollation("mysql", "utf8mb4"),
+		},
+		bizPwdStrategy: "random",
+	}
+}
+
+func (s *provisionWizardState) applyClusterMeta(meta *protocol.ProvisionMetaResp) {
+	prevCluster := ""
+	if s.meta != nil {
+		prevCluster = s.meta.ClusterName
+	}
+	s.meta = meta
+	s.req.ClusterName = meta.ClusterName
+	s.existingTenants = make(map[string]string, len(meta.ExistingTenants))
+	for _, tn := range meta.ExistingTenants {
+		trimmed := strings.TrimSpace(tn)
+		if trimmed != "" {
+			s.existingTenants[strings.ToLower(trimmed)] = trimmed
+		}
+	}
+	if prevCluster != "" && prevCluster != meta.ClusterName {
+		// 切换集群后，校验/重置依赖目标集群拓扑与版本的值
+		unitValid := false
+		for _, u := range meta.UnitSpecs {
+			if u.Name == s.req.UnitSpecName {
+				unitValid = true
+				break
+			}
+		}
+		if !unitValid {
+			s.req.UnitSpecName = ""
+		}
+		pzValid := false
+		for _, pz := range meta.PrimaryZoneOptions {
+			if pz.PrimaryZone == s.req.PrimaryZone {
+				pzValid = true
+				break
+			}
+		}
+		if !pzValid {
+			s.req.PrimaryZone = ""
+		}
+		if !meta.SupportsLoadType {
+			s.req.OCPLoadType = ""
+			s.req.SkipLoadType = false
+		}
+		if !store.IsVersionAtLeast44(meta.OBVersion) {
+			s.req.WorkloadType = ""
+		}
+		s.req.BaselineName = ""
+		s.req.SkipBaseline = false
+	}
+	if s.req.TenantName != "" {
+		if orig, dup := s.existingTenants[strings.ToLower(s.req.TenantName)]; dup {
+			fmt.Fprintf(os.Stderr, "[!] 提示: 租户名 %q 在目标集群 %s 已存在 (%s)，后续需修改租户名。\n", s.req.TenantName, meta.ClusterName, orig)
+		}
+	}
+}
+
+func (s *provisionWizardState) switchCompatMode(newMode string) {
+	newMode = strings.ToLower(strings.TrimSpace(newMode))
+	if newMode == "" {
+		newMode = "mysql"
+	}
+	changed := s.req.CompatMode != newMode
+	s.req.CompatMode = newMode
+	if newMode == "oracle" {
+		s.req.Collation = ""
+		s.req.BizDatabases = nil
+		s.bizDBNames = nil
+		for i, u := range s.bizUsernames {
+			s.bizUsernames[i] = strings.ToUpper(u)
+		}
+	} else {
+		if s.req.Collation == "" || !strings.HasPrefix(strings.ToLower(s.req.Collation), strings.ToLower(s.req.Charset)+"_") {
+			s.req.Collation = provision.DefaultCollation("mysql", s.req.Charset)
+		}
+		if len(s.bizDBNames) == 0 && s.req.TenantName != "" {
+			s.bizDBNames = []string{s.req.TenantName}
+			s.req.BizDatabases = []string{s.req.TenantName}
+		}
+	}
+	if changed {
+		s.req.BaselineName = ""
+		s.req.SkipBaseline = false
+		s.syncBizUsers()
+	}
+}
+
+func (s *provisionWizardState) switchCharset(newCharset string) {
+	newCharset = strings.ToLower(strings.TrimSpace(newCharset))
+	if newCharset == "" {
+		newCharset = "utf8mb4"
+	}
+	s.req.Charset = newCharset
+	if s.req.CompatMode == "oracle" {
+		s.req.Collation = ""
+		return
+	}
+	if !strings.HasPrefix(strings.ToLower(s.req.Collation), newCharset+"_") {
+		s.req.Collation = provision.DefaultCollation("mysql", newCharset)
+	}
+}
+
+func (s *provisionWizardState) syncBizUsers() {
+	oldByName := make(map[string]protocol.ProvisionBizUserSpec, len(s.req.BizUsers))
+	for _, u := range s.req.BizUsers {
+		oldByName[strings.ToLower(u.Username)] = u
+	}
+	dbSet := make(map[string]bool, len(s.bizDBNames))
+	for _, d := range s.bizDBNames {
+		dbSet[d] = true
+	}
+
+	var specs []protocol.ProvisionBizUserSpec
+	for _, rawU := range s.bizUsernames {
+		u := strings.TrimSpace(rawU)
+		if u == "" {
+			continue
+		}
+		if s.req.CompatMode == "oracle" {
+			u = strings.ToUpper(u)
+		}
+		prev, hasPrev := oldByName[strings.ToLower(u)]
+		var bound []string
+		if s.req.CompatMode == "mysql" {
+			if hasPrev && len(prev.Databases) > 0 {
+				for _, d := range prev.Databases {
+					if dbSet[d] {
+						bound = append(bound, d)
+					}
+				}
+			}
+			if len(bound) == 0 {
+				bound = append([]string(nil), s.bizDBNames...)
+			}
+		}
+		manualPwd := ""
+		if s.bizPwdStrategy == "prompt" && hasPrev {
+			manualPwd = prev.ManualPassword
+		}
+		specs = append(specs, protocol.ProvisionBizUserSpec{
+			Username:         u,
+			Databases:        bound,
+			PasswordStrategy: s.bizPwdStrategy,
+			ManualPassword:   manualPwd,
+		})
+	}
+	if s.req.CompatMode == "mysql" {
+		s.req.BizDatabases = append([]string(nil), s.bizDBNames...)
+	} else {
+		s.req.BizDatabases = nil
+	}
+	s.req.BizUsers = specs
+}
+
+func (s *provisionWizardState) hasPromptOpsRoles() bool {
+	for _, ov := range s.req.RoleOverrides {
+		if ov.Enabled && ov.PasswordStrategy == "prompt" {
+			return true
+		}
+	}
+	return false
+}
+
+func (s *provisionWizardState) isStepApplicable(step provWizardStep) bool {
+	switch step {
+	case pwStepCluster:
+		return s.preCluster == ""
+	case pwStepWorkload:
+		return s.meta != nil && store.IsVersionAtLeast44(s.meta.OBVersion)
+	case pwStepCollation:
+		return s.req.CompatMode == "mysql"
+	case pwStepLoadType:
+		return s.meta != nil && s.meta.SupportsLoadType
+	case pwStepBizDBs:
+		return s.req.CompatMode == "mysql"
+	case pwStepBizDBMapping:
+		return s.req.CompatMode == "mysql" && len(s.bizDBNames) > 1 && len(s.bizUsernames) > 1
+	case pwStepBizPwdInput:
+		return s.bizPwdStrategy == "prompt" && len(s.req.BizUsers) > 0
+	case pwStepAdminPwdInput:
+		return s.adminChoiceID == "prompt"
+	case pwStepOpsPwdInput:
+		return s.hasPromptOpsRoles()
+	default:
+		return true
+	}
+}
+
+func (s *provisionWizardState) firstStep() provWizardStep {
+	for _, st := range provWizardOrder {
+		if s.isStepApplicable(st) {
+			return st
+		}
+	}
+	return pwStepDryRun
+}
+
+func (s *provisionWizardState) nextStep(cur provWizardStep) provWizardStep {
+	idx := -1
+	for i, st := range provWizardOrder {
+		if st == cur {
+			idx = i
+			break
+		}
+	}
+	if idx < 0 {
+		return pwStepDryRun
+	}
+	for i := idx + 1; i < len(provWizardOrder); i++ {
+		if s.isStepApplicable(provWizardOrder[i]) {
+			return provWizardOrder[i]
+		}
+	}
+	return pwStepDryRun
+}
+
+func (s *provisionWizardState) prevStep(cur provWizardStep) (provWizardStep, bool) {
+	idx := -1
+	for i, st := range provWizardOrder {
+		if st == cur {
+			idx = i
+			break
+		}
+	}
+	if idx <= 0 {
+		return cur, false
+	}
+	for i := idx - 1; i >= 0; i-- {
+		if s.isStepApplicable(provWizardOrder[i]) {
+			return provWizardOrder[i], true
+		}
+	}
+	return cur, false
+}
+
+func (s *provisionWizardState) breadcrumb() string {
+	var parts []string
+	if s.req.ClusterName != "" {
+		if s.meta != nil && s.meta.OBVersion != "" {
+			parts = append(parts, fmt.Sprintf("集群:%s(OB %s)", s.req.ClusterName, s.meta.OBVersion))
+		} else {
+			parts = append(parts, "集群:"+s.req.ClusterName)
+		}
+	}
+	if s.req.CompatMode != "" {
+		m := strings.ToUpper(s.req.CompatMode)
+		if s.req.WorkloadType != "" {
+			m += "/" + strings.ToUpper(s.req.WorkloadType)
+		}
+		parts = append(parts, "模式:"+m)
+	}
+	if s.req.UnitSpecName != "" {
+		parts = append(parts, "规格:"+s.req.UnitSpecName)
+	}
+	if s.req.Charset != "" {
+		if s.req.CompatMode == "mysql" && s.req.Collation != "" {
+			parts = append(parts, fmt.Sprintf("字符集:%s/%s", s.req.Charset, s.req.Collation))
+		} else {
+			parts = append(parts, "字符集:"+s.req.Charset)
+		}
+	}
+	if s.req.TenantName != "" {
+		parts = append(parts, "租户:"+s.req.TenantName)
+	}
+	return strings.Join(parts, " · ")
+}
+
+func (s *provisionWizardState) validateTenantNameInput(raw string) error {
+	name := strings.TrimSpace(raw)
+	if name == "" {
+		return fmt.Errorf("租户名称不能为空")
+	}
+	if err := provision.ValidateIdentifier("租户名", name); err != nil {
+		return err
+	}
+	if strings.EqualFold(name, "sys") {
+		return fmt.Errorf("租户名不能为保留名称 sys")
+	}
+	if orig, exists := s.existingTenants[strings.ToLower(name)]; exists {
+		return fmt.Errorf("集群 %s 中已存在同名租户 %q，请更换名称", s.req.ClusterName, orig)
+	}
+	return nil
+}
+
+func (s *provisionWizardState) validateBizDBsInput(raw string) error {
+	items := splitCSVNonEmpty(raw)
+	if len(items) == 0 {
+		return fmt.Errorf("业务数据库名不能为空")
+	}
+	seen := make(map[string]bool, len(items))
+	for _, db := range items {
+		if err := provision.ValidateIdentifier("业务库名", db); err != nil {
+			return err
+		}
+		low := strings.ToLower(db)
+		if seen[low] {
+			return fmt.Errorf("业务数据库名 %q 重复", db)
+		}
+		seen[low] = true
+	}
+	return nil
+}
+
+func (s *provisionWizardState) validateBizUsersInput(raw string) error {
+	items := splitCSVNonEmpty(raw)
+	if len(items) == 0 {
+		return fmt.Errorf("业务用户名不能为空")
+	}
+	seen := make(map[string]bool, len(items))
+	for _, u := range items {
+		if s.req.CompatMode == "oracle" {
+			u = strings.ToUpper(u)
+		}
+		if err := provision.ValidateIdentifier("业务用户名", u); err != nil {
+			return err
+		}
+		low := strings.ToLower(u)
+		if seen[low] {
+			return fmt.Errorf("业务用户名 %q 重复", u)
+		}
+		seen[low] = true
+	}
+	return nil
+}
+
+func formatSub(ctxInfo, tip string) string {
+	if ctxInfo == "" {
+		return tip
+	}
+	return ctxInfo + "\n" + tip
+}
+
+// runProvisionWizard implements the fine-grained back-navigable 6-step wizard with Dry-Run field edits.
 func runProvisionWizard(ctx context.Context, cli *client.Client, prof *protocol.SessionProfile, preCluster string) error {
-	// Step [1/6]: Select OCP-backed cluster
-	clusterName := strings.TrimSpace(preCluster)
-	if clusterName == "" {
-		clusters, err := cli.ListClusters(ctx)
+	st := newProvisionWizardState(prof, preCluster)
+	if st.preCluster != "" {
+		fmt.Fprintf(os.Stderr, "正在从 OCP 实时拉取集群 %s 的 Zone 拓扑、租户分布与 Unit 规格...\n", st.preCluster)
+		meta, err := cli.GetProvisionMeta(ctx, st.preCluster)
 		if err != nil {
 			return err
 		}
+		if !meta.OCPAdminConfigured {
+			return fmt.Errorf("OCP 数据源 %q 尚未配置独立的管理/建租户凭证，无法发起建租户（请先执行 obx ocp edit %s 或在 obx ocp 编辑菜单配置管理凭证）", meta.OCPSourceName, meta.OCPSourceName)
+		}
+		st.applyClusterMeta(meta)
+	}
+
+	step := st.firstStep()
+	for {
+		if step == pwStepDryRun {
+			backStep, done, err := runProvisionDryRunLoop(ctx, cli, st)
+			if err != nil {
+				return err
+			}
+			if done {
+				return nil
+			}
+			step = backStep
+			continue
+		}
+
+		ok, err := runProvisionWizardStep(ctx, cli, st, step)
+		if err != nil {
+			return err
+		}
+		if !ok {
+			prev, hasPrev := st.prevStep(step)
+			if !hasPrev {
+				return nil
+			}
+			step = prev
+			continue
+		}
+		step = st.nextStep(step)
+	}
+}
+
+func runProvisionWizardStep(ctx context.Context, cli *client.Client, st *provisionWizardState, step provWizardStep) (bool, error) {
+	switch step {
+	case pwStepCluster:
+		if len(st.clusters) == 0 {
+			clusters, err := cli.ListClusters(ctx)
+			if err != nil {
+				return false, err
+			}
+			st.clusters = clusters
+		}
 		var ocpOpts []tui.Option
-		for _, c := range clusters {
+		for _, c := range st.clusters {
 			if c.OCPSourceID <= 0 || c.OCPClusterID <= 0 {
 				continue
 			}
@@ -111,212 +568,194 @@ func runProvisionWizard(ctx context.Context, cli *client.Client, prof *protocol.
 			})
 		}
 		if len(ocpOpts) == 0 {
-			return fmt.Errorf("当前没有关联 OCP 的集群；请先执行 obx ocp 同步集群")
+			return false, fmt.Errorf("当前没有关联 OCP 的集群；请先执行 obx ocp 同步集群")
 		}
-		sel, err := tui.SelectTable("[1/6] 选择目标集群 (仅 OCP 纳管集群)", "选择要在哪个集群创建新租户（Esc 取消）", []string{"集群名", "OB版本", "OBProxy 接入", "已纳管租户"}, ocpOpts, len(ocpOpts) > 5)
+		sel, err := tui.SelectTableDefault("[1/6] 选择目标集群 (仅 OCP 纳管集群)", "选择要在哪个集群创建新租户（Esc 退出向导）", []string{"集群名", "OB版本", "OBProxy 接入", "已纳管租户"}, ocpOpts, len(ocpOpts) > 5, st.req.ClusterName)
 		if err != nil || sel == nil {
-			return err
+			return false, err
 		}
-		clusterName = sel.ID
-	}
-
-	fmt.Fprintf(os.Stderr, "正在从 OCP 实时拉取集群 %s 的 Zone 拓扑、租户分布与 Unit 规格...\n", clusterName)
-	meta, err := cli.GetProvisionMeta(ctx, clusterName)
-	if err != nil {
-		return err
-	}
-	if !meta.OCPAdminConfigured {
-		return fmt.Errorf("OCP 数据源 %q 尚未配置独立的管理/建租户凭证，无法发起建租户（请先执行 obx ocp edit %s 或在 obx ocp 编辑菜单配置管理凭证）", meta.OCPSourceName, meta.OCPSourceName)
-	}
-
-	req := protocol.ProvisionReq{
-		ClusterName: clusterName,
-		Charset:     "utf8mb4",
-	}
-
-	// Step [2/6]: Compat mode + workload (OB >= 4.4)
-	if ok, err := wizardStepModeAndWorkload(meta, &req); err != nil || !ok {
-		return err
-	}
-
-	// Step [3/6]: Unit spec, Primary Zone (balanced zone1/zone2 recommendation), charset, OB>=4.3 loadType
-	if ok, err := wizardStepResources(meta, &req); err != nil || !ok {
-		return err
-	}
-
-	// Step [4/6]: Tenant name, system alias, business DBs & business users (fast path for 1-to-1)
-	if ok, err := wizardStepBizIdentity(prof, &req); err != nil || !ok {
-		return err
-	}
-
-	// Step [5/6]: Ops role selection & password strategy (vault_preset vs random)
-	if ok, err := wizardStepRolesAndPasswords(meta, &req); err != nil || !ok {
-		return err
-	}
-
-	// Step [6/6]: Match & confirm tenant baseline
-	if ok, err := wizardStepBaseline(meta, &req); err != nil || !ok {
-		return err
-	}
-
-	// Confirmation Loop: Dry-Run card + partial edit menu (jump back straight to Dry-Run without restarting!)
-	for {
-		plan, err := cli.PlanProvision(ctx, req)
-		if err != nil {
-			fmt.Fprintf(os.Stderr, "\n[!] 计划校验未通过: %v\n", err)
-		} else {
-			printProvisionDryRunCard(plan)
-		}
-
-		act, err := tui.SelectOne("Dry-Run 部署确认", "确认无误后开始执行，或直接选择需要微调的模块", []tui.Option{
-			{ID: "exec", Label: "▶ 确认并开始执行标准化创建", Detail: "阶段1: OCP建租户并立即加密落库管理员 -> 阶段2: 建库建账号刷基线"},
-			{ID: "exec_verbose", Label: "▶ 确认执行 (详细输出每条脱敏 SQL)", Detail: "同上，额外逐条显示执行语句"},
-			{ID: "edit_res", Label: "✎ 修改资源规格 / Primary Zone / loadType", Detail: fmt.Sprintf("%s | %s", req.UnitSpecName, req.PrimaryZone)},
-			{ID: "edit_biz", Label: "✎ 修改租户名 / 系统名 / 业务库与业务账号", Detail: fmt.Sprintf("%s (%s)", req.TenantName, req.SystemAlias)},
-			{ID: "edit_roles", Label: "✎ 修改运维角色与密码策略", Detail: "调整勾选角色或切换预存固定密码/随机密码"},
-			{ID: "edit_base", Label: "✎ 修改参数与变量基线模板", Detail: req.BaselineName},
-			{ID: "cancel", Label: "✕ 取消部署并返回", Detail: "不做任何远端变更"},
-		}, false)
-		if err != nil || act == nil || act.ID == "cancel" {
-			return nil
-		}
-
-		switch act.ID {
-		case "edit_res":
-			draft := req
-			if ok, _ := wizardStepResources(meta, &draft); ok {
-				req = draft
-			}
-		case "edit_biz":
-			draft := req
-			if ok, _ := wizardStepBizIdentity(prof, &draft); ok {
-				req = draft
-			}
-		case "edit_roles":
-			draft := req
-			if ok, _ := wizardStepRolesAndPasswords(meta, &draft); ok {
-				req = draft
-			}
-		case "edit_base":
-			draft := req
-			if ok, _ := wizardStepBaseline(meta, &draft); ok {
-				req = draft
-			}
-		case "exec", "exec_verbose":
+		if st.meta == nil || st.meta.ClusterName != sel.ID {
+			fmt.Fprintf(os.Stderr, "正在从 OCP 实时拉取集群 %s 的 Zone 拓扑、租户分布与 Unit 规格...\n", sel.ID)
+			meta, err := cli.GetProvisionMeta(ctx, sel.ID)
 			if err != nil {
-				pauseBeforeMenu()
-				continue
+				return false, err
 			}
-			req.Verbose = act.ID == "exec_verbose"
-			fmt.Fprintf(os.Stderr, "\n⏳ [阶段 1/2] 正在通过 OCP 创建租户 %s/%s（并等待任务就绪与路由探活）...\n", req.ClusterName, req.TenantName)
-			resp, execErr := callWithVaultGuard(ctx, "标准化创建租户 "+req.ClusterName+"/"+req.TenantName, func(gctx context.Context) (*protocol.ProvisionExecResp, error) {
-				return cli.ExecuteProvision(gctx, req)
-			})
-			if execErr != nil {
-				fmt.Fprintf(os.Stderr, "\n✗ 部署未完全成功: %v\n", execErr)
-				pauseBeforeMenu()
-				return nil
+			if !meta.OCPAdminConfigured {
+				return false, fmt.Errorf("OCP 数据源 %q 尚未配置独立的管理/建租户凭证，无法发起建租户（请先执行 obx ocp edit %s 或在 obx ocp 编辑菜单配置管理凭证）", meta.OCPSourceName, meta.OCPSourceName)
 			}
-			printProvisionExecSummary(ctx, cli, resp, req.Verbose)
-			pauseBeforeMenu()
-			return nil
+			st.applyClusterMeta(meta)
 		}
-	}
-}
+		return true, nil
 
-func wizardStepModeAndWorkload(meta *protocol.ProvisionMetaResp, req *protocol.ProvisionReq) (bool, error) {
-	modeOpt, err := tui.SelectOne("[2/6] 选择租户兼容模式", "目标集群: "+req.ClusterName+" (OB "+meta.OBVersion+")", []tui.Option{
-		{ID: "mysql", Label: "MySQL 兼容模式", Detail: "默认字符集 utf8mb4，支持独立业务库与库级读写授权"},
-		{ID: "oracle", Label: "Oracle 兼容模式", Detail: "用户即 Schema（默认大写），自动授予常用开发与只读字典权限"},
-	}, false)
-	if err != nil || modeOpt == nil {
-		return false, err
-	}
-	req.CompatMode = modeOpt.ID
+	case pwStepMode:
+		modeOpt, err := tui.SelectOneDefault("[2/6] 选择租户兼容模式", formatSub(st.breadcrumb(), "Esc 返回上一步"), []tui.Option{
+			{ID: "mysql", Label: "MySQL 兼容模式", Detail: "默认字符集 utf8mb4 / utf8mb4_general_ci，支持独立业务库与库级读写授权"},
+			{ID: "oracle", Label: "Oracle 兼容模式", Detail: "用户即 Schema（默认大写），字符序跟随 OCP 默认"},
+		}, false, st.req.CompatMode)
+		if err != nil || modeOpt == nil {
+			return false, err
+		}
+		st.switchCompatMode(modeOpt.ID)
+		return true, nil
 
-	if store.IsVersionAtLeast44(meta.OBVersion) {
-		wlOpt, err := tui.SelectOne("[2/6] 选择业务负载场景 (OB >= 4.4)", "自动匹配对应场景基线并联动 OCP loadType", []tui.Option{
+	case pwStepWorkload:
+		defWL := firstNonEmptyStr(st.req.WorkloadType, "oltp")
+		wlOpt, err := tui.SelectOneDefault("[2/6] 选择业务负载场景 (OB >= 4.4)", formatSub(st.breadcrumb(), "自动匹配对应场景基线并联动 OCP loadType（Esc 返回上一步）"), []tui.Option{
 			{ID: "oltp", Label: "OLTP (交易型场景)", Detail: "低延迟高并发交易，默认联动 EXPRESS_OLTP"},
 			{ID: "htap", Label: "HTAP (混合型场景)", Detail: "交易与分析混合负载，默认联动 HTAP"},
 			{ID: "olap", Label: "OLAP (分析型场景)", Detail: "大查询高并行分析，默认联动 OLAP"},
-		}, false)
+		}, false, defWL)
 		if err != nil || wlOpt == nil {
 			return false, err
 		}
-		req.WorkloadType = wlOpt.ID
-	} else {
-		req.WorkloadType = ""
-	}
-	return true, nil
-}
-
-func wizardStepResources(meta *protocol.ProvisionMetaResp, req *protocol.ProvisionReq) (bool, error) {
-	// 1. Unit spec (fuzzy searchable table from OCP)
-	var specOpts []tui.Option
-	for _, s := range meta.UnitSpecs {
-		specOpts = append(specOpts, tui.Option{
-			ID:    s.Name,
-			Label: s.Name,
-			Columns: []string{
-				s.Name,
-				fmt.Sprintf("%.0f~%.0f C", s.MinCPU, s.MaxCPU),
-				fmt.Sprintf("%.0f~%.0f GB", s.MinMemGB, s.MaxMemGB),
-			},
-			SearchText: fmt.Sprintf("%s %.0fC %.0fG", s.Name, s.MaxCPU, s.MaxMemGB),
-		})
-	}
-	if len(specOpts) == 0 {
-		return false, fmt.Errorf("OCP 未返回可用 Unit 规格")
-	}
-	specSel, err := tui.SelectTable("[3/6] 选择 OCP Unit 规格 (Unit 数量默认=1)", "直接输入关键字模糊过滤（如 4C16G）", []string{"规格名", "CPU", "内存"}, specOpts, true)
-	if err != nil || specSel == nil {
-		return false, err
-	}
-	req.UnitSpecName = specSel.ID
-
-	// 2. Primary Zone (balanced zone1/zone2 recommendation)
-	var pzOpts []tui.Option
-	for _, o := range meta.PrimaryZoneOptions {
-		lbl := o.PrimaryZone
-		if o.Recommended {
-			lbl += "  [推荐]"
+		if st.req.WorkloadType != wlOpt.ID {
+			st.req.WorkloadType = wlOpt.ID
+			st.req.BaselineName = ""
 		}
-		pzOpts = append(pzOpts, tui.Option{
-			ID:     o.PrimaryZone,
-			Label:  lbl,
-			Detail: o.Reason,
-		})
-	}
-	pzSel, err := tui.SelectOne("[3/6] 选择 Primary Zone (按集群业务租户数均衡推荐，禁 RANDOM/逗号)", "Zone 之间统一使用分号分隔；默认仅在主承载 Zone 间均衡", pzOpts, false)
-	if err != nil || pzSel == nil {
-		return false, err
-	}
-	req.PrimaryZone = pzSel.ID
+		return true, nil
 
-	// 3. Charset
-	csSel, err := tui.SelectOne("[3/6] 选择租户字符集", "白名单默认 %，副本形态跟随集群", []tui.Option{
-		{ID: "utf8mb4", Label: "utf8mb4 (推荐默认)", Detail: "完整 UTF-8 支持"},
-		{ID: "gbk", Label: "gbk", Detail: "中文传统系统兼容"},
-		{ID: "utf8", Label: "utf8", Detail: "3 字节 UTF-8"},
-	}, false)
-	if err != nil || csSel == nil {
-		return false, err
-	}
-	req.Charset = csSel.ID
+	case pwStepUnitSpec:
+		var specOpts []tui.Option
+		for _, sp := range st.meta.UnitSpecs {
+			specOpts = append(specOpts, tui.Option{
+				ID:    sp.Name,
+				Label: sp.Name,
+				Columns: []string{
+					sp.Name,
+					fmt.Sprintf("%.0f~%.0f C", sp.MinCPU, sp.MaxCPU),
+					fmt.Sprintf("%.0f~%.0f GB", sp.MinMemGB, sp.MaxMemGB),
+				},
+				SearchText: fmt.Sprintf("%s %.0fC %.0fG", sp.Name, sp.MaxCPU, sp.MaxMemGB),
+			})
+		}
+		if len(specOpts) == 0 {
+			return false, fmt.Errorf("OCP 未返回可用 Unit 规格")
+		}
+		specSel, err := tui.SelectTableDefault("[3/6] 选择 OCP Unit 规格 (Unit 数量默认=1)", formatSub(st.breadcrumb(), "直接输入关键字模糊过滤（如 4C16G），Esc 返回上一步"), []string{"规格名", "CPU", "内存"}, specOpts, true, st.req.UnitSpecName)
+		if err != nil || specSel == nil {
+			return false, err
+		}
+		st.req.UnitSpecName = specSel.ID
+		return true, nil
 
-	// 4. OB >= 4.3 loadType (default from matched baseline or workload, allow dropdown tweak)
-	req.OCPLoadType = ""
-	if meta.SupportsLoadType {
-		defLT := store.DefaultOCPLoadType(meta.OBVersion, req.WorkloadType)
-		for _, b := range meta.Baselines {
-			if b.Scope == "tenant" && b.CompatMode == req.CompatMode && b.WorkloadType == req.WorkloadType && b.OCPLoadType != "" {
+	case pwStepPrimaryZone:
+		var pzOpts []tui.Option
+		defPZ := st.req.PrimaryZone
+		for _, o := range st.meta.PrimaryZoneOptions {
+			lbl := o.PrimaryZone
+			if o.Recommended {
+				lbl += "  [推荐]"
+				if defPZ == "" {
+					defPZ = o.PrimaryZone
+				}
+			}
+			pzOpts = append(pzOpts, tui.Option{
+				ID:     o.PrimaryZone,
+				Label:  lbl,
+				Detail: o.Reason,
+			})
+		}
+		pzSel, err := tui.SelectOneDefault("[3/6] 选择 Primary Zone (按集群业务租户数均衡推荐，禁 RANDOM/逗号)", formatSub(st.breadcrumb(), "Zone 之间统一使用分号分隔；默认仅在主承载 Zone 间均衡（Esc 返回上一步）"), pzOpts, false, defPZ)
+		if err != nil || pzSel == nil {
+			return false, err
+		}
+		st.req.PrimaryZone = pzSel.ID
+		return true, nil
+
+	case pwStepCharset:
+		csOpts := []tui.Option{
+			{ID: "utf8mb4", Label: "utf8mb4 (推荐默认)", Detail: "完整 4 字节 UTF-8 支持"},
+			{ID: "gbk", Label: "gbk", Detail: "中文传统系统兼容"},
+			{ID: "gb18030", Label: "gb18030", Detail: "国家强制中文编码标准"},
+		}
+		csSel, err := tui.SelectOneDefault("[3/6] 选择租户字符集", formatSub(st.breadcrumb(), "白名单默认 %，副本形态跟随集群（Esc 返回上一步）"), csOpts, false, firstNonEmptyStr(st.req.Charset, "utf8mb4"))
+		if err != nil || csSel == nil {
+			return false, err
+		}
+		st.switchCharset(csSel.ID)
+		return true, nil
+
+	case pwStepCollation:
+		for {
+			presets := provision.PresetCollations(st.req.Charset)
+			var colOpts []tui.Option
+			inPreset := false
+			for i, col := range presets {
+				lbl := col
+				detail := fmt.Sprintf("MySQL %s 字符序", st.req.Charset)
+				if i == 0 {
+					lbl += "  [推荐默认]"
+					detail = "推荐默认字符序（大小写不敏感 / 通用校对规则）"
+				}
+				if col == st.req.Collation {
+					inPreset = true
+				}
+				colOpts = append(colOpts, tui.Option{
+					ID:     col,
+					Label:  lbl,
+					Detail: detail,
+				})
+			}
+			customDetail := "手动输入其他合规字符序（须与当前字符集前缀一致）"
+			defCol := st.req.Collation
+			if defCol != "" && !inPreset {
+				customDetail = fmt.Sprintf("当前自定义值: %s", defCol)
+				defCol = "__custom__"
+			} else if defCol == "" && len(presets) > 0 {
+				defCol = presets[0]
+			}
+			colOpts = append(colOpts, tui.Option{
+				ID:     "__custom__",
+				Label:  "✎ 手动输入自定义字符序",
+				Detail: customDetail,
+			})
+			colSel, err := tui.SelectOneDefault(fmt.Sprintf("[3/6] 选择 MySQL 字符序 (%s)", st.req.Charset), formatSub(st.breadcrumb(), "同步应用于 OCP 建租户与 MySQL 业务库建库（Esc 返回上一步）"), colOpts, false, defCol)
+			if err != nil || colSel == nil {
+				return false, err
+			}
+			if colSel.ID != "__custom__" {
+				st.req.Collation = colSel.ID
+				return true, nil
+			}
+			initCustom := st.req.Collation
+			if initCustom == "" && len(presets) > 0 {
+				initCustom = presets[0]
+			}
+			customVal, cancelled, ierr := askInput(
+				fmt.Sprintf("[3/6] 输入自定义字符序 (%s)", st.req.Charset),
+				formatSub(st.breadcrumb(), fmt.Sprintf("须以 %s_ 开头且仅含小写字母/数字/下划线（Esc 返回字符序列表）", st.req.Charset)),
+				presets[0],
+				initCustom,
+				func(raw string) error {
+					if strings.TrimSpace(raw) == "" {
+						return fmt.Errorf("字符序不能为空")
+					}
+					_, _, verr := provision.ValidateCharsetCollation("mysql", st.req.Charset, raw)
+					return verr
+				},
+			)
+			if ierr != nil {
+				return false, ierr
+			}
+			if cancelled {
+				continue
+			}
+			_, normCol, _ := provision.ValidateCharsetCollation("mysql", st.req.Charset, customVal)
+			st.req.Collation = normCol
+			return true, nil
+		}
+
+	case pwStepLoadType:
+		defLT := store.DefaultOCPLoadType(st.meta.OBVersion, st.req.WorkloadType)
+		for _, b := range st.meta.Baselines {
+			if b.Scope == "tenant" && b.CompatMode == st.req.CompatMode && b.WorkloadType == st.req.WorkloadType && b.OCPLoadType != "" {
 				defLT = b.OCPLoadType
 				break
 			}
 		}
 		ltDetail := "OB 4.3+ 创建默认建议值（建完后再由 obx 基线覆写最终规范）"
-		if req.WorkloadType != "" {
-			ltDetail = fmt.Sprintf("由 %s 场景基线自动联动（建完后再由 obx 基线覆写最终规范）", strings.ToUpper(req.WorkloadType))
+		if st.req.WorkloadType != "" {
+			ltDetail = fmt.Sprintf("由 %s 场景基线自动联动（建完后再由 obx 基线覆写最终规范）", strings.ToUpper(st.req.WorkloadType))
 		}
 		ltOpts := []tui.Option{
 			{ID: defLT, Label: defLT + "  [推荐默认]", Detail: ltDetail},
@@ -324,9 +763,8 @@ func wizardStepResources(meta *protocol.ProvisionMetaResp, req *protocol.Provisi
 			{ID: "COMPLEX_OLTP", Label: "COMPLEX_OLTP", Detail: "复杂事务 / 联表交易型"},
 			{ID: "OLAP", Label: "OLAP", Detail: "纯分析 / 数仓型"},
 			{ID: "HTAP", Label: "HTAP", Detail: "混合交易与分析型"},
-			{ID: "", Label: "(不传 loadType)", Detail: "由 OCP 走默认创建，全靠 obx 基线参数控制"},
+			{ID: provIDSkip, Label: "(不传 loadType)", Detail: "显式不传 loadType，全靠 obx 基线参数控制"},
 		}
-		// Deduplicate default option
 		var dedup []tui.Option
 		seen := make(map[string]bool)
 		for _, o := range ltOpts {
@@ -336,308 +774,675 @@ func wizardStepResources(meta *protocol.ProvisionMetaResp, req *protocol.Provisi
 			seen[o.ID] = true
 			dedup = append(dedup, o)
 		}
-		ltSel, err := tui.SelectOne(fmt.Sprintf("[3/6] 确认 OB %s 的 OCP loadType 参数", meta.OBVersion), "仅 OB >= 4.3 展示此项，OB 4.2 及以下自动省略", dedup, false)
+		curLT := defLT
+		if st.req.SkipLoadType {
+			curLT = provIDSkip
+		} else if st.req.OCPLoadType != "" {
+			curLT = st.req.OCPLoadType
+		}
+		ltSel, err := tui.SelectOneDefault(fmt.Sprintf("[3/6] 确认 OB %s 的 OCP loadType 参数", st.meta.OBVersion), formatSub(st.breadcrumb(), "仅 OB >= 4.3 展示此项，Esc 返回上一步"), dedup, false, curLT)
 		if err != nil || ltSel == nil {
 			return false, err
 		}
-		req.OCPLoadType = ltSel.ID
-	}
-	return true, nil
-}
-
-func wizardStepBizIdentity(prof *protocol.SessionProfile, req *protocol.ProvisionReq) (bool, error) {
-	tname, cancelled, err := askInput("[4/6] 输入租户名称", "例如: t_pay（Esc 取消）", "例如: t_pay", req.TenantName, validateNonEmpty("租户名称"))
-	if err != nil || cancelled {
-		return false, err
-	}
-	req.TenantName = tname
-
-	defAlias := req.SystemAlias
-	if defAlias == "" {
-		defAlias = tname
-	}
-	alias, cancelled, err := askInput("[4/6] 输入业务系统名称", "存入别名并用于给安全部门的交付单", "例如: 支付核心系统", defAlias, nil)
-	if err != nil || cancelled {
-		return false, err
-	}
-	req.SystemAlias = alias
-
-	pwdStratOpts := []tui.Option{
-		{ID: "random", Label: "自动生成 18 位强随机密码 (推荐)", Detail: "自动避开 @#'\"$`\\ 高危字符，加密存入 Vault"},
-		{ID: "prompt", Label: "手动输入业务用户密码", Detail: "掩码输入，加密存入 Vault"},
-	}
-	if prof.Env == "test" {
-		pwdStratOpts = append(pwdStratOpts, tui.Option{ID: "same_as_username", Label: "与业务用户名同名 (仅测试环境)", Detail: "测试环境快捷选项"})
-	}
-
-	if req.CompatMode == "mysql" {
-		defDB := tname
-		if len(req.BizDatabases) > 0 {
-			defDB = strings.Join(req.BizDatabases, ",")
+		if ltSel.ID == provIDSkip {
+			st.req.SkipLoadType = true
+			st.req.OCPLoadType = ""
+		} else {
+			st.req.SkipLoadType = false
+			st.req.OCPLoadType = ltSel.ID
 		}
-		rawDBs, cancelled, err := askInput("[4/6] 输入业务数据库名", "多个用逗号分隔，默认与租户同名", "例如: app_db1,app_db2", defDB, validateNonEmpty("业务数据库名"))
+		return true, nil
+
+	case pwStepTenantName:
+		prevName := st.req.TenantName
+		tname, cancelled, err := askInput("[4/6] 输入租户名称", formatSub(st.breadcrumb(), "须以字母开头，仅含字母/数字/下划线且不与集群已有租户重名（Esc 返回上一步）"), "例如: t_pay", st.req.TenantName, st.validateTenantNameInput)
 		if err != nil || cancelled {
 			return false, err
 		}
-		req.BizDatabases = splitCSVNonEmpty(rawDBs)
-		if len(req.BizDatabases) == 0 {
-			req.BizDatabases = []string{tname}
-		}
-
-		defUsers := tname
-		if len(req.BizUsers) > 0 {
-			var us []string
-			for _, u := range req.BizUsers {
-				us = append(us, u.Username)
+		st.req.TenantName = tname
+		if prevName != "" && prevName != tname {
+			if st.req.SystemAlias == prevName {
+				st.req.SystemAlias = tname
 			}
-			defUsers = strings.Join(us, ",")
 		}
-		rawUsers, cancelled, err := askInput("[4/6] 输入业务用户名", "多个用逗号分隔，均默认附带全租户只读 SELECT ON *.*", "例如: app_rw", defUsers, validateNonEmpty("业务用户名"))
+		return true, nil
+
+	case pwStepSystemAlias:
+		defAlias := st.req.SystemAlias
+		if defAlias == "" {
+			defAlias = st.req.TenantName
+		}
+		alias, cancelled, err := askInput("[4/6] 输入业务系统名称", formatSub(st.breadcrumb(), "存入别名并用于给安全部门的交付单（Esc 返回上一步）"), "例如: 支付核心系统", defAlias, nil)
 		if err != nil || cancelled {
 			return false, err
 		}
-		usernames := splitCSVNonEmpty(rawUsers)
-		if len(usernames) == 0 {
-			usernames = []string{tname}
+		if strings.TrimSpace(alias) == "" {
+			alias = st.req.TenantName
 		}
+		st.req.SystemAlias = alias
+		return true, nil
 
-		stratSel, err := tui.SelectOne("[4/6] 业务用户密码策略", "适用于本次创建的业务用户", pwdStratOpts, false)
+	case pwStepBizDBs:
+		defDB := st.req.TenantName
+		if len(st.bizDBNames) > 0 {
+			defDB = strings.Join(st.bizDBNames, ",")
+		}
+		rawDBs, cancelled, err := askInput("[4/6] 输入业务数据库名", formatSub(st.breadcrumb(), "多个用逗号分隔，默认与租户同名（Esc 返回上一步）"), "例如: app_db1,app_db2", defDB, st.validateBizDBsInput)
+		if err != nil || cancelled {
+			return false, err
+		}
+		st.bizDBNames = splitCSVNonEmpty(rawDBs)
+		st.syncBizUsers()
+		return true, nil
+
+	case pwStepBizUsers:
+		defUsers := st.req.TenantName
+		if st.req.CompatMode == "oracle" {
+			defUsers = strings.ToUpper(defUsers)
+		}
+		if len(st.bizUsernames) > 0 {
+			defUsers = strings.Join(st.bizUsernames, ",")
+		}
+		title := "[4/6] 输入业务用户名"
+		hint := "多个用逗号分隔，均默认附带全租户只读 SELECT ON *.*（Esc 返回上一步）"
+		placeholder := "例如: app_rw"
+		if st.req.CompatMode == "oracle" {
+			title = "[4/6] 输入 Oracle 业务用户/Schema 名"
+			hint = "多个用逗号分隔，默认大写并附带全租户只读（Esc 返回上一步）"
+			placeholder = "例如: APP_CORE"
+		}
+		rawUsers, cancelled, err := askInput(title, formatSub(st.breadcrumb(), hint), placeholder, defUsers, st.validateBizUsersInput)
+		if err != nil || cancelled {
+			return false, err
+		}
+		users := splitCSVNonEmpty(rawUsers)
+		if st.req.CompatMode == "oracle" {
+			for i := range users {
+				users[i] = strings.ToUpper(users[i])
+			}
+		}
+		st.bizUsernames = users
+		st.syncBizUsers()
+		return true, nil
+
+	case pwStepBizPwdStrategy:
+		pwdStratOpts := []tui.Option{
+			{ID: "random", Label: "自动生成 18 位强随机密码 (推荐)", Detail: "自动避开 @#'\"$`\\ 高危字符，一户一密加密存入 Vault"},
+			{ID: "prompt", Label: "手动输入业务用户密码", Detail: "掩码输入并二次确认，加密存入 Vault"},
+		}
+		if st.prof.Env == "test" {
+			pwdStratOpts = append(pwdStratOpts, tui.Option{ID: "same_as_username", Label: "与业务用户名同名 (仅测试环境)", Detail: "测试环境快捷选项"})
+		}
+		title := "[4/6] 业务用户密码策略"
+		if st.req.CompatMode == "oracle" {
+			title = "[4/6] Oracle 业务用户密码策略"
+		}
+		stratSel, err := tui.SelectOneDefault(title, formatSub(st.breadcrumb(), "适用于本次创建的业务用户（Esc 返回上一步）"), pwdStratOpts, false, firstNonEmptyStr(st.bizPwdStrategy, "random"))
 		if err != nil || stratSel == nil {
 			return false, err
 		}
+		st.bizPwdStrategy = stratSel.ID
+		st.syncBizUsers()
+		return true, nil
 
-		var specs []protocol.ProvisionBizUserSpec
-		for _, u := range usernames {
-			bound := append([]string(nil), req.BizDatabases...)
-			// Fast path: skip DB mapping prompt when only 1 DB or 1 user!
-			if len(req.BizDatabases) > 1 && len(usernames) > 1 {
-				var dbOpts []tui.Option
-				initSel := make(map[string]bool)
-				for _, d := range req.BizDatabases {
-					dbOpts = append(dbOpts, tui.Option{ID: d, Label: d})
+	case pwStepBizDBMapping:
+		var dbOpts []tui.Option
+		for _, d := range st.bizDBNames {
+			dbOpts = append(dbOpts, tui.Option{ID: d, Label: d})
+		}
+		for i := 0; i < len(st.req.BizUsers); {
+			u := &st.req.BizUsers[i]
+			initSel := make(map[string]bool, len(st.bizDBNames))
+			if len(u.Databases) > 0 {
+				for _, d := range u.Databases {
 					initSel[d] = true
 				}
-				picked, cancelled, err := tui.SelectMulti(fmt.Sprintf("[4/6] 为业务用户 %s 勾选拥有读写权限的业务库", u), "全租户只读权限将默认自动赋予", dbOpts, initSel)
-				if err != nil || cancelled {
-					return false, err
-				}
-				bound = nil
-				for _, p := range picked {
-					bound = append(bound, p.ID)
+			} else {
+				for _, d := range st.bizDBNames {
+					initSel[d] = true
 				}
 			}
-			manualPwd := ""
-			if stratSel.ID == "prompt" {
-				p, cancelled, perr := askPassword(fmt.Sprintf("输入业务用户 %s 的密码", u), "必填；按 Esc 返回")
-				if perr != nil || cancelled {
-					return false, perr
-				}
-				manualPwd = p
+			picked, cancelled, err := tui.SelectMultiRequired(
+				fmt.Sprintf("[4/6] 为业务用户 %s 勾选拥有读写权限的业务库 (%d/%d)", u.Username, i+1, len(st.req.BizUsers)),
+				formatSub(st.breadcrumb(), "至少勾选 1 个业务库；全租户只读权限将默认自动赋予（Esc 返回上一项）"),
+				dbOpts,
+				initSel,
+			)
+			if err != nil {
+				return false, err
 			}
-			specs = append(specs, protocol.ProvisionBizUserSpec{
-				Username:         u,
-				Databases:        bound,
-				PasswordStrategy: stratSel.ID,
-				ManualPassword:   manualPwd,
+			if cancelled {
+				if i == 0 {
+					return false, nil
+				}
+				i--
+				continue
+			}
+			u.Databases = nil
+			for _, p := range picked {
+				u.Databases = append(u.Databases, p.ID)
+			}
+			i++
+		}
+		return true, nil
+
+	case pwStepBizPwdInput:
+		for i := 0; i < len(st.req.BizUsers); {
+			u := &st.req.BizUsers[i]
+			p, cancelled, err := askPasswordConfirmed(
+				fmt.Sprintf("[4/6] 输入业务用户 %s 的密码 (%d/%d)", u.Username, i+1, len(st.req.BizUsers)),
+				formatSub(st.breadcrumb(), "必填且需二次确认；按 Esc 返回上一项"),
+			)
+			if err != nil {
+				return false, err
+			}
+			if cancelled {
+				if i == 0 {
+					return false, nil
+				}
+				i--
+				continue
+			}
+			u.ManualPassword = p
+			i++
+		}
+		return true, nil
+
+	case pwStepAdminPwdStrategy:
+		presetSet := make(map[string]bool, len(st.meta.Presets))
+		for _, p := range st.meta.Presets {
+			presetSet[p.Name] = true
+		}
+		var adminTpl protocol.RoleTemplateInfo
+		for _, rt := range st.meta.RoleTemplates {
+			if rt.RoleKey == "admin" {
+				adminTpl = rt
+				break
+			}
+		}
+		var adminOpts []tui.Option
+		if adminTpl.PasswordPreset != "" && presetSet[adminTpl.PasswordPreset] {
+			adminOpts = append(adminOpts, tui.Option{
+				ID:     "preset:" + adminTpl.PasswordPreset,
+				Label:  fmt.Sprintf("使用预存固定管理员密码 (%s) [免手输]", adminTpl.PasswordPreset),
+				Detail: "从 Vault 自动读取统一管理员密码",
 			})
 		}
-		req.BizUsers = specs
-	} else {
-		// Oracle mode: user == Schema, no separate DB mapping
-		defUsers := strings.ToUpper(tname)
-		if len(req.BizUsers) > 0 {
-			var us []string
-			for _, u := range req.BizUsers {
-				us = append(us, u.Username)
+		for _, p := range st.meta.Presets {
+			if p.Name == adminTpl.PasswordPreset {
+				continue
 			}
-			defUsers = strings.Join(us, ",")
+			adminOpts = append(adminOpts, tui.Option{
+				ID:     "preset:" + p.Name,
+				Label:  fmt.Sprintf("使用预存密码: %s", p.Name),
+				Detail: p.Description,
+			})
 		}
-		rawUsers, cancelled, err := askInput("[4/6] 输入 Oracle 业务用户/Schema 名", "多个用逗号分隔，默认大写，附带全租户只读", "例如: APP_CORE", defUsers, validateNonEmpty("业务用户"))
+		adminOpts = append(adminOpts,
+			tui.Option{ID: "random", Label: "自动生成 18 位强随机管理员密码", Detail: "一户一密，自动加密入 Vault"},
+			tui.Option{ID: "prompt", Label: "手动输入管理员密码", Detail: "掩码输入并二次确认，仅存 Vault"},
+		)
+		defAdm := st.adminChoiceID
+		if defAdm == "" {
+			switch st.req.AdminPwdStrategy {
+			case "vault_preset":
+				if st.req.AdminPwdPreset != "" {
+					defAdm = "preset:" + st.req.AdminPwdPreset
+				}
+			case "prompt":
+				defAdm = "prompt"
+			case "random":
+				defAdm = "random"
+			}
+		}
+		admSel, err := tui.SelectOneDefault("[5/6] 租户管理员密码策略 (root / SYS)", formatSub(st.breadcrumb(), "支持按类预存固定密码或强随机密码（Esc 返回上一步）"), adminOpts, false, defAdm)
+		if err != nil || admSel == nil {
+			return false, err
+		}
+		st.adminChoiceID = admSel.ID
+		switch {
+		case strings.HasPrefix(admSel.ID, "preset:"):
+			st.req.AdminPwdStrategy = "vault_preset"
+			st.req.AdminPwdPreset = strings.TrimPrefix(admSel.ID, "preset:")
+			st.req.AdminManualPwd = ""
+		case admSel.ID == "prompt":
+			st.req.AdminPwdStrategy = "prompt"
+			st.req.AdminPwdPreset = ""
+		default:
+			st.req.AdminPwdStrategy = "random"
+			st.req.AdminPwdPreset = ""
+			st.req.AdminManualPwd = ""
+		}
+		return true, nil
+
+	case pwStepAdminPwdInput:
+		p, cancelled, err := askPasswordConfirmed("[5/6] 输入租户管理员密码", formatSub(st.breadcrumb(), "必填且需二次确认；按 Esc 返回上一步"))
 		if err != nil || cancelled {
 			return false, err
 		}
-		usernames := splitCSVNonEmpty(rawUsers)
-		if len(usernames) == 0 {
-			usernames = []string{strings.ToUpper(tname)}
+		st.req.AdminManualPwd = p
+		return true, nil
+
+	case pwStepOpsRoles:
+		presetSet := make(map[string]bool, len(st.meta.Presets))
+		for _, p := range st.meta.Presets {
+			presetSet[p.Name] = true
 		}
-		stratSel, err := tui.SelectOne("[4/6] Oracle 业务用户密码策略", "适用于本次创建的业务用户", pwdStratOpts, false)
-		if err != nil || stratSel == nil {
-			return false, err
+		prevOvMap := make(map[string]protocol.ProvisionRoleOverride, len(st.req.RoleOverrides))
+		for _, ov := range st.req.RoleOverrides {
+			prevOvMap[ov.RoleKey] = ov
 		}
-		var specs []protocol.ProvisionBizUserSpec
-		for _, u := range usernames {
-			u = strings.ToUpper(u)
-			manualPwd := ""
-			if stratSel.ID == "prompt" {
-				p, cancelled, perr := askPassword(fmt.Sprintf("输入业务用户 %s 的密码", u), "必填；按 Esc 返回")
-				if perr != nil || cancelled {
-					return false, perr
+		var opsOpts []tui.Option
+		initSel := make(map[string]bool)
+		for _, rt := range st.meta.RoleTemplates {
+			if rt.RoleKey == "admin" {
+				continue
+			}
+			uname := strings.ReplaceAll(rt.UsernamePattern, "{tenant}", st.req.TenantName)
+			if st.req.CompatMode == "oracle" {
+				uname = strings.ToUpper(uname)
+			}
+			pDesc := rt.PasswordStrategy
+			if rt.PasswordStrategy == "vault_preset" {
+				stTag := "✓已存"
+				if !presetSet[rt.PasswordPreset] {
+					stTag = "⚠未录入(将提示确认降级)"
 				}
-				manualPwd = p
+				pDesc = fmt.Sprintf("预存固定密码:%s(%s)", rt.PasswordPreset, stTag)
 			}
-			specs = append(specs, protocol.ProvisionBizUserSpec{
-				Username:         u,
-				PasswordStrategy: stratSel.ID,
-				ManualPassword:   manualPwd,
+			opsOpts = append(opsOpts, tui.Option{
+				ID:     rt.RoleKey,
+				Label:  fmt.Sprintf("%-10s -> %s", rt.RoleKey, uname),
+				Detail: fmt.Sprintf("%s | %s", pDesc, rt.DisplayName),
 			})
-		}
-		req.BizDatabases = nil
-		req.BizUsers = specs
-	}
-	return true, nil
-}
-
-func wizardStepRolesAndPasswords(meta *protocol.ProvisionMetaResp, req *protocol.ProvisionReq) (bool, error) {
-	presetSet := make(map[string]bool, len(meta.Presets))
-	for _, p := range meta.Presets {
-		presetSet[p.Name] = true
-	}
-
-	// Admin password strategy
-	var adminTpl protocol.RoleTemplateInfo
-	var opsOpts []tui.Option
-	initSel := make(map[string]bool)
-	for _, rt := range meta.RoleTemplates {
-		if rt.RoleKey == "admin" {
-			adminTpl = rt
-			continue
-		}
-		uname := strings.ReplaceAll(rt.UsernamePattern, "{tenant}", req.TenantName)
-		if req.CompatMode == "oracle" {
-			uname = strings.ToUpper(uname)
-		}
-		pDesc := rt.PasswordStrategy
-		if rt.PasswordStrategy == "vault_preset" {
-			stTag := "✓已存"
-			if !presetSet[rt.PasswordPreset] {
-				stTag = "未录入"
+			if st.hasRoleSelection {
+				if prevOv, ok := prevOvMap[rt.RoleKey]; ok && prevOv.Enabled {
+					initSel[rt.RoleKey] = true
+				}
+			} else if rt.EnabledDefault {
+				initSel[rt.RoleKey] = true
 			}
-			pDesc = fmt.Sprintf("预存固定密码:%s(%s)", rt.PasswordPreset, stTag)
 		}
-		opsOpts = append(opsOpts, tui.Option{
-			ID:     rt.RoleKey,
-			Label:  fmt.Sprintf("%-10s -> %s", rt.RoleKey, uname),
-			Detail: fmt.Sprintf("%s | %s", pDesc, rt.DisplayName),
-		})
-		if rt.EnabledDefault {
-			initSel[rt.RoleKey] = true
-		}
-	}
+		for {
+			picked, cancelled, err := tui.SelectMulti("[5/6] 勾选本次同步创建的标准化运维账号", formatSub(st.breadcrumb(), "默认勾选配置可在「角色模板管理」随时定制（Esc 返回上一步）"), opsOpts, initSel)
+			if err != nil {
+				return false, err
+			}
+			if cancelled {
+				return false, nil
+			}
+			pickedSet := make(map[string]bool, len(picked))
+			for _, p := range picked {
+				pickedSet[p.ID] = true
+			}
+			initSel = pickedSet
 
-	// Choose admin password mode (supports Vault fixed preset or random or manual)
-	var adminOpts []tui.Option
-	if adminTpl.PasswordPreset != "" && presetSet[adminTpl.PasswordPreset] {
-		adminOpts = append(adminOpts, tui.Option{
-			ID:     "preset:" + adminTpl.PasswordPreset,
-			Label:  fmt.Sprintf("使用预存固定管理员密码 (%s) [免手输]", adminTpl.PasswordPreset),
-			Detail: "从 Vault 自动读取统一管理员密码",
-		})
-	}
-	for _, p := range meta.Presets {
-		if p.Name == adminTpl.PasswordPreset {
-			continue
+			var missingNotes []string
+			var overrides []protocol.ProvisionRoleOverride
+			for _, rt := range st.meta.RoleTemplates {
+				if rt.RoleKey == "admin" {
+					continue
+				}
+				prevOv := prevOvMap[rt.RoleKey]
+				ov := protocol.ProvisionRoleOverride{
+					RoleKey:          rt.RoleKey,
+					Enabled:          pickedSet[rt.RoleKey],
+					PasswordStrategy: rt.PasswordStrategy,
+					PasswordPreset:   rt.PasswordPreset,
+					ManualPassword:   prevOv.ManualPassword,
+				}
+				if ov.Enabled && ov.PasswordStrategy == "vault_preset" && !presetSet[ov.PasswordPreset] {
+					missingNotes = append(missingNotes, fmt.Sprintf("%s(预设:%s)", rt.RoleKey, ov.PasswordPreset))
+					ov.PasswordStrategy = "random"
+				}
+				if !ov.Enabled || ov.PasswordStrategy != "prompt" {
+					ov.ManualPassword = ""
+				}
+				overrides = append(overrides, ov)
+			}
+			if len(missingNotes) > 0 {
+				yes, confCancelled, cerr := askConfirm(
+					"所选运维角色绑定的预存密码尚未录入 Vault",
+					fmt.Sprintf("缺失项: %s\n继续将自动切换为「18位强随机密码」（选择“否”或按 Esc 可留在当前步修改勾选）", strings.Join(missingNotes, "、")),
+					true,
+				)
+				if cerr != nil {
+					return false, cerr
+				}
+				if confCancelled || !yes {
+					continue
+				}
+			}
+			st.req.RoleOverrides = overrides
+			st.hasRoleSelection = true
+			return true, nil
 		}
-		adminOpts = append(adminOpts, tui.Option{
-			ID:     "preset:" + p.Name,
-			Label:  fmt.Sprintf("使用预存密码: %s", p.Name),
-			Detail: p.Description,
-		})
-	}
-	adminOpts = append(adminOpts,
-		tui.Option{ID: "random", Label: "自动生成 18 位强随机管理员密码", Detail: "一户一密，自动加密入 Vault"},
-		tui.Option{ID: "prompt", Label: "手动输入管理员密码", Detail: "掩码输入，仅存 Vault"},
-	)
 
-	admSel, err := tui.SelectOne("[5/6] 租户管理员密码策略 (root / SYS)", "支持按类预存固定密码或强随机密码", adminOpts, false)
-	if err != nil || admSel == nil {
-		return false, err
-	}
-	switch {
-	case strings.HasPrefix(admSel.ID, "preset:"):
-		req.AdminPwdStrategy = "vault_preset"
-		req.AdminPwdPreset = strings.TrimPrefix(admSel.ID, "preset:")
-		req.AdminManualPwd = ""
-	case admSel.ID == "prompt":
-		p, cancelled, perr := askPassword("输入租户管理员密码", "按 Esc 返回")
-		if perr != nil || cancelled {
-			return false, perr
+	case pwStepOpsPwdInput:
+		var promptIndices []int
+		for i, ov := range st.req.RoleOverrides {
+			if ov.Enabled && ov.PasswordStrategy == "prompt" {
+				promptIndices = append(promptIndices, i)
+			}
 		}
-		req.AdminPwdStrategy = "prompt"
-		req.AdminPwdPreset = ""
-		req.AdminManualPwd = p
-	default:
-		req.AdminPwdStrategy = "random"
-		req.AdminPwdPreset = ""
-		req.AdminManualPwd = ""
-	}
-
-	// Multi-select ops roles to create
-	picked, cancelled, err := tui.SelectMulti("[5/6] 勾选本次同步创建的标准化运维账号", "默认勾选配置可在「角色模板管理」随时定制", opsOpts, initSel)
-	if err != nil || cancelled {
-		return false, err
-	}
-	pickedSet := make(map[string]bool, len(picked))
-	for _, p := range picked {
-		pickedSet[p.ID] = true
-	}
-
-	var overrides []protocol.ProvisionRoleOverride
-	for _, rt := range meta.RoleTemplates {
-		if rt.RoleKey == "admin" {
-			continue
-		}
-		ov := protocol.ProvisionRoleOverride{
-			RoleKey:          rt.RoleKey,
-			Enabled:          pickedSet[rt.RoleKey],
-			PasswordStrategy: rt.PasswordStrategy,
-			PasswordPreset:   rt.PasswordPreset,
-		}
-		if ov.Enabled && ov.PasswordStrategy == "vault_preset" && !presetSet[ov.PasswordPreset] {
-			fmt.Fprintf(os.Stderr, "[!] 角色 %s 绑定的预存密码 %q 尚未在 Vault 录入，自动切为强随机密码（也可在「预存密码管理」先录入）。\n", rt.RoleKey, ov.PasswordPreset)
-			ov.PasswordStrategy = "random"
-		}
-		if ov.Enabled && ov.PasswordStrategy == "prompt" {
-			p, cancelled, perr := askPassword(fmt.Sprintf("输入运维账号 (%s) 密码", rt.RoleKey), "按 Esc 返回")
-			if perr != nil || cancelled {
-				return false, perr
+		for pos := 0; pos < len(promptIndices); {
+			ov := &st.req.RoleOverrides[promptIndices[pos]]
+			p, cancelled, err := askPasswordConfirmed(
+				fmt.Sprintf("[5/6] 输入运维账号 (%s) 密码 (%d/%d)", ov.RoleKey, pos+1, len(promptIndices)),
+				formatSub(st.breadcrumb(), "必填且需二次确认；按 Esc 返回上一项"),
+			)
+			if err != nil {
+				return false, err
+			}
+			if cancelled {
+				if pos == 0 {
+					return false, nil
+				}
+				pos--
+				continue
 			}
 			ov.ManualPassword = p
+			pos++
 		}
-		overrides = append(overrides, ov)
+		return true, nil
+
+	case pwStepBaseline:
+		is44 := store.IsVersionAtLeast44(st.meta.OBVersion)
+		var opts []tui.Option
+		recommendedID := ""
+		for _, b := range st.meta.Baselines {
+			if b.Scope != "tenant" || b.CompatMode != st.req.CompatMode {
+				continue
+			}
+			tag := ""
+			if strings.HasPrefix(st.meta.OBVersion, b.OBVersion) {
+				if (!is44 && b.WorkloadType == "") || (is44 && b.WorkloadType == st.req.WorkloadType) {
+					tag = "  [推荐匹配]"
+					if recommendedID == "" {
+						recommendedID = b.Name
+					}
+				}
+			}
+			opts = append(opts, tui.Option{
+				ID:     b.Name,
+				Label:  b.Name + tag,
+				Detail: fmt.Sprintf("OB %s | %s | %d项 | %s", b.OBVersion, formatBaselineModeWorkload(b.CompatMode, b.WorkloadType), len(b.Items), b.Description),
+			})
+		}
+		opts = append(opts, tui.Option{ID: provIDSkip, Label: "(暂不套用基线参数)", Detail: "仅建租户与账号，不下发参数与全局变量"})
+		sub := "OB < 4.4 按 OB版本 × 兼容模式匹配（Esc 返回上一步）"
+		if is44 {
+			sub = "OB >= 4.4 按 OB版本 × 兼容模式 × 场景(OLTP/HTAP/OLAP)匹配（Esc 返回上一步）"
+		}
+		defBase := recommendedID
+		if st.req.SkipBaseline {
+			defBase = provIDSkip
+		} else if st.req.BaselineName != "" {
+			defBase = st.req.BaselineName
+		}
+		sel, err := tui.SelectOneDefault("[6/6] 确认要套用的租户参数与全局变量基线", formatSub(st.breadcrumb(), sub), opts, len(opts) > 6, defBase)
+		if err != nil || sel == nil {
+			return false, err
+		}
+		if sel.ID == provIDSkip {
+			st.req.SkipBaseline = true
+			st.req.BaselineName = ""
+		} else {
+			st.req.SkipBaseline = false
+			st.req.BaselineName = sel.ID
+		}
+		return true, nil
 	}
-	req.RoleOverrides = overrides
 	return true, nil
 }
 
-func wizardStepBaseline(meta *protocol.ProvisionMetaResp, req *protocol.ProvisionReq) (bool, error) {
-	is44 := store.IsVersionAtLeast44(meta.OBVersion)
-	var opts []tui.Option
-	for _, b := range meta.Baselines {
-		if b.Scope != "tenant" || b.CompatMode != req.CompatMode {
+func runProvisionDryRunLoop(ctx context.Context, cli *client.Client, st *provisionWizardState) (provWizardStep, bool, error) {
+	for {
+		plan, planErr := cli.PlanProvision(ctx, st.req)
+		if planErr != nil {
+			fmt.Fprintf(os.Stderr, "\n[!] 计划校验未通过: %v\n", planErr)
+		} else {
+			printProvisionDryRunCard(plan)
+		}
+
+		var actOpts []tui.Option
+		if planErr == nil {
+			actOpts = append(actOpts,
+				tui.Option{ID: "exec", Label: "▶ 确认并开始执行标准化创建", Detail: "阶段1: OCP建租户并立即加密落库管理员 -> 阶段2: 建库建账号刷基线"},
+				tui.Option{ID: "exec_verbose", Label: "▶ 确认执行 (详细输出每条脱敏 SQL)", Detail: "同上，额外逐条显示执行语句"},
+				tui.Option{ID: "preview_sql", Label: "☰ 预览完整脱敏 SQL 清单", Detail: fmt.Sprintf("共 %d 条语句（密码已脱敏），执行前逐条核对", len(plan.DryRunSQLPreview))},
+			)
+		}
+		baseDetail := firstNonEmptyStr(st.req.BaselineName, "(自动匹配)")
+		if st.req.SkipBaseline {
+			baseDetail = "(暂不套用)"
+		}
+		actOpts = append(actOpts,
+			tui.Option{ID: "edit_field", Label: "✎ 修改指定配置项", Detail: fmt.Sprintf("%s | %s | %s | 基线:%s", st.req.ClusterName, st.req.TenantName, st.req.UnitSpecName, baseDetail)},
+			tui.Option{ID: "cancel", Label: "✕ 取消部署并返回", Detail: "不做任何远端变更，退出部署向导"},
+		)
+
+		subtitle := "确认无误后开始执行；按 Esc 返回上一步（基线选择）"
+		if planErr != nil {
+			subtitle = "存在配置校验错误，请先「修改指定配置项」修复（Esc 返回上一步）"
+		}
+		act, actErr := tui.SelectOne("Dry-Run 部署确认", subtitle, actOpts, false)
+		if actErr != nil {
+			return pwStepDryRun, true, actErr
+		}
+		if act == nil {
+			prev, hasPrev := st.prevStep(pwStepDryRun)
+			if !hasPrev {
+				return pwStepDryRun, true, nil
+			}
+			return prev, false, nil
+		}
+
+		switch act.ID {
+		case "cancel":
+			return pwStepDryRun, true, nil
+		case "preview_sql":
+			if plan != nil {
+				fmt.Println("\n---------------- Dry-Run 完整脱敏 SQL 预览 ----------------")
+				if len(plan.DryRunSQLPreview) == 0 {
+					fmt.Println("  (无待执行 SQL 语句)")
+				} else {
+					for i, sqlLine := range plan.DryRunSQLPreview {
+						fmt.Printf("  %2d. %s\n", i+1, sqlLine)
+					}
+				}
+				fmt.Println("-----------------------------------------------------------")
+				pauseBeforeMenu()
+			}
+		case "edit_field":
+			if err := runProvisionSingleFieldEdit(ctx, cli, st); err != nil {
+				return pwStepDryRun, true, err
+			}
+		case "exec", "exec_verbose":
+			if planErr != nil {
+				continue
+			}
+			st.req.Verbose = act.ID == "exec_verbose"
+			fmt.Fprintf(os.Stderr, "\n⏳ [阶段 1/2] 正在通过 OCP 创建租户 %s/%s（并等待任务就绪与路由探活）...\n", st.req.ClusterName, st.req.TenantName)
+			resp, execErr := callWithVaultGuard(ctx, "标准化创建租户 "+st.req.ClusterName+"/"+st.req.TenantName, func(gctx context.Context) (*protocol.ProvisionExecResp, error) {
+				return cli.ExecuteProvision(gctx, st.req)
+			})
+			if execErr != nil {
+				fmt.Fprintf(os.Stderr, "\n✗ 部署未完全成功: %v\n", execErr)
+				pauseBeforeMenu()
+				return pwStepDryRun, true, nil
+			}
+			printProvisionExecSummary(ctx, cli, resp, st.req.Verbose)
+			pauseBeforeMenu()
+			return pwStepDryRun, true, nil
+		}
+	}
+}
+
+func runProvisionSingleFieldEdit(ctx context.Context, cli *client.Client, st *provisionWizardState) error {
+	for {
+		charsetDesc := st.req.Charset
+		if st.req.CompatMode == "mysql" && st.req.Collation != "" {
+			charsetDesc += " / " + st.req.Collation
+		}
+		modeDesc := strings.ToUpper(st.req.CompatMode)
+		if st.req.WorkloadType != "" {
+			modeDesc += " / " + strings.ToUpper(st.req.WorkloadType)
+		}
+		baseDesc := firstNonEmptyStr(st.req.BaselineName, "(自动匹配)")
+		if st.req.SkipBaseline {
+			baseDesc = "(暂不套用)"
+		}
+		ltDesc := firstNonEmptyStr(st.req.OCPLoadType, "(默认)")
+		if st.req.SkipLoadType {
+			ltDesc = "(不传)"
+		}
+
+		editOpts := []tui.Option{
+			{ID: "cluster", Label: "目标集群", Detail: st.req.ClusterName},
+			{ID: "mode", Label: "兼容模式与负载场景", Detail: modeDesc},
+			{ID: "unit_spec", Label: "OCP Unit 规格", Detail: st.req.UnitSpecName},
+			{ID: "primary_zone", Label: "Primary Zone", Detail: st.req.PrimaryZone},
+			{ID: "charset", Label: "字符集与字符序", Detail: charsetDesc},
+		}
+		if st.meta != nil && st.meta.SupportsLoadType {
+			editOpts = append(editOpts, tui.Option{ID: "load_type", Label: "OCP loadType", Detail: ltDesc})
+		}
+		editOpts = append(editOpts,
+			tui.Option{ID: "tenant_identity", Label: "租户名与业务系统名", Detail: fmt.Sprintf("%s (%s)", st.req.TenantName, st.req.SystemAlias)},
+			tui.Option{ID: "biz_accounts", Label: "业务库、业务用户与业务密码策略", Detail: fmt.Sprintf("%d 个业务用户 / 策略: %s", len(st.req.BizUsers), st.bizPwdStrategy)},
+			tui.Option{ID: "admin_pwd", Label: "租户管理员密码策略", Detail: firstNonEmptyStr(st.req.AdminPwdPreset, st.req.AdminPwdStrategy, "default")},
+			tui.Option{ID: "ops_roles", Label: "运维账号勾选与密码策略", Detail: "调整运维角色启停或重输手工密码"},
+			tui.Option{ID: "baseline", Label: "参数与变量基线模板", Detail: baseDesc},
+		)
+
+		sel, err := tui.SelectOne("Dry-Run 单项配置微调", "选择需要调整的配置项（Esc 返回 Dry-Run 确认页）", editOpts, false)
+		if err != nil || sel == nil {
+			return err
+		}
+
+		var seq []provWizardStep
+		switch sel.ID {
+		case "cluster":
+			prevPre := st.preCluster
+			st.preCluster = ""
+			ok, stepErr := runProvisionWizardStep(ctx, cli, st, pwStepCluster)
+			st.preCluster = prevPre
+			if stepErr != nil {
+				return stepErr
+			}
+			if !ok {
+				continue
+			}
+			if st.req.WorkloadType == "" && st.isStepApplicable(pwStepWorkload) {
+				seq = append(seq, pwStepWorkload)
+			}
+			if st.req.UnitSpecName == "" {
+				seq = append(seq, pwStepUnitSpec)
+			}
+			if st.req.PrimaryZone == "" {
+				seq = append(seq, pwStepPrimaryZone)
+			}
+			if st.isStepApplicable(pwStepLoadType) && st.req.OCPLoadType == "" && !st.req.SkipLoadType {
+				seq = append(seq, pwStepLoadType)
+			}
+			if st.validateTenantNameInput(st.req.TenantName) != nil {
+				seq = append(seq, pwStepTenantName)
+			}
+		case "mode":
+			seq = []provWizardStep{pwStepMode}
+			if st.isStepApplicable(pwStepWorkload) {
+				seq = append(seq, pwStepWorkload)
+			}
+		case "unit_spec":
+			seq = []provWizardStep{pwStepUnitSpec}
+		case "primary_zone":
+			seq = []provWizardStep{pwStepPrimaryZone}
+		case "charset":
+			seq = []provWizardStep{pwStepCharset}
+			if st.req.CompatMode == "mysql" {
+				seq = append(seq, pwStepCollation)
+			}
+		case "load_type":
+			seq = []provWizardStep{pwStepLoadType}
+		case "tenant_identity":
+			seq = []provWizardStep{pwStepTenantName, pwStepSystemAlias}
+		case "biz_accounts":
+			if st.req.CompatMode == "mysql" {
+				seq = append(seq, pwStepBizDBs)
+			}
+			seq = append(seq, pwStepBizUsers, pwStepBizPwdStrategy)
+		case "admin_pwd":
+			seq = []provWizardStep{pwStepAdminPwdStrategy}
+		case "ops_roles":
+			seq = []provWizardStep{pwStepOpsRoles}
+		case "baseline":
+			seq = []provWizardStep{pwStepBaseline}
+		}
+
+		completed, err := runProvisionEditSequence(ctx, cli, st, seq)
+		if err != nil {
+			return err
+		}
+		if !completed {
 			continue
 		}
-		tag := ""
-		if strings.HasPrefix(meta.OBVersion, b.OBVersion) {
-			if (!is44 && b.WorkloadType == "") || (is44 && b.WorkloadType == req.WorkloadType) {
-				tag = "  [推荐匹配]"
-			}
+		// 若切模式或改业务用户/角色后触发条件子步，顺带补齐
+		var follow []provWizardStep
+		if st.req.CompatMode == "mysql" && len(st.bizDBNames) == 0 {
+			follow = append(follow, pwStepBizDBs)
 		}
-		opts = append(opts, tui.Option{
-			ID:     b.Name,
-			Label:  b.Name + tag,
-			Detail: fmt.Sprintf("OB %s | %s | %d项 | %s", b.OBVersion, formatBaselineModeWorkload(b.CompatMode, b.WorkloadType), len(b.Items), b.Description),
-		})
+		if st.req.CompatMode == "mysql" && len(st.bizDBNames) > 1 && len(st.bizUsernames) > 1 && sel.ID == "biz_accounts" {
+			follow = append(follow, pwStepBizDBMapping)
+		}
+		if sel.ID == "biz_accounts" && st.bizPwdStrategy == "prompt" {
+			follow = append(follow, pwStepBizPwdInput)
+		}
+		if sel.ID == "admin_pwd" && st.adminChoiceID == "prompt" {
+			follow = append(follow, pwStepAdminPwdInput)
+		}
+		if sel.ID == "ops_roles" && st.hasPromptOpsRoles() {
+			follow = append(follow, pwStepOpsPwdInput)
+		}
+		if (sel.ID == "mode" || sel.ID == "cluster") && st.req.CompatMode == "mysql" && st.req.Collation == "" {
+			follow = append(follow, pwStepCollation)
+		}
+		if (sel.ID == "mode" || sel.ID == "cluster") && st.req.BaselineName == "" && !st.req.SkipBaseline {
+			follow = append(follow, pwStepBaseline)
+		}
+		if _, err := runProvisionEditSequence(ctx, cli, st, follow); err != nil {
+			return err
+		}
+		return nil
 	}
-	opts = append(opts, tui.Option{ID: "", Label: "(暂不套用基线参数)", Detail: "仅建租户与账号，不下发参数与全局变量"})
-	sub := "OB < 4.4 按 OB版本 × 兼容模式匹配"
-	if is44 {
-		sub = "OB >= 4.4 按 OB版本 × 兼容模式 × 场景(OLTP/HTAP/OLAP)匹配"
+}
+
+func runProvisionEditSequence(ctx context.Context, cli *client.Client, st *provisionWizardState, seq []provWizardStep) (bool, error) {
+	for i := 0; i < len(seq); {
+		if !st.isStepApplicable(seq[i]) {
+			i++
+			continue
+		}
+		ok, err := runProvisionWizardStep(ctx, cli, st, seq[i])
+		if err != nil {
+			return false, err
+		}
+		if !ok {
+			prevIdx := -1
+			for j := i - 1; j >= 0; j-- {
+				if st.isStepApplicable(seq[j]) {
+					prevIdx = j
+					break
+				}
+			}
+			if prevIdx < 0 {
+				return false, nil
+			}
+			i = prevIdx
+			continue
+		}
+		i++
 	}
-	sel, err := tui.SelectOne("[6/6] 确认要套用的租户参数与全局变量基线", sub, opts, len(opts) > 6)
-	if err != nil || sel == nil {
-		return false, err
-	}
-	req.BaselineName = sel.ID
 	return true, nil
 }
 
@@ -650,9 +1455,18 @@ func printProvisionDryRunCard(plan *protocol.ProvisionPlanResp) {
 		plan.UnitSpecName, plan.UnitCount, strings.Join(plan.Zones, ","), plan.PrimaryZone, plan.Whitelist)
 	if plan.OCPLoadType != "" {
 		fmt.Printf("OCP loadType : %s\n", plan.OCPLoadType)
+	} else if provision.SupportsLoadType(plan.OBVersion) {
+		fmt.Println("OCP loadType : (不传)")
 	}
-	fmt.Printf("字符集 / 基线 : %s | 基线=%s (参数 %d 项, 变量 %d 项)\n",
-		plan.Charset, plan.BaselineName, len(plan.TenantParams), len(plan.GlobalVars))
+	charsetCol := plan.Charset
+	if plan.Collation != "" {
+		charsetCol = fmt.Sprintf("%s / %s", plan.Charset, plan.Collation)
+	} else if strings.EqualFold(plan.CompatMode, "oracle") {
+		charsetCol = fmt.Sprintf("%s (OCP默认)", plan.Charset)
+	}
+	baseLabel := firstNonEmptyStr(plan.BaselineName, "(暂不套用)")
+	fmt.Printf("字符集/序·基线: %s | 基线=%s (参数 %d 项, 变量 %d 项)\n",
+		charsetCol, baseLabel, len(plan.TenantParams), len(plan.GlobalVars))
 	if len(plan.BizDatabases) > 0 {
 		fmt.Printf("业务库 (MySQL): %s\n", strings.Join(plan.BizDatabases, ", "))
 	}

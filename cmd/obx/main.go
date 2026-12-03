@@ -882,9 +882,9 @@ func buildTenantCmd() *cobra.Command {
 	}
 	delCmd.Flags().BoolVarP(&delYes, "yes", "y", false, "跳过名称二次确认（适合脚本自动化）")
 
-	var crCluster, crName, crAlias, crMode, crWorkload, crUnitSpec, crPrimaryZone, crCharset, crLoadType, crBaseline string
+	var crCluster, crName, crAlias, crMode, crWorkload, crUnitSpec, crPrimaryZone, crCharset, crCollation, crLoadType, crBaseline string
 	var crBizDBs, crBizUsers, crAdminStrat, crAdminPreset, crBizPwdStrat string
-	var crDryRun, crVerbose bool
+	var crDryRun, crVerbose, crNoBaseline, crNoLoadType bool
 	createCmd := &cobra.Command{
 		Use:   "create",
 		Short: "通过 OCP API 标准化创建新租户（支持无参向导与非交互参数模式）",
@@ -929,8 +929,11 @@ func buildTenantCmd() *cobra.Command {
 				UnitSpecName:     crUnitSpec,
 				PrimaryZone:      crPrimaryZone,
 				Charset:          firstNonEmptyStr(crCharset, "utf8mb4"),
+				Collation:        crCollation,
 				OCPLoadType:      crLoadType,
+				SkipLoadType:     crNoLoadType,
 				BaselineName:     crBaseline,
+				SkipBaseline:     crNoBaseline,
 				BizDatabases:     dbs,
 				BizUsers:         bizUsers,
 				AdminPwdStrategy: crAdminStrat,
@@ -962,9 +965,12 @@ func buildTenantCmd() *cobra.Command {
 	createCmd.Flags().StringVar(&crWorkload, "workload", "", "OB >= 4.4 业务负载场景 (oltp | htap | olap；OB < 4.4 无需指定)")
 	createCmd.Flags().StringVar(&crUnitSpec, "unit-spec", "", "OCP Unit 规格名 (如 4C16G)")
 	createCmd.Flags().StringVar(&crPrimaryZone, "primary-zone", "", "Primary Zone 分号序列（留空自动按双主 Zone 租户数均衡推荐）")
-	createCmd.Flags().StringVar(&crCharset, "charset", "utf8mb4", "租户字符集")
+	createCmd.Flags().StringVar(&crCharset, "charset", "utf8mb4", "租户字符集 (utf8mb4 | gbk | gb18030)")
+	createCmd.Flags().StringVar(&crCollation, "collation", "", "租户字符序（仅 MySQL 模式，留空按字符集自动使用默认字符序）")
 	createCmd.Flags().StringVar(&crLoadType, "load-type", "", "OB >= 4.3 OCP loadType 覆盖项")
+	createCmd.Flags().BoolVar(&crNoLoadType, "no-load-type", false, "OB >= 4.3 显式不传 loadType 给 OCP")
 	createCmd.Flags().StringVar(&crBaseline, "baseline", "", "指定基线模板名称（留空自动匹配）")
+	createCmd.Flags().BoolVar(&crNoBaseline, "no-baseline", false, "显式跳过套用基线参数与全局变量")
 	createCmd.Flags().StringVar(&crBizDBs, "biz-dbs", "", "MySQL 业务库名列表（逗号分隔）")
 	createCmd.Flags().StringVar(&crBizUsers, "biz-users", "", "业务用户名列表（逗号分隔）")
 	createCmd.Flags().StringVar(&crBizPwdStrat, "biz-pwd-strategy", "random", "业务用户密码策略 (random | same_as_username)")

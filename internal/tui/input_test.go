@@ -200,3 +200,35 @@ func TestMultilineModelPasteCtrlDAndEsc(t *testing.T) {
 		t.Fatalf("unexpected shell multiline result: val=%q cancelled=%v err=%v", val, cancelled, err)
 	}
 }
+
+func TestPasswordValidatedModelAndFallback(t *testing.T) {
+	nonEmpty := func(v string) error {
+		if strings.TrimSpace(v) == "" {
+			return errors.New("密码不能为空")
+		}
+		return nil
+	}
+
+	// TUI 密码校验拦截空提交
+	m := newInputModelWithMode("输入管理员密码", "", "", "", true, nonEmpty)
+	tm, _ := m.Update(tea.KeyMsg{Type: tea.KeyEnter})
+	im := tm.(inputModel)
+	if im.confirmed || im.quitting || im.errMsg != "密码不能为空" {
+		t.Fatalf("expected validation error on empty password, got %+v", im)
+	}
+
+	// Fallback 密码校验循环，输入 < 退出，不合规提示重输，合规返回
+	var out bytes.Buffer
+	pwd, cancelled, err := promptPasswordFallback(strings.NewReader("\nSec#2026\n"), &out, "输入密码", "", nonEmpty)
+	if err != nil || cancelled || pwd != "Sec#2026" {
+		t.Fatalf("unexpected validated fallback result: pwd=%q cancelled=%v err=%v", pwd, cancelled, err)
+	}
+	if !strings.Contains(out.String(), "密码不能为空") {
+		t.Fatalf("expected validation error message in fallback output:\n%s", out.String())
+	}
+
+	pwdCancel, cancelled2, err := promptPasswordFallback(strings.NewReader("<\n"), &out, "输入密码", "", nonEmpty)
+	if err != nil || !cancelled2 || pwdCancel != "" {
+		t.Fatalf("expected '<' to cancel password fallback, got pwd=%q cancelled=%v err=%v", pwdCancel, cancelled2, err)
+	}
+}

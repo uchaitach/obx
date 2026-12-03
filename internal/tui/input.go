@@ -207,10 +207,15 @@ func promptInputShell(r io.Reader, w io.Writer, title, subtitle, initialVal stri
 // Ctrl+U clear, and automatic viewport cleanup. Does not trim leading/trailing spaces
 // in the submitted password. Falls back to term.ReadPassword / stdin in shell or non-TTY mode.
 func PromptPassword(title, subtitle, placeholder string) (string, bool, error) {
+	return PromptPasswordValidated(title, subtitle, placeholder, nil)
+}
+
+// PromptPasswordValidated displays a masked password prompt with optional validation.
+func PromptPasswordValidated(title, subtitle, placeholder string, validate func(string) error) (string, bool, error) {
 	if IsShellMode() || !term.IsTerminal(int(os.Stdin.Fd())) {
-		return promptPasswordFallback(title, subtitle)
+		return promptPasswordFallback(os.Stdin, os.Stderr, title, subtitle, validate)
 	}
-	m := newPasswordModel(title, subtitle, placeholder)
+	m := newInputModelWithMode(title, subtitle, placeholder, "", true, validate)
 	fm, err := tea.NewProgram(m).Run()
 	if err != nil {
 		return "", false, err
@@ -222,30 +227,48 @@ func PromptPassword(title, subtitle, placeholder string) (string, bool, error) {
 	return res.rawValue(), false, nil
 }
 
-func promptPasswordFallback(title, subtitle string) (string, bool, error) {
-	if subtitle != "" {
-		fmt.Fprintf(os.Stderr, "\n%s (%s)\n", title, subtitle)
-	}
-	trimmed := strings.TrimRight(title, " ")
-	if strings.HasSuffix(trimmed, ":") || strings.HasSuffix(trimmed, "：") {
-		fmt.Fprintf(os.Stderr, "%s ", trimmed)
-	} else {
-		fmt.Fprintf(os.Stderr, "%s: ", trimmed)
-	}
-	fd := int(os.Stdin.Fd())
-	if term.IsTerminal(fd) {
-		b, err := term.ReadPassword(fd)
-		fmt.Fprintln(os.Stderr)
-		if err != nil {
-			return "", true, err
+func promptPasswordFallback(r io.Reader, w io.Writer, title, subtitle string, validate func(string) error) (string, bool, error) {
+	var reader *bufio.Reader
+	for {
+		if subtitle != "" {
+			fmt.Fprintf(w, "\n%s (%s)\n", title, subtitle)
 		}
-		return string(b), false, nil
+		trimmed := strings.TrimRight(title, " ")
+		if strings.HasSuffix(trimmed, ":") || strings.HasSuffix(trimmed, "：") {
+			fmt.Fprintf(w, "%s ", trimmed)
+		} else {
+			fmt.Fprintf(w, "%s: ", trimmed)
+		}
+		fd := int(os.Stdin.Fd())
+		var pwd string
+		if r == os.Stdin && term.IsTerminal(fd) {
+			b, err := term.ReadPassword(fd)
+			fmt.Fprintln(w)
+			if err != nil {
+				return "", true, err
+			}
+			pwd = string(b)
+		} else {
+			if reader == nil {
+				reader = bufio.NewReader(r)
+			}
+			line, err := reader.ReadString('\n')
+			if err != nil && len(line) == 0 {
+				return "", true, err
+			}
+			pwd = strings.TrimRight(line, "\r\n")
+		}
+		if pwd == "<" {
+			return "", true, nil
+		}
+		if validate != nil {
+			if verr := validate(pwd); verr != nil {
+				fmt.Fprintf(w, "[!] 输入无效: %v\n", verr)
+				continue
+			}
+		}
+		return pwd, false, nil
 	}
-	line, err := bufio.NewReader(os.Stdin).ReadString('\n')
-	if err != nil && len(line) == 0 {
-		return "", true, err
-	}
-	return strings.TrimRight(line, "\r\n"), false, nil
 }
 
 type confirmModel struct {

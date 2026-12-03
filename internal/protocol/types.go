@@ -607,6 +607,7 @@ type ProvisionMetaResp struct {
 	OCPSourceName      string                `json:"ocp_source_name,omitempty"`
 	OCPAdminConfigured bool                  `json:"ocp_admin_configured"`
 	Zones              []OCPZoneInfo         `json:"zones"`
+	ExistingTenants    []string              `json:"existing_tenants,omitempty"`
 	PrimaryZoneOptions []PrimaryZoneOption   `json:"primary_zone_options"`
 	ZoneTenantCounts   map[string]int        `json:"zone_tenant_counts"`
 	UnitSpecs          []OCPUnitSpecInfo     `json:"unit_specs"`
@@ -642,7 +643,9 @@ type ProvisionReq struct {
 	Charset          string                  `json:"charset,omitempty"` // default utf8mb4
 	Collation        string                  `json:"collation,omitempty"`
 	OCPLoadType      string                  `json:"ocp_load_type,omitempty"` // OB >= 4.3 optional override
+	SkipLoadType     bool                    `json:"skip_load_type,omitempty"`
 	BaselineName     string                  `json:"baseline_name,omitempty"`
+	SkipBaseline     bool                    `json:"skip_baseline,omitempty"`
 	BizDatabases     []string                `json:"biz_databases,omitempty"` // MySQL only
 	BizUsers         []ProvisionBizUserSpec  `json:"biz_users"`
 	RoleOverrides    []ProvisionRoleOverride `json:"role_overrides,omitempty"`

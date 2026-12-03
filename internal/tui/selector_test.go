@@ -405,3 +405,31 @@ func TestStripLeadingNumberPrefixAndNoDoubleNumbering(t *testing.T) {
 		t.Fatalf("expected stripped label in selectOneShell output:\n%s", shellOut.String())
 	}
 }
+
+func TestSelectorDefaultPreselectionAndShellDefaultEnter(t *testing.T) {
+	opts := []Option{
+		{ID: "utf8mb4_general_ci", Label: "utf8mb4_general_ci [推荐默认]", Detail: "通用"},
+		{ID: "utf8mb4_bin", Label: "utf8mb4_bin", Detail: "二进制"},
+		{ID: "utf8mb4_unicode_ci", Label: "utf8mb4_unicode_ci", Detail: "Unicode"},
+	}
+
+	m := newSelectorModelDefault("选择字符序", "", nil, opts, false, "utf8mb4_bin")
+	if m.cursor != 1 {
+		t.Fatalf("expected default cursor=1 for utf8mb4_bin, got %d", m.cursor)
+	}
+
+	// Shell 模式：空回车命中 defaultID，0 返回 nil
+	var shellOut bytes.Buffer
+	chosen, err := selectTableShellDefault(strings.NewReader("\n"), &shellOut, "选择字符序", "", nil, opts, false, "utf8mb4_bin")
+	if err != nil || chosen == nil || chosen.ID != "utf8mb4_bin" {
+		t.Fatalf("expected empty enter to pick default utf8mb4_bin, got chosen=%+v err=%v", chosen, err)
+	}
+	if !strings.Contains(shellOut.String(), "[默认 2]") {
+		t.Fatalf("expected [默认 2] prompt hint, got:\n%s", shellOut.String())
+	}
+
+	chosenCancel, err := selectTableShellDefault(strings.NewReader("0\n"), &shellOut, "选择字符序", "", nil, opts, false, "utf8mb4_bin")
+	if err != nil || chosenCancel != nil {
+		t.Fatalf("expected 0 to cancel even with defaultID, got %+v err=%v", chosenCancel, err)
+	}
+}
