@@ -6,8 +6,8 @@
 
 ## 2. 开发与验收命令
 - 运行环境：Go 版本见 `go.mod`，必须保持纯 Go 零 CGO 静态编译（`CGO_ENABLED=0`），禁止引入 CGO 或 Oracle Instant Client 依赖。
-- 轻量验证（日常修改）：优先运行 `go test -count=1 ./...`（或定向包测试）。
-- 重量级验收（容器 E2E）：涉及 UDS 协议、RBAC 鉴权、Vault 门禁、CLI 参数、PTY 连库、导数引擎或 `devlab/` 改动时，提交前必跑 `make lab-e2e` 执行 `devlab/e2e.sh` 全量回归（新增核心 CLI/协议能力须同步补充回归用例；清理环境用 `make lab-down`）。
+- 轻量验证（日常修改）：调试阶段对改动包运行 `go test -count=1 ./<目标包>`；每次提交前运行 `go test ./...`（不加 `-count=1`，利用 Go 原生依赖缓存自动重跑改动包及下游依赖）；发版打包前或排查偶发抖动时再执行 `go test -count=1 ./...` 全量冷跑。
+- 重量级验收（容器 E2E）：涉及跨模块核心重构、UDS 协议/RBAC/Vault 鉴权核心变更、Linux/PTY 连库、导数底层链路、`devlab/` 改动或发版打包前，提交前必跑 `make lab-e2e` 执行 `devlab/e2e.sh` 全量回归（普通 CLI 参数与局部小修靠 `go test ./...` 覆盖；新增核心 CLI/协议能力须同步补充回归用例；清理环境用 `make lab-down`）。
 - 构建与打包时序：`make build` 构建本地二进制；`make build package-linux` 产出 Linux 离线包与 `.sha256`。离线打包须在本地 `git commit` 之后执行，确保产物与 `VERSION` 携带最新 commit 短哈希。
 
 ## 3. 强隔离边界

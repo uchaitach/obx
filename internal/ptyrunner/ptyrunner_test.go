@@ -179,7 +179,7 @@ func TestRunOBClientPTYIdleTimeout(t *testing.T) {
 	}
 	dir := t.TempDir()
 	fakeBin := filepath.Join(dir, "fake-obclient")
-	script := "#!/bin/sh\necho 'Welcome to fake obclient'\nsleep 5\n"
+	script := "#!/bin/sh\nif [ \"$1\" = \"--help\" ]; then exit 0; fi\necho 'Welcome to fake obclient'\nsleep 5\n"
 	if err := os.WriteFile(fakeBin, []byte(script), 0o755); err != nil {
 		t.Fatal(err)
 	}
