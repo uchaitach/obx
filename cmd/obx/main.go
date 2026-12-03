@@ -21,6 +21,7 @@ import (
 	"obtool/internal/protocol"
 	"obtool/internal/provision"
 	"obtool/internal/search"
+	"obtool/internal/store"
 	"obtool/internal/transfer/quickexport"
 	"obtool/internal/tui"
 	"obtool/internal/version"
@@ -1793,6 +1794,7 @@ func buildOnboardCmd() *cobra.Command {
 				ReadonlyPasswords:    extraRO,
 				UseSavedAdminPool:    runUseSaved,
 				UseSavedReadonlyPool: runUseSaved,
+				UseSavedOpsPools:     runUseSaved,
 				TryUsernameAsBizPwd:  runTryBiz,
 				Concurrency:          runConcurrency,
 			})
@@ -1804,11 +1806,189 @@ func buildOnboardCmd() *cobra.Command {
 		},
 	}
 	runCmd.Flags().StringVar(&runCluster, "cluster", "", "目标集群名称")
-	runCmd.Flags().BoolVar(&runUseSaved, "use-saved-pools", true, "复用 Vault 中已保存的管理员/只读候选密码池")
+	runCmd.Flags().BoolVar(&runUseSaved, "use-saved-pools", true, "复用 Vault 中已保存的管理员及 4 类运维候选密码池")
 	runCmd.Flags().BoolVar(&runTryBiz, "try-same-name-biz", true, "测试环境尝试用户名同名业务密码（生产环境自动禁用）")
 	runCmd.Flags().IntVar(&runConcurrency, "concurrency", 8, "并发探测协程数")
 
-	onboardCmd.AddCommand(coverageCmd, runCmd, addAccountCmd, scanCmd, applyCmd)
+	poolCmd := &cobra.Command{
+		Use:   "pool",
+		Short: "管理 Vault 运维候选密码池 (admin / readonly / sync / monitor / archive)",
+		RunE: func(cmd *cobra.Command, args []string) error {
+			if !isInteractiveTTY() {
+				return cmd.Help()
+			}
+			return runProbePoolManagerMenu(context.Background(), newClient())
+		},
+	}
+	poolListCmd := &cobra.Command{
+		Use:   "list",
+		Short: "查看全部运维角色候选密码池状态",
+		RunE: func(cmd *cobra.Command, args []string) error {
+			list, err := newClient().ListProbePools(context.Background())
+			if err != nil {
+				return err
+			}
+			byType := make(map[string]protocol.ProbePoolInfo, len(list))
+			for _, p := range list {
+				byType[p.PoolType] = p
+			}
+			w := tabwriter.NewWriter(os.Stdout, 0, 2, 2, ' ', 0)
+			fmt.Fprintln(w, "POOL_TYPE\tITEM_COUNT\tUPDATED_AT")
+			for _, role := range store.AllProbePoolTypes {
+				if p, ok := byType[role]; ok {
+					fmt.Fprintf(w, "%s\t%d\t%s\n", role, p.ItemCount, p.UpdatedAt.Format("2006-01-02 15:04:05"))
+				} else {
+					fmt.Fprintf(w, "%s\t0\t-\n", role)
+				}
+			}
+			return w.Flush()
+		},
+	}
+
+	var poolPasswords string
+	var poolAppend, poolStdin bool
+	poolSetCmd := &cobra.Command{
+		Use:   "set <role>",
+		Short: "设置或追加指定运维角色的 Vault 候选密码池",
+		Args:  cobra.ExactArgs(1),
+		RunE: func(cmd *cobra.Command, args []string) error {
+			role := strings.ToLower(strings.TrimSpace(args[0]))
+			if !store.IsValidProbePoolType(role) {
+				return fmt.Errorf("不支持的角色池 %q（支持: admin, readonly, sync, monitor, archive）", args[0])
+			}
+			raw := poolPasswords
+			if poolStdin {
+				b, err := io.ReadAll(os.Stdin)
+				if err != nil {
+					return err
+				}
+				raw = strings.ReplaceAll(string(b), "\n", ",")
+			} else if raw == "" && isInteractiveTTY() {
+				p, err := promptHidden(fmt.Sprintf("输入 %s 候选密码 (逗号分隔): ", role))
+				if err != nil {
+					return err
+				}
+				raw = p
+			}
+			list := splitCSVNonEmpty(raw)
+			if len(list) == 0 {
+				return fmt.Errorf("请至少提供一个候选密码（通过交互输入、--stdin 或 --passwords）")
+			}
+			if err := execWithVaultGuard(context.Background(), "更新 "+role+" 候选密码池", func(gctx context.Context) error {
+				return newClient().SaveProbePool(gctx, protocol.ProbePoolSetReq{
+					PoolType: role, Passwords: list, Append: poolAppend,
+				})
+			}); err != nil {
+				return err
+			}
+			list = nil
+			raw = ""
+			fmt.Printf("✓ %s 候选密码池已保存\n", role)
+			return nil
+		},
+	}
+	poolSetCmd.Flags().BoolVar(&poolAppend, "append", false, "去重追加到现有候选池（默认覆盖）")
+	poolSetCmd.Flags().BoolVar(&poolStdin, "stdin", false, "从标准输入读取逗号或换行分隔的候选密码")
+	poolSetCmd.Flags().StringVar(&poolPasswords, "passwords", "", "逗号分隔候选密码列表")
+	_ = poolSetCmd.Flags().MarkHidden("passwords")
+
+	var importRolesRaw string
+	poolImportCmd := &cobra.Command{
+		Use:   "import-presets",
+		Short: "从角色模板绑定的预存密码 (secret preset) 一键导入追加到对应候选池",
+		RunE: func(cmd *cobra.Command, args []string) error {
+			roles := splitCSVNonEmpty(importRolesRaw)
+			var resp *protocol.ProbePoolImportPresetsResp
+			if err := execWithVaultGuard(context.Background(), "从预设密码导入候选密码池", func(gctx context.Context) error {
+				var err error
+				resp, err = newClient().ImportPresetsToProbePools(gctx, protocol.ProbePoolImportPresetsReq{Roles: roles})
+				return err
+			}); err != nil {
+				return err
+			}
+			printProbePoolImportResult(resp)
+			return nil
+		},
+	}
+	poolImportCmd.Flags().StringVar(&importRolesRaw, "roles", "", "限定导入角色 (逗号分隔，默认全部 5 类运维角色)")
+
+	var poolDelYes bool
+	poolDelCmd := &cobra.Command{
+		Use:   "delete <role>",
+		Short: "清空指定角色的 Vault 候选密码池",
+		Args:  cobra.ExactArgs(1),
+		RunE: func(cmd *cobra.Command, args []string) error {
+			role := strings.ToLower(strings.TrimSpace(args[0]))
+			if !store.IsValidProbePoolType(role) {
+				return fmt.Errorf("不支持的角色池 %q", args[0])
+			}
+			if !poolDelYes && isInteractiveTTY() {
+				if !confirmTypedName("即将清空 Vault 中的 "+role+" 候选密码池。", role) {
+					return nil
+				}
+			}
+			if err := execWithVaultGuard(context.Background(), "清空 "+role+" 候选密码池", func(gctx context.Context) error {
+				return newClient().DeleteProbePool(gctx, role)
+			}); err != nil {
+				return err
+			}
+			fmt.Printf("✓ 已清空 %s 候选密码池\n", role)
+			return nil
+		},
+	}
+	poolDelCmd.Flags().BoolVarP(&poolDelYes, "yes", "y", false, "跳过确认")
+
+	poolCmd.AddCommand(poolListCmd, poolSetCmd, poolImportCmd, poolDelCmd)
+
+	var rsCluster, rsTenantsRaw, rsFilter, rsMode, rsRolesRaw string
+	var rsUseSaved, rsTryBiz bool
+	var rsConcurrency int
+	rescanCmd := &cobra.Command{
+		Use:   "rescan",
+		Short: "第 3 层批量账号治理：并发重扫现网新用户或仅补探已有未纳管运维账号",
+		RunE: func(cmd *cobra.Command, args []string) error {
+			mode := strings.ToLower(strings.TrimSpace(rsMode))
+			if mode == "rescan" {
+				mode = "rescan_and_probe"
+			} else if mode == "probe-only" {
+				mode = "probe_only"
+			}
+			var targets []protocol.TenantKeyTarget
+			if rsTenantsRaw != "" {
+				if rsCluster == "" {
+					return fmt.Errorf("使用 --tenants 时必须同时指定 --cluster")
+				}
+				for _, tn := range splitCSVNonEmpty(rsTenantsRaw) {
+					targets = append(targets, protocol.TenantKeyTarget{ClusterName: rsCluster, TenantName: tn})
+				}
+			}
+			resp, err := newClient().BatchRescanTenants(context.Background(), protocol.BatchRescanReq{
+				ClusterName:         rsCluster,
+				Targets:             targets,
+				GapFilter:           rsFilter,
+				Mode:                mode,
+				TargetRoles:         splitCSVNonEmpty(rsRolesRaw),
+				UseSavedOpsPools:    rsUseSaved,
+				TryUsernameAsBizPwd: rsTryBiz,
+				Concurrency:         rsConcurrency,
+			})
+			if err != nil {
+				return err
+			}
+			printBatchRescanReport(resp)
+			return nil
+		},
+	}
+	rescanCmd.Flags().StringVar(&rsCluster, "cluster", "", "限定目标集群名（默认全部已纳管集群）")
+	rescanCmd.Flags().StringVar(&rsTenantsRaw, "tenants", "", "限定租户名列表（逗号分隔，需配合 --cluster）")
+	rescanCmd.Flags().StringVar(&rsFilter, "filter", "all_gaps", "缺口筛选范围 (all_gaps | ops_gaps | missing_ro | all)")
+	rescanCmd.Flags().StringVar(&rsMode, "mode", "rescan", "治理模式 (rescan: 重扫现网+补探 | probe-only: 仅补探已有 unmanaged)")
+	rescanCmd.Flags().StringVar(&rsRolesRaw, "roles", "", "限定补探运维角色 (逗号分隔，默认 readonly,sync,monitor,archive)")
+	rescanCmd.Flags().BoolVar(&rsUseSaved, "use-saved-pools", true, "复用 Vault 中已保存的 4 类运维候选密码池")
+	rescanCmd.Flags().BoolVar(&rsTryBiz, "try-same-name-biz", false, "测试环境尝试用户名同名业务密码（生产环境自动禁用）")
+	rescanCmd.Flags().IntVar(&rsConcurrency, "concurrency", 4, "并发治理协程数")
+
+	onboardCmd.AddCommand(coverageCmd, runCmd, rescanCmd, poolCmd, addAccountCmd, scanCmd, applyCmd)
 	return onboardCmd
 }
 

@@ -410,15 +410,31 @@ type IgnoreAssetReq struct {
 }
 
 type ProbePoolInfo struct {
-	PoolType  string    `json:"pool_type"` // admin | readonly
+	PoolType  string    `json:"pool_type"` // admin | readonly | sync | monitor | archive
 	ItemCount int       `json:"item_count"`
 	UpdatedAt time.Time `json:"updated_at"`
 }
 
 type ProbePoolSetReq struct {
-	PoolType  string   `json:"pool_type"` // admin | readonly
+	PoolType  string   `json:"pool_type"` // admin | readonly | sync | monitor | archive
 	Passwords []string `json:"passwords"`
 	Append    bool     `json:"append,omitempty"`
+}
+
+type ProbePoolImportPresetsReq struct {
+	Roles []string `json:"roles,omitempty"` // empty = all 5 ops roles (admin, readonly, sync, monitor, archive)
+}
+
+type ProbePoolImportItem struct {
+	PoolType   string `json:"pool_type"`
+	PresetName string `json:"preset_name"`
+	Added      int    `json:"added"`
+	TotalCount int    `json:"total_count"`
+}
+
+type ProbePoolImportPresetsResp struct {
+	Imported []ProbePoolImportItem `json:"imported"`
+	Skipped  []string              `json:"skipped,omitempty"`
 }
 
 type ClusterTenantGapItem struct {
@@ -443,14 +459,16 @@ type ClusterTenantCoverageResp struct {
 }
 
 type OnboardClusterReq struct {
-	ClusterName          string   `json:"cluster_name"`
-	TenantNames          []string `json:"tenant_names,omitempty"` // empty = all unmanaged non-ignored tenants
-	AdminPasswords       []string `json:"admin_passwords,omitempty"`
-	ReadonlyPasswords    []string `json:"readonly_passwords,omitempty"`
-	UseSavedAdminPool    bool     `json:"use_saved_admin_pool,omitempty"`
-	UseSavedReadonlyPool bool     `json:"use_saved_readonly_pool,omitempty"`
-	TryUsernameAsBizPwd  bool     `json:"try_username_as_biz_pwd,omitempty"`
-	Concurrency          int      `json:"concurrency,omitempty"`
+	ClusterName          string              `json:"cluster_name"`
+	TenantNames          []string            `json:"tenant_names,omitempty"` // empty = all unmanaged non-ignored tenants
+	AdminPasswords       []string            `json:"admin_passwords,omitempty"`
+	ReadonlyPasswords    []string            `json:"readonly_passwords,omitempty"`
+	RolePasswords        map[string][]string `json:"role_passwords,omitempty"`
+	UseSavedAdminPool    bool                `json:"use_saved_admin_pool,omitempty"`
+	UseSavedReadonlyPool bool                `json:"use_saved_readonly_pool,omitempty"`
+	UseSavedOpsPools     bool                `json:"use_saved_ops_pools,omitempty"`
+	TryUsernameAsBizPwd  bool                `json:"try_username_as_biz_pwd,omitempty"`
+	Concurrency          int                 `json:"concurrency,omitempty"`
 }
 
 type OnboardClusterTenantResult struct {
@@ -481,20 +499,64 @@ type UpdateAccountMetaReq struct {
 }
 
 type RescanTenantReq struct {
-	ClusterName          string   `json:"cluster_name"`
-	TenantName           string   `json:"tenant_name"`
-	ReadonlyPasswords    []string `json:"readonly_passwords,omitempty"`
-	UseSavedReadonlyPool bool     `json:"use_saved_readonly_pool,omitempty"`
-	TryUsernameAsBizPwd  bool     `json:"try_username_as_biz_pwd,omitempty"`
+	ClusterName          string              `json:"cluster_name"`
+	TenantName           string              `json:"tenant_name"`
+	ReadonlyPasswords    []string            `json:"readonly_passwords,omitempty"`
+	RolePasswords        map[string][]string `json:"role_passwords,omitempty"`
+	TargetRoles          []string            `json:"target_roles,omitempty"` // empty = all ops roles (readonly, sync, monitor, archive)
+	Mode                 string              `json:"mode,omitempty"`         // rescan_and_probe (default) | probe_only
+	UseSavedReadonlyPool bool                `json:"use_saved_readonly_pool,omitempty"`
+	UseSavedOpsPools     bool                `json:"use_saved_ops_pools,omitempty"`
+	TryUsernameAsBizPwd  bool                `json:"try_username_as_biz_pwd,omitempty"`
 }
 
 type RescanTenantResp struct {
-	ClusterName   string `json:"cluster_name"`
-	TenantName    string `json:"tenant_name"`
-	NewAccounts   int    `json:"new_accounts"`
-	NewlyManaged  int    `json:"newly_managed"`
-	TotalAccounts int    `json:"total_accounts"`
-	Message       string `json:"message,omitempty"`
+	ClusterName        string `json:"cluster_name"`
+	TenantName         string `json:"tenant_name"`
+	NewAccounts        int    `json:"new_accounts"`
+	NewlyManaged       int    `json:"newly_managed"`
+	TotalAccounts      int    `json:"total_accounts"`
+	RemainingUnmanaged int    `json:"remaining_unmanaged"`
+	Message            string `json:"message,omitempty"`
+}
+
+type TenantKeyTarget struct {
+	ClusterName string `json:"cluster_name"`
+	TenantName  string `json:"tenant_name"`
+}
+
+type BatchRescanReq struct {
+	ClusterName         string              `json:"cluster_name,omitempty"`
+	Targets             []TenantKeyTarget   `json:"targets,omitempty"`
+	GapFilter           string              `json:"gap_filter,omitempty"` // all_gaps | ops_gaps | missing_ro | all
+	Mode                string              `json:"mode,omitempty"`       // rescan_and_probe | probe_only
+	TargetRoles         []string            `json:"target_roles,omitempty"`
+	UseSavedOpsPools    bool                `json:"use_saved_ops_pools,omitempty"`
+	RolePasswords       map[string][]string `json:"role_passwords,omitempty"`
+	TryUsernameAsBizPwd bool                `json:"try_username_as_biz_pwd,omitempty"`
+	Concurrency         int                 `json:"concurrency,omitempty"`
+}
+
+type BatchRescanItem struct {
+	ClusterName        string `json:"cluster_name"`
+	TenantName         string `json:"tenant_name"`
+	Status             string `json:"status"` // success | skipped | failed
+	NewAccounts        int    `json:"new_accounts"`
+	NewlyManaged       int    `json:"newly_managed"`
+	RemainingUnmanaged int    `json:"remaining_unmanaged"`
+	Message            string `json:"message,omitempty"`
+}
+
+type BatchRescanResp struct {
+	Mode               string            `json:"mode"`
+	TotalTenants       int               `json:"total_tenants"`
+	SucceededTenants   int               `json:"succeeded_tenants"`
+	SkippedTenants     int               `json:"skipped_tenants"`
+	FailedTenants      int               `json:"failed_tenants"`
+	NewAccounts        int               `json:"new_accounts"`
+	NewlyManaged       int               `json:"newly_managed"`
+	RemainingUnmanaged int               `json:"remaining_unmanaged"`
+	Results            []BatchRescanItem `json:"results"`
 }
 
 // --- Database-backed Role Templates & Baselines ---

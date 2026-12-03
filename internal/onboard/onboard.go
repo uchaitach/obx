@@ -224,6 +224,7 @@ type OnboardClusterInput struct {
 	TenantNames         []string // empty = all unmanaged non-ignored tenants
 	AdminPasswords      []string
 	ReadonlyPasswords   []string
+	RolePools           map[string][]string
 	TryUsernameAsBizPwd bool // only true in test env when requested
 	MaxProbeAttempts    int
 	Concurrency         int
@@ -241,6 +242,8 @@ func OnboardClusterTenants(
 ) (*protocol.OnboardClusterResp, error) {
 	defer wipePool(in.AdminPasswords)
 	defer wipePool(in.ReadonlyPasswords)
+	in.RolePools = normalizeRolePools(in.ReadonlyPasswords, in.RolePools)
+	defer wipeRolePools(in.RolePools)
 
 	discovered, _, cluster, err := DiscoverClusterTenants(ctx, st, v, in.ClusterName)
 	if err != nil {
@@ -315,7 +318,13 @@ func OnboardClusterTenants(
 			sem <- struct{}{}
 			defer func() { <-sem }()
 
-			res := onboardSingleTenant(ctx, st, v, prober, *cluster, target, in)
+			res := onboardSingleTenant(ctx, st, v, prober, *cluster, target, OnboardClusterInput{
+				ClusterName:         in.ClusterName,
+				AdminPasswords:      in.AdminPasswords,
+				RolePools:           cloneRolePools(in.RolePools),
+				TryUsernameAsBizPwd: in.TryUsernameAsBizPwd,
+				MaxProbeAttempts:    in.MaxProbeAttempts,
+			})
 			resp.Results[idx] = res
 		}(i, dt)
 	}
@@ -404,9 +413,12 @@ func onboardSingleTenant(
 
 	users, uerr := prober.ListUsers(ctx, cluster, dt.TenantName, dt.CompatMode, adminUser, matchedAdminPwd)
 	matchedAdminPwd = ""
+	rolePools := normalizeRolePools(in.ReadonlyPasswords, in.RolePools)
+	defer wipeRolePools(rolePools)
+	allowedAllOps := buildRoleFilterSet(nil)
 	if uerr == nil {
 		for _, du := range users {
-			accManaged, accErr := saveOrProbeDiscoveredUser(ctx, st, v, prober, cluster, dt.TenantName, dt.CompatMode, tid, du, in.ReadonlyPasswords, in.TryUsernameAsBizPwd, safeCap)
+			accManaged, accErr := saveOrProbeDiscoveredUser(ctx, st, v, prober, cluster, dt.TenantName, dt.CompatMode, tid, du, rolePools, allowedAllOps, in.TryUsernameAsBizPwd, safeCap)
 			if accErr != nil {
 				continue
 			}
@@ -435,7 +447,8 @@ func saveOrProbeDiscoveredUser(
 	compatMode string,
 	tenantID int64,
 	du ob.DiscoveredUser,
-	roPool []string,
+	rolePools map[string][]string,
+	allowedRoles map[string]bool,
 	tryUsernameAsBiz bool,
 	safeCap int,
 ) (managed bool, err error) {
@@ -444,35 +457,17 @@ func saveOrProbeDiscoveredUser(
 		role = "biz"
 	}
 
-	var matchedPwd string
-	switch role {
-	case "readonly":
-		if len(roPool) > 0 && safeCap > 0 {
-			if pwd, ok, _ := probeWithCap(ctx, prober, cluster, tenantName, compatMode, du.Username, roPool, safeCap); ok {
-				matchedPwd = pwd
-			}
+	candidates, singleTry := selectCandidatesForAccount(role, du.Username, allowedRoles, rolePools, tryUsernameAsBiz)
+	if len(candidates) > 0 && safeCap > 0 {
+		capLimit := safeCap
+		if singleTry {
+			capLimit = 1
 		}
-	case "biz":
-		// Test environment option: probe password == username once if lockout threshold allows.
-		if tryUsernameAsBiz && safeCap > 0 {
-			if pwd, ok, _ := probeWithCap(ctx, prober, cluster, tenantName, compatMode, du.Username, []string{du.Username}, 1); ok {
-				matchedPwd = pwd
-			}
+		if ok, perr := probeAndManageAccount(ctx, st, v, prober, cluster, tenantID, tenantName, compatMode, du.Username, role, false, candidates, capLimit); perr != nil {
+			return false, perr
+		} else if ok {
+			return true, nil
 		}
-	}
-
-	if matchedPwd != "" {
-		ct, nonce, err := v.Encrypt([]byte(matchedPwd), vault.AccountAAD(cluster.ClusterName, tenantName, du.Username))
-		matchedPwd = ""
-		if err != nil {
-			return false, err
-		}
-		now := time.Now()
-		_, err = st.UpsertTenantAccount(store.AccountRecord{
-			TenantID: tenantID, RoleType: role, Username: du.Username,
-			CredentialStatus: "managed", PwdCiphertext: ct, PwdNonce: nonce, LastVerifiedAt: &now,
-		})
-		return err == nil, err
 	}
 
 	_, err = st.UpsertTenantAccount(store.AccountRecord{
@@ -482,16 +477,54 @@ func saveOrProbeDiscoveredUser(
 	return false, err
 }
 
+func probeAndManageAccount(
+	ctx context.Context,
+	st *store.Store,
+	v *vault.Vault,
+	prober Prober,
+	c store.ClusterRecord,
+	tenantID int64,
+	tenantName, compatMode string,
+	username, roleType string,
+	isDefault bool,
+	candidates []string,
+	capLimit int,
+) (bool, error) {
+	if len(candidates) == 0 || capLimit <= 0 {
+		return false, nil
+	}
+	pwd, ok, _ := probeWithCap(ctx, prober, c, tenantName, compatMode, username, candidates, capLimit)
+	if !ok {
+		return false, nil
+	}
+	ct, nonce, err := v.Encrypt([]byte(pwd), vault.AccountAAD(c.ClusterName, tenantName, username))
+	pwd = ""
+	if err != nil {
+		return false, err
+	}
+	now := time.Now()
+	if _, err := st.UpsertTenantAccount(store.AccountRecord{
+		TenantID: tenantID, RoleType: roleType, Username: username, IsDefault: isDefault,
+		CredentialStatus: "managed", PwdCiphertext: ct, PwdNonce: nonce, LastVerifiedAt: &now,
+	}); err != nil {
+		return false, err
+	}
+	return true, nil
+}
+
 type RescanTenantInput struct {
 	ClusterName         string
 	TenantName          string
 	ReadonlyPasswords   []string
+	RolePools           map[string][]string
+	TargetRoles         []string // empty = all ops roles (readonly, sync, monitor, archive)
+	Mode                string   // rescan_and_probe (default) | probe_only
 	TryUsernameAsBizPwd bool
 	MaxProbeAttempts    int
 }
 
 // RescanManagedTenant uses the stored admin credential of a managed tenant to discover newly added OB users
-// and optionally probe credentials for unmanaged readonly (or test-env same-name biz) accounts.
+// and/or probe credentials for unmanaged ops (or test-env same-name biz) accounts using per-role Vault pools.
 func RescanManagedTenant(
 	ctx context.Context,
 	st *store.Store,
@@ -500,6 +533,16 @@ func RescanManagedTenant(
 	in RescanTenantInput,
 ) (*protocol.RescanTenantResp, error) {
 	defer wipePool(in.ReadonlyPasswords)
+	rolePools := normalizeRolePools(in.ReadonlyPasswords, in.RolePools)
+	defer wipeRolePools(rolePools)
+
+	mode := strings.ToLower(strings.TrimSpace(in.Mode))
+	if mode == "" || mode == "rescan" {
+		mode = "rescan_and_probe"
+	}
+	if mode != "rescan_and_probe" && mode != "probe_only" {
+		return nil, fmt.Errorf("不支持的治理模式 %q（仅支持 rescan_and_probe 或 probe_only）", in.Mode)
+	}
 
 	t, c, err := st.GetTenantByKey(in.ClusterName, in.TenantName)
 	if err != nil {
@@ -510,6 +553,82 @@ func RescanManagedTenant(
 	}
 	if in.MaxProbeAttempts <= 0 {
 		in.MaxProbeAttempts = 3
+	}
+	allowedRoles := buildRoleFilterSet(in.TargetRoles)
+
+	resp := &protocol.RescanTenantResp{
+		ClusterName: c.ClusterName,
+		TenantName:  t.TenantName,
+	}
+
+	existingAccs, err := st.ListAccountsByTenant(t.ID)
+	if err != nil {
+		return nil, err
+	}
+
+	if mode == "probe_only" {
+		type pendingAcc struct {
+			acc        store.AccountRecord
+			candidates []string
+			singleTry  bool
+		}
+		var pending []pendingAcc
+		for _, ea := range existingAccs {
+			if ea.CredentialStatus == "managed" {
+				continue
+			}
+			cands, singleTry := selectCandidatesForAccount(ea.RoleType, ea.Username, allowedRoles, rolePools, in.TryUsernameAsBizPwd)
+			if len(cands) > 0 {
+				pending = append(pending, pendingAcc{acc: ea, candidates: cands, singleTry: singleTry})
+			}
+		}
+		if len(pending) == 0 {
+			for _, a := range existingAccs {
+				if a.CredentialStatus != "managed" {
+					resp.RemainingUnmanaged++
+				}
+			}
+			resp.TotalAccounts = len(existingAccs)
+			resp.Message = "无需补探（无匹配的未纳管账号或未配置对应候选池）"
+			return resp, nil
+		}
+
+		safeCap := 2
+		if in.MaxProbeAttempts < safeCap {
+			safeCap = in.MaxProbeAttempts
+		}
+		if adminAcc, err := st.GetAccount(t.ID, "admin"); err == nil && adminAcc != nil && adminAcc.CredentialStatus == "managed" && len(adminAcc.PwdCiphertext) > 0 {
+			if pt, decErr := v.Decrypt(adminAcc.PwdCiphertext, adminAcc.PwdNonce, vault.AccountAAD(c.ClusterName, t.TenantName, adminAcc.Username)); decErr == nil {
+				adminPwd := string(pt)
+				vault.ZeroBytes(pt)
+				th := prober.LockoutThreshold(ctx, *c, t.TenantName, t.CompatMode, adminAcc.Username, adminPwd)
+				adminPwd = ""
+				safeCap = computeSafeProbeCap(th, in.MaxProbeAttempts)
+			}
+		}
+		if safeCap <= 0 {
+			return nil, fmt.Errorf("租户 %s/%s 锁定阈值过低，为防锁号已中止自动补探", c.ClusterName, t.TenantName)
+		}
+
+		for _, p := range pending {
+			capLimit := safeCap
+			if p.singleTry {
+				capLimit = 1
+			}
+			if ok, perr := probeAndManageAccount(ctx, st, v, prober, *c, t.ID, t.TenantName, t.CompatMode, p.acc.Username, p.acc.RoleType, p.acc.IsDefault, p.candidates, capLimit); perr == nil && ok {
+				resp.NewlyManaged++
+			}
+		}
+
+		afterAccs, _ := st.ListAccountsByTenant(t.ID)
+		resp.TotalAccounts = len(afterAccs)
+		for _, a := range afterAccs {
+			if a.CredentialStatus != "managed" {
+				resp.RemainingUnmanaged++
+			}
+		}
+		resp.Message = fmt.Sprintf("补探完成：扫描 %d 个未纳管账号，新纳管凭证 %d 个，剩余未纳管 %d 个", len(pending), resp.NewlyManaged, resp.RemainingUnmanaged)
+		return resp, nil
 	}
 
 	adminAcc, err := st.GetAccount(t.ID, "admin")
@@ -535,18 +654,9 @@ func RescanManagedTenant(
 	adminPwd = ""
 	safeCap := computeSafeProbeCap(th, in.MaxProbeAttempts)
 
-	existingAccs, err := st.ListAccountsByTenant(t.ID)
-	if err != nil {
-		return nil, err
-	}
 	existingByUser := make(map[string]store.AccountRecord, len(existingAccs))
 	for _, a := range existingAccs {
 		existingByUser[a.Username] = a
-	}
-
-	resp := &protocol.RescanTenantResp{
-		ClusterName: c.ClusterName,
-		TenantName:  t.TenantName,
 	}
 
 	for _, du := range users {
@@ -554,40 +664,20 @@ func RescanManagedTenant(
 			if ea.CredentialStatus == "managed" {
 				continue
 			}
-			// Try filling missing password while keeping existing RoleType intact
-			if ea.RoleType == "readonly" && len(in.ReadonlyPasswords) > 0 && safeCap > 0 {
-				if pwd, ok, _ := probeWithCap(ctx, prober, *c, t.TenantName, t.CompatMode, ea.Username, in.ReadonlyPasswords, safeCap); ok {
-					ct, nonce, err := v.Encrypt([]byte(pwd), vault.AccountAAD(c.ClusterName, t.TenantName, ea.Username))
-					pwd = ""
-					if err == nil {
-						now := time.Now()
-						if _, err := st.UpsertTenantAccount(store.AccountRecord{
-							TenantID: t.ID, RoleType: ea.RoleType, Username: ea.Username, IsDefault: ea.IsDefault,
-							CredentialStatus: "managed", PwdCiphertext: ct, PwdNonce: nonce, LastVerifiedAt: &now,
-						}); err == nil {
-							resp.NewlyManaged++
-						}
-					}
+			cands, singleTry := selectCandidatesForAccount(ea.RoleType, ea.Username, allowedRoles, rolePools, in.TryUsernameAsBizPwd)
+			if len(cands) > 0 && safeCap > 0 {
+				capLimit := safeCap
+				if singleTry {
+					capLimit = 1
 				}
-			} else if ea.RoleType == "biz" && in.TryUsernameAsBizPwd && safeCap > 0 {
-				if pwd, ok, _ := probeWithCap(ctx, prober, *c, t.TenantName, t.CompatMode, ea.Username, []string{ea.Username}, 1); ok {
-					ct, nonce, err := v.Encrypt([]byte(pwd), vault.AccountAAD(c.ClusterName, t.TenantName, ea.Username))
-					pwd = ""
-					if err == nil {
-						now := time.Now()
-						if _, err := st.UpsertTenantAccount(store.AccountRecord{
-							TenantID: t.ID, RoleType: ea.RoleType, Username: ea.Username, IsDefault: ea.IsDefault,
-							CredentialStatus: "managed", PwdCiphertext: ct, PwdNonce: nonce, LastVerifiedAt: &now,
-						}); err == nil {
-							resp.NewlyManaged++
-						}
-					}
+				if ok, perr := probeAndManageAccount(ctx, st, v, prober, *c, t.ID, t.TenantName, t.CompatMode, ea.Username, ea.RoleType, ea.IsDefault, cands, capLimit); perr == nil && ok {
+					resp.NewlyManaged++
 				}
 			}
 			continue
 		}
 
-		managed, err := saveOrProbeDiscoveredUser(ctx, st, v, prober, *c, t.TenantName, t.CompatMode, t.ID, du, in.ReadonlyPasswords, in.TryUsernameAsBizPwd, safeCap)
+		managed, err := saveOrProbeDiscoveredUser(ctx, st, v, prober, *c, t.TenantName, t.CompatMode, t.ID, du, rolePools, allowedRoles, in.TryUsernameAsBizPwd, safeCap)
 		if err == nil {
 			resp.NewAccounts++
 			if managed {
@@ -598,7 +688,128 @@ func RescanManagedTenant(
 
 	afterAccs, _ := st.ListAccountsByTenant(t.ID)
 	resp.TotalAccounts = len(afterAccs)
+	for _, a := range afterAccs {
+		if a.CredentialStatus != "managed" {
+			resp.RemainingUnmanaged++
+		}
+	}
 	resp.Message = fmt.Sprintf("重扫完成：新发现 %d 个账号，本次新纳管凭证 %d 个，总账号 %d 个", resp.NewAccounts, resp.NewlyManaged, resp.TotalAccounts)
+	return resp, nil
+}
+
+type BatchGovInput struct {
+	Targets             []protocol.TenantKeyTarget
+	Mode                string
+	TargetRoles         []string
+	RolePools           map[string][]string
+	TryUsernameAsBizPwd bool
+	MaxProbeAttempts    int
+	Concurrency         int
+}
+
+// BatchGovManagedTenants concurrently runs rescan_and_probe or probe_only governance across target managed tenants.
+func BatchGovManagedTenants(
+	ctx context.Context,
+	st *store.Store,
+	v *vault.Vault,
+	prober Prober,
+	in BatchGovInput,
+) (*protocol.BatchRescanResp, error) {
+	defer wipeRolePools(in.RolePools)
+
+	mode := strings.ToLower(strings.TrimSpace(in.Mode))
+	if mode == "" || mode == "rescan" {
+		mode = "rescan_and_probe"
+	}
+	if mode != "rescan_and_probe" && mode != "probe_only" {
+		return nil, fmt.Errorf("不支持的治理模式 %q（仅支持 rescan_and_probe 或 probe_only）", in.Mode)
+	}
+
+	conc := in.Concurrency
+	if conc <= 0 {
+		conc = 4
+	}
+	if conc > 16 {
+		conc = 16
+	}
+
+	resp := &protocol.BatchRescanResp{
+		Mode:         mode,
+		TotalTenants: len(in.Targets),
+		Results:      make([]protocol.BatchRescanItem, len(in.Targets)),
+	}
+	if len(in.Targets) == 0 {
+		return resp, nil
+	}
+
+	sem := make(chan struct{}, conc)
+	var wg sync.WaitGroup
+	for i, tgt := range in.Targets {
+		wg.Add(1)
+		go func(idx int, target protocol.TenantKeyTarget) {
+			defer wg.Done()
+			sem <- struct{}{}
+			defer func() { <-sem }()
+
+			r, err := RescanManagedTenant(ctx, st, v, prober, RescanTenantInput{
+				ClusterName:         target.ClusterName,
+				TenantName:          target.TenantName,
+				RolePools:           cloneRolePools(in.RolePools),
+				TargetRoles:         in.TargetRoles,
+				Mode:                mode,
+				TryUsernameAsBizPwd: in.TryUsernameAsBizPwd,
+				MaxProbeAttempts:    in.MaxProbeAttempts,
+			})
+			if err != nil {
+				rem := 0
+				if tRec, _, gerr := st.GetTenantByKey(target.ClusterName, target.TenantName); gerr == nil && tRec != nil {
+					if accs, lerr := st.ListAccountsByTenant(tRec.ID); lerr == nil {
+						for _, a := range accs {
+							if a.CredentialStatus != "managed" {
+								rem++
+							}
+						}
+					}
+				}
+				resp.Results[idx] = protocol.BatchRescanItem{
+					ClusterName:        target.ClusterName,
+					TenantName:         target.TenantName,
+					Status:             "failed",
+					RemainingUnmanaged: rem,
+					Message:            err.Error(),
+				}
+				return
+			}
+			status := "success"
+			if mode == "probe_only" && strings.HasPrefix(r.Message, "无需补探") {
+				status = "skipped"
+			}
+			resp.Results[idx] = protocol.BatchRescanItem{
+				ClusterName:        r.ClusterName,
+				TenantName:         r.TenantName,
+				Status:             status,
+				NewAccounts:        r.NewAccounts,
+				NewlyManaged:       r.NewlyManaged,
+				RemainingUnmanaged: r.RemainingUnmanaged,
+				Message:            r.Message,
+			}
+		}(i, tgt)
+	}
+	wg.Wait()
+
+	for _, it := range resp.Results {
+		switch it.Status {
+		case "success":
+			resp.SucceededTenants++
+		case "skipped":
+			resp.SkippedTenants++
+		case "failed":
+			resp.FailedTenants++
+		}
+		resp.NewAccounts += it.NewAccounts
+		resp.NewlyManaged += it.NewlyManaged
+		resp.RemainingUnmanaged += it.RemainingUnmanaged
+	}
 	return resp, nil
 }
 
@@ -935,4 +1146,96 @@ func wipePool(pool []string) {
 	for i := range pool {
 		pool[i] = ""
 	}
+}
+
+func wipeRolePools(m map[string][]string) {
+	for k, list := range m {
+		wipePool(list)
+		delete(m, k)
+	}
+}
+
+func cloneRolePools(m map[string][]string) map[string][]string {
+	if len(m) == 0 {
+		return nil
+	}
+	out := make(map[string][]string, len(m))
+	for k, list := range m {
+		if len(list) == 0 {
+			continue
+		}
+		cp := make([]string, len(list))
+		copy(cp, list)
+		out[k] = cp
+	}
+	return out
+}
+
+func normalizeRolePools(roPasswords []string, rolePools map[string][]string) map[string][]string {
+	out := make(map[string][]string)
+	appendUnique := func(role string, items []string) {
+		if len(items) == 0 {
+			return
+		}
+		seen := make(map[string]bool, len(out[role]))
+		for _, v := range out[role] {
+			seen[v] = true
+		}
+		for _, p := range items {
+			if p == "" || seen[p] {
+				continue
+			}
+			seen[p] = true
+			out[role] = append(out[role], p)
+		}
+	}
+	appendUnique("readonly", roPasswords)
+	for k, list := range rolePools {
+		role := strings.ToLower(strings.TrimSpace(k))
+		if role != "" {
+			appendUnique(role, list)
+		}
+	}
+	return out
+}
+
+func buildRoleFilterSet(roles []string) map[string]bool {
+	out := make(map[string]bool)
+	if len(roles) == 0 {
+		for _, r := range store.OpsProbePoolTypes {
+			out[r] = true
+		}
+		return out
+	}
+	for _, r := range roles {
+		nr := strings.ToLower(strings.TrimSpace(r))
+		if nr != "" {
+			out[nr] = true
+		}
+	}
+	return out
+}
+
+func selectCandidatesForAccount(
+	roleType, username string,
+	allowedRoles map[string]bool,
+	rolePools map[string][]string,
+	trySameNameBiz bool,
+) ([]string, bool) {
+	switch roleType {
+	case "readonly", "sync", "monitor", "archive":
+		if allowedRoles != nil && !allowedRoles[roleType] {
+			return nil, false
+		}
+		cands := rolePools[roleType]
+		if len(cands) == 0 {
+			return nil, false
+		}
+		return cands, false
+	case "biz":
+		if trySameNameBiz && username != "" {
+			return []string{username}, true
+		}
+	}
+	return nil, false
 }

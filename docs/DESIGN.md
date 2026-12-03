@@ -206,7 +206,7 @@ obtool/
 1. **权限与范围硬限制**：`obx secret reveal` 仅 `admin`（`root`）可调用；**严格单次仅允许查询 1 个租户下的 1 个账号**，接口层与 CLI 层均禁止批量解密或全库导出。
 2. **可配置的 4 组高危操作门禁（`obx secret policy`）**：在 `obx init` 或通过 `obx secret policy` 在线热配中，由 DBA 按需启用独立 Vault 密码（`Argon2id` 哈希存储）并配置以下 4 个高危功能域分组（`prod` 环境默认全部开启，`test` 环境默认仅开启分组 1）：
    - **分组 1（明文密码暴露 `reveal`）**：单账号明文密码解密（`secret reveal`）、历史重打交付单，以及新建租户/断点续跑当次完成后的明文安全交付单（同一操作流前序已校验过口令时不重复输入）。
-   - **分组 2（密钥与凭据变更 `secret_mutate`）**：在线轮换主密钥（`obx key rotate`）、预设密码增删改、探测密码池修改/清空，以及已有集群 `sys`、OCP 查询/管理凭据（含已有管理凭据覆盖/清空与修改 OCP `endpoint`）、租户账号密码的覆盖或清空（首次纳管探测、未纳管账号首次补录与首次补配 OCP 管理凭证不拦截）。
+   - **分组 2（密钥与凭据变更 `secret_mutate`）**：在线轮换主密钥（`obx key rotate`）、预设密码增删改、探测密码池修改/清空/从预设导入，以及已有集群 `sys`、OCP 查询/管理凭据（含已有管理凭据覆盖/清空与修改 OCP `endpoint`）、租户账号密码的覆盖或清空（首次纳管探测、未纳管账号首次补录与首次补配 OCP 管理凭证不拦截）。
    - **分组 3（远端集群与租户变更 `remote_change`）**：标准化建租户（`provision execute`）、部署断点续跑（`provision resume`）、基线一键修复（`baseline fix`）。
    - **分组 4（本地资产删除与策略变更 `local_admin`）**：下线/删除本地集群、租户、OCP 数据源记录及其关联密文，以及修改/重置导数与磁盘保护策略（`transfer_policy`）。
    - **策略管理底线与应急恢复**：门禁启用状态下，修改分组开关、修改或关闭 Vault 密码本身始终强制校验当前 Vault 密码；CLI 非交互场景通过 `--passphrase-stdin` 从标准输入读取口令（不提供明文命令行参数）。若遗忘密码，提供受控本机离线命令 `obx secret reset-passphrase`，强制要求先停止 `obxd` 服务并校验主机 `master.key`/`obx.db` 读写权限与手打确认词后重置，并写入 `vault.passphrase.reset` 高危审计日志。
@@ -634,9 +634,9 @@ CREATE TABLE IF NOT EXISTS ignored_assets (
     PRIMARY KEY (asset_type, cluster_name, tenant_name)
 );
 
--- 12. Vault 加密候选探测密码池（admin / readonly 跨集群复用，AAD=probe_pool:<pool_type>）
+-- 12. Vault 加密候选探测密码池（5 类运维角色跨集群复用，AAD=probe_pool:<pool_type>）
 CREATE TABLE IF NOT EXISTS probe_pools (
-    pool_type      TEXT PRIMARY KEY CHECK (pool_type IN ('admin', 'readonly')),
+    pool_type      TEXT PRIMARY KEY CHECK (pool_type IN ('admin', 'readonly', 'sync', 'monitor', 'archive')),
     item_count     INTEGER NOT NULL DEFAULT 0,
     pwd_ciphertext BLOB NOT NULL,
     pwd_nonce      BLOB NOT NULL,
@@ -751,9 +751,9 @@ CREATE TABLE IF NOT EXISTS account_role_rules (
 - **导数静默收敛体验（`obdumper`/`obloader` 规范）**：
   - 导数前配置向导采用 Inline TUI；一旦确认启动，全量原始日志静默落盘至任务日志文件（绝不直接刷满屏幕淹没历史），终端原地展示固定 4~6 行紧凑进度区（实时提取当前表、完成数、耗时与最新关键行）；结束后自动折叠过程信息，仅在正常滚屏永久留下简洁汇总卡片（成功时展示汇总表/数据目录/日志路径；失败时仅高亮截取关键 `ERROR` 片段 + 日志路径）。按需通过 `--verbose` 或 `obx task logs <id>` 查看完整原始日志。
 - **三层零文件资产纳管与分环境策略**：
-  - `obx onboard` 按 **第 1 层（OCP → 集群缺口与忽略列表）**、**第 2 层（集群 → 现网未纳管租户与并发一步纳管）**、**第 3 层（已纳管租户 → 账号缺口筛选、重扫内部新用户、补密与角色归属修正）** 组织，全状态沉淀于本地 SQLite，彻底免除落地 YAML 中间文件。
+  - `obx onboard` 按 **第 1 层（OCP → 集群缺口与忽略列表）**、**第 2 层（集群 → 现网未纳管租户与并发一步纳管）**、**第 3 层（已纳管租户 → 多维缺口筛选、批量并发重扫/仅补探/规则纠偏、单租户补密与角色归属修正）** 组织，全状态沉淀于本地 SQLite，彻底免除落地 YAML 中间文件。
   - **准入保护**：第 2 层并发探测时，管理员密码未匹配的租户不写入正常连库列表，保留在未纳管缺口视图待后续补录或标记忽略。
-  - **Vault 候选池复用与环境分流**：`admin`/`readonly` 固定候选密码池支持加密存入 Vault（随 `obx key rotate` 原子轮换）跨集群一键复用；业务账号按环境自动分流——`prod` 环境严禁批量探测业务密码（仅登记用户名标为 `unmanaged` 按需补密），`test` 环境支持并发尝试「用户名同名密码」并温和降级未命中项。
+  - **Vault 5 类运维候选池复用与环境分流**：`admin` / `readonly` / `sync` / `monitor` / `archive` 5 类运维角色候选密码池支持独立加密存入 Vault（支持从 `secret_presets` 一键去重导入追加，并随 `obx key rotate` 原子轮换），按账号角色精确路由探测；业务账号按环境自动分流——`prod` 环境严禁批量探测业务密码（仅登记用户名标为 `unmanaged` 按需补密），`test` 环境支持并发尝试「用户名同名密码」并温和降级未命中项。
 - **中文分组帮助与精简参数**：`obx -h` 按「日常连接与查询 / 资产接入与纳管 / 凭据安全与审计 / 部署与系统维护」4 组中文呈现（隐藏 `completion` 与调试/明文传密低频参数，底层保持向后兼容）。
 - **非交互脚本模式**：若检测到无 TTY、显式传入 `--non-interactive` 或 `-h`/`--help`，严格走纯 CLI 行为，缺参直接返回非零退出码，绝不挂起等待输入。
 
@@ -770,7 +770,7 @@ CREATE TABLE IF NOT EXISTS account_role_rules (
 | `obx tenant [list \| delete <cluster/tenant>]` | 无参进入租户资源列表交互菜单；`list` 查清单；`delete` 本地安全下线（仅 `admin`，绝不动远端 OB） | 列表/直连全角色；`delete` 仅 `admin` |
 | `obx tenant create [--charset ... --collation ... --no-baseline --no-load-type --dry-run]` / `resume <job_id>` / `close-job <job_id>` | 通过 OCP API 标准化新建租户 + 租户内初始化 + 受护栏约束的断点续跑 + 关单作废 + 双交付单 | `admin` |
 | `obx tenant set-workload <cluster/tenant> <oltp\|htap\|olap>` | 设置租户独立的业务负载场景（用于 OB 4.4+ 基线巡检精确匹配） | `admin` |
-| `obx onboard [scan \| apply \| add-account]` | 无参进入纳管交互菜单；`scan`/`apply`/`add-account` 批量渐进纳管老租户 | `admin` |
+| `obx onboard [pool \| rescan \| coverage \| run \| add-account \| scan \| apply]` | 无参进入三层纳管交互菜单；支持 5 类运维候选池管理（含预设导入）、第 3 层批量重扫/补探与批量渐进纳管老租户 | `admin` |
 | `obx filter [list \| add \| enable \| disable \| delete \| reset \| role \| reconcile]` | 无参进入治理菜单；在线管理全局过滤与角色匹配规则，支持存量台账预览清理与重算 | `admin` |
 | `obx baseline [list \| diff \| import \| export \| template \| delete]` | 工具内管理集群/租户基线、Excel/CSV 与 SQL/k=v 批量导入导出、空模板生成与漂移巡检修复 | `admin` |
 | `obx template [roles \| validate]` | 工具内定制数据库化角色模板（含按类预存密码绑定），与初始化配置文件零明文校验 | `admin` |

@@ -311,6 +311,36 @@ biz_exec="$(docker exec obx-lab-prod obx --non-interactive exec aptv4/t_pay_09 -
 assert_contains "$biz_exec" "4.2.5.3" "add-account 手工补录业务账号应验证可正常连接执行"
 pass "4.4 动态缺口发现、rescan、account-meta 与 add-account 补录验证通过"
 
+# 4.6 5 类运维角色候选池 (sync/monitor/archive) + import-presets + 第 3 层批量治理 (rescan / probe-only)
+printf 'SyncPool#1\n' | docker exec -i obx-lab-prod obx --non-interactive onboard pool set sync --stdin >/dev/null
+printf 'MonPool#1\n' | docker exec -i obx-lab-prod obx --non-interactive onboard pool set monitor --stdin >/dev/null
+docker exec obx-lab-prod obuds POST /v1/secret/presets '{"name":"archive_default","description":"E2E归档预设","password":"ArchPool#1"}' >/dev/null
+imp_out="$(docker exec obx-lab-prod obx --non-interactive onboard pool import-presets --roles archive)"
+assert_contains "$imp_out" "[archive] <- 预设 archive_default" "import-presets 应支持从 archive_default 导入追加到 archive 池"
+pool_list_out="$(docker exec obx-lab-prod obx --non-interactive onboard pool list)"
+assert_contains "$pool_list_out" "sync" "pool list 应包含 sync 池"
+assert_contains "$pool_list_out" "monitor" "pool list 应包含 monitor 池"
+assert_contains "$pool_list_out" "archive" "pool list 应包含 archive 池"
+
+curl -sf -X POST http://127.0.0.1:18080/_sim/add-user \
+  -d '{"cluster_name":"aptv4","tenant_name":"t_bypass_new","username":"oms_sync_e2e","password":"SyncPool#1","role":"sync"}' >/dev/null
+curl -sf -X POST http://127.0.0.1:18080/_sim/add-user \
+  -d '{"cluster_name":"aptv4","tenant_name":"t_bypass_new","username":"dbmon_e2e","password":"MonPool#1","role":"monitor"}' >/dev/null
+rescan_batch_out="$(docker exec obx-lab-prod obx --non-interactive onboard rescan --cluster aptv4 --tenants t_bypass_new --mode rescan --roles sync,monitor)"
+assert_contains "$rescan_batch_out" "新发现 2 账号 | 新纳管 2 凭证" "批量 rescan 应发现并按角色池纳管 sync 与 monitor 账号"
+sync_exec="$(docker exec obx-lab-prod obx --non-interactive exec aptv4/t_bypass_new -u oms_sync_e2e -e 'SELECT VERSION()')"
+assert_contains "$sync_exec" "4.2.5.3" "新纳管的 sync 账号应可直接免密执行 SQL"
+
+curl -sf -X POST http://127.0.0.1:18080/_sim/add-user \
+  -d '{"cluster_name":"aptv4","tenant_name":"t_pay_09","username":"dlm_arch_e2e","password":"ArchPool#1","role":"archive"}' >/dev/null
+# 先仅用 readonly 角色重扫使 dlm_arch_e2e 以 unmanaged 入台账，再用 probe-only 模式仅针对 archive 角色补探
+docker exec obx-lab-prod obx --non-interactive onboard rescan --cluster aptv4 --tenants t_pay_09 --mode rescan --roles readonly >/dev/null
+probe_only_out="$(docker exec obx-lab-prod obx --non-interactive onboard rescan --cluster aptv4 --tenants t_pay_09 --mode probe-only --roles archive)"
+assert_contains "$probe_only_out" "新纳管 1 凭证" "probe-only 模式应精确补探已有 unmanaged 的 archive 账号"
+arch_exec="$(docker exec obx-lab-prod obx --non-interactive exec aptv4/t_pay_09 -u dlm_arch_e2e -e 'SELECT VERSION()')"
+assert_contains "$arch_exec" "4.2.5.3" "probe-only 补探纳管的 archive 账号应可直接免密执行 SQL"
+pass "4.6 5类运维候选池、预设导入与第3层批量治理 (rescan / probe-only) 验证通过"
+
 # 4.5 传统离线 YAML 模式: scan (无明文) -> apply (obpty 内存输入)
 curl -sf -X POST http://127.0.0.1:18080/_sim/add-tenant \
   -d '{"cluster_name":"aptv4","tenant_name":"t_yaml_01","compat_mode":"mysql","admin_password":"AdmPool#1","ro_user":"ro_yaml","ro_password":"RoPool#1"}' >/dev/null
@@ -415,7 +445,7 @@ ob_sub_tui="$(docker exec obx-lab-prod obpty --timeout 15s --dump \
   --step "key:down" \
   --step "sleep:50ms" \
   --step "key:enter" \
-  --step "wait:加密存储于 Vault" \
+  --step "wait:支持 5 类运维角色独立建池" \
   --step "sleep:80ms" \
   --step "key:esc" \
   --step "wait:资产缺口与老租户纳管中心" \
@@ -423,7 +453,7 @@ ob_sub_tui="$(docker exec obx-lab-prod obpty --timeout 15s --dump \
   --step "key:esc" \
   --step "wait-exit:0" \
   -- obx onboard)"
-assert_contains "$ob_sub_tui" "加密存储于 Vault" "onboard 交互进入密码池二级菜单并 Esc 返回应全程无异常"
+assert_contains "$ob_sub_tui" "支持 5 类运维角色独立建池" "onboard 交互进入密码池二级菜单并 Esc 返回应全程无异常"
 pass "5.1 真实 PTY 驱动全套 TUI 界面与 --ui shell 模式零 Panic 验证通过"
 
 # ==============================================================================
@@ -672,13 +702,19 @@ curl -sf -X POST http://127.0.0.1:18080/_sim/add-tenant \
   -d '{"cluster_name":"aptv4","tenant_name":"t_after_rot","compat_mode":"mysql","admin_password":"AdmPool#1","ro_user":"ro_rot","ro_password":"RoPool#1"}' >/dev/null
 rot_pool_ob="$(docker exec obx-lab-prod obx --non-interactive onboard run --cluster aptv4 --use-saved-pools)"
 assert_contains "$rot_pool_ob" "新纳管租户 1 个" "轮换后 probe_password_pools 仍可正常解密复用"
+curl -sf -X POST http://127.0.0.1:18080/_sim/add-user \
+  -d '{"cluster_name":"aptv4","tenant_name":"t_after_rot","username":"oms_after_rot","password":"SyncPool#1","role":"sync"}' >/dev/null
+rot_sync_out="$(docker exec obx-lab-prod obx --non-interactive onboard rescan --cluster aptv4 --tenants t_after_rot --mode rescan --roles sync)"
+assert_contains "$rot_sync_out" "新纳管 1 凭证" "轮换后 sync 运维候选池密文仍可正常解密复用"
+docker exec obx-lab-prod obx --non-interactive onboard pool delete archive --yes >/dev/null
+docker exec obx-lab-prod obx --non-interactive secret preset delete archive_default >/dev/null
 
 # 验证审计日志与 SQLite 原始二进制文件均不含明文密码
 all_audits="$(docker exec obx-lab-prod obx --non-interactive audit list --limit 200)"
-for sec in 'AdmPool#1' 'RoPool#1' 'SysRoot#2026' 'SysView#2026' 'lab-sk-secret' 'PresetPwd#777' 'ProdBizPwd#88'; do
+for sec in 'AdmPool#1' 'RoPool#1' 'SyncPool#1' 'MonPool#1' 'ArchPool#1' 'SysRoot#2026' 'SysView#2026' 'lab-sk-secret' 'PresetPwd#777' 'ProdBizPwd#88'; do
   assert_not_contains "$all_audits" "$sec" "审计日志绝不能包含明文密码 ${sec}"
 done
-db_leak="$(docker exec obx-lab-prod sh -c 'strings /var/lib/obx/obx.db | grep -E "AdmPool#1|SysRoot#2026|lab-sk-secret|PresetPwd#777|ProdBizPwd#88" || true')"
+db_leak="$(docker exec obx-lab-prod sh -c 'strings /var/lib/obx/obx.db | grep -E "AdmPool#1|SyncPool#1|MonPool#1|ArchPool#1|SysRoot#2026|lab-sk-secret|PresetPwd#777|ProdBizPwd#88" || true')"
 [ -z "$db_leak" ] || fail "SQLite 文件明文泄漏检查失败: ${db_leak}"
 pass "8.4 key rotate 6类密文全覆盖重加密与零明文落盘扫描通过"
 

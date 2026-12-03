@@ -305,6 +305,24 @@ func TestVaultPolicyProdAllFourGuardsAndPrecheck(t *testing.T) {
 	if err := cli.DeleteProbePool(authCtx, "admin"); err != nil {
 		t.Fatalf("DeleteProbePool with passphrase failed: %v", err)
 	}
+	if err := cli.SaveProbePool(ctx, protocol.ProbePoolSetReq{PoolType: "sync", Passwords: []string{"S1"}}); !client.IsVaultPassphraseRequired(err) {
+		t.Fatalf("expected vault_passphrase_required for SaveProbePool(sync), got %v", err)
+	}
+	if err := cli.SaveProbePool(authCtx, protocol.ProbePoolSetReq{PoolType: "sync", Passwords: []string{"S1"}}); err != nil {
+		t.Fatalf("SaveProbePool(sync) with passphrase failed: %v", err)
+	}
+	if _, err := cli.ImportPresetsToProbePools(ctx, protocol.ProbePoolImportPresetsReq{Roles: []string{"sync"}}); !client.IsVaultPassphraseRequired(err) {
+		t.Fatalf("expected vault_passphrase_required for ImportPresetsToProbePools, got %v", err)
+	}
+	if _, err := cli.ImportPresetsToProbePools(authCtx, protocol.ProbePoolImportPresetsReq{Roles: []string{"sync"}}); err != nil {
+		t.Fatalf("ImportPresetsToProbePools with passphrase failed: %v", err)
+	}
+	if err := cli.DeleteProbePool(ctx, "sync"); !client.IsVaultPassphraseRequired(err) {
+		t.Fatalf("expected vault_passphrase_required for DeleteProbePool(sync), got %v", err)
+	}
+	if err := cli.DeleteProbePool(authCtx, "sync"); err != nil {
+		t.Fatalf("DeleteProbePool(sync) with passphrase failed: %v", err)
+	}
 
 	// 3. 分组 1（reveal）：header 传入也应支持 RevealSecret
 	rev, err := cli.RevealSecret(authCtx, protocol.SecretRevealReq{

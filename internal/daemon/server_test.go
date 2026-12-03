@@ -1024,3 +1024,98 @@ func TestOCPSourceEditDualCredsTestAndProvisionIsolation(t *testing.T) {
 		t.Fatalf("expected AdminConfigured=false after ClearAdmin")
 	}
 }
+
+func TestProbePools5RolesPresetImportAndBatchRescan(t *testing.T) {
+	srv, cli, st, _ := startTestServer(t, "admin", false)
+	ctx := context.Background()
+
+	fp := &fakeSysProber{
+		valid: map[string]string{
+			"cl1:t1:root":     "Adm#1",
+			"cl1:t1:ro_u":     "Ro#1",
+			"cl1:t1:oms_sync": "SyncPreset#1",
+			"cl1:t2:root":     "Adm#1",
+			"cl1:t2:mon_u":    "MonPreset#1",
+		},
+		users: map[string][]ob.DiscoveredUser{
+			"t1": {
+				{Username: "ro_u", SuggestedRole: "readonly"},
+				{Username: "oms_sync", SuggestedRole: "sync"},
+			},
+			"t2": {
+				{Username: "mon_u", SuggestedRole: "monitor"},
+			},
+		},
+	}
+	srv.prober = fp
+
+	cid, err := st.UpsertCluster(store.ClusterRecord{
+		ClusterName: "cl1", SourceType: "direct", OBVersion: "4.3.5.0", OBProxyHost: "127.0.0.1", OBProxyPort: 2883,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	// 1. 保存 sync_default 与 monitor_default 预设密码，并测试一键导入追加到 probe_pools
+	if err := cli.SetPreset(ctx, protocol.SecretPresetReq{Name: "sync_default", Password: "SyncPreset#1"}); err != nil {
+		t.Fatal(err)
+	}
+	if err := cli.SetPreset(ctx, protocol.SecretPresetReq{Name: "monitor_default", Password: "MonPreset#1"}); err != nil {
+		t.Fatal(err)
+	}
+	if err := cli.SaveProbePool(ctx, protocol.ProbePoolSetReq{PoolType: "admin", Passwords: []string{"Adm#1"}}); err != nil {
+		t.Fatal(err)
+	}
+	impResp, err := cli.ImportPresetsToProbePools(ctx, protocol.ProbePoolImportPresetsReq{Roles: []string{"sync", "monitor"}})
+	if err != nil || len(impResp.Imported) != 2 {
+		t.Fatalf("ImportPresetsToProbePools failed: %+v err=%v", impResp, err)
+	}
+	// 重复导入必须去重（Added=0）
+	impAgain, err := cli.ImportPresetsToProbePools(ctx, protocol.ProbePoolImportPresetsReq{Roles: []string{"sync"}})
+	if err != nil || len(impAgain.Imported) != 1 || impAgain.Imported[0].Added != 0 || impAgain.Imported[0].TotalCount != 1 {
+		t.Fatalf("expected deduplicated import (Added=0, TotalCount=1), got %+v err=%v", impAgain, err)
+	}
+
+	// 2. 提前纳管 t1/t2，但暂不给 readonly/sync/monitor 密码使其保持 unmanaged
+	t1ID, _ := st.UpsertTenant(store.TenantRecord{ClusterID: cid, TenantName: "t1", CompatMode: "mysql", OnboardSource: "onboarded"})
+	t2ID, _ := st.UpsertTenant(store.TenantRecord{ClusterID: cid, TenantName: "t2", CompatMode: "mysql", OnboardSource: "onboarded"})
+	admCT1, admN1, _ := srv.currentVault().Encrypt([]byte("Adm#1"), vault.AccountAAD("cl1", "t1", "root"))
+	admCT2, admN2, _ := srv.currentVault().Encrypt([]byte("Adm#1"), vault.AccountAAD("cl1", "t2", "root"))
+	_, _ = st.UpsertTenantAccount(store.AccountRecord{TenantID: t1ID, RoleType: "admin", Username: "root", IsDefault: true, CredentialStatus: "managed", PwdCiphertext: admCT1, PwdNonce: admN1})
+	_, _ = st.UpsertTenantAccount(store.AccountRecord{TenantID: t2ID, RoleType: "admin", Username: "root", IsDefault: true, CredentialStatus: "managed", PwdCiphertext: admCT2, PwdNonce: admN2})
+	_, _ = st.UpsertTenantAccount(store.AccountRecord{TenantID: t1ID, RoleType: "sync", Username: "oms_sync", CredentialStatus: "unmanaged"})
+
+	// 3. BatchRescanTenants: 先 probe_only 仅针对 sync 角色补探，t1 命中 oms_sync，t2 跳过
+	probeBatch, err := cli.BatchRescanTenants(ctx, protocol.BatchRescanReq{
+		ClusterName:      "cl1",
+		GapFilter:        "ops_gaps",
+		Mode:             "probe_only",
+		TargetRoles:      []string{"sync"},
+		UseSavedOpsPools: true,
+		Concurrency:      2,
+	})
+	if err != nil {
+		t.Fatalf("BatchRescanTenants probe_only failed: %v", err)
+	}
+	if probeBatch.TotalTenants != 2 || probeBatch.SucceededTenants != 1 || probeBatch.SkippedTenants != 1 || probeBatch.NewlyManaged != 1 {
+		t.Fatalf("unexpected probeBatch result: %+v", probeBatch)
+	}
+
+	// 4. 保存 readonly 池并执行 rescan_and_probe 全运维角色批量重扫，发现并纳管 t1:ro_u 与 t2:mon_u
+	if err := cli.SaveProbePool(ctx, protocol.ProbePoolSetReq{PoolType: "readonly", Passwords: []string{"Ro#1"}}); err != nil {
+		t.Fatal(err)
+	}
+	rescanBatch, err := cli.BatchRescanTenants(ctx, protocol.BatchRescanReq{
+		ClusterName:      "cl1",
+		GapFilter:        "all_gaps",
+		Mode:             "rescan_and_probe",
+		UseSavedOpsPools: true,
+		Concurrency:      2,
+	})
+	if err != nil {
+		t.Fatalf("BatchRescanTenants rescan_and_probe failed: %v", err)
+	}
+	if rescanBatch.SucceededTenants != 2 || rescanBatch.NewAccounts != 2 || rescanBatch.NewlyManaged != 2 || rescanBatch.RemainingUnmanaged != 0 {
+		t.Fatalf("unexpected rescanBatch result: %+v", rescanBatch)
+	}
+}

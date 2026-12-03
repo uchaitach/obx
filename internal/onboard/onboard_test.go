@@ -8,6 +8,7 @@ import (
 	"testing"
 
 	"obtool/internal/ob"
+	"obtool/internal/protocol"
 	"obtool/internal/store"
 	"obtool/internal/vault"
 )
@@ -215,5 +216,117 @@ func TestOnboardSingleTenantAndRescanStrategies(t *testing.T) {
 	})
 	if err != nil || rescanResp.NewAccounts != 1 || rescanResp.NewlyManaged != 1 {
 		t.Fatalf("RescanManagedTenant unexpected: %+v err=%v", rescanResp, err)
+	}
+}
+
+func TestMultiRoleOnboardAndBatchGovernance(t *testing.T) {
+	dir := t.TempDir()
+	st, err := store.Open(filepath.Join(dir, "obx.db"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer st.Close()
+
+	key, _ := vault.GenerateMasterKey(filepath.Join(dir, "master.key"))
+	v, _ := vault.New(key)
+	defer v.Close()
+
+	if _, err := st.UpsertCluster(store.ClusterRecord{
+		ClusterName: "aptv4", SourceType: "direct", OBVersion: "4.3.5.0", OBProxyHost: "127.0.0.1", OBProxyPort: 2883,
+	}); err != nil {
+		t.Fatal(err)
+	}
+	cluster, _ := st.GetClusterByName("aptv4")
+
+	prober := &mockProber{
+		threshold: 6,
+		valid: map[string]string{
+			"t1:root":      "AdmPass!",
+			"t1:ro_u":      "RoPass!",
+			"t1:oms_sync":  "SyncPass!",
+			"t1:dbmon_u":   "MonPass!",
+			"t1:dlm_arch":  "ArchPass!",
+			"t2:root":      "AdmPass!",
+			"t2:oms_sync2": "SyncPass!",
+		},
+		users: map[string][]ob.DiscoveredUser{
+			"t1": {
+				{Username: "ro_u", SuggestedRole: "readonly"},
+				{Username: "oms_sync", SuggestedRole: "sync"},
+				{Username: "dbmon_u", SuggestedRole: "monitor"},
+				{Username: "dlm_arch", SuggestedRole: "archive"},
+			},
+			"t2": {
+				{Username: "oms_sync2", SuggestedRole: "sync"},
+			},
+		},
+		attempts: make(map[string]*int32),
+	}
+
+	// 1. 第 2 层按各运维角色池精确路由纳管（仅提供 readonly + sync + monitor，故意留空 archive 使其成 unmanaged）
+	r1 := onboardSingleTenant(context.Background(), st, v, prober, *cluster, ob.DiscoveredTenant{TenantName: "t1", CompatMode: "mysql"}, OnboardClusterInput{
+		ClusterName:    "aptv4",
+		AdminPasswords: []string{"AdmPass!"},
+		RolePools: map[string][]string{
+			"readonly": {"RoPass!"},
+			"sync":     {"SyncPass!"},
+			"monitor":  {"MonPass!"},
+		},
+		MaxProbeAttempts: 3,
+	})
+	if r1.ManagedAccounts != 4 || r1.UnmanagedAccounts != 1 {
+		t.Fatalf("expected 4 managed (admin+ro+sync+monitor) and 1 unmanaged (archive), got %+v", r1)
+	}
+
+	// 预先纳管 t2（不给 sync 池，使 oms_sync2 先处于 unmanaged）
+	r2 := onboardSingleTenant(context.Background(), st, v, prober, *cluster, ob.DiscoveredTenant{TenantName: "t2", CompatMode: "mysql"}, OnboardClusterInput{
+		ClusterName:      "aptv4",
+		AdminPasswords:   []string{"AdmPass!"},
+		MaxProbeAttempts: 3,
+	})
+	if r2.ManagedAccounts != 1 || r2.UnmanagedAccounts != 1 {
+		t.Fatalf("expected t2 1 managed + 1 unmanaged, got %+v", r2)
+	}
+
+	// 2. 第 3 层批量 probe_only 仅针对 sync 角色补探，t1 无需补探应 skipped，t2 应命中 oms_sync2
+	batchProbe, err := BatchGovManagedTenants(context.Background(), st, v, prober, BatchGovInput{
+		Targets: []protocol.TenantKeyTarget{
+			{ClusterName: "aptv4", TenantName: "t1"},
+			{ClusterName: "aptv4", TenantName: "t2"},
+		},
+		Mode:             "probe_only",
+		TargetRoles:      []string{"sync"},
+		RolePools:        map[string][]string{"sync": {"SyncPass!"}},
+		MaxProbeAttempts: 3,
+		Concurrency:      2,
+	})
+	if err != nil {
+		t.Fatalf("BatchGovManagedTenants probe_only failed: %v", err)
+	}
+	if batchProbe.SucceededTenants != 1 || batchProbe.SkippedTenants != 1 || batchProbe.NewlyManaged != 1 {
+		t.Fatalf("unexpected batch probe_only result: %+v", batchProbe)
+	}
+
+	// 3. 第 3 层批量 rescan_and_probe 发现 t2 新加的 monitor 用户并同时补齐 t1 的 archive 账号
+	prober.users["t2"] = append(prober.users["t2"], ob.DiscoveredUser{Username: "mon_new", SuggestedRole: "monitor"})
+	prober.valid["t2:mon_new"] = "MonPass!"
+	batchRescan, err := BatchGovManagedTenants(context.Background(), st, v, prober, BatchGovInput{
+		Targets: []protocol.TenantKeyTarget{
+			{ClusterName: "aptv4", TenantName: "t1"},
+			{ClusterName: "aptv4", TenantName: "t2"},
+		},
+		Mode: "rescan_and_probe",
+		RolePools: map[string][]string{
+			"monitor": {"MonPass!"},
+			"archive": {"ArchPass!"},
+		},
+		MaxProbeAttempts: 3,
+		Concurrency:      2,
+	})
+	if err != nil {
+		t.Fatalf("BatchGovManagedTenants rescan_and_probe failed: %v", err)
+	}
+	if batchRescan.SucceededTenants != 2 || batchRescan.NewAccounts != 1 || batchRescan.NewlyManaged != 2 || batchRescan.RemainingUnmanaged != 0 {
+		t.Fatalf("unexpected batch rescan_and_probe result: %+v", batchRescan)
 	}
 }

@@ -672,3 +672,88 @@ func TestOCPSourceAdminMigrationUpdateAndRotate(t *testing.T) {
 		t.Fatalf("expected HasAdminCredential=false after clear")
 	}
 }
+
+func TestProbePoolsMigration5RolesAndRotate(t *testing.T) {
+	dir := t.TempDir()
+	dbPath := filepath.Join(dir, "legacy_pools.db")
+
+	st1, err := Open(dbPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	k1, _ := vault.GenerateMasterKey(filepath.Join(dir, "m1.key"))
+	v1, _ := vault.New(k1)
+	defer v1.Close()
+
+	roCT, roNonce, _ := v1.Encrypt([]byte(`["RoLegacy#1"]`), vault.ProbePoolAAD("readonly"))
+	_, err = st1.db.Exec(`
+		DELETE FROM meta_kv WHERE k = ?;
+		DROP TABLE probe_pools;
+		CREATE TABLE probe_pools (
+			pool_type      TEXT PRIMARY KEY CHECK (pool_type IN ('admin', 'readonly')),
+			item_count     INTEGER NOT NULL DEFAULT 0,
+			pwd_ciphertext BLOB NOT NULL,
+			pwd_nonce      BLOB NOT NULL,
+			updated_at     DATETIME NOT NULL DEFAULT CURRENT_TIMESTAMP
+		);
+	`, metaKeyMigrationProbePoolsV2)
+	if err != nil {
+		t.Fatalf("setup legacy probe_pools: %v", err)
+	}
+	if _, err := st1.db.Exec(
+		`INSERT INTO probe_pools (pool_type, item_count, pwd_ciphertext, pwd_nonce) VALUES ('readonly', 1, ?, ?)`,
+		roCT, roNonce,
+	); err != nil {
+		t.Fatalf("insert legacy probe_pool: %v", err)
+	}
+	_ = st1.Close()
+
+	// 重开自动无损迁移，且二次打开幂等
+	st2, err := Open(dbPath)
+	if err != nil {
+		t.Fatalf("Open migrated probe_pools failed: %v", err)
+	}
+	_ = st2.Close()
+	st3, err := Open(dbPath)
+	if err != nil {
+		t.Fatalf("second Open failed: %v", err)
+	}
+	defer st3.Close()
+
+	// 写入其余 4 类运维池并验证列表顺序
+	for _, role := range []string{"admin", "sync", "monitor", "archive"} {
+		ct, nonce, _ := v1.Encrypt([]byte(`["Pwd_`+role+`"]`), vault.ProbePoolAAD(role))
+		if err := st3.UpsertProbePool(role, 1, ct, nonce); err != nil {
+			t.Fatalf("UpsertProbePool %s failed: %v", role, err)
+		}
+	}
+	pools, err := st3.ListProbePools()
+	if err != nil || len(pools) != 5 {
+		t.Fatalf("expected 5 probe pools, got %+v err=%v", pools, err)
+	}
+	wantOrder := []string{"admin", "readonly", "sync", "monitor", "archive"}
+	for i, w := range wantOrder {
+		if pools[i].PoolType != w {
+			t.Fatalf("pool order[%d] = %q, want %q", i, pools[i].PoolType, w)
+		}
+	}
+
+	// RotateMasterKey 必须重加密全部 5 类池
+	k2, _ := vault.GenerateMasterKey(filepath.Join(dir, "m2.key"))
+	v2, _ := vault.New(k2)
+	defer v2.Close()
+	rot, err := st3.RotateMasterKey(v1, v2)
+	if err != nil || rot != 5 {
+		t.Fatalf("expected 5 rotated probe_pools, got %d err=%v", rot, err)
+	}
+	for _, role := range wantOrder {
+		ct, nonce, _, found, err := st3.GetProbePool(role)
+		if err != nil || !found {
+			t.Fatalf("GetProbePool %s failed: found=%t err=%v", role, found, err)
+		}
+		pt, err := v2.Decrypt(ct, nonce, vault.ProbePoolAAD(role))
+		if err != nil || len(pt) == 0 {
+			t.Fatalf("decrypt %s after rotate failed: %v", role, err)
+		}
+	}
+}

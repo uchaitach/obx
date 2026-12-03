@@ -6,6 +6,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"io"
 	"net"
 	"net/http"
 	"net/url"
@@ -86,9 +87,11 @@ func NewServer(cfg *config.Config, st *store.Store, v *vault.Vault) *Server {
 	mux.HandleFunc("/v1/ocp/sources/", s.handleOCPSourceAction)
 	mux.HandleFunc("/v1/assets/ignored", s.handleIgnoredAssets)
 	mux.HandleFunc("/v1/onboard/pools", s.handleOnboardPools)
+	mux.HandleFunc("/v1/onboard/pools/import-presets", s.handleOnboardPoolsImportPresets)
 	mux.HandleFunc("/v1/onboard/coverage", s.handleOnboardCoverage)
 	mux.HandleFunc("/v1/onboard/cluster", s.handleOnboardCluster)
 	mux.HandleFunc("/v1/onboard/rescan-tenant", s.handleOnboardRescanTenant)
+	mux.HandleFunc("/v1/onboard/rescan-batch", s.handleOnboardRescanBatch)
 	mux.HandleFunc("/v1/onboard/scan", s.handleOnboardScan)
 	mux.HandleFunc("/v1/onboard/apply", s.handleOnboardApply)
 	mux.HandleFunc("/v1/onboard/account", s.handleAddAccount)
@@ -2244,52 +2247,29 @@ func (s *Server) handleOnboardPools(w http.ResponseWriter, r *http.Request) {
 		}
 		defer wipeStrings(req.Passwords)
 
-		if req.PoolType != "admin" && req.PoolType != "readonly" {
-			writeError(w, http.StatusBadRequest, "pool_type must be admin or readonly")
+		if !store.IsValidProbePoolType(req.PoolType) {
+			writeError(w, http.StatusBadRequest, "pool_type must be one of admin, readonly, sync, monitor, archive")
 			return
 		}
 		if _, ok := s.requireVaultPassphrase(w, r, pc, vaultGuardSecretMutate, "", "onboard.pool.set", "", "", req.PoolType); !ok {
 			return
 		}
-		var merged []string
-		defer wipeStrings(merged)
-		if req.Append {
-			existing, err := s.loadSavedPool(req.PoolType)
-			if err != nil {
-				writeError(w, http.StatusInternalServerError, err.Error())
+		_, total, err := s.upsertMergedProbePool(req.PoolType, req.Passwords, req.Append)
+		if err != nil {
+			if strings.Contains(err.Error(), "at least one password is required") {
+				writeError(w, http.StatusBadRequest, err.Error())
 				return
 			}
-			merged = mergeDistinctPools(existing, req.Passwords)
-			wipeStrings(existing)
-		} else {
-			merged = mergeDistinctPools(req.Passwords, nil)
-		}
-		if len(merged) == 0 {
-			writeError(w, http.StatusBadRequest, "at least one password is required (use DELETE to clear)")
-			return
-		}
-		payload, err := json.Marshal(merged)
-		if err != nil {
-			writeError(w, http.StatusInternalServerError, err.Error())
-			return
-		}
-		ct, nonce, err := s.currentVault().Encrypt(payload, vault.ProbePoolAAD(req.PoolType))
-		vault.ZeroBytes(payload)
-		if err != nil {
-			writeError(w, http.StatusInternalServerError, err.Error())
-			return
-		}
-		if err := s.st.UpsertProbePool(req.PoolType, len(merged), ct, nonce); err != nil {
 			writeError(w, http.StatusInternalServerError, err.Error())
 			return
 		}
 		_ = s.st.InsertAuditLog(protocol.AuditLogEntry{
 			OSUID: pc.Identity.UID, OSUser: pc.Identity.Username, Role: string(pc.Role),
 			Action: "onboard.pool.set", TargetUser: req.PoolType,
-			DetailJSON: fmt.Sprintf(`{"pool_type":%q,"item_count":%d,"append":%v}`, req.PoolType, len(merged), req.Append),
+			DetailJSON: fmt.Sprintf(`{"pool_type":%q,"item_count":%d,"append":%v}`, req.PoolType, total, req.Append),
 			Result:     "success",
 		})
-		writeJSON(w, http.StatusOK, map[string]any{"pool_type": req.PoolType, "item_count": len(merged), "status": "saved"})
+		writeJSON(w, http.StatusOK, map[string]any{"pool_type": req.PoolType, "item_count": total, "status": "saved"})
 
 	case http.MethodDelete:
 		poolType := r.URL.Query().Get("pool_type")
@@ -2313,6 +2293,105 @@ func (s *Server) handleOnboardPools(w http.ResponseWriter, r *http.Request) {
 	default:
 		writeError(w, http.StatusMethodNotAllowed, "method not allowed")
 	}
+}
+
+func (s *Server) handleOnboardPoolsImportPresets(w http.ResponseWriter, r *http.Request) {
+	if r.Method != http.MethodPost {
+		writeError(w, http.StatusMethodNotAllowed, "method not allowed")
+		return
+	}
+	pc, ok := s.requireRole(w, r, auth.ActionOnboard, "", "", "")
+	if !ok {
+		return
+	}
+	var req protocol.ProbePoolImportPresetsReq
+	if r.Body != nil {
+		if err := json.NewDecoder(r.Body).Decode(&req); err != nil && !errors.Is(err, io.EOF) {
+			writeError(w, http.StatusBadRequest, err.Error())
+			return
+		}
+	}
+	targetRoles := store.AllProbePoolTypes
+	if len(req.Roles) > 0 {
+		seen := make(map[string]bool)
+		var custom []string
+		for _, role := range req.Roles {
+			nr := strings.ToLower(strings.TrimSpace(role))
+			if !store.IsValidProbePoolType(nr) {
+				writeError(w, http.StatusBadRequest, fmt.Sprintf("invalid role %q: must be one of admin, readonly, sync, monitor, archive", role))
+				return
+			}
+			if !seen[nr] {
+				seen[nr] = true
+				custom = append(custom, nr)
+			}
+		}
+		targetRoles = custom
+	}
+
+	if _, ok := s.requireVaultPassphrase(w, r, pc, vaultGuardSecretMutate, "", "onboard.pool.import_presets", "", "", ""); !ok {
+		return
+	}
+
+	templates, err := s.st.ListRoleTemplates()
+	if err != nil {
+		writeError(w, http.StatusInternalServerError, err.Error())
+		return
+	}
+	presetByRole := make(map[string]string)
+	for _, rt := range templates {
+		if strings.TrimSpace(rt.PasswordPreset) != "" {
+			presetByRole[rt.RoleKey] = strings.TrimSpace(rt.PasswordPreset)
+		}
+	}
+	if presetByRole["admin"] == "" {
+		presetByRole["admin"] = "admin_default"
+	}
+
+	resp := protocol.ProbePoolImportPresetsResp{}
+	for _, role := range targetRoles {
+		presetName := presetByRole[role]
+		if presetName == "" {
+			resp.Skipped = append(resp.Skipped, role+"(未绑定预设)")
+			continue
+		}
+		ct, nonce, found, err := s.st.GetSecretPreset(presetName)
+		if err != nil {
+			writeError(w, http.StatusInternalServerError, err.Error())
+			return
+		}
+		if !found {
+			resp.Skipped = append(resp.Skipped, fmt.Sprintf("%s(预设 %s 未配置)", role, presetName))
+			continue
+		}
+		pt, err := s.currentVault().Decrypt(ct, nonce, vault.PresetAAD(presetName))
+		if err != nil {
+			writeError(w, http.StatusInternalServerError, fmt.Sprintf("decrypt preset %s: %v", presetName, err))
+			return
+		}
+		pwd := string(pt)
+		vault.ZeroBytes(pt)
+		added, total, err := s.upsertMergedProbePool(role, []string{pwd}, true)
+		pwd = ""
+		if err != nil {
+			writeError(w, http.StatusInternalServerError, err.Error())
+			return
+		}
+		resp.Imported = append(resp.Imported, protocol.ProbePoolImportItem{
+			PoolType:   role,
+			PresetName: presetName,
+			Added:      added,
+			TotalCount: total,
+		})
+	}
+
+	_ = s.st.InsertAuditLog(protocol.AuditLogEntry{
+		OSUID: pc.Identity.UID, OSUser: pc.Identity.Username, Role: string(pc.Role),
+		Action:     "onboard.pool.import_presets",
+		DetailJSON: fmt.Sprintf(`{"imported":%d,"skipped":%d}`, len(resp.Imported), len(resp.Skipped)),
+		Result:     "success",
+	})
+	writeJSON(w, http.StatusOK, resp)
 }
 
 func (s *Server) handleOnboardCoverage(w http.ResponseWriter, r *http.Request) {
@@ -2348,6 +2427,7 @@ func (s *Server) handleOnboardCluster(w http.ResponseWriter, r *http.Request) {
 	}
 	defer wipeStrings(req.AdminPasswords)
 	defer wipeStrings(req.ReadonlyPasswords)
+	defer wipeRoleStrings(req.RolePasswords)
 
 	pc, ok := s.requireRole(w, r, auth.ActionOnboard, req.ClusterName, "", "")
 	if !ok {
@@ -2359,28 +2439,22 @@ func (s *Server) handleOnboardCluster(w http.ResponseWriter, r *http.Request) {
 	}
 
 	adminPool := mergeDistinctPools(req.AdminPasswords, nil)
+	defer wipeStrings(adminPool)
 	if req.UseSavedAdminPool {
 		saved, err := s.loadSavedPool("admin")
 		if err != nil {
-			wipeStrings(adminPool)
 			writeError(w, http.StatusInternalServerError, err.Error())
 			return
 		}
 		adminPool = mergeDistinctPools(adminPool, saved)
 		wipeStrings(saved)
 	}
-	roPool := mergeDistinctPools(req.ReadonlyPasswords, nil)
-	if req.UseSavedReadonlyPool {
-		saved, err := s.loadSavedPool("readonly")
-		if err != nil {
-			wipeStrings(adminPool)
-			wipeStrings(roPool)
-			writeError(w, http.StatusInternalServerError, err.Error())
-			return
-		}
-		roPool = mergeDistinctPools(roPool, saved)
-		wipeStrings(saved)
+	rolePools, err := s.buildOpsRolePools(req.UseSavedReadonlyPool, req.UseSavedOpsPools, req.ReadonlyPasswords, req.RolePasswords, nil)
+	if err != nil {
+		writeError(w, http.StatusInternalServerError, err.Error())
+		return
 	}
+	defer wipeRoleStrings(rolePools)
 
 	// Enforce environment rule server-side: prod MUST NEVER blindly probe biz usernames as passwords.
 	trySameNameBiz := s.cfg.Env == config.EnvTest && req.TryUsernameAsBizPwd
@@ -2389,7 +2463,7 @@ func (s *Server) handleOnboardCluster(w http.ResponseWriter, r *http.Request) {
 		ClusterName:         req.ClusterName,
 		TenantNames:         req.TenantNames,
 		AdminPasswords:      adminPool,
-		ReadonlyPasswords:   roPool,
+		RolePools:           rolePools,
 		TryUsernameAsBizPwd: trySameNameBiz,
 		MaxProbeAttempts:    s.cfg.Security.MaxOnboardProbeAttempts,
 		Concurrency:         req.Concurrency,
@@ -2426,6 +2500,7 @@ func (s *Server) handleOnboardRescanTenant(w http.ResponseWriter, r *http.Reques
 		return
 	}
 	defer wipeStrings(req.ReadonlyPasswords)
+	defer wipeRoleStrings(req.RolePasswords)
 
 	pc, ok := s.requireRole(w, r, auth.ActionOnboard, req.ClusterName, req.TenantName, "")
 	if !ok {
@@ -2435,23 +2510,20 @@ func (s *Server) handleOnboardRescanTenant(w http.ResponseWriter, r *http.Reques
 		writeError(w, http.StatusBadRequest, "cluster_name and tenant_name are required")
 		return
 	}
-	roPool := mergeDistinctPools(req.ReadonlyPasswords, nil)
-	if req.UseSavedReadonlyPool {
-		saved, err := s.loadSavedPool("readonly")
-		if err != nil {
-			wipeStrings(roPool)
-			writeError(w, http.StatusInternalServerError, err.Error())
-			return
-		}
-		roPool = mergeDistinctPools(roPool, saved)
-		wipeStrings(saved)
+	rolePools, err := s.buildOpsRolePools(req.UseSavedReadonlyPool, req.UseSavedOpsPools, req.ReadonlyPasswords, req.RolePasswords, req.TargetRoles)
+	if err != nil {
+		writeError(w, http.StatusInternalServerError, err.Error())
+		return
 	}
+	defer wipeRoleStrings(rolePools)
 	trySameNameBiz := s.cfg.Env == config.EnvTest && req.TryUsernameAsBizPwd
 
 	resp, err := onboard.RescanManagedTenant(r.Context(), s.st, s.currentVault(), s.prober, onboard.RescanTenantInput{
 		ClusterName:         req.ClusterName,
 		TenantName:          req.TenantName,
-		ReadonlyPasswords:   roPool,
+		RolePools:           rolePools,
+		TargetRoles:         req.TargetRoles,
+		Mode:                req.Mode,
 		TryUsernameAsBizPwd: trySameNameBiz,
 		MaxProbeAttempts:    s.cfg.Security.MaxOnboardProbeAttempts,
 	})
@@ -2470,6 +2542,153 @@ func (s *Server) handleOnboardRescanTenant(w http.ResponseWriter, r *http.Reques
 		writeError(w, http.StatusBadRequest, err.Error())
 		return
 	}
+	writeJSON(w, http.StatusOK, resp)
+}
+
+func (s *Server) handleOnboardRescanBatch(w http.ResponseWriter, r *http.Request) {
+	if r.Method != http.MethodPost {
+		writeError(w, http.StatusMethodNotAllowed, "method not allowed")
+		return
+	}
+	var req protocol.BatchRescanReq
+	if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
+		writeError(w, http.StatusBadRequest, err.Error())
+		return
+	}
+	defer wipeRoleStrings(req.RolePasswords)
+
+	pc, ok := s.requireRole(w, r, auth.ActionOnboard, req.ClusterName, "", "")
+	if !ok {
+		return
+	}
+
+	mode := strings.ToLower(strings.TrimSpace(req.Mode))
+	if mode == "" || mode == "rescan" {
+		mode = "rescan_and_probe"
+	}
+	if mode != "rescan_and_probe" && mode != "probe_only" {
+		writeError(w, http.StatusBadRequest, "mode must be rescan_and_probe or probe_only")
+		return
+	}
+
+	var validRoles []string
+	for _, role := range req.TargetRoles {
+		nr := strings.ToLower(strings.TrimSpace(role))
+		if nr == "" {
+			continue
+		}
+		switch nr {
+		case "readonly", "sync", "monitor", "archive":
+			validRoles = append(validRoles, nr)
+		default:
+			writeError(w, http.StatusBadRequest, fmt.Sprintf("invalid target_role %q: must be readonly, sync, monitor, or archive", role))
+			return
+		}
+	}
+
+	var targets []protocol.TenantKeyTarget
+	if len(req.Targets) > 0 {
+		seen := make(map[string]bool, len(req.Targets))
+		for _, tgt := range req.Targets {
+			cn := strings.TrimSpace(tgt.ClusterName)
+			tn := strings.TrimSpace(tgt.TenantName)
+			if cn == "" || tn == "" {
+				continue
+			}
+			key := cn + "/" + tn
+			if !seen[key] {
+				seen[key] = true
+				targets = append(targets, protocol.TenantKeyTarget{ClusterName: cn, TenantName: tn})
+			}
+		}
+	} else {
+		gapFilter := strings.ToLower(strings.TrimSpace(req.GapFilter))
+		if gapFilter == "" {
+			gapFilter = "all_gaps"
+		}
+		switch gapFilter {
+		case "all_gaps", "ops_gaps", "missing_ro", "all":
+		default:
+			writeError(w, http.StatusBadRequest, "gap_filter must be all_gaps, ops_gaps, missing_ro, or all")
+			return
+		}
+		allTenants, err := s.st.ListTenantsWithAccounts(0)
+		if err != nil {
+			writeError(w, http.StatusInternalServerError, err.Error())
+			return
+		}
+		for _, t := range allTenants {
+			if t.IsSystem {
+				continue
+			}
+			if req.ClusterName != "" && t.ClusterName != req.ClusterName {
+				continue
+			}
+			hasRO := false
+			hasAnyUnmanaged := false
+			hasOpsUnmanaged := false
+			for _, a := range t.Accounts {
+				if a.RoleType == "readonly" && a.CredentialStatus == "managed" {
+					hasRO = true
+				}
+				if a.CredentialStatus != "managed" {
+					hasAnyUnmanaged = true
+					switch a.RoleType {
+					case "readonly", "sync", "monitor", "archive":
+						hasOpsUnmanaged = true
+					}
+				}
+			}
+			matched := false
+			switch gapFilter {
+			case "all":
+				matched = true
+			case "missing_ro":
+				matched = !hasRO
+			case "ops_gaps":
+				matched = !hasRO || hasOpsUnmanaged
+			case "all_gaps":
+				matched = !hasRO || hasAnyUnmanaged
+			}
+			if matched {
+				targets = append(targets, protocol.TenantKeyTarget{ClusterName: t.ClusterName, TenantName: t.TenantName})
+			}
+		}
+	}
+
+	rolePools, err := s.buildOpsRolePools(false, req.UseSavedOpsPools, nil, req.RolePasswords, validRoles)
+	if err != nil {
+		writeError(w, http.StatusInternalServerError, err.Error())
+		return
+	}
+	defer wipeRoleStrings(rolePools)
+
+	trySameNameBiz := s.cfg.Env == config.EnvTest && req.TryUsernameAsBizPwd
+	resp, err := onboard.BatchGovManagedTenants(r.Context(), s.st, s.currentVault(), s.prober, onboard.BatchGovInput{
+		Targets:             targets,
+		Mode:                mode,
+		TargetRoles:         validRoles,
+		RolePools:           rolePools,
+		TryUsernameAsBizPwd: trySameNameBiz,
+		MaxProbeAttempts:    s.cfg.Security.MaxOnboardProbeAttempts,
+		Concurrency:         req.Concurrency,
+	})
+	if err != nil {
+		_ = s.st.InsertAuditLog(protocol.AuditLogEntry{
+			OSUID: pc.Identity.UID, OSUser: pc.Identity.Username, Role: string(pc.Role),
+			Action: "onboard.rescan_batch", TargetCluster: req.ClusterName,
+			Result: "failed", ErrorMessage: err.Error(),
+		})
+		writeError(w, http.StatusBadRequest, err.Error())
+		return
+	}
+	_ = s.st.InsertAuditLog(protocol.AuditLogEntry{
+		OSUID: pc.Identity.UID, OSUser: pc.Identity.Username, Role: string(pc.Role),
+		Action: "onboard.rescan_batch", TargetCluster: req.ClusterName,
+		DetailJSON: fmt.Sprintf(`{"mode":%q,"total":%d,"succeeded":%d,"skipped":%d,"failed":%d,"new_accounts":%d,"newly_managed":%d}`,
+			resp.Mode, resp.TotalTenants, resp.SucceededTenants, resp.SkippedTenants, resp.FailedTenants, resp.NewAccounts, resp.NewlyManaged),
+		Result: "success",
+	})
 	writeJSON(w, http.StatusOK, resp)
 }
 
@@ -2505,6 +2724,107 @@ func (s *Server) handleUpdateAccountMeta(w http.ResponseWriter, r *http.Request)
 		DetailJSON: fmt.Sprintf(`{"role_type":%q}`, req.RoleType), Result: "success",
 	})
 	writeJSON(w, http.StatusOK, map[string]string{"status": "updated"})
+}
+
+func (s *Server) upsertMergedProbePool(poolType string, passwords []string, appendExisting bool) (added, total int, err error) {
+	var merged []string
+	defer wipeStrings(merged)
+	baseLen := 0
+	if appendExisting {
+		existing, err := s.loadSavedPool(poolType)
+		if err != nil {
+			return 0, 0, err
+		}
+		baseLen = len(existing)
+		merged = mergeDistinctPools(existing, passwords)
+		wipeStrings(existing)
+	} else {
+		merged = mergeDistinctPools(passwords, nil)
+	}
+	if len(merged) == 0 {
+		return 0, 0, errors.New("at least one password is required (use DELETE to clear)")
+	}
+	payload, err := json.Marshal(merged)
+	if err != nil {
+		return 0, 0, err
+	}
+	ct, nonce, err := s.currentVault().Encrypt(payload, vault.ProbePoolAAD(poolType))
+	vault.ZeroBytes(payload)
+	if err != nil {
+		return 0, 0, err
+	}
+	if err := s.st.UpsertProbePool(poolType, len(merged), ct, nonce); err != nil {
+		return 0, 0, err
+	}
+	added = len(merged) - baseLen
+	if added < 0 {
+		added = 0
+	}
+	return added, len(merged), nil
+}
+
+func (s *Server) buildOpsRolePools(
+	useSavedRO bool,
+	useSavedOps bool,
+	extraRO []string,
+	extraByRole map[string][]string,
+	targetRoles []string,
+) (map[string][]string, error) {
+	out := make(map[string][]string)
+	for role, list := range extraByRole {
+		nr := strings.ToLower(strings.TrimSpace(role))
+		if nr == "readonly" || nr == "sync" || nr == "monitor" || nr == "archive" {
+			out[nr] = mergeDistinctPools(out[nr], list)
+		}
+	}
+	if len(extraRO) > 0 {
+		out["readonly"] = mergeDistinctPools(extraRO, out["readonly"])
+	}
+
+	var rolesToLoad []string
+	if useSavedOps {
+		if len(targetRoles) == 0 {
+			rolesToLoad = store.OpsProbePoolTypes
+		} else {
+			for _, r := range targetRoles {
+				nr := strings.ToLower(strings.TrimSpace(r))
+				if nr == "readonly" || nr == "sync" || nr == "monitor" || nr == "archive" {
+					rolesToLoad = append(rolesToLoad, nr)
+				}
+			}
+		}
+	} else if useSavedRO {
+		if len(targetRoles) == 0 {
+			rolesToLoad = []string{"readonly"}
+		} else {
+			for _, r := range targetRoles {
+				if strings.EqualFold(strings.TrimSpace(r), "readonly") {
+					rolesToLoad = []string{"readonly"}
+					break
+				}
+			}
+		}
+	}
+
+	for _, role := range rolesToLoad {
+		saved, err := s.loadSavedPool(role)
+		if err != nil {
+			wipeRoleStrings(out)
+			return nil, err
+		}
+		if len(saved) > 0 {
+			out[role] = mergeDistinctPools(out[role], saved)
+			wipeStrings(saved)
+		}
+	}
+	return out, nil
+}
+
+func wipeRoleStrings(m map[string][]string) {
+	for k, list := range m {
+		wipeStrings(list)
+		delete(m, k)
+	}
 }
 
 func (s *Server) loadSavedPool(poolType string) ([]string, error) {

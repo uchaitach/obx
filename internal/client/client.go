@@ -229,6 +229,18 @@ func (c *Client) DeleteProbePool(ctx context.Context, poolType string) error {
 	return c.doJSON(ctx, http.MethodDelete, "/v1/onboard/pools?pool_type="+url.QueryEscape(poolType), nil, nil)
 }
 
+func (c *Client) ImportPresetsToProbePools(ctx context.Context, req protocol.ProbePoolImportPresetsReq) (*protocol.ProbePoolImportPresetsResp, error) {
+	var out protocol.ProbePoolImportPresetsResp
+	err := c.doJSON(ctx, http.MethodPost, "/v1/onboard/pools/import-presets", req, &out)
+	return &out, err
+}
+
+func (c *Client) BatchRescanTenants(ctx context.Context, req protocol.BatchRescanReq) (*protocol.BatchRescanResp, error) {
+	var out protocol.BatchRescanResp
+	err := c.doJSONWithTimeout(ctx, 10*time.Minute, http.MethodPost, "/v1/onboard/rescan-batch", req, &out)
+	return &out, err
+}
+
 func (c *Client) GetClusterCoverage(ctx context.Context, clusterName string) (*protocol.ClusterTenantCoverageResp, error) {
 	var out protocol.ClusterTenantCoverageResp
 	err := c.doJSON(ctx, http.MethodGet, "/v1/onboard/coverage?cluster="+url.QueryEscape(clusterName), nil, &out)

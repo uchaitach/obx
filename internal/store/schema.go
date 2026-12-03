@@ -152,7 +152,7 @@ CREATE TABLE IF NOT EXISTS ignored_assets (
 );
 
 CREATE TABLE IF NOT EXISTS probe_pools (
-    pool_type      TEXT PRIMARY KEY CHECK (pool_type IN ('admin', 'readonly')),
+    pool_type      TEXT PRIMARY KEY CHECK (pool_type IN ('admin', 'readonly', 'sync', 'monitor', 'archive')),
     item_count     INTEGER NOT NULL DEFAULT 0,
     pwd_ciphertext BLOB NOT NULL,
     pwd_nonce      BLOB NOT NULL,

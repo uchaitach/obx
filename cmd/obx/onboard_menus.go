@@ -5,6 +5,7 @@ import (
 	"errors"
 	"fmt"
 	"os"
+	"sort"
 	"strconv"
 	"strings"
 	"text/tabwriter"
@@ -13,6 +14,7 @@ import (
 	"obtool/internal/client"
 	"obtool/internal/config"
 	"obtool/internal/protocol"
+	"obtool/internal/store"
 	"obtool/internal/tui"
 )
 
@@ -32,7 +34,8 @@ func runOnboardInteractiveMenu(ctx context.Context, cli *client.Client) error {
 		for _, p := range pools {
 			poolMap[p.PoolType] = p.ItemCount
 		}
-		poolHint := fmt.Sprintf("admin:%d条 / readonly:%d条（可跨集群一键复用）", poolMap["admin"], poolMap["readonly"])
+		poolHint := fmt.Sprintf("admin:%d / ro:%d / sync:%d / mon:%d / arch:%d（可跨集群一键复用）",
+			poolMap["admin"], poolMap["readonly"], poolMap["sync"], poolMap["monitor"], poolMap["archive"])
 
 		opts := []tui.Option{
 			{ID: "layer1", Label: "OCP -> 集群覆盖缺口 (第 1 层)", Detail: "发现尚未纳管的新集群，支持一键导入或标记忽略 (OCP元库/备库等)"},
@@ -595,7 +598,7 @@ func interactiveOnboardCluster(
 		poolCount[p.PoolType] = p.ItemCount
 	}
 
-	var useSavedAdmin, useSavedRO bool
+	var useSavedAdmin, useSavedOps bool
 	var extraAdmin, extraRO []string
 
 	// 1. Admin candidate pool (no duplicate prompts!)
@@ -644,13 +647,14 @@ func interactiveOnboardCluster(
 		return fmt.Errorf("未提供任何管理员候选密码，已取消")
 	}
 
-	// 2. Readonly candidate pool
-	if poolCount["readonly"] > 0 {
-		yes, cancelled, err := askConfirm(fmt.Sprintf("检测到 Vault 已保存只读候选池 (%d 条)，是否直接复用?", poolCount["readonly"]), "", true)
+	// 2. Ops candidate pools (readonly / sync / monitor / archive)
+	opsSummary := formatSavedOpsSummary(poolCount)
+	if opsSummary != "" {
+		yes, cancelled, err := askConfirm(fmt.Sprintf("检测到 Vault 已保存运维候选池 (%s)，是否一键复用?", opsSummary), "涵盖 readonly / sync / monitor / archive 对应角色探测", true)
 		if err != nil || cancelled {
 			return tui.ErrCancelled
 		}
-		useSavedRO = yes
+		useSavedOps = yes
 
 		appendRO, cancelled, err := askConfirm("是否额外追加本次临时只读候选密码?", "", false)
 		if err != nil || cancelled {
@@ -705,7 +709,8 @@ func interactiveOnboardCluster(
 		AdminPasswords:       extraAdmin,
 		ReadonlyPasswords:    extraRO,
 		UseSavedAdminPool:    useSavedAdmin,
-		UseSavedReadonlyPool: useSavedRO,
+		UseSavedReadonlyPool: useSavedOps,
+		UseSavedOpsPools:     useSavedOps,
 		TryUsernameAsBizPwd:  tryBizSameName,
 		Concurrency:          8,
 	})
@@ -743,8 +748,87 @@ func printOnboardClusterResult(resp *protocol.OnboardClusterResp) {
 
 // --- Layer 3: Managed Tenants -> Account Gaps & Governance ---
 
+type tenantOpsGapSummary struct {
+	HasRO         bool
+	HasOpsGap     bool
+	HasAnyGap     bool
+	UnmanagedCnt  int
+	OpsGapLabel   string
+}
+
+func summarizeTenantOpsGap(t protocol.TenantSummary) tenantOpsGapSummary {
+	hasRO := false
+	unmanagedCnt := 0
+	opsUnm := map[string]int{}
+	bizUnm := 0
+	for _, a := range t.Accounts {
+		if a.RoleType == "readonly" && a.CredentialStatus == "managed" {
+			hasRO = true
+		}
+		if a.CredentialStatus != "managed" {
+			unmanagedCnt++
+			switch a.RoleType {
+			case "readonly", "sync", "monitor", "archive":
+				opsUnm[a.RoleType]++
+			default:
+				bizUnm++
+			}
+		}
+	}
+	hasOpsGap := !hasRO || len(opsUnm) > 0
+	hasAnyGap := !hasRO || unmanagedCnt > 0
+
+	var parts []string
+	if !hasRO {
+		parts = append(parts, "缺只读")
+	}
+	for _, r := range store.OpsProbePoolTypes {
+		if n := opsUnm[r]; n > 0 {
+			short := r
+			if r == "readonly" {
+				short = "ro"
+			} else if r == "monitor" {
+				short = "mon"
+			} else if r == "archive" {
+				short = "arch"
+			}
+			parts = append(parts, fmt.Sprintf("%s(%d)", short, n))
+		}
+	}
+	label := "完整"
+	if len(parts) > 0 {
+		label = strings.Join(parts, "+")
+	} else if bizUnm > 0 {
+		label = fmt.Sprintf("仅业务未纳管(%d)", bizUnm)
+	}
+	return tenantOpsGapSummary{
+		HasRO:        hasRO,
+		HasOpsGap:    hasOpsGap,
+		HasAnyGap:    hasAnyGap,
+		UnmanagedCnt: unmanagedCnt,
+		OpsGapLabel:  label,
+	}
+}
+
+func formatSavedOpsSummary(poolCount map[string]int) string {
+	var parts []string
+	labels := map[string]string{
+		"readonly": "ro",
+		"sync":     "sync",
+		"monitor":  "mon",
+		"archive":  "arch",
+	}
+	for _, r := range store.OpsProbePoolTypes {
+		if c := poolCount[r]; c > 0 {
+			parts = append(parts, fmt.Sprintf("%s:%d", labels[r], c))
+		}
+	}
+	return strings.Join(parts, " / ")
+}
+
 func runLayer3AccountGovernanceMenu(ctx context.Context, cli *client.Client, prof *protocol.SessionProfile) error {
 	filterMode := "all_gaps"
+	filterCluster := ""
 	for {
 		allTenants, err := cli.ListTenants(ctx)
 		if err != nil {
@@ -757,56 +841,62 @@ func runLayer3AccountGovernanceMenu(ctx context.Context, cli *client.Client, pro
 			}
 		}
 
+		var filteredTenants []protocol.TenantSummary
 		var rowOpts []tui.Option
-		gapCount := 0
+		gapCount, opsGapCount := 0, 0
 		for _, t := range businessTenants {
-			hasRO := false
-			unmanagedCnt := 0
-			for _, a := range t.Accounts {
-				if a.RoleType == "readonly" && a.CredentialStatus == "managed" {
-					hasRO = true
-				}
-				if a.CredentialStatus != "managed" {
-					unmanagedCnt++
-				}
-			}
-			isGap := !hasRO || unmanagedCnt > 0
-			if isGap {
+			sum := summarizeTenantOpsGap(t)
+			if sum.HasAnyGap {
 				gapCount++
+			}
+			if sum.HasOpsGap {
+				opsGapCount++
 			}
 			switch filterMode {
 			case "missing_ro":
-				if hasRO {
+				if sum.HasRO {
+					continue
+				}
+			case "ops_gaps":
+				if !sum.HasOpsGap {
 					continue
 				}
 			case "all_gaps":
-				if !isGap {
+				if !sum.HasAnyGap {
+					continue
+				}
+			case "cluster":
+				if filterCluster != "" && t.ClusterName != filterCluster {
 					continue
 				}
 			}
 
-			roLabel := "只读:OK"
-			if !hasRO {
-				roLabel = "缺只读"
-			}
+			filteredTenants = append(filteredTenants, t)
 			key := t.ClusterName + "/" + t.TenantName
 			rowOpts = append(rowOpts, tui.Option{
 				ID:         "tenant:" + key,
 				Label:      key,
-				Columns:    []string{key, t.CompatMode, "v" + t.OBVersion, roLabel, fmt.Sprintf("共%d账号 / 未纳管%d", len(t.Accounts), unmanagedCnt)},
-				SearchText: key + " " + t.Alias + " " + roLabel,
+				Columns:    []string{key, t.CompatMode, "v" + t.OBVersion, sum.OpsGapLabel, fmt.Sprintf("共%d账号 / 未纳管%d", len(t.Accounts), sum.UnmanagedCnt)},
+				SearchText: key + " " + t.Alias + " " + sum.OpsGapLabel,
 			})
 		}
 
+		filterTitle := map[string]string{
+			"all_gaps":   fmt.Sprintf("全部存在账号缺口 (%d)", gapCount),
+			"ops_gaps":   fmt.Sprintf("仅运维账号缺口 (%d)", opsGapCount),
+			"missing_ro": "仅缺只读账号",
+			"cluster":    "按集群: " + filterCluster,
+			"all":        fmt.Sprintf("全部已纳管租户 (%d)", len(businessTenants)),
+		}[filterMode]
+
 		opts := []tui.Option{
-			{ID: "filter:all_gaps", Label: "[筛选: 全部存在账号缺口租户]", Detail: fmt.Sprintf("缺只读或存在 unmanaged 账号 (%d 个)", gapCount), IsAction: true},
-			{ID: "filter:missing_ro", Label: "[筛选: 仅看缺只读账号/只读未纳管]", Detail: "优先补齐只读观测账号", IsAction: true},
-			{ID: "filter:all", Label: "[显示全部已纳管业务租户]", Detail: fmt.Sprintf("全量 %d 个租户，支持重扫新增用户与调整角色", len(businessTenants)), IsAction: true},
+			{ID: "action:batch_gov", Label: "[⚡ 批量账号治理 (重扫 / 补探 / 规则纠偏)]", Detail: fmt.Sprintf("当前视图 %d 个租户；支持按当前筛选/集群/多选批量并发治理", len(filteredTenants)), IsAction: true},
+			{ID: "action:filter", Label: "[筛选视图: " + filterTitle + "]", Detail: "切换: 全部缺口 / 仅运维账号缺口 / 仅缺只读 / 按集群 / 全部租户", IsAction: true},
 		}
 		opts = append(opts, rowOpts...)
 
-		sub := fmt.Sprintf("已纳管业务租户 %d 个（存在账号缺口 %d 个）| 选中租户可重扫用户/补密/修正角色（Esc 返回）", len(businessTenants), gapCount)
-		headers := []string{"集群/租户", "模式", "版本", "只读状态", "账号明细"}
+		sub := fmt.Sprintf("已纳管业务租户 %d 个（总缺口 %d / 运维缺口 %d）| 选中租户进入单租户治理（Esc 返回）", len(businessTenants), gapCount, opsGapCount)
+		headers := []string{"集群/租户", "模式", "版本", "运维缺口", "账号明细"}
 		sel, err := tui.SelectTable("第 3 层: 已纳管租户账号缺口治理", sub, headers, opts, len(businessTenants) > 6)
 		if err != nil {
 			return err
@@ -815,11 +905,51 @@ func runLayer3AccountGovernanceMenu(ctx context.Context, cli *client.Client, pro
 			return nil
 		}
 
-		if strings.HasPrefix(sel.ID, "filter:") {
-			filterMode = strings.TrimPrefix(sel.ID, "filter:")
-			continue
-		}
-		if strings.HasPrefix(sel.ID, "tenant:") {
+		switch {
+		case sel.ID == "action:batch_gov":
+			if err := runLayer3BatchGovWizard(ctx, cli, prof, businessTenants, filteredTenants, filterTitle, filterMode, filterCluster); err != nil && !errors.Is(err, tui.ErrCancelled) {
+				fmt.Fprintf(os.Stderr, "批量治理失败: %v\n", err)
+				pauseBeforeMenu()
+			}
+		case sel.ID == "action:filter":
+			fSel, ferr := tui.SelectOne("切换第 3 层账号治理筛选视图", "", []tui.Option{
+				{ID: "all_gaps", Label: fmt.Sprintf("全部存在账号缺口租户 (%d 个)", gapCount), Detail: "缺只读或存在任意未纳管账号"},
+				{ID: "ops_gaps", Label: fmt.Sprintf("仅运维账号缺口租户 (%d 个)", opsGapCount), Detail: "缺只读或存在未纳管的 readonly/sync/monitor/archive 账号"},
+				{ID: "missing_ro", Label: "仅看缺只读账号/只读未纳管", Detail: "优先补齐只读观测账号"},
+				{ID: "cluster", Label: "按集群筛选", Detail: "仅查看某个集群下的已纳管租户"},
+				{ID: "all", Label: fmt.Sprintf("显示全部已纳管业务租户 (%d 个)", len(businessTenants)), Detail: "全量视图，支持重扫新增用户与调整角色"},
+			}, false)
+			if ferr != nil || fSel == nil {
+				continue
+			}
+			if fSel.ID == "cluster" {
+				cSet := make(map[string]int)
+				for _, t := range businessTenants {
+					cSet[t.ClusterName]++
+				}
+				var cNames []string
+				for cn := range cSet {
+					cNames = append(cNames, cn)
+				}
+				sort.Strings(cNames)
+				if len(cNames) == 0 {
+					continue
+				}
+				var cOpts []tui.Option
+				for _, cn := range cNames {
+					cOpts = append(cOpts, tui.Option{ID: cn, Label: cn, Detail: fmt.Sprintf("%d 个已纳管租户", cSet[cn])})
+				}
+				cSel, cerr := tui.SelectOne("选择要筛选的集群", "", cOpts, len(cOpts) > 6)
+				if cerr != nil || cSel == nil {
+					continue
+				}
+				filterCluster = cSel.ID
+				filterMode = "cluster"
+			} else {
+				filterCluster = ""
+				filterMode = fSel.ID
+			}
+		case strings.HasPrefix(sel.ID, "tenant:"):
 			targetKey := strings.TrimPrefix(sel.ID, "tenant:")
 			for _, t := range businessTenants {
 				if t.ClusterName+"/"+t.TenantName == targetKey {
@@ -832,6 +962,265 @@ func runLayer3AccountGovernanceMenu(ctx context.Context, cli *client.Client, pro
 			}
 		}
 	}
+}
+
+func runLayer3BatchGovWizard(
+	ctx context.Context,
+	cli *client.Client,
+	prof *protocol.SessionProfile,
+	allTenants []protocol.TenantSummary,
+	filteredTenants []protocol.TenantSummary,
+	filterLabel string,
+	filterMode string,
+	filterCluster string,
+) error {
+	actSel, err := tui.SelectOne("第 3 层批量账号治理 — 选择治理动作", "统一并发受控处理，严格遵守锁定阈值保护", []tui.Option{
+		{ID: "rescan_and_probe", Label: "批量并发重扫现网账号 + 运维池补探", Detail: "连库发现新增账号并按 4 类运维密码池补全凭证"},
+		{ID: "probe_only", Label: "批量仅补探已有 unmanaged 运维账号", Detail: "免拉全量用户表，仅对台账中未纳管的运维账号用候选池试密"},
+		{ID: "reconcile", Label: "规则清理与角色重算 (obx filter reconcile)", Detail: "先 Dry-Run 预览，按过滤与角色规则清理/修正存量台账"},
+	}, false)
+	if err != nil || actSel == nil {
+		return tui.ErrCancelled
+	}
+	if actSel.ID == "reconcile" {
+		return runInteractiveReconcile(ctx, cli)
+	}
+	mode := actSel.ID
+
+	if len(allTenants) == 0 {
+		fmt.Println("当前没有可治理的已纳管业务租户。")
+		pauseBeforeMenu()
+		return nil
+	}
+
+	var scopeOpts []tui.Option
+	if len(filteredTenants) > 0 {
+		scopeOpts = append(scopeOpts, tui.Option{
+			ID:     "filtered",
+			Label:  fmt.Sprintf("当前筛选视图全部租户 (%d 个)", len(filteredTenants)),
+			Detail: "范围: " + filterLabel,
+		})
+	}
+	scopeOpts = append(scopeOpts,
+		tui.Option{ID: "by_cluster", Label: "按指定集群选择", Detail: "对该集群下满足缺口/全量的已纳管租户执行"},
+		tui.Option{ID: "pick_multi", Label: "多选勾选指定租户", Detail: "从已纳管业务租户中自由勾选目标"},
+	)
+	scopeSel, err := tui.SelectOne("步骤 2/3: 圈定批量治理范围", "", scopeOpts, false)
+	if err != nil || scopeSel == nil {
+		return tui.ErrCancelled
+	}
+
+	var targets []protocol.TenantKeyTarget
+	cliCluster := ""
+	cliFilter := ""
+	switch scopeSel.ID {
+	case "filtered":
+		for _, t := range filteredTenants {
+			targets = append(targets, protocol.TenantKeyTarget{ClusterName: t.ClusterName, TenantName: t.TenantName})
+		}
+		if filterMode == "cluster" {
+			cliCluster = filterCluster
+			cliFilter = "all"
+		} else {
+			cliFilter = filterMode
+		}
+	case "by_cluster":
+		cSet := map[string]int{}
+		for _, t := range allTenants {
+			cSet[t.ClusterName]++
+		}
+		var cNames []string
+		for cn := range cSet {
+			cNames = append(cNames, cn)
+		}
+		sort.Strings(cNames)
+		var cOpts []tui.Option
+		for _, cn := range cNames {
+			cOpts = append(cOpts, tui.Option{ID: cn, Label: cn, Detail: fmt.Sprintf("%d 个已纳管租户", cSet[cn])})
+		}
+		cSel, cerr := tui.SelectOne("选择目标集群", "", cOpts, len(cOpts) > 6)
+		if cerr != nil || cSel == nil {
+			return tui.ErrCancelled
+		}
+		cliCluster = cSel.ID
+		gSel, gerr := tui.SelectOne("选择集群内筛选条件 — "+cliCluster, "", []tui.Option{
+			{ID: "ops_gaps", Label: "仅运维账号缺口租户", Detail: "缺只读或存在未纳管运维账号"},
+			{ID: "all_gaps", Label: "全部存在账号缺口租户", Detail: "缺只读或存在任意未纳管账号"},
+			{ID: "all", Label: "该集群全部已纳管租户", Detail: "全量执行"},
+		}, false)
+		if gerr != nil || gSel == nil {
+			return tui.ErrCancelled
+		}
+		cliFilter = gSel.ID
+		for _, t := range allTenants {
+			if t.ClusterName != cliCluster {
+				continue
+			}
+			sum := summarizeTenantOpsGap(t)
+			if cliFilter == "all" || (cliFilter == "ops_gaps" && sum.HasOpsGap) || (cliFilter == "all_gaps" && sum.HasAnyGap) {
+				targets = append(targets, protocol.TenantKeyTarget{ClusterName: t.ClusterName, TenantName: t.TenantName})
+			}
+		}
+	case "pick_multi":
+		var mOpts []tui.Option
+		for _, t := range allTenants {
+			sum := summarizeTenantOpsGap(t)
+			key := t.ClusterName + "/" + t.TenantName
+			mOpts = append(mOpts, tui.Option{
+				ID:      key,
+				Label:   key,
+				Columns: []string{key, t.CompatMode, sum.OpsGapLabel, fmt.Sprintf("未纳管:%d", sum.UnmanagedCnt)},
+			})
+		}
+		picked, cancelled, merr := tui.SelectMultiRequired("勾选要批量治理的租户（空格勾选，回车确认）", "", mOpts, nil)
+		if merr != nil {
+			return merr
+		}
+		if cancelled || len(picked) == 0 {
+			return tui.ErrCancelled
+		}
+		for _, p := range picked {
+			parts := strings.SplitN(p.ID, "/", 2)
+			if len(parts) == 2 {
+				targets = append(targets, protocol.TenantKeyTarget{ClusterName: parts[0], TenantName: parts[1]})
+			}
+		}
+	}
+
+	if len(targets) == 0 {
+		fmt.Println("所选范围内没有符合条件的租户。")
+		pauseBeforeMenu()
+		return nil
+	}
+
+	pools, _ := cli.ListProbePools(ctx)
+	poolCount := map[string]int{}
+	for _, p := range pools {
+		poolCount[p.PoolType] = p.ItemCount
+	}
+
+	roleScopeSel, err := tui.SelectOne("步骤 3/3: 选择要补探的目标运维角色", "已保存候选池: "+nonEmptyOr(formatSavedOpsSummary(poolCount), "均未配置"), []tui.Option{
+		{ID: "all_ops", Label: "全部 4 类运维角色 (readonly / sync / monitor / archive)", Detail: "按账号角色自动路由各自对应的 Vault 候选池"},
+		{ID: "custom", Label: "自定义勾选目标运维角色", Detail: "例如仅针对 sync / monitor 补探"},
+	}, false)
+	if err != nil || roleScopeSel == nil {
+		return tui.ErrCancelled
+	}
+
+	var targetRoles []string
+	if roleScopeSel.ID == "custom" {
+		rOpts := []tui.Option{
+			{ID: "readonly", Label: "readonly (只读账号)", Detail: fmt.Sprintf("Vault 候选池: %d 条", poolCount["readonly"])},
+			{ID: "sync", Label: "sync (数据同步账号)", Detail: fmt.Sprintf("Vault 候选池: %d 条", poolCount["sync"])},
+			{ID: "monitor", Label: "monitor (监控采集账号)", Detail: fmt.Sprintf("Vault 候选池: %d 条", poolCount["monitor"])},
+			{ID: "archive", Label: "archive (归档账号)", Detail: fmt.Sprintf("Vault 候选池: %d 条", poolCount["archive"])},
+		}
+		picked, cancelled, rerr := tui.SelectMultiRequired("勾选目标运维角色（空格勾选，回车确认）", "", rOpts, nil)
+		if rerr != nil {
+			return rerr
+		}
+		if cancelled || len(picked) == 0 {
+			return tui.ErrCancelled
+		}
+		for _, p := range picked {
+			targetRoles = append(targetRoles, p.ID)
+		}
+	}
+
+	useSavedOps := false
+	if formatSavedOpsSummary(poolCount) != "" {
+		yes, cancelled, cerr := askConfirm(fmt.Sprintf("是否复用 Vault 已保存的运维候选池 (%s)?", formatSavedOpsSummary(poolCount)), "", true)
+		if cerr != nil || cancelled {
+			return tui.ErrCancelled
+		}
+		useSavedOps = yes
+	} else {
+		fmt.Println("提示：当前尚未配置任何运维候选密码池（可通过「Vault 候选密码池管理」预设）。")
+		if mode == "probe_only" {
+			yes, cancelled, cerr := askConfirm("未配置候选池，是否改输入本次只读临时候选密码?", "", false)
+			if cerr != nil || cancelled || !yes {
+				return tui.ErrCancelled
+			}
+		}
+	}
+
+	var extraByRole map[string][]string
+	if !useSavedOps {
+		raw, cancelled, perr := askPassword("输入本次临时只读 (readonly) 候选密码", "逗号分隔，可回车跳过；Esc 取消")
+		if perr != nil || cancelled {
+			return tui.ErrCancelled
+		}
+		if list := splitCSVNonEmpty(raw); len(list) > 0 {
+			extraByRole = map[string][]string{"readonly": list}
+		}
+	}
+
+	tryBiz := false
+	if mode == "rescan_and_probe" && prof != nil && prof.Env == config.EnvTest {
+		yes, cancelled, cerr := askConfirm("TEST 环境: 新增业务账号是否尝试同名密码?", "仅测试环境开放", false)
+		if cerr != nil || cancelled {
+			return tui.ErrCancelled
+		}
+		tryBiz = yes
+	}
+
+	req := protocol.BatchRescanReq{
+		ClusterName:         cliCluster,
+		GapFilter:           cliFilter,
+		Mode:                mode,
+		TargetRoles:         targetRoles,
+		UseSavedOpsPools:    useSavedOps,
+		RolePasswords:       extraByRole,
+		TryUsernameAsBizPwd: tryBiz,
+		Concurrency:         4,
+	}
+	if cliFilter == "" {
+		req.Targets = targets
+	}
+	fmt.Printf("\n正在批量治理 %d 个租户（模式: %s，并发: 4）...\n", len(targets), mode)
+	resp, err := cli.BatchRescanTenants(ctx, req)
+	extraByRole = nil
+	if err != nil {
+		return err
+	}
+	printBatchRescanReport(resp)
+	tipMode := "rescan"
+	if mode == "probe_only" {
+		tipMode = "probe-only"
+	}
+	tip := "obx onboard rescan --mode " + tipMode
+	if cliCluster != "" {
+		tip += " --cluster " + cliCluster
+	}
+	if len(targetRoles) > 0 {
+		tip += " --roles " + strings.Join(targetRoles, ",")
+	}
+	printCLITip(tip)
+	pauseBeforeMenu()
+	return nil
+}
+
+func printBatchRescanReport(resp *protocol.BatchRescanResp) {
+	fmt.Printf("\n✓ 批量账号治理完成 [%s]: 共 %d 个租户 | 成功 %d | 跳过 %d | 失败 %d | 新发现 %d 账号 | 新纳管 %d 凭证 | 剩余未纳管 %d\n\n",
+		resp.Mode, resp.TotalTenants, resp.SucceededTenants, resp.SkippedTenants, resp.FailedTenants,
+		resp.NewAccounts, resp.NewlyManaged, resp.RemainingUnmanaged)
+	if len(resp.Results) == 0 {
+		return
+	}
+	w := tabwriter.NewWriter(os.Stdout, 0, 2, 2, ' ', 0)
+	fmt.Fprintln(w, "TENANT\tSTATUS\tNEW_ACC\tNEWLY_MANAGED\tREMAIN_UNMANAGED\tDETAIL")
+	for _, r := range resp.Results {
+		fmt.Fprintf(w, "%s/%s\t%s\t%d\t%d\t%d\t%s\n",
+			r.ClusterName, r.TenantName, r.Status, r.NewAccounts, r.NewlyManaged, r.RemainingUnmanaged, r.Message)
+	}
+	_ = w.Flush()
+}
+
+func nonEmptyOr(v, fallback string) string {
+	if strings.TrimSpace(v) == "" {
+		return fallback
+	}
+	return v
 }
 
 func runLayer3SingleTenantGovMenu(ctx context.Context, cli *client.Client, prof *protocol.SessionProfile, t protocol.TenantSummary) error {
@@ -848,7 +1237,7 @@ func runLayer3SingleTenantGovMenu(ctx context.Context, cli *client.Client, prof 
 		}
 
 		opts := []tui.Option{
-			{ID: "action:rescan", Label: "[+ 重扫租户内新增用户并补探只读池]", Detail: "自动发现租户内后来新建的数据库账号", IsAction: true},
+			{ID: "action:rescan", Label: "[+ 重扫租户内新增用户并补探运维池]", Detail: "自动发现新增账号并按角色路由 Vault 运维候选池", IsAction: true},
 			{ID: "action:add_acc", Label: "[+ 登记/补充新账号凭证]", Detail: "手工新增或覆盖账号密码", IsAction: true},
 		}
 		for _, a := range t.Accounts {
@@ -876,24 +1265,20 @@ func runLayer3SingleTenantGovMenu(ctx context.Context, cli *client.Client, prof 
 		switch {
 		case sel.ID == "action:rescan":
 			pools, _ := cli.ListProbePools(ctx)
-			useSavedRO := false
-			var extraRO []string
-			cancelledFlow := false
+			poolCount := map[string]int{}
 			for _, p := range pools {
-				if p.PoolType == "readonly" && p.ItemCount > 0 {
-					yes, cancelled, cerr := askConfirm(fmt.Sprintf("是否使用 Vault 只读候选池 (%d 条) 尝试补探?", p.ItemCount), "", true)
-					if cerr != nil || cancelled {
-						cancelledFlow = true
-						break
-					}
-					useSavedRO = yes
-					break
+				poolCount[p.PoolType] = p.ItemCount
+			}
+			useSavedOps := false
+			var extraRO []string
+			if summary := formatSavedOpsSummary(poolCount); summary != "" {
+				yes, cancelled, cerr := askConfirm(fmt.Sprintf("是否复用 Vault 运维候选池 (%s) 尝试补探?", summary), "", true)
+				if cerr != nil || cancelled {
+					continue
 				}
+				useSavedOps = yes
 			}
-			if cancelledFlow {
-				continue
-			}
-			if !useSavedRO {
+			if !useSavedOps {
 				raw, cancelled, rerr := askPassword("输入只读候选密码池", "逗号分隔，仅探测只读账号，可回车跳过；Esc 取消")
 				if rerr != nil || cancelled {
 					continue
@@ -910,7 +1295,7 @@ func runLayer3SingleTenantGovMenu(ctx context.Context, cli *client.Client, prof 
 			}
 			resp, err := cli.RescanTenant(ctx, protocol.RescanTenantReq{
 				ClusterName: t.ClusterName, TenantName: t.TenantName,
-				ReadonlyPasswords: extraRO, UseSavedReadonlyPool: useSavedRO, TryUsernameAsBizPwd: tryBiz,
+				ReadonlyPasswords: extraRO, UseSavedReadonlyPool: useSavedOps, UseSavedOpsPools: useSavedOps, TryUsernameAsBizPwd: tryBiz,
 			})
 			extraRO = nil
 			if err != nil {
@@ -1014,33 +1399,82 @@ func runLayer3SingleTenantGovMenu(ctx context.Context, cli *client.Client, prof 
 // --- Vault Probe Pool Manager ---
 
 func runProbePoolManagerMenu(ctx context.Context, cli *client.Client) error {
+	roleLabels := map[string]string{
+		"admin":    "管理员 (admin)",
+		"readonly": "只读 (readonly)",
+		"sync":     "数据同步 (sync)",
+		"monitor":  "监控采集 (monitor)",
+		"archive":  "数据归档 (archive)",
+	}
 	for {
 		pools, err := cli.ListProbePools(ctx)
 		if err != nil {
 			return err
 		}
-		info := map[string]string{"admin": "未配置", "readonly": "未配置"}
+		info := map[string]string{}
+		countMap := map[string]int{}
+		for _, r := range store.AllProbePoolTypes {
+			info[r] = "未配置"
+		}
 		for _, p := range pools {
+			countMap[p.PoolType] = p.ItemCount
 			info[p.PoolType] = fmt.Sprintf("已加密保存 %d 条 (更新于 %s)", p.ItemCount, p.UpdatedAt.Format("2006-01-02 15:04"))
 		}
+
 		opts := []tui.Option{
-			{ID: "set_admin", Label: "设置 / 追加管理员候选密码池", Detail: info["admin"]},
-			{ID: "set_ro", Label: "设置 / 追加只读候选密码池", Detail: info["readonly"]},
-			{ID: "del_admin", Label: "清空管理员候选密码池", Detail: "从 SQLite 移除管理员候选密文"},
-			{ID: "del_ro", Label: "清空只读候选密码池", Detail: "从 SQLite 移除只读候选密文"},
+			{ID: "action:import_presets", Label: "[⚡ 从角色预存密码 (secret preset) 一键导入追加]", Detail: "读取 role_templates 绑定的预存密码，去重追加到对应运维角色池", IsAction: true},
 		}
-		sel, err := tui.SelectOne("Vault 候选密码池管理", "加密存储于 Vault (AES-256-GCM)，随 obx key rotate 原子轮换（Esc 返回）", opts, false)
+		for _, role := range store.AllProbePoolTypes {
+			opts = append(opts, tui.Option{
+				ID:     "role:" + role,
+				Label:  roleLabels[role],
+				Detail: info[role],
+			})
+		}
+		sel, err := tui.SelectOne("Vault 候选密码池管理", "支持 5 类运维角色独立建池 (AES-256-GCM)，随 obx key rotate 原子轮换（Esc 返回）", opts, false)
 		if err != nil || sel == nil {
 			return err
 		}
-		switch sel.ID {
-		case "set_admin", "set_ro":
-			pt := "admin"
-			if sel.ID == "set_ro" {
-				pt = "readonly"
+
+		if sel.ID == "action:import_presets" {
+			yes, cancelled, cerr := askConfirm("确认将角色模板绑定的预存密码 (secret preset) 导入追加到各角色候选池?", "已有密码不会重复添加", true)
+			if cerr != nil || cancelled || !yes {
+				continue
 			}
+			var resp *protocol.ProbePoolImportPresetsResp
+			if err := execWithVaultGuard(ctx, "从预设密码导入候选密码池", func(gctx context.Context) error {
+				var ierr error
+				resp, ierr = cli.ImportPresetsToProbePools(gctx, protocol.ProbePoolImportPresetsReq{})
+				return ierr
+			}); err != nil {
+				fmt.Fprintf(os.Stderr, "导入失败: %v\n", err)
+			} else {
+				printProbePoolImportResult(resp)
+				printCLITip("obx onboard pool import-presets")
+			}
+			pauseBeforeMenu()
+			continue
+		}
+
+		pt := strings.TrimPrefix(sel.ID, "role:")
+		subOpts := []tui.Option{
+			{ID: "set", Label: "设置 / 追加候选密码", Detail: info[pt]},
+		}
+		if countMap[pt] > 0 {
+			subOpts = append(subOpts, tui.Option{
+				ID:     "delete",
+				Label:  "清空该角色候选密码池",
+				Detail: "从 SQLite 移除 " + pt + " 候选密文",
+			})
+		}
+		act, err := tui.SelectOne("管理候选密码池 — "+roleLabels[pt], info[pt], subOpts, false)
+		if err != nil || act == nil {
+			continue
+		}
+		switch act.ID {
+		case "set":
 			appendMode := false
-			if info[pt] != "未配置" {
+			if countMap[pt] > 0 {
 				yes, cancelled, cerr := askConfirm("是否追加到现有候选池?", "选择「否」将覆盖替换现有候选池", true)
 				if cerr != nil || cancelled {
 					continue
@@ -1064,14 +1498,15 @@ func runProbePoolManagerMenu(ctx context.Context, cli *client.Client) error {
 					fmt.Fprintf(os.Stderr, "保存失败: %v\n", err)
 				} else {
 					fmt.Printf("✓ %s 候选密码池已加密更新\n", pt)
+					tip := "obx onboard pool set " + pt
+					if appendMode {
+						tip += " --append"
+					}
+					printCLITip(tip)
 				}
 			}
 			pauseBeforeMenu()
-		case "del_admin", "del_ro":
-			pt := "admin"
-			if sel.ID == "del_ro" {
-				pt = "readonly"
-			}
+		case "delete":
 			yes, cancelled, cerr := askConfirm(fmt.Sprintf("确定清空 Vault 中的 %s 候选密码池?", pt), "清空后将无法再跨集群复用该池", false)
 			if cerr != nil || cancelled || !yes {
 				continue
@@ -1082,9 +1517,23 @@ func runProbePoolManagerMenu(ctx context.Context, cli *client.Client) error {
 				fmt.Fprintf(os.Stderr, "清空提示: %v\n", err)
 			} else {
 				fmt.Printf("✓ 已清空 %s 候选密码池\n", pt)
+				printCLITip("obx onboard pool delete " + pt + " --yes")
 			}
 			pauseBeforeMenu()
 		}
+	}
+}
+
+func printProbePoolImportResult(resp *protocol.ProbePoolImportPresetsResp) {
+	if len(resp.Imported) == 0 && len(resp.Skipped) == 0 {
+		fmt.Println("未发现可导入的预设密码。")
+		return
+	}
+	for _, it := range resp.Imported {
+		fmt.Printf("  ✓ [%s] <- 预设 %s（新增 %d 条，当前共 %d 条）\n", it.PoolType, it.PresetName, it.Added, it.TotalCount)
+	}
+	if len(resp.Skipped) > 0 {
+		fmt.Printf("  - 跳过: %s\n", strings.Join(resp.Skipped, ", "))
 	}
 }
 

@@ -22,6 +22,7 @@ const (
 	metaKeyMigrationProvisionAbandonedV1 = "schema_migration_provision_jobs_abandoned_v1"
 	metaKeyMigrationBaselineModelV2      = "schema_migration_baseline_model_v2"
 	metaKeyMigrationOCPAdminCredsV1      = "schema_migration_ocp_admin_creds_v1"
+	metaKeyMigrationProbePoolsV2         = "schema_migration_probe_pools_v2"
 	metaKeySeedRoleTemplatesV1           = "seed_role_templates_v1"
 	metaKeySeedBaselinesV1               = "seed_baseline_profiles_v1"
 )
@@ -110,7 +111,62 @@ func migrateSchema(db *sql.DB) error {
 	if err := migrateOCPAdminCredsV1(db); err != nil {
 		return err
 	}
+	if err := migrateProbePoolsV2(db); err != nil {
+		return err
+	}
 	return nil
+}
+
+// migrateProbePoolsV2 为存量数据库一次性升级 probe_pools 约束，支持全部 5 类运维角色池。
+func migrateProbePoolsV2(db *sql.DB) error {
+	var done string
+	err := db.QueryRow(`SELECT v FROM meta_kv WHERE k = ?`, metaKeyMigrationProbePoolsV2).Scan(&done)
+	if err == nil && done != "" {
+		return nil
+	}
+	if err != nil && !errors.Is(err, sql.ErrNoRows) {
+		return fmt.Errorf("check migration %s: %w", metaKeyMigrationProbePoolsV2, err)
+	}
+
+	var ddl string
+	if err := db.QueryRow(`SELECT COALESCE(sql, '') FROM sqlite_master WHERE type = 'table' AND name = 'probe_pools'`).Scan(&ddl); err != nil {
+		return fmt.Errorf("inspect probe_pools schema: %w", err)
+	}
+	if !strings.Contains(ddl, "'sync'") {
+		tx, err := db.Begin()
+		if err != nil {
+			return err
+		}
+		defer tx.Rollback()
+
+		stmts := []string{
+			`CREATE TABLE probe_pools_new (
+				pool_type      TEXT PRIMARY KEY CHECK (pool_type IN ('admin', 'readonly', 'sync', 'monitor', 'archive')),
+				item_count     INTEGER NOT NULL DEFAULT 0,
+				pwd_ciphertext BLOB NOT NULL,
+				pwd_nonce      BLOB NOT NULL,
+				updated_at     DATETIME NOT NULL DEFAULT CURRENT_TIMESTAMP
+			)`,
+			`INSERT INTO probe_pools_new (pool_type, item_count, pwd_ciphertext, pwd_nonce, updated_at)
+			 SELECT pool_type, item_count, pwd_ciphertext, pwd_nonce, updated_at FROM probe_pools`,
+			`DROP TABLE probe_pools`,
+			`ALTER TABLE probe_pools_new RENAME TO probe_pools`,
+		}
+		for _, q := range stmts {
+			if _, err := tx.Exec(q); err != nil {
+				return fmt.Errorf("migrate probe_pools schema: %w", err)
+			}
+		}
+		if err := tx.Commit(); err != nil {
+			return err
+		}
+	}
+
+	_, err = db.Exec(`
+		INSERT INTO meta_kv (k, v, updated_at) VALUES (?, 'done', CURRENT_TIMESTAMP)
+		ON CONFLICT(k) DO UPDATE SET v = excluded.v, updated_at = CURRENT_TIMESTAMP
+	`, metaKeyMigrationProbePoolsV2)
+	return err
 }
 
 // migrateOCPAdminCredsV1 为存量数据库一次性向 ocp_sources 补齐独立管理凭证列。
@@ -1816,8 +1872,21 @@ func (s *Store) ListIgnoredAssets(assetType string) ([]protocol.IgnoredAssetInfo
 	return out, rows.Err()
 }
 
+var OpsProbePoolTypes = []string{"readonly", "sync", "monitor", "archive"}
+
+var AllProbePoolTypes = []string{"admin", "readonly", "sync", "monitor", "archive"}
+
+func IsValidProbePoolType(poolType string) bool {
+	switch poolType {
+	case "admin", "readonly", "sync", "monitor", "archive":
+		return true
+	default:
+		return false
+	}
+}
+
 func (s *Store) UpsertProbePool(poolType string, itemCount int, ciphertext, nonce []byte) error {
-	if poolType != "admin" && poolType != "readonly" {
+	if !IsValidProbePoolType(poolType) {
 		return fmt.Errorf("invalid pool_type %q", poolType)
 	}
 	_, err := s.db.Exec(`
@@ -1844,7 +1913,18 @@ func (s *Store) GetProbePool(poolType string) (ciphertext, nonce []byte, itemCou
 }
 
 func (s *Store) ListProbePools() ([]protocol.ProbePoolInfo, error) {
-	rows, err := s.db.Query(`SELECT pool_type, item_count, updated_at FROM probe_pools ORDER BY pool_type`)
+	rows, err := s.db.Query(`
+		SELECT pool_type, item_count, updated_at
+		FROM probe_pools
+		ORDER BY CASE pool_type
+			WHEN 'admin' THEN 1
+			WHEN 'readonly' THEN 2
+			WHEN 'sync' THEN 3
+			WHEN 'monitor' THEN 4
+			WHEN 'archive' THEN 5
+			ELSE 9
+		END, pool_type
+	`)
 	if err != nil {
 		return nil, err
 	}
