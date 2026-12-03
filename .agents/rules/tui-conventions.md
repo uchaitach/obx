@@ -1,6 +1,6 @@
 ---
-trigger: model_decision
-description: "在编写或修改 obx 交互菜单、配置面板或 internal/tui 终端交互组件时启用。"
+trigger: glob
+globs: "cmd/obx/**/*.go, internal/tui/**/*.go"
 ---
 
 # obx TUI 交互开发规范
