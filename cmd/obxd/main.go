@@ -44,6 +44,14 @@ func main() {
 	}
 	defer st.Close()
 
+	migWarnings, err := daemon.MigrateLegacyConfigToMetaKV(cfg, st)
+	for _, w := range migWarnings {
+		log.Printf("WARN: %s", w)
+	}
+	if err != nil {
+		log.Fatalf("migrate legacy config failed: %v", err)
+	}
+
 	srv := daemon.NewServer(cfg, st, v)
 
 	errCh := make(chan error, 1)

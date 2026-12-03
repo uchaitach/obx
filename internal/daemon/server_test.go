@@ -41,7 +41,6 @@ func startTestServer(t *testing.T, roleForCurrentUser string, requirePassphrase 
 	cfg.Daemon.SocketPath = filepath.Join(sockDir, "obxd.sock")
 	cfg.Daemon.DBPath = filepath.Join(dir, "obx.db")
 	cfg.Daemon.MasterKeyPath = filepath.Join(dir, "master.key")
-	cfg.Security.RequireVaultPassphraseForReveal = requirePassphrase
 	cfg.OSRoleMapping = config.OSRoleMapping{}
 	switch roleForCurrentUser {
 	case "admin":
@@ -789,20 +788,26 @@ func TestTransferPolicyHotConfigAndRBAC(t *testing.T) {
 	enforce := true
 	minFree := uint64(4096)
 	maxPct := 85
+	vThread := 2
+	vMem := "1G"
 	vMax := "512M"
 	qRows := 50000
+	retDays := 15
 	updPol, err := admCli.UpdateTransferPolicy(ctx, protocol.TransferPolicyUpdateReq{
 		DefaultExportDir:         &testDir,
 		EnforceExportDirNonAdmin: &enforce,
 		MinFreeDiskMB:            &minFree,
 		MaxDiskUsagePercent:      &maxPct,
+		ViewerMaxThread:          &vThread,
+		ViewerMaxMem:             &vMem,
 		ViewerMaxFileSize:        &vMax,
 		QuickExportMaxRows:       &qRows,
+		TaskRetentionDays:        &retDays,
 	})
 	if err != nil {
 		t.Fatalf("admin UpdateTransferPolicy failed: %v", err)
 	}
-	if !updPol.HasOverrides || updPol.DefaultExportDir != testDir || updPol.MinFreeDiskMB != 4096 || updPol.MaxDiskUsagePercent != 85 || updPol.ViewerMaxFileSize != "512M" || updPol.QuickExportMaxRows != 50000 {
+	if !updPol.HasOverrides || updPol.DefaultExportDir != testDir || updPol.MinFreeDiskMB != 4096 || updPol.MaxDiskUsagePercent != 85 || updPol.ViewerMaxFileSize != "512M" || updPol.ViewerMaxThread != 2 || updPol.ViewerMaxMem != "1G" || updPol.QuickExportMaxRows != 50000 || updPol.TaskRetentionDays != 15 {
 		t.Fatalf("unexpected updated policy: %+v", updPol)
 	}
 
@@ -830,7 +835,7 @@ func TestTransferPolicyHotConfigAndRBAC(t *testing.T) {
 	if err != nil {
 		t.Fatalf("ResetTransferPolicy failed: %v", err)
 	}
-	if rstPol.HasOverrides || rstPol.DefaultExportDir != "" || rstPol.MinFreeDiskMB != 2048 || rstPol.MaxDiskUsagePercent != 90 || rstPol.ViewerMaxFileSize != "2G" {
+	if rstPol.HasOverrides || rstPol.DefaultExportDir != "" || rstPol.MinFreeDiskMB != 2048 || rstPol.MaxDiskUsagePercent != 90 || rstPol.ViewerMaxFileSize != "2G" || rstPol.ViewerMaxThread != 4 || rstPol.TaskRetentionDays != 30 {
 		t.Fatalf("reset policy did not restore baseline: %+v", rstPol)
 	}
 	profAfterRst, err := admCli.SessionProfile(ctx)

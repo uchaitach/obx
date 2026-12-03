@@ -74,33 +74,49 @@ type EffectiveQuota struct {
 	WeakRead bool
 }
 
-func ResolveEffectiveQuota(cfg *config.Config, role auth.Role, reqThread int, reqMem string, reqWeakRead bool, isMultiTableDDL bool) EffectiveQuota {
-	var q config.QuotaConfig
+func ResolveEffectiveQuota(cfg *config.Config, policy EffectiveTransferPolicy, role auth.Role, reqThread int, reqMem string, reqWeakRead bool, isMultiTableDDL bool) EffectiveQuota {
+	var maxThread int
+	var maxMem string
 	defaultThread := 4
 	switch role {
 	case auth.RoleAdmin:
-		q = cfg.TransferQuotas.Admin
+		maxThread = policy.AdminMaxThread
+		maxMem = policy.AdminMaxMem
+		if maxThread <= 0 {
+			maxThread = DefaultAdminMaxThread
+		}
+		if strings.TrimSpace(maxMem) == "" {
+			maxMem = DefaultAdminMaxMem
+		}
 		defaultThread = 4
 	case auth.RoleOperator:
-		q = cfg.TransferQuotas.Operator
+		maxThread = policy.OperatorMaxThread
+		maxMem = policy.OperatorMaxMem
+		if maxThread <= 0 {
+			maxThread = DefaultOperatorMaxThread
+		}
+		if strings.TrimSpace(maxMem) == "" {
+			maxMem = DefaultOperatorMaxMem
+		}
 		defaultThread = 4
 	default:
-		q = cfg.TransferQuotas.Viewer
+		maxThread = policy.ViewerMaxThread
+		maxMem = policy.ViewerMaxMem
+		if maxThread <= 0 {
+			maxThread = DefaultViewerMaxThread
+		}
+		if strings.TrimSpace(maxMem) == "" {
+			maxMem = DefaultViewerMaxMem
+		}
 		defaultThread = 2
-	}
-	if q.MaxThread <= 0 {
-		q.MaxThread = defaultThread
-	}
-	if q.MaxMem == "" {
-		q.MaxMem = "2G"
 	}
 
 	thread := reqThread
 	if thread <= 0 {
 		thread = defaultThread
 	}
-	if thread > q.MaxThread {
-		thread = q.MaxThread
+	if thread > maxThread {
+		thread = maxThread
 	}
 	if isMultiTableDDL && thread > 4 {
 		thread = 4
@@ -111,12 +127,12 @@ func ResolveEffectiveQuota(cfg *config.Config, role auth.Role, reqThread int, re
 
 	mem := strings.TrimSpace(reqMem)
 	if mem == "" {
-		mem = q.MaxMem
-	} else if parseMemMB(mem) > parseMemMB(q.MaxMem) {
-		mem = q.MaxMem
+		mem = maxMem
+	} else if parseMemMB(mem) > parseMemMB(maxMem) {
+		mem = maxMem
 	}
 
-	weakRead := resolveDumpWeakRead(cfg, role, "", reqWeakRead, nil, q.ForceWeakRead)
+	weakRead := resolveDumpWeakRead(cfg, role, "", reqWeakRead, nil)
 	return EffectiveQuota{
 		Thread:   thread,
 		Mem:      mem,
@@ -125,9 +141,9 @@ func ResolveEffectiveQuota(cfg *config.Config, role auth.Role, reqThread int, re
 }
 
 // resolveDumpWeakRead 按环境、OS 角色、显式覆盖参数与目标账号角色类型综合判定是否开启弱读。
-func resolveDumpWeakRead(cfg *config.Config, role auth.Role, accountRoleType string, reqWeakRead bool, override *bool, forceWeakReadCfg bool) bool {
+func resolveDumpWeakRead(cfg *config.Config, role auth.Role, accountRoleType string, reqWeakRead bool, override *bool) bool {
 	isProd := cfg != nil && cfg.Env == config.EnvProd
-	if isProd && (role == auth.RoleViewer || forceWeakReadCfg) {
+	if isProd && role == auth.RoleViewer {
 		return true
 	}
 	if override != nil {
@@ -188,24 +204,18 @@ type CompileDumpInput struct {
 	Tool            *protocol.ToolVersionInfo
 	Role            auth.Role
 	Cfg             *config.Config
+	Policy          *EffectiveTransferPolicy
 }
 
 func CompileDumpCommand(in CompileDumpInput) (*CompiledCommand, error) {
 	req := in.Req
-	isMultiDDL := (req.ContentMode == "ddl" || req.ContentMode == "ddl_data") && (req.AllObjects || len(req.ObjectNames) > 1 || len(req.ObjectTypes) > 1)
-	quota := ResolveEffectiveQuota(in.Cfg, in.Role, req.Thread, req.Mem, req.WeakRead, isMultiDDL)
-	var forceWeakCfg bool
-	if in.Cfg != nil {
-		switch in.Role {
-		case auth.RoleAdmin:
-			forceWeakCfg = in.Cfg.TransferQuotas.Admin.ForceWeakRead
-		case auth.RoleOperator:
-			forceWeakCfg = in.Cfg.TransferQuotas.Operator.ForceWeakRead
-		default:
-			forceWeakCfg = in.Cfg.TransferQuotas.Viewer.ForceWeakRead
-		}
+	policy := DefaultTransferPolicy()
+	if in.Policy != nil {
+		policy = *in.Policy
 	}
-	quota.WeakRead = resolveDumpWeakRead(in.Cfg, in.Role, in.AccountRoleType, req.WeakRead, req.WeakReadOverride, forceWeakCfg)
+	isMultiDDL := (req.ContentMode == "ddl" || req.ContentMode == "ddl_data") && (req.AllObjects || len(req.ObjectNames) > 1 || len(req.ObjectTypes) > 1)
+	quota := ResolveEffectiveQuota(in.Cfg, policy, in.Role, req.Thread, req.Mem, req.WeakRead, isMultiDDL)
+	quota.WeakRead = resolveDumpWeakRead(in.Cfg, in.Role, in.AccountRoleType, req.WeakRead, req.WeakReadOverride)
 
 	if strings.EqualFold(req.Engine, "quick") {
 		return &CompiledCommand{
@@ -357,6 +367,7 @@ type CompileLoadInput struct {
 	Tool        *protocol.ToolVersionInfo
 	Role        auth.Role
 	Cfg         *config.Config
+	Policy      *EffectiveTransferPolicy
 }
 
 func CompileLoadCommand(in CompileLoadInput) (*CompiledCommand, error) {
@@ -368,8 +379,12 @@ func CompileLoadCommand(in CompileLoadInput) (*CompiledCommand, error) {
 		return nil, fmt.Errorf("当前集群匹配的 obloader 版本 (%s) 低于 V4.3.7，不支持 --remap-table 表名映射参数", in.Tool.VersionTag)
 	}
 
+	policy := DefaultTransferPolicy()
+	if in.Policy != nil {
+		policy = *in.Policy
+	}
 	isMultiDDL := (req.ContentMode == "ddl" || req.ContentMode == "ddl_data") && (len(req.TableNames) == 0 || len(req.TableNames) > 1)
-	quota := ResolveEffectiveQuota(in.Cfg, in.Role, req.Thread, req.Mem, false, isMultiDDL)
+	quota := ResolveEffectiveQuota(in.Cfg, policy, in.Role, req.Thread, req.Mem, false, isMultiDDL)
 
 	binPath := filepath.Join(in.Tool.InstallDir, "bin", "obloader")
 	args := []string{

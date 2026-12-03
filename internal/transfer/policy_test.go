@@ -7,7 +7,6 @@ import (
 	"testing"
 
 	"obtool/internal/auth"
-	"obtool/internal/config"
 	"obtool/internal/protocol"
 	"obtool/internal/store"
 )
@@ -59,43 +58,43 @@ func TestResolveTransferPolicyOverrideAndReset(t *testing.T) {
 	}
 	defer st.Close()
 
-	cfg, err := config.DefaultConfig(config.EnvProd)
-	if err != nil {
-		t.Fatalf("default config: %v", err)
-	}
-	cfg.Transfer.DefaultExportDir = "/data/exports/{user}"
-
-	p0, err := ResolveTransferPolicy(cfg, st)
+	p0, err := ResolveTransferPolicy(st)
 	if err != nil {
 		t.Fatalf("resolve base policy: %v", err)
 	}
-	if p0.HasOverrides || p0.MinFreeDiskMB != 2048 || p0.MaxDiskUsagePercent != 90 || p0.ViewerMaxFileSize != "2G" {
+	if p0.HasOverrides || p0.MinFreeDiskMB != 2048 || p0.MaxDiskUsagePercent != 90 || p0.ViewerMaxFileSize != "2G" || p0.ViewerMaxThread != 4 || p0.ViewerMaxMem != "2G" || p0.TaskRetentionDays != 30 {
 		t.Fatalf("unexpected base policy: %+v", p0)
 	}
 
-	// 部分在线覆写：即使显式将 min_free_disk_mb 置 0、将 default_export_dir 清空也应精准生效
+	// 部分在线覆写：即使显式将 min_free_disk_mb 置 0、将 default_export_dir 设值以及调整角色线程/内存/日志保留天数也应精准生效
 	zeroMB := uint64(0)
 	pct := 85
 	vLimit := "512M"
-	newDir := ""
+	vThread := 2
+	vMem := "1G"
+	retain := 14
+	newDir := "/data/exports/{user}"
 	if err := st.SaveTransferPolicyOverride(protocol.TransferPolicyUpdateReq{
 		DefaultExportDir:    &newDir,
 		MinFreeDiskMB:       &zeroMB,
 		MaxDiskUsagePercent: &pct,
+		ViewerMaxThread:     &vThread,
+		ViewerMaxMem:        &vMem,
 		ViewerMaxFileSize:   &vLimit,
+		TaskRetentionDays:   &retain,
 	}); err != nil {
 		t.Fatalf("save override: %v", err)
 	}
 
-	p1, err := ResolveTransferPolicy(cfg, st)
+	p1, err := ResolveTransferPolicy(st)
 	if err != nil {
 		t.Fatalf("resolve overridden policy: %v", err)
 	}
-	if !p1.HasOverrides || p1.DefaultExportDir != "" || p1.MinFreeDiskMB != 0 || p1.MaxDiskUsagePercent != 85 || p1.ViewerMaxFileSize != "512M" {
+	if !p1.HasOverrides || p1.DefaultExportDir != "/data/exports/{user}" || p1.MinFreeDiskMB != 0 || p1.MaxDiskUsagePercent != 85 || p1.ViewerMaxFileSize != "512M" || p1.ViewerMaxThread != 2 || p1.ViewerMaxMem != "1G" || p1.TaskRetentionDays != 14 {
 		t.Fatalf("unexpected overridden policy: %+v", p1)
 	}
-	// 未覆写项仍继承 config.yaml
-	if p1.OperatorMaxFileSize != "10G" || p1.AdminMaxFileSize != "50G" {
+	// 未覆写项仍保持内置默认
+	if p1.OperatorMaxFileSize != "10G" || p1.AdminMaxFileSize != "50G" || p1.OperatorMaxThread != 8 || p1.AdminMaxMem != "8G" {
 		t.Fatalf("non-overridden items lost: %+v", p1)
 	}
 
@@ -106,18 +105,18 @@ func TestResolveTransferPolicyOverrideAndReset(t *testing.T) {
 	}); err != nil {
 		t.Fatalf("partial update: %v", err)
 	}
-	p2, _ := ResolveTransferPolicy(cfg, st)
-	if p2.ViewerMaxFileSize != "512M" || p2.MaxDiskUsagePercent != 88 || p2.MinFreeDiskMB != 0 {
+	p2, _ := ResolveTransferPolicy(st)
+	if p2.ViewerMaxFileSize != "512M" || p2.ViewerMaxThread != 2 || p2.MaxDiskUsagePercent != 88 || p2.MinFreeDiskMB != 0 {
 		t.Fatalf("partial update corrupted previous overrides: %+v", p2)
 	}
 
-	// 重置恢复基线
+	// 重置恢复内置默认
 	if err := st.ResetTransferPolicyOverride(); err != nil {
 		t.Fatalf("reset override: %v", err)
 	}
-	p3, _ := ResolveTransferPolicy(cfg, st)
-	if p3.HasOverrides || p3.MinFreeDiskMB != 2048 || p3.MaxDiskUsagePercent != 90 || p3.DefaultExportDir != "/data/exports/{user}" {
-		t.Fatalf("reset did not restore baseline: %+v", p3)
+	p3, _ := ResolveTransferPolicy(st)
+	if p3.HasOverrides || p3.MinFreeDiskMB != 2048 || p3.MaxDiskUsagePercent != 90 || p3.DefaultExportDir != "" || p3.ViewerMaxThread != 4 || p3.ViewerMaxMem != "2G" || p3.TaskRetentionDays != 30 {
+		t.Fatalf("reset did not restore builtin defaults: %+v", p3)
 	}
 }
 

@@ -68,10 +68,11 @@ func buildGuardCmd() *cobra.Command {
 		flagQueueWait     int
 		flagTrGlobalMax   int
 		flagTrTenantMax   int
-		flagAuthSys       int
-		flagAuthTenant    int
-		flagCooldownMin   int
-		flagInternalSec   int
+		flagAuthSys         int
+		flagAuthTenant      int
+		flagCooldownMin     int
+		flagMaxProbeAttempt int
+		flagInternalSec     int
 		flagExecMaxRows   int
 		flagPTYIdleMin    int
 	)
@@ -98,6 +99,7 @@ func buildGuardCmd() *cobra.Command {
 			bindInt("auth-fail-sys", &req.AuthFailThresholdSys, flagAuthSys)
 			bindInt("auth-fail-tenant", &req.AuthFailThresholdTenant, flagAuthTenant)
 			bindInt("auth-cooldown", &req.AuthCooldownMinutes, flagCooldownMin)
+			bindInt("max-probe-attempts", &req.MaxOnboardProbeAttempts, flagMaxProbeAttempt)
 			bindInt("internal-timeout", &req.InternalQueryTimeoutSeconds, flagInternalSec)
 			bindInt("exec-max-rows", &req.ExecMaxRows, flagExecMaxRows)
 			bindInt("pty-idle-timeout", &req.PTYIdleTimeoutMinutes, flagPTYIdleMin)
@@ -125,6 +127,7 @@ func buildGuardCmd() *cobra.Command {
 	policySetCmd.Flags().IntVar(&flagAuthSys, "auth-fail-sys", 2, "sys 租户账号连续认证失败熔断阈值")
 	policySetCmd.Flags().IntVar(&flagAuthTenant, "auth-fail-tenant", 3, "业务租户账号连续认证失败熔断阈值")
 	policySetCmd.Flags().IntVar(&flagCooldownMin, "auth-cooldown", 10, "认证失败熔断冷却分钟数")
+	policySetCmd.Flags().IntVar(&flagMaxProbeAttempt, "max-probe-attempts", 3, "纳管密码池单账号最大探测上限 (1~20)")
 	policySetCmd.Flags().IntVar(&flagInternalSec, "internal-timeout", 15, "内部探活/元查询上下文超时秒数")
 	policySetCmd.Flags().IntVar(&flagExecMaxRows, "exec-max-rows", 10000, "obx exec 单次最大返回行数上限")
 	policySetCmd.Flags().IntVar(&flagPTYIdleMin, "pty-idle-timeout", 30, "交互式 obx conn 空闲自动断开分钟数（0 表示不限）")
@@ -205,8 +208,8 @@ func printGuardPolicy(pol *protocol.GuardPolicyInfo) {
 		pol.SysMaxConcurrency, pol.ClusterMaxConcurrency, pol.TenantMaxConcurrency, pol.QueueWaitSeconds)
 	fmt.Printf("  导数/导入并发    : 全局=%d | 单租户=%d\n",
 		pol.TransferGlobalMax, pol.TransferTenantMax)
-	fmt.Printf("  认证熔断冷却     : sys阈值=%d次 | 租户阈值=%d次 | 冷却=%d分钟\n",
-		pol.AuthFailThresholdSys, pol.AuthFailThresholdTenant, pol.AuthCooldownMinutes)
+	fmt.Printf("  认证熔断冷却     : sys阈值=%d次 | 租户阈值=%d次 | 冷却=%d分钟 | 纳管探测上限=%d次\n",
+		pol.AuthFailThresholdSys, pol.AuthFailThresholdTenant, pol.AuthCooldownMinutes, pol.MaxOnboardProbeAttempts)
 	fmt.Printf("  查询与会话限制   : 内部超时=%ds | exec上限=%d行 | PTY空闲=%s\n",
 		pol.InternalQueryTimeoutSeconds, pol.ExecMaxRows, idleText)
 }
@@ -265,7 +268,7 @@ func runGuardInteractiveMenu(ctx context.Context, cli *client.Client) error {
 		opts := []tui.Option{
 			{ID: "status", Label: "查看实时连接占用与熔断明细", Detail: "展示正在运行的查询/PTY/导数任务及认证冷却账号"},
 			{ID: "concurrency", Label: "调整并发闸门上限", Detail: fmt.Sprintf("sys=%d | 单集群=%d | 单租户=%d | 导数全局=%d / 单租户=%d", pol.SysMaxConcurrency, pol.ClusterMaxConcurrency, pol.TenantMaxConcurrency, pol.TransferGlobalMax, pol.TransferTenantMax)},
-			{ID: "breaker_cfg", Label: "调整认证熔断与冷却时长", Detail: fmt.Sprintf("sys阈值=%d | 租户阈值=%d | 冷却=%d分钟", pol.AuthFailThresholdSys, pol.AuthFailThresholdTenant, pol.AuthCooldownMinutes)},
+			{ID: "breaker_cfg", Label: "调整认证熔断、冷却与探测上限", Detail: fmt.Sprintf("sys阈值=%d | 租户阈值=%d | 冷却=%d分钟 | 探测上限=%d次", pol.AuthFailThresholdSys, pol.AuthFailThresholdTenant, pol.AuthCooldownMinutes, pol.MaxOnboardProbeAttempts)},
 			{ID: "session_cfg", Label: "调整查询超时、exec 行数与 PTY 空闲阈值", Detail: fmt.Sprintf("内部超时=%ds | exec上限=%d行 | PTY空闲=%d分钟", pol.InternalQueryTimeoutSeconds, pol.ExecMaxRows, pol.PTYIdleTimeoutMinutes)},
 			{ID: "unlock", Label: "手动解除认证熔断冷却", Detail: fmt.Sprintf("当前共有 %d 条熔断记录（%d 条冷却生效中）", len(st.Breakers), activeBreakers)},
 			{ID: "reset", Label: "一键恢复环境默认护栏参数", Detail: "清空 SQLite 在线覆写，恢复当前环境安全默认值"},
@@ -381,10 +384,15 @@ func editGuardBreakerCfgInteractive(ctx context.Context, cli *client.Client, pol
 	if err != nil || !ok {
 		return err
 	}
+	probeMax, ok, err := promptIntField("纳管密码池单账号最大探测次数", "防锁号探测上限（1~20）", pol.MaxOnboardProbeAttempts, 1, 20)
+	if err != nil || !ok {
+		return err
+	}
 	req := protocol.GuardPolicyUpdateReq{
 		AuthFailThresholdSys:    &authSys,
 		AuthFailThresholdTenant: &authTenant,
 		AuthCooldownMinutes:     &cooldownMin,
+		MaxOnboardProbeAttempts: &probeMax,
 	}
 	if _, err := callWithVaultGuard(ctx, "更新认证熔断阈值", func(gctx context.Context) (*protocol.GuardPolicyInfo, error) {
 		return cli.UpdateGuardPolicy(gctx, req)

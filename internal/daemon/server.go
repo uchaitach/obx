@@ -241,7 +241,11 @@ func (s *Server) handleSessionProfile(w http.ResponseWriter, r *http.Request) {
 	}
 	pol, _ := s.resolveVaultPolicy()
 	canLoad := auth.CanLoadInEnv(pc.Role, s.cfg.Env, s.cfg.Security.AllowOperatorLoadInProd)
-	policy, _ := transfer.ResolveTransferPolicy(s.cfg, s.st)
+	policy, _ := transfer.ResolveTransferPolicy(s.st)
+	burnSec := pol.RevealBurnSeconds
+	if burnSec <= 0 {
+		burnSec = DefaultRevealBurnSeconds
+	}
 	resp := protocol.SessionProfile{
 		Env:                   s.cfg.Env,
 		OSUser:                pc.Identity.Username,
@@ -251,7 +255,7 @@ func (s *Server) handleSessionProfile(w http.ResponseWriter, r *http.Request) {
 		AllowedAccountRoles:   auth.AllowedAccountRoles(pc.Role),
 		RequireRevealPassword: pol.Enabled && pol.Guards.Reveal,
 		VaultPolicy:           pol,
-		RevealBurnSeconds:     s.cfg.Security.RevealBurnSeconds,
+		RevealBurnSeconds:     burnSec,
 		AllowManualPwdInTest:  s.cfg.Env == config.EnvTest && s.cfg.Security.AllowManualPwdForUnmanagedTest,
 		CanLoad:               canLoad,
 		QuickExportMaxRows:    policy.QuickExportMaxRows,
@@ -555,6 +559,15 @@ func (s *Server) handleOnboardScan(w http.ResponseWriter, r *http.Request) {
 	writeJSON(w, http.StatusOK, plan)
 }
 
+func (s *Server) effectiveMaxOnboardProbeAttempts() int {
+	if s.guard != nil {
+		if n := s.guard.ResolvePolicy().MaxOnboardProbeAttempts; n > 0 {
+			return n
+		}
+	}
+	return 3
+}
+
 func (s *Server) handleOnboardApply(w http.ResponseWriter, r *http.Request) {
 	if r.Method != http.MethodPost {
 		writeError(w, http.StatusMethodNotAllowed, "method not allowed")
@@ -576,7 +589,7 @@ func (s *Server) handleOnboardApply(w http.ResponseWriter, r *http.Request) {
 		ReadonlyPasswords: req.ReadonlyPasswords,
 		BizPasswords:      req.BizPasswords,
 		SkipVerify:        req.SkipVerify,
-		MaxProbeAttempts:  s.cfg.Security.MaxOnboardProbeAttempts,
+		MaxProbeAttempts:  s.effectiveMaxOnboardProbeAttempts(),
 	})
 	res := "success"
 	errMsg := ""
@@ -1061,7 +1074,7 @@ func (s *Server) handleSecretReveal(w http.ResponseWriter, r *http.Request) {
 			RoleType:    accRole,
 			Password:    pwd,
 			ConnectStr:  connStr,
-			BurnSeconds: s.cfg.Security.RevealBurnSeconds,
+			BurnSeconds: s.effectiveRevealBurnSeconds(),
 		})
 		return
 	}
@@ -1118,7 +1131,7 @@ func (s *Server) handleSecretReveal(w http.ResponseWriter, r *http.Request) {
 		RoleType:    accRole,
 		Password:    pwd,
 		ConnectStr:  connStr,
-		BurnSeconds: s.cfg.Security.RevealBurnSeconds,
+		BurnSeconds: s.effectiveRevealBurnSeconds(),
 	})
 }
 
@@ -1564,10 +1577,7 @@ func (s *Server) handleClusterProbeSys(w http.ResponseWriter, r *http.Request) {
 		targetSet[n] = true
 	}
 
-	maxAttempts := s.cfg.Security.MaxOnboardProbeAttempts
-	if maxAttempts <= 0 {
-		maxAttempts = 3
-	}
+	maxAttempts := s.effectiveMaxOnboardProbeAttempts()
 
 	resp := protocol.ClusterProbeSysResp{}
 	probeAccount := func(c *store.ClusterRecord, username string, pool []string, isRO bool) {
@@ -2543,7 +2553,7 @@ func (s *Server) handleOnboardCluster(w http.ResponseWriter, r *http.Request) {
 		AdminPasswords:      adminPool,
 		RolePools:           rolePools,
 		TryUsernameAsBizPwd: trySameNameBiz,
-		MaxProbeAttempts:    s.cfg.Security.MaxOnboardProbeAttempts,
+		MaxProbeAttempts:    s.effectiveMaxOnboardProbeAttempts(),
 		Concurrency:         conc,
 	})
 	res := "success"
@@ -2604,7 +2614,7 @@ func (s *Server) handleOnboardRescanTenant(w http.ResponseWriter, r *http.Reques
 		TargetRoles:         req.TargetRoles,
 		Mode:                req.Mode,
 		TryUsernameAsBizPwd: trySameNameBiz,
-		MaxProbeAttempts:    s.cfg.Security.MaxOnboardProbeAttempts,
+		MaxProbeAttempts:    s.effectiveMaxOnboardProbeAttempts(),
 	})
 	res := "success"
 	errMsg := ""
@@ -2755,7 +2765,7 @@ func (s *Server) handleOnboardRescanBatch(w http.ResponseWriter, r *http.Request
 		TargetRoles:         validRoles,
 		RolePools:           rolePools,
 		TryUsernameAsBizPwd: trySameNameBiz,
-		MaxProbeAttempts:    s.cfg.Security.MaxOnboardProbeAttempts,
+		MaxProbeAttempts:    s.effectiveMaxOnboardProbeAttempts(),
 		Concurrency:         conc,
 	})
 	if err != nil {

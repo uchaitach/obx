@@ -72,8 +72,6 @@ func startVaultPolicyTestServer(t *testing.T, env, initialPassphrase string) (*S
 		if err := st.SetMeta(store.MetaKeyRevealPassphraseHash, hash); err != nil {
 			t.Fatal(err)
 		}
-	} else {
-		cfg.Security.RequireVaultPassphraseForReveal = false
 	}
 
 	srv := NewServer(cfg, st, v)
@@ -419,13 +417,20 @@ func TestVaultPolicyLiveManagementAndHandoffRedaction(t *testing.T) {
 		t.Fatalf("expected invalid_vault_passphrase on wrong passphrase, got %v", err)
 	}
 
-	// 带正确口令关闭 secret_mutate 分组，立即生效
-	pol, err := cli.UpdateVaultPolicy(client.WithVaultPassphrase(ctx, pass1), protocol.VaultPolicyUpdateReq{Action: "update_guards", Guards: &g})
+	// 带正确口令关闭 secret_mutate 分组并调整阅后即焚倒计时，立即生效
+	burnSec := 45
+	pol, err := cli.UpdateVaultPolicy(client.WithVaultPassphrase(ctx, pass1), protocol.VaultPolicyUpdateReq{
+		Action: "update_guards", Guards: &g, RevealBurnSeconds: &burnSec,
+	})
 	if err != nil {
 		t.Fatalf("update_guards failed: %v", err)
 	}
-	if !pol.HasOverrides || pol.Guards.SecretMutate {
-		t.Fatalf("expected secret_mutate disabled after update, got %+v", pol)
+	if !pol.HasOverrides || pol.Guards.SecretMutate || pol.RevealBurnSeconds != 45 {
+		t.Fatalf("expected secret_mutate disabled and RevealBurnSeconds=45 after update, got %+v", pol)
+	}
+	profBurn, _ := cli.SessionProfile(ctx)
+	if profBurn.RevealBurnSeconds != 45 {
+		t.Fatalf("SessionProfile RevealBurnSeconds should sync to 45, got %d", profBurn.RevealBurnSeconds)
 	}
 	if _, err := cli.RotateKey(ctx); err != nil {
 		t.Fatalf("RotateKey should succeed without passphrase after disabling secret_mutate: %v", err)
@@ -452,8 +457,9 @@ func TestVaultPolicyLiveManagementAndHandoffRedaction(t *testing.T) {
 		t.Fatalf("re-enable failed: %+v err=%v", pol, err)
 	}
 
-	// 若初始 config.yaml 中 require_vault_passphrase_for_reveal=false 且在线 enable，reset 仅重置分组，不得误关 Enabled
+	// 未启用口令时在线 enable 兼设分组，reset 仅重置分组与倒计时，不得误关 Enabled
 	_, cli2, _, _ := startVaultPolicyTestServer(t, config.EnvProd, "")
+	burnCustom := 60
 	pol2, err := cli2.UpdateVaultPolicy(ctx, protocol.VaultPolicyUpdateReq{
 		Action:        "enable",
 		NewPassphrase: "OnlineEnable#1",
@@ -462,10 +468,16 @@ func TestVaultPolicyLiveManagementAndHandoffRedaction(t *testing.T) {
 	if err != nil || !pol2.Enabled || pol2.Guards.SecretMutate {
 		t.Fatalf("online enable from disabled config failed: %+v err=%v", pol2, err)
 	}
+	_, err = cli2.UpdateVaultPolicy(client.WithVaultPassphrase(ctx, "OnlineEnable#1"), protocol.VaultPolicyUpdateReq{
+		Action: "update_guards", RevealBurnSeconds: &burnCustom,
+	})
+	if err != nil {
+		t.Fatalf("update RevealBurnSeconds failed: %v", err)
+	}
 	pol2, err = cli2.UpdateVaultPolicy(client.WithVaultPassphrase(ctx, "OnlineEnable#1"), protocol.VaultPolicyUpdateReq{
 		Action: "reset", ResetOverrides: true,
 	})
-	if err != nil || !pol2.Enabled || !pol2.Guards.SecretMutate || !pol2.Guards.RemoteChange || !pol2.Guards.LocalAdmin {
+	if err != nil || !pol2.Enabled || !pol2.Guards.SecretMutate || !pol2.Guards.RemoteChange || !pol2.Guards.LocalAdmin || pol2.RevealBurnSeconds != DefaultRevealBurnSeconds {
 		t.Fatalf("reset guards should keep Enabled=true and restore prod defaults, got %+v err=%v", pol2, err)
 	}
 }

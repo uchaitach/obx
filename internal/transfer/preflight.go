@@ -71,7 +71,7 @@ func RunDumpPreflight(ctx context.Context, pc PreflightContext, req protocol.Tra
 	}
 	req.Engine = engine
 
-	policy, perr := ResolveTransferPolicy(pc.Cfg, pc.Store)
+	policy, perr := ResolveTransferPolicy(pc.Store)
 	if perr != nil {
 		addCheck("导出保护策略", "warn", fmt.Sprintf("读取在线策略失败（已回退默认配置）: %v", perr))
 	}
@@ -164,6 +164,7 @@ func RunDumpPreflight(ctx context.Context, pc PreflightContext, req protocol.Tra
 		Tool:            resolvedTool,
 		Role:            pc.Role,
 		Cfg:             pc.Cfg,
+		Policy:          &policy,
 	})
 	if err != nil {
 		addCheck("参数编译与安全校验", "error", err.Error())
@@ -338,6 +339,11 @@ func RunLoadPreflight(ctx context.Context, pc PreflightContext, req protocol.Tra
 		}
 	}
 
+	policy, perr := ResolveTransferPolicy(pc.Store)
+	if perr != nil {
+		addCheck("导出保护策略", "warn", fmt.Sprintf("读取在线策略失败（已回退默认配置）: %v", perr))
+	}
+
 	// 4. Compile & high-risk parameter check (also validates < V4.3.7 --remap-table)
 	compiled, err := CompileLoadCommand(CompileLoadInput{
 		Req:         req,
@@ -352,6 +358,7 @@ func RunLoadPreflight(ctx context.Context, pc PreflightContext, req protocol.Tra
 		Tool:        tv,
 		Role:        pc.Role,
 		Cfg:         pc.Cfg,
+		Policy:      &policy,
 	})
 	if err != nil {
 		addCheck("参数版本与安全校验", "error", err.Error())

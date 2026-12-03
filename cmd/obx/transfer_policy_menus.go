@@ -19,7 +19,7 @@ import (
 func buildTransferPolicyCmd() *cobra.Command {
 	cmd := &cobra.Command{
 		Use:   "transfer-policy",
-		Short: "管理导出目录隔离、磁盘水位红线与单任务体积配额（支持在线热更新）",
+		Short: "管理导出目录隔离、磁盘水位红线、角色导数配额与日志保留（支持在线热更新）",
 		RunE: func(cmd *cobra.Command, args []string) error {
 			if flagNonInteractive {
 				return fmt.Errorf("非交互模式下请使用子命令: show / set / reset")
@@ -52,14 +52,21 @@ func buildTransferPolicyCmd() *cobra.Command {
 	}
 
 	var (
-		flagDefaultDir     string
-		flagEnforceDir     bool
-		flagMinFreeMB      uint64
-		flagMaxUsagePct    int
-		flagViewerMaxSize  string
-		flagOpMaxSize      string
-		flagAdminMaxSize   string
-		flagQuickMaxRows   int
+		flagDefaultDir      string
+		flagEnforceDir      bool
+		flagMinFreeMB       uint64
+		flagMaxUsagePct     int
+		flagViewerThread    int
+		flagOpThread        int
+		flagAdminThread     int
+		flagViewerMem       string
+		flagOpMem           string
+		flagAdminMem        string
+		flagViewerMaxSize   string
+		flagOpMaxSize       string
+		flagAdminMaxSize    string
+		flagQuickMaxRows    int
+		flagTaskRetainDays  int
 	)
 	setCmd := &cobra.Command{
 		Use:   "set",
@@ -84,6 +91,30 @@ func buildTransferPolicyCmd() *cobra.Command {
 				req.MaxDiskUsagePercent = &flagMaxUsagePct
 				changed = true
 			}
+			if f.Changed("viewer-max-thread") {
+				req.ViewerMaxThread = &flagViewerThread
+				changed = true
+			}
+			if f.Changed("operator-max-thread") {
+				req.OperatorMaxThread = &flagOpThread
+				changed = true
+			}
+			if f.Changed("admin-max-thread") {
+				req.AdminMaxThread = &flagAdminThread
+				changed = true
+			}
+			if f.Changed("viewer-max-mem") {
+				req.ViewerMaxMem = &flagViewerMem
+				changed = true
+			}
+			if f.Changed("operator-max-mem") {
+				req.OperatorMaxMem = &flagOpMem
+				changed = true
+			}
+			if f.Changed("admin-max-mem") {
+				req.AdminMaxMem = &flagAdminMem
+				changed = true
+			}
 			if f.Changed("viewer-max-size") {
 				req.ViewerMaxFileSize = &flagViewerMaxSize
 				changed = true
@@ -98,6 +129,10 @@ func buildTransferPolicyCmd() *cobra.Command {
 			}
 			if f.Changed("quick-max-rows") {
 				req.QuickExportMaxRows = &flagQuickMaxRows
+				changed = true
+			}
+			if f.Changed("task-retention-days") {
+				req.TaskRetentionDays = &flagTaskRetainDays
 				changed = true
 			}
 			if !changed {
@@ -120,14 +155,21 @@ func buildTransferPolicyCmd() *cobra.Command {
 	setCmd.Flags().BoolVar(&flagEnforceDir, "enforce-export-dir", true, "是否强制锁定非管理员仅可导出到专属默认目录内")
 	setCmd.Flags().Uint64Var(&flagMinFreeMB, "min-free-mb", 2048, "分区最小剩余可用空间红线 (MB，0 表示不限)")
 	setCmd.Flags().IntVar(&flagMaxUsagePct, "max-usage-percent", 90, "分区最大磁盘使用率红线 (1~99%，0 表示不限)")
+	setCmd.Flags().IntVar(&flagViewerThread, "viewer-max-thread", 4, "viewer 角色最大导数并发线程数 (1~64)")
+	setCmd.Flags().IntVar(&flagOpThread, "operator-max-thread", 8, "operator 角色最大导数/导入并发线程数 (1~64)")
+	setCmd.Flags().IntVar(&flagAdminThread, "admin-max-thread", 16, "admin 角色最大导数/导入并发线程数 (1~64)")
+	setCmd.Flags().StringVar(&flagViewerMem, "viewer-max-mem", "2G", "viewer 角色导数 JVM 内存上限（如 2G）")
+	setCmd.Flags().StringVar(&flagOpMem, "operator-max-mem", "4G", "operator 角色导数/导入 JVM 内存上限（如 4G）")
+	setCmd.Flags().StringVar(&flagAdminMem, "admin-max-mem", "8G", "admin 角色导数/导入 JVM 内存上限（如 8G）")
 	setCmd.Flags().StringVar(&flagViewerMaxSize, "viewer-max-size", "2G", "viewer 单任务导出体积上限（如 512M / 2G / 0 不限）")
 	setCmd.Flags().StringVar(&flagOpMaxSize, "operator-max-size", "10G", "operator 单任务导出体积上限（如 10G / 0 不限）")
 	setCmd.Flags().StringVar(&flagAdminMaxSize, "admin-max-size", "50G", "admin 单任务导出体积上限（如 50G / 0 不限）")
 	setCmd.Flags().IntVar(&flagQuickMaxRows, "quick-max-rows", 100000, "轻量快导引擎单次最大允许行数")
+	setCmd.Flags().IntVar(&flagTaskRetainDays, "task-retention-days", 30, "导数任务历史日志目录保留天数（1~3650，负数禁用自动清理）")
 
 	resetCmd := &cobra.Command{
 		Use:   "reset",
-		Short: "清除在线热配置覆写，全部参数恢复为 config.yaml 基线默认",
+		Short: "清除在线热配置覆写，全部参数恢复为内置默认配置",
 		RunE: func(cmd *cobra.Command, args []string) error {
 			pol, err := callWithVaultGuard(context.Background(), "恢复导数与磁盘保护默认策略", func(gctx context.Context) (*protocol.TransferPolicyInfo, error) {
 				return newClient().ResetTransferPolicy(gctx)
@@ -135,7 +177,7 @@ func buildTransferPolicyCmd() *cobra.Command {
 			if err != nil {
 				return err
 			}
-			fmt.Println("✓ 已清空在线策略覆写，恢复为 config.yaml 基线配置：")
+			fmt.Println("✓ 已清空在线策略覆写，恢复为内置默认配置：")
 			printTransferPolicy(pol)
 			return nil
 		},
@@ -149,7 +191,7 @@ func printTransferPolicy(pol *protocol.TransferPolicyInfo) {
 	if pol == nil {
 		return
 	}
-	src := "config.yaml 基线"
+	src := "内置默认配置"
 	if pol.HasOverrides {
 		src = "在线热配置 (SQLite 覆写)"
 		if pol.UpdatedAt != "" {
@@ -165,9 +207,19 @@ func printTransferPolicy(pol *protocol.TransferPolicyInfo) {
 	fmt.Printf("  非管理员路径锁定 : %s\n", policyBoolText(pol.EnforceExportDirNonAdmin))
 	fmt.Printf("  最小剩余空间红线 : %s\n", policyMinFreeText(pol.MinFreeDiskMB))
 	fmt.Printf("  最大使用率红线   : %s\n", policyMaxUsageText(pol.MaxDiskUsagePercent))
-	fmt.Printf("  单任务体积上限   : viewer=%s | operator=%s | admin=%s\n",
-		policySizeText(pol.ViewerMaxFileSize), policySizeText(pol.OperatorMaxFileSize), policySizeText(pol.AdminMaxFileSize))
+	fmt.Printf("  角色导数配额     : viewer=%d线程/%s内存/%s体积 | operator=%d线程/%s内存/%s体积 | admin=%d线程/%s内存/%s体积\n",
+		pol.ViewerMaxThread, pol.ViewerMaxMem, policySizeText(pol.ViewerMaxFileSize),
+		pol.OperatorMaxThread, pol.OperatorMaxMem, policySizeText(pol.OperatorMaxFileSize),
+		pol.AdminMaxThread, pol.AdminMaxMem, policySizeText(pol.AdminMaxFileSize))
 	fmt.Printf("  轻量快导行数上限 : %d 行\n", pol.QuickExportMaxRows)
+	fmt.Printf("  任务日志保留天数 : %s\n", policyRetentionText(pol.TaskRetentionDays))
+}
+
+func policyRetentionText(days int) string {
+	if days < 0 {
+		return fmt.Sprintf("%d (禁用自动清理)", days)
+	}
+	return fmt.Sprintf("%d 天", days)
 }
 
 func policyBoolText(v bool) string {
@@ -209,7 +261,7 @@ func runTransferPolicyMenu(ctx context.Context, cli *client.Client) error {
 		if pol.DefaultExportDir != "" {
 			dirLabel = pol.DefaultExportDir
 		}
-		srcState := "当前全部使用 config.yaml 基线配置"
+		srcState := "当前全部使用内置默认配置"
 		if pol.HasOverrides {
 			srcState = "当前存在在线覆写配置"
 			if pol.UpdatedAt != "" {
@@ -239,6 +291,11 @@ func runTransferPolicyMenu(ctx context.Context, cli *client.Client) error {
 				Detail: "分区磁盘使用率达到或超过该百分比时阻断并触发防爆熔断（1~99，0 表示不限）",
 			},
 			{
+				ID:     "role_quota",
+				Label:  fmt.Sprintf("调整角色导数并发线程与内存配额 (viewer=%d/%s | operator=%d/%s | admin=%d/%s)", pol.ViewerMaxThread, pol.ViewerMaxMem, pol.OperatorMaxThread, pol.OperatorMaxMem, pol.AdminMaxThread, pol.AdminMaxMem),
+				Detail: "控制各角色执行 obdumper / obloader 的最大 --thread 与 JVM 内存上限",
+			},
+			{
 				ID:     "role_size",
 				Label:  fmt.Sprintf("调整单任务导出体积上限 (viewer=%s / operator=%s / admin=%s)", policySizeText(pol.ViewerMaxFileSize), policySizeText(pol.OperatorMaxFileSize), policySizeText(pol.AdminMaxFileSize)),
 				Detail: "单次导出产物超出上限立即终止并清除半成品（支持 K/M/G/T 或 0 不限）",
@@ -249,8 +306,13 @@ func runTransferPolicyMenu(ctx context.Context, cli *client.Client) error {
 				Detail: "控制 obx dump (quick) 与 obx exec -o 的最大导出行数（1~10000000）",
 			},
 			{
+				ID:     "retention_days",
+				Label:  fmt.Sprintf("调整导数任务历史日志保留天数: %s", policyRetentionText(pol.TaskRetentionDays)),
+				Detail: "定期清理过期任务磁盘目录（保留 SQLite 摘要与审计；负数表示禁用自动清理）",
+			},
+			{
 				ID:     "reset",
-				Label:  "恢复为 config.yaml 默认基线",
+				Label:  "恢复为内置默认配置",
 				Detail: srcState,
 			},
 		}
@@ -335,6 +397,65 @@ func runTransferPolicyMenu(ctx context.Context, cli *client.Client) error {
 				patch = &protocol.TransferPolicyUpdateReq{MaxDiskUsagePercent: &n}
 			}
 
+		case "role_quota":
+			roleOpts := []tui.Option{
+				{ID: string(auth.RoleViewer), Label: fmt.Sprintf("修改 viewer 配额 (当前: %d 线程, %s 内存)", pol.ViewerMaxThread, pol.ViewerMaxMem)},
+				{ID: string(auth.RoleOperator), Label: fmt.Sprintf("修改 operator 配额 (当前: %d 线程, %s 内存)", pol.OperatorMaxThread, pol.OperatorMaxMem)},
+				{ID: string(auth.RoleAdmin), Label: fmt.Sprintf("修改 admin 配额 (当前: %d 线程, %s 内存)", pol.AdminMaxThread, pol.AdminMaxMem)},
+			}
+			rSel, err := tui.SelectOne("选择要修改并发与内存配额的角色", "Esc 返回上一级", roleOpts, false)
+			if err != nil {
+				return err
+			}
+			if rSel != nil {
+				curThread, curMem := pol.ViewerMaxThread, pol.ViewerMaxMem
+				if rSel.ID == string(auth.RoleOperator) {
+					curThread, curMem = pol.OperatorMaxThread, pol.OperatorMaxMem
+				} else if rSel.ID == string(auth.RoleAdmin) {
+					curThread, curMem = pol.AdminMaxThread, pol.AdminMaxMem
+				}
+				thVal, back, err := askInput(
+					fmt.Sprintf("设置 %s 角色最大并发线程数", rSel.ID),
+					"允许范围 1 ~ 64",
+					strconv.Itoa(curThread),
+					strconv.Itoa(curThread),
+					func(raw string) error {
+						n, perr := strconv.Atoi(strings.TrimSpace(raw))
+						if perr != nil || n < 1 || n > 64 {
+							return fmt.Errorf("请输入 1 ~ 64 之间的整数")
+						}
+						return nil
+					},
+				)
+				if err != nil {
+					return err
+				}
+				if !back {
+					memVal, backMem, err := askInput(
+						fmt.Sprintf("设置 %s 角色最大 JVM 内存配额", rSel.ID),
+						"支持格式如 512M / 2G / 4G / 8G（范围 256M ~ 64G）",
+						curMem,
+						curMem,
+						transfer.ValidateMemExpr,
+					)
+					if err != nil {
+						return err
+					}
+					if !backMem {
+						th, _ := strconv.Atoi(strings.TrimSpace(thVal))
+						mv := strings.TrimSpace(memVal)
+						switch rSel.ID {
+						case string(auth.RoleViewer):
+							patch = &protocol.TransferPolicyUpdateReq{ViewerMaxThread: &th, ViewerMaxMem: &mv}
+						case string(auth.RoleOperator):
+							patch = &protocol.TransferPolicyUpdateReq{OperatorMaxThread: &th, OperatorMaxMem: &mv}
+						case string(auth.RoleAdmin):
+							patch = &protocol.TransferPolicyUpdateReq{AdminMaxThread: &th, AdminMaxMem: &mv}
+						}
+					}
+				}
+			}
+
 		case "role_size":
 			roleOpts := []tui.Option{
 				{ID: string(auth.RoleViewer), Label: fmt.Sprintf("修改 viewer 体积上限 (当前: %s)", policySizeText(pol.ViewerMaxFileSize))},
@@ -400,8 +521,30 @@ func runTransferPolicyMenu(ctx context.Context, cli *client.Client) error {
 				patch = &protocol.TransferPolicyUpdateReq{QuickExportMaxRows: &n}
 			}
 
+		case "retention_days":
+			val, back, err := askInput(
+				"设置导数任务历史日志保留天数",
+				"输入 1 ~ 3650 表示保留天数，输入负数（如 -1）禁用自动清理",
+				"30",
+				strconv.Itoa(pol.TaskRetentionDays),
+				func(raw string) error {
+					n, err := strconv.Atoi(strings.TrimSpace(raw))
+					if err != nil {
+						return fmt.Errorf("请输入非零整数")
+					}
+					return transfer.ValidatePolicyUpdate(protocol.TransferPolicyUpdateReq{TaskRetentionDays: &n})
+				},
+			)
+			if err != nil {
+				return err
+			}
+			if !back {
+				n, _ := strconv.Atoi(strings.TrimSpace(val))
+				patch = &protocol.TransferPolicyUpdateReq{TaskRetentionDays: &n}
+			}
+
 		case "reset":
-			confirmed, back, err := askConfirm("确认恢复导数保护策略？", "将清除全部在线热配置覆写并立即回退到 config.yaml 基线配置", false)
+			confirmed, back, err := askConfirm("确认恢复导数保护策略？", "将清除全部在线热配置覆写并立即回退到内置默认配置", false)
 			if err != nil {
 				return err
 			}

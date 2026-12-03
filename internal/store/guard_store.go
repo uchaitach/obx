@@ -61,6 +61,7 @@ func (s *Store) SaveGuardPolicyOverride(patch protocol.GuardPolicyUpdateReq) err
 	mergeIntPtr(&cur.AuthFailThresholdSys, patch.AuthFailThresholdSys)
 	mergeIntPtr(&cur.AuthFailThresholdTenant, patch.AuthFailThresholdTenant)
 	mergeIntPtr(&cur.AuthCooldownMinutes, patch.AuthCooldownMinutes)
+	mergeIntPtr(&cur.MaxOnboardProbeAttempts, patch.MaxOnboardProbeAttempts)
 	mergeIntPtr(&cur.InternalQueryTimeoutSeconds, patch.InternalQueryTimeoutSeconds)
 	mergeIntPtr(&cur.ExecMaxRows, patch.ExecMaxRows)
 	mergeIntPtr(&cur.PTYIdleTimeoutMinutes, patch.PTYIdleTimeoutMinutes)

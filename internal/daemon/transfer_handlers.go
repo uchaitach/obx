@@ -549,7 +549,7 @@ func (s *Server) handleTransferPolicy(w http.ResponseWriter, r *http.Request) {
 		if !ok {
 			return
 		}
-		policy, err := transfer.ResolveTransferPolicy(s.cfg, s.st)
+		policy, err := transfer.ResolveTransferPolicy(s.st)
 		if err != nil {
 			writeError(w, http.StatusInternalServerError, err.Error())
 			return
@@ -577,7 +577,7 @@ func (s *Server) handleTransferPolicy(w http.ResponseWriter, r *http.Request) {
 			writeError(w, http.StatusInternalServerError, err.Error())
 			return
 		}
-		policy, err := transfer.ResolveTransferPolicy(s.cfg, s.st)
+		policy, err := transfer.ResolveTransferPolicy(s.st)
 		if err != nil {
 			writeError(w, http.StatusInternalServerError, err.Error())
 			return
@@ -610,14 +610,14 @@ func (s *Server) handleTransferPolicyReset(w http.ResponseWriter, r *http.Reques
 		writeError(w, http.StatusInternalServerError, err.Error())
 		return
 	}
-	policy, err := transfer.ResolveTransferPolicy(s.cfg, s.st)
+	policy, err := transfer.ResolveTransferPolicy(s.st)
 	if err != nil {
 		writeError(w, http.StatusInternalServerError, err.Error())
 		return
 	}
 	_ = s.st.InsertAuditLog(protocol.AuditLogEntry{
 		OSUID: pc.Identity.UID, OSUser: pc.Identity.Username, Role: string(pc.Role),
-		Action: "transfer.policy.reset", DetailJSON: `{"reset_to":"config.yaml"}`, Result: "success",
+		Action: "transfer.policy.reset", DetailJSON: `{"reset_to":"builtin_default"}`, Result: "success",
 	})
 	writeJSON(w, http.StatusOK, policy.ToProtocolInfo(pc.Identity.Username))
 }

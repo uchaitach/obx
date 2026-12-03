@@ -436,10 +436,10 @@ obtool/
      - 由 `_obxrunner` 低权降权拉起 `obdumper`/`obloader`；任务日志、SQLite 台账、审计记录与等效 CLI 全链路严格零明文密码（真实官方工具仅在最终 `exec` 运行时按需注入凭据，并在启动后立即擦除局部密码变量；推荐跳板机 `/proc` 挂载 `hidepid=2` 配合隔离）。
      - **自适应暂存机制**：目标导出父目录对 `_obxrunner` 可穿越时零拷贝直写；若处于 `0700` 用户家目录（如 `/home/view`、`/home/obuser`）或任意不可穿越子目录下，自动先落盘至 `task_work_dir` 下的隔离暂存目录，完成后写入 `.obx_dump_meta.json` 并原子移交（跨分区自动流式复制）至目标目录且递归 `chown` 为发起 OS 用户；`obloader` 导入面对不可读的 `0700` 源目录时自动创建只读暂存副本，任务结束或中止后自动清理暂存。
    - **防磁盘导满多层防护与路径隔离（支持 SQLite 在线热配置）**：
-     - **导出路径与角色隔离**：支持配置默认导出根目录 `transfer.default_export_dir`（支持 `{user}` 按系统账号隔离，如 `/data/obx_exports/{user}`；留空则默认当前工作目录）；启用 `enforce_export_dir_for_non_admin`（默认 `true`）时，`viewer`/`operator` 强制锁定仅可导出至专属根目录内（解析至最深已存在祖先节点校验软链接，防 `../` 与 symlink 逃逸），`admin` 可自由指定任意安全路径。
-     - **双分区水位预检与运行期熔断**：支持配置最小剩余空间红线 `min_free_disk_mb`（默认 `2048` MB）、最大磁盘使用率红线 `max_disk_usage_percent`（默认 `90%`）以及按角色单任务体积上限 `max_file_size`（默认 `viewer=2G`、`operator=10G`、`admin=50G`，支持 `0` 不限）。Pre-flight 与 `StartDump` 启动前同时检查目标输出分区与 `task_work_dir` 暂存分区水位；运行期轻量快导通过字节/水位拦截写入器实时防护，专业引擎通过 1.5s Watchdog 持续巡检累计产出体积与分区水位并监听底层 `No space left on device` 报错。
+     - **导出路径与角色隔离**：支持在线配置默认导出根目录 `default_export_dir`（支持 `{user}` 按系统账号隔离，如 `/data/obx_exports/{user}`；留空则默认当前工作目录）；启用 `enforce_export_dir_for_non_admin`（默认 `true`）时，`viewer`/`operator` 强制锁定仅可导出至专属根目录内（解析至最深已存在祖先节点校验软链接，防 `../` 与 symlink 逃逸），`admin` 可自由指定任意安全路径。
+     - **双分区水位预检与运行期熔断**：支持在线配置最小剩余空间红线 `min_free_disk_mb`（默认 `2048` MB）、最大磁盘使用率红线 `max_disk_usage_percent`（默认 `90%`）以及按角色单任务配额（并发线程 `viewer=4`/`operator=8`/`admin=16`、JVM 内存 `2G`/`4G`/`8G`、单任务体积上限 `viewer=2G`/`operator=10G`/`admin=50G`，体积支持 `0` 不限）。Pre-flight 与 `StartDump` 启动前同时检查目标输出分区与 `task_work_dir` 暂存分区水位；运行期轻量快导通过字节/水位拦截写入器实时防护，专业引擎通过 1.5s Watchdog 持续巡检累计产出体积与分区水位并监听底层 `No space left on device` 报错。
      - **按终止原因区分半成品清理**：因磁盘水位红线、角色体积上限或设备空间不足触发熔断时，立即终止进程并彻底删除本次新建的半成品输出目录/暂存目录与 `.obx.tmp` 临时文件立即释放磁盘；用户主动执行 `cancel` 取消时，暂存模式自动清理暂存区，直写模式则保留现场文件并递归 `chown` 归属发起用户。为防范中断后外部已手工完成导入导致误覆盖或重复写，不提供一键 `task retry`，排障后统一重新走 `obx load`/`obx dump` 完整预检与手打确认。
-     - **在线热更新**：全部防爆阈值与路径策略以覆盖层持久化在 SQLite `meta_kv`，管理员可通过管理中心「导数与磁盘保护策略」面板或 `obx transfer-policy` CLI 免重启 `obxd` 即时调整或一键 `reset` 回退 `config.yaml` 默认值，并全程记录操作审计。
+     - **在线热更新**：全部防爆阈值、角色配额、日志保留天数与路径策略以内置按环境默认值 + SQLite `meta_kv` 覆盖层单源管理，管理员可通过管理中心「导数与磁盘保护策略」面板或 `obx transfer-policy` CLI 免重启 `obxd` 即时调整或一键 `reset` 恢复内置默认值，并全程记录操作审计。
 
 #### 4.5.2 渐进式可回退交互向导与两道前置预检（Preflight Check）
 导出与导入均采用**有状态步骤机**，确保交互人性化、防误操作：
@@ -464,7 +464,7 @@ obtool/
 - **直觉化防误杀键位**：
   - 按 **`b`**：无损转入后台继续运行并立即返回命令行；
   - 按 **`Ctrl-C`**：弹出三选一确认（中止并杀死任务 / 仅断开终端留后台继续跑 / 继续观察），避免误杀大导数任务。
-- **任务中心（`obx task list | logs | cancel`）与日志目录定期清理**：`obuser`/`obtest`/`view` 仅查看与管理本人任务，`root` 可全局管控全部用户任务；支持列表过滤、实时/历史日志追踪与一键强杀取消（清理子进程树与临时凭据）；`obxd` 后台定期按 `daemon.task_retention_days`（默认 30 天）自动清理过期的已结束导数任务磁盘工作目录（保留数据库摘要与审计日志）。
+- **任务中心（`obx task list | logs | cancel`）与日志目录定期清理**：`obuser`/`obtest`/`view` 仅查看与管理本人任务，`root` 可全局管控全部用户任务；支持列表过滤、实时/历史日志追踪与一键强杀取消（清理子进程树与临时凭据）；`obxd` 后台定期按导数策略 `task_retention_days`（默认 30 天，支持通过 `obx transfer-policy` 在线调整）自动清理过期的已结束导数任务磁盘工作目录（保留数据库摘要与审计日志）。
 
 #### 4.5.5 架构级明确不集成清单（安全硬边界）
 为从根源杜绝误操作与功能膨胀，工具在**架构层面永久不集成**以下两类功能：
@@ -827,13 +827,15 @@ CREATE TABLE IF NOT EXISTS auth_circuit_breakers (
 | `obx ocp [add \| edit \| test \| sync \| list \| delete]` | 无参进入 OCP 数据源列表交互菜单；支持增量编辑地址/TLS与读写双凭证、双凭证连通性测试及集群勾选同步 | `admin` |
 | `obx cluster [add \| list \| set-endpoint \| set-sys \| probe-sys \| delete]` | 无参进入集群资源列表交互菜单；支持 `sys` 凭证纳管、接入点覆盖与本地安全下线（`--force` 级联清理本地记录，绝不动远端 OB） | `admin` |
 | `obx tool [register \| list \| check]` | 无参进入工具注册表交互菜单；注册与体检多版本 `ob-loader-dumper` 与 `obclient` | `admin` |
-| `obx transfer-policy [show \| set \| reset]` | 在线查看与热更新默认导出目录、非管理员路径锁定、磁盘水位红线与角色体积上限（免重启 `obxd`） | `show` 全角色；`set`/`reset` 仅 `admin` |
-| `obx guard [status \| policy [set \| reset] \| unlock]` | 查看实时活跃连接/导数占用与认证熔断清单、在线热调连接护栏参数与手动解锁冷却（免重启 `obxd`） | `admin` |
+| `obx transfer-policy [show \| set \| reset]` | 在线查看与热更新默认导出目录、非管理员路径锁定、磁盘水位红线、角色导数配额与日志保留天数（免重启 `obxd`） | `show` 全角色；`set`/`reset` 仅 `admin` |
+| `obx guard [status \| policy [set \| reset] \| unlock]` | 查看实时活跃连接/导数占用与认证熔断清单、在线热调连接护栏与探测上限参数及手动解锁冷却（免重启 `obxd`） | `admin` |
 | `obx audit [list]` | 无参进入审计交互菜单；按动作筛选查询操作审计日志 | `admin` |
 | `obx init [--env prod\|test]` | 一站式交互引导初始化跳板机环境（或非交互参数模式） | `admin` |
 | `obx upgrade \| update [--from dir]` | 一键无损升级 `obx`/`obxd`（自动备份 DB、原子替换、重启健康检查与失败自动回滚） | `admin` |
 
 ### 6.3 跳板机主配置文件样例（`/etc/obx/config.yaml`）
+
+`/etc/obx/config.yaml` 仅保存引导路径、环境信任根（`env`、`os_role_mapping`）及需 OS 层权限确认才可放宽的安全开关；所有运行时阈值与安全策略均以内置按环境默认值 + SQLite `meta_kv` 覆写单源管理，并通过 `obx transfer-policy` / `obx secret policy` / `obx guard policy` 免重启热调整：
 
 ```yaml
 env: prod # prod 或 test，初始化确定；测试与生产分别部署一套
@@ -844,20 +846,10 @@ daemon:
   master_key_path: /etc/obx/master.key
   runner_user: _obxrunner            # 用于降权拉起 obclient / obdumper / obloader
   task_work_dir: /var/lib/obx/jobs
-  task_retention_days: 30            # 导数任务历史日志目录保留天数（默认 30，负数禁用自动清理）
 
 security:
-  require_vault_passphrase_for_reveal: true   # 是否启用独立 Vault 密码安全门禁
-  # vault_guards:                             # 可选：按 4 个高危功能域覆写默认门禁开关（prod 默认全开；test 默认仅开 reveal）
-  #   reveal: true                            # 分组 1：明文密码暴露
-  #   secret_mutate: true                     # 分组 2：密钥与凭据变更
-  #   remote_change: true                     # 分组 3：远端集群与租户变更
-  #   local_admin: true                       # 分组 4：本地资产删除与策略变更
-  reveal_burn_seconds: 30                     # TUI 阅后即焚倒计时
   allow_manual_pwd_for_unmanaged_in_test: true
-  max_onboard_probe_attempts: 3               # 防锁号单账号最大探测上限
   allow_operator_load_in_prod: false          # 生产环境默认仅限 admin 导入（true 可放开 operator）
-  quick_export_max_rows: 100000               # 轻量快导安全行数上限（超限自动引导专业 obdumper）
 
 os_role_mapping:
   admin:
@@ -869,29 +861,6 @@ os_role_mapping:
   viewer:
     users: ["view"]                  # 测试环境可留空
     groups: []
-
-transfer_quotas:
-  viewer:
-    force_weak_read: true
-    max_thread: 4
-    max_mem: "2G"
-    max_file_size: "2G"
-  operator:
-    force_weak_read: false
-    max_thread: 8
-    max_mem: "4G"
-    max_file_size: "10G"
-  admin:
-    force_weak_read: false
-    max_thread: 16
-    max_mem: "8G"
-    max_file_size: "50G"
-
-transfer:
-  default_export_dir: ""                      # 可选：统一导数默认根目录（支持 {user} 占位符；留空则默认当前工作目录）
-  enforce_export_dir_for_non_admin: true      # 配置 default_export_dir 时，是否强制锁定非管理员仅可导出到专属根目录内
-  min_free_disk_mb: 2048                      # 输出及暂存分区最小剩余空间红线 (MB，0 表示不限)
-  max_disk_usage_percent: 90                  # 输出及暂存分区最大使用率红线 (1~99%，0 表示不限)
 
 templates:
   baselines_dir: /etc/obx/templates/baselines

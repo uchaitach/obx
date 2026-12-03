@@ -364,6 +364,30 @@ func (s *Store) SaveTransferPolicyOverride(patch protocol.TransferPolicyUpdateRe
 		v := *patch.MaxDiskUsagePercent
 		cur.MaxDiskUsagePercent = &v
 	}
+	if patch.ViewerMaxThread != nil {
+		v := *patch.ViewerMaxThread
+		cur.ViewerMaxThread = &v
+	}
+	if patch.OperatorMaxThread != nil {
+		v := *patch.OperatorMaxThread
+		cur.OperatorMaxThread = &v
+	}
+	if patch.AdminMaxThread != nil {
+		v := *patch.AdminMaxThread
+		cur.AdminMaxThread = &v
+	}
+	if patch.ViewerMaxMem != nil {
+		v := strings.TrimSpace(*patch.ViewerMaxMem)
+		cur.ViewerMaxMem = &v
+	}
+	if patch.OperatorMaxMem != nil {
+		v := strings.TrimSpace(*patch.OperatorMaxMem)
+		cur.OperatorMaxMem = &v
+	}
+	if patch.AdminMaxMem != nil {
+		v := strings.TrimSpace(*patch.AdminMaxMem)
+		cur.AdminMaxMem = &v
+	}
 	if patch.ViewerMaxFileSize != nil {
 		v := strings.TrimSpace(*patch.ViewerMaxFileSize)
 		cur.ViewerMaxFileSize = &v
@@ -380,6 +404,10 @@ func (s *Store) SaveTransferPolicyOverride(patch protocol.TransferPolicyUpdateRe
 		v := *patch.QuickExportMaxRows
 		cur.QuickExportMaxRows = &v
 	}
+	if patch.TaskRetentionDays != nil {
+		v := *patch.TaskRetentionDays
+		cur.TaskRetentionDays = &v
+	}
 	data, err := json.Marshal(cur)
 	if err != nil {
 		return fmt.Errorf("序列化导数策略失败: %w", err)
@@ -387,7 +415,7 @@ func (s *Store) SaveTransferPolicyOverride(patch protocol.TransferPolicyUpdateRe
 	return s.SetMeta(metaKeyTransferPolicy, string(data))
 }
 
-// ResetTransferPolicyOverride 清空在线覆写策略，使全部参数恢复为 config.yaml 基线配置。
+// ResetTransferPolicyOverride 清空在线覆写策略，使全部参数恢复为内置默认值。
 func (s *Store) ResetTransferPolicyOverride() error {
 	if s == nil || s.db == nil {
 		return errors.New("store 未初始化")

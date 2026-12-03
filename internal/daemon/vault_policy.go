@@ -19,7 +19,17 @@ const (
 	vaultGuardRemoteChange = "remote_change"
 	vaultGuardLocalAdmin   = "local_admin"
 	vaultGuardPolicyManage = "policy_manage"
+
+	DefaultRevealBurnSeconds = 30
 )
+
+// ValidateRevealBurnSeconds 校验查密阅后即焚倒计时配置（5 ~ 300 秒）。
+func ValidateRevealBurnSeconds(sec int) error {
+	if sec < 5 || sec > 300 {
+		return fmt.Errorf("reveal_burn_seconds 超出允许范围 (5 ~ 300 秒)")
+	}
+	return nil
+}
 
 func defaultVaultGuardsForEnv(env string) protocol.VaultGuards {
 	if env == config.EnvProd {
@@ -40,24 +50,13 @@ func defaultVaultGuardsForEnv(env string) protocol.VaultGuards {
 
 func (s *Server) resolveVaultPolicy() (protocol.VaultPolicyInfo, error) {
 	guards := defaultVaultGuardsForEnv(s.cfg.Env)
-	if s.cfg.Security.VaultGuards.Reveal != nil {
-		guards.Reveal = *s.cfg.Security.VaultGuards.Reveal
-	}
-	if s.cfg.Security.VaultGuards.SecretMutate != nil {
-		guards.SecretMutate = *s.cfg.Security.VaultGuards.SecretMutate
-	}
-	if s.cfg.Security.VaultGuards.RemoteChange != nil {
-		guards.RemoteChange = *s.cfg.Security.VaultGuards.RemoteChange
-	}
-	if s.cfg.Security.VaultGuards.LocalAdmin != nil {
-		guards.LocalAdmin = *s.cfg.Security.VaultGuards.LocalAdmin
-	}
+	burnSeconds := DefaultRevealBurnSeconds
 
 	_, hasHash, err := s.st.GetMeta(store.MetaKeyRevealPassphraseHash)
 	if err != nil {
 		return protocol.VaultPolicyInfo{}, err
 	}
-	enabledFlag := s.cfg.Security.RequireVaultPassphraseForReveal
+	enabledFlag := true
 
 	ov, updatedAt, err := s.st.GetVaultPolicyOverride()
 	if err != nil {
@@ -72,15 +71,27 @@ func (s *Server) resolveVaultPolicy() (protocol.VaultPolicyInfo, error) {
 		if ov.Guards != nil {
 			guards = *ov.Guards
 		}
+		if ov.RevealBurnSeconds != nil && *ov.RevealBurnSeconds > 0 {
+			burnSeconds = *ov.RevealBurnSeconds
+		}
 	}
 
 	return protocol.VaultPolicyInfo{
-		Enabled:       hasHash && enabledFlag,
-		HasPassphrase: hasHash,
-		Guards:        guards,
-		HasOverrides:  hasOverrides,
-		UpdatedAt:     updatedAt,
+		Enabled:           hasHash && enabledFlag,
+		HasPassphrase:     hasHash,
+		Guards:            guards,
+		RevealBurnSeconds: burnSeconds,
+		HasOverrides:      hasOverrides,
+		UpdatedAt:         updatedAt,
 	}, nil
+}
+
+func (s *Server) effectiveRevealBurnSeconds() int {
+	pol, err := s.resolveVaultPolicy()
+	if err != nil || pol.RevealBurnSeconds <= 0 {
+		return DefaultRevealBurnSeconds
+	}
+	return pol.RevealBurnSeconds
 }
 
 func isVaultGuardActive(pol protocol.VaultPolicyInfo, guard string) bool {
@@ -314,21 +325,33 @@ func (s *Server) handleSecretPolicy(w http.ResponseWriter, r *http.Request) {
 			})
 
 		case "update_guards":
-			if req.Guards == nil {
-				writeError(w, http.StatusBadRequest, "guards is required")
+			if req.Guards == nil && req.RevealBurnSeconds == nil {
+				writeError(w, http.StatusBadRequest, "guards or reveal_burn_seconds is required")
 				return
+			}
+			if req.RevealBurnSeconds != nil {
+				if err := ValidateRevealBurnSeconds(*req.RevealBurnSeconds); err != nil {
+					writeError(w, http.StatusBadRequest, err.Error())
+					return
+				}
 			}
 			ov, _, _ := s.st.GetVaultPolicyOverride()
 			if ov == nil {
 				ov = &store.VaultPolicyOverride{}
 			}
-			g := *req.Guards
-			ov.Guards = &g
+			if req.Guards != nil {
+				g := *req.Guards
+				ov.Guards = &g
+			}
+			if req.RevealBurnSeconds != nil {
+				sec := *req.RevealBurnSeconds
+				ov.RevealBurnSeconds = &sec
+			}
 			if err := s.st.SaveVaultPolicyOverride(*ov); err != nil {
 				writeError(w, http.StatusInternalServerError, err.Error())
 				return
 			}
-			detail, _ := json.Marshal(g)
+			detail, _ := json.Marshal(ov)
 			_ = s.st.InsertAuditLog(protocol.AuditLogEntry{
 				OSUID: pc.Identity.UID, OSUser: pc.Identity.Username, Role: string(pc.Role),
 				Action: "vault.policy.update", DetailJSON: string(detail), Result: "success",
@@ -338,6 +361,7 @@ func (s *Server) handleSecretPolicy(w http.ResponseWriter, r *http.Request) {
 			ov, _, _ := s.st.GetVaultPolicyOverride()
 			if ov != nil && ov.Enabled != nil {
 				ov.Guards = nil
+				ov.RevealBurnSeconds = nil
 				if err := s.st.SaveVaultPolicyOverride(*ov); err != nil {
 					writeError(w, http.StatusInternalServerError, err.Error())
 					return

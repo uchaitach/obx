@@ -10,7 +10,6 @@ import (
 	"unicode"
 
 	"obtool/internal/auth"
-	"obtool/internal/config"
 	"obtool/internal/protocol"
 	"obtool/internal/store"
 )
@@ -19,59 +18,62 @@ const (
 	DefaultMinFreeDiskMB       uint64 = 2048
 	DefaultMaxDiskUsagePercent int    = 90
 	DefaultQuickExportMaxRows  int    = 100000
+	DefaultViewerMaxThread     int    = 4
+	DefaultOperatorMaxThread   int    = 8
+	DefaultAdminMaxThread      int    = 16
+	DefaultViewerMaxMem        string = "2G"
+	DefaultOperatorMaxMem      string = "4G"
+	DefaultAdminMaxMem         string = "8G"
 	defaultViewerMaxFileSize          = "2G"
 	defaultOperatorMaxFileSize        = "10G"
 	defaultAdminMaxFileSize           = "50G"
+	DefaultTaskRetentionDays   int    = 30
 )
 
-// EffectiveTransferPolicy 表示合并 config.yaml 默认值与 SQLite 在线覆写后的当前生效导数保护策略。
+// EffectiveTransferPolicy 表示合并内置默认配置与 SQLite 在线覆写后的当前生效导数保护策略。
 type EffectiveTransferPolicy struct {
 	DefaultExportDir         string
 	EnforceExportDirNonAdmin bool
 	MinFreeDiskMB            uint64
 	MaxDiskUsagePercent      int
+	ViewerMaxThread          int
+	OperatorMaxThread        int
+	AdminMaxThread           int
+	ViewerMaxMem             string
+	OperatorMaxMem           string
+	AdminMaxMem              string
 	ViewerMaxFileSize        string
 	OperatorMaxFileSize      string
 	AdminMaxFileSize         string
 	QuickExportMaxRows       int
+	TaskRetentionDays        int
 	HasOverrides             bool
 	UpdatedAt                string
 }
 
-// ResolveTransferPolicy 合并 config.yaml 基准配置与 SQLite meta_kv 中的在线热配置，得到当前实时生效策略。
-func ResolveTransferPolicy(cfg *config.Config, st *store.Store) (EffectiveTransferPolicy, error) {
-	p := EffectiveTransferPolicy{
+// DefaultTransferPolicy 返回内置默认导数保护与角色配额策略。
+func DefaultTransferPolicy() EffectiveTransferPolicy {
+	return EffectiveTransferPolicy{
 		EnforceExportDirNonAdmin: true,
 		MinFreeDiskMB:            DefaultMinFreeDiskMB,
 		MaxDiskUsagePercent:      DefaultMaxDiskUsagePercent,
+		ViewerMaxThread:          DefaultViewerMaxThread,
+		OperatorMaxThread:        DefaultOperatorMaxThread,
+		AdminMaxThread:           DefaultAdminMaxThread,
+		ViewerMaxMem:             DefaultViewerMaxMem,
+		OperatorMaxMem:           DefaultOperatorMaxMem,
+		AdminMaxMem:              DefaultAdminMaxMem,
 		ViewerMaxFileSize:        defaultViewerMaxFileSize,
 		OperatorMaxFileSize:      defaultOperatorMaxFileSize,
 		AdminMaxFileSize:         defaultAdminMaxFileSize,
 		QuickExportMaxRows:       DefaultQuickExportMaxRows,
+		TaskRetentionDays:        DefaultTaskRetentionDays,
 	}
+}
 
-	if cfg != nil {
-		p.DefaultExportDir = strings.TrimSpace(cfg.Transfer.DefaultExportDir)
-		p.EnforceExportDirNonAdmin = cfg.EnforceExportDirEnabled()
-		if cfg.Transfer.MinFreeDiskMB > 0 {
-			p.MinFreeDiskMB = cfg.Transfer.MinFreeDiskMB
-		}
-		if cfg.Transfer.MaxDiskUsagePercent > 0 {
-			p.MaxDiskUsagePercent = cfg.Transfer.MaxDiskUsagePercent
-		}
-		if v := strings.TrimSpace(cfg.TransferQuotas.Viewer.MaxFileSize); v != "" {
-			p.ViewerMaxFileSize = v
-		}
-		if v := strings.TrimSpace(cfg.TransferQuotas.Operator.MaxFileSize); v != "" {
-			p.OperatorMaxFileSize = v
-		}
-		if v := strings.TrimSpace(cfg.TransferQuotas.Admin.MaxFileSize); v != "" {
-			p.AdminMaxFileSize = v
-		}
-		if cfg.Security.QuickExportMaxRows > 0 {
-			p.QuickExportMaxRows = cfg.Security.QuickExportMaxRows
-		}
-	}
+// ResolveTransferPolicy 合并内置默认值与 SQLite meta_kv 中的在线热配置，得到当前实时生效策略。
+func ResolveTransferPolicy(st *store.Store) (EffectiveTransferPolicy, error) {
+	p := DefaultTransferPolicy()
 
 	if st != nil {
 		ov, updatedAt, err := st.GetTransferPolicyOverride()
@@ -96,6 +98,30 @@ func ResolveTransferPolicy(cfg *config.Config, st *store.Store) (EffectiveTransf
 				p.MaxDiskUsagePercent = *ov.MaxDiskUsagePercent
 				hasAny = true
 			}
+			if ov.ViewerMaxThread != nil && *ov.ViewerMaxThread > 0 {
+				p.ViewerMaxThread = *ov.ViewerMaxThread
+				hasAny = true
+			}
+			if ov.OperatorMaxThread != nil && *ov.OperatorMaxThread > 0 {
+				p.OperatorMaxThread = *ov.OperatorMaxThread
+				hasAny = true
+			}
+			if ov.AdminMaxThread != nil && *ov.AdminMaxThread > 0 {
+				p.AdminMaxThread = *ov.AdminMaxThread
+				hasAny = true
+			}
+			if ov.ViewerMaxMem != nil && strings.TrimSpace(*ov.ViewerMaxMem) != "" {
+				p.ViewerMaxMem = strings.TrimSpace(*ov.ViewerMaxMem)
+				hasAny = true
+			}
+			if ov.OperatorMaxMem != nil && strings.TrimSpace(*ov.OperatorMaxMem) != "" {
+				p.OperatorMaxMem = strings.TrimSpace(*ov.OperatorMaxMem)
+				hasAny = true
+			}
+			if ov.AdminMaxMem != nil && strings.TrimSpace(*ov.AdminMaxMem) != "" {
+				p.AdminMaxMem = strings.TrimSpace(*ov.AdminMaxMem)
+				hasAny = true
+			}
 			if ov.ViewerMaxFileSize != nil {
 				p.ViewerMaxFileSize = strings.TrimSpace(*ov.ViewerMaxFileSize)
 				hasAny = true
@@ -110,6 +136,10 @@ func ResolveTransferPolicy(cfg *config.Config, st *store.Store) (EffectiveTransf
 			}
 			if ov.QuickExportMaxRows != nil && *ov.QuickExportMaxRows > 0 {
 				p.QuickExportMaxRows = *ov.QuickExportMaxRows
+				hasAny = true
+			}
+			if ov.TaskRetentionDays != nil && *ov.TaskRetentionDays != 0 {
+				p.TaskRetentionDays = *ov.TaskRetentionDays
 				hasAny = true
 			}
 			p.HasOverrides = hasAny
@@ -127,10 +157,17 @@ func (p EffectiveTransferPolicy) ToProtocolInfo(osUser string) protocol.Transfer
 		EnforceExportDirNonAdmin: p.EnforceExportDirNonAdmin,
 		MinFreeDiskMB:            p.MinFreeDiskMB,
 		MaxDiskUsagePercent:      p.MaxDiskUsagePercent,
+		ViewerMaxThread:          p.ViewerMaxThread,
+		OperatorMaxThread:        p.OperatorMaxThread,
+		AdminMaxThread:           p.AdminMaxThread,
+		ViewerMaxMem:             p.ViewerMaxMem,
+		OperatorMaxMem:           p.OperatorMaxMem,
+		AdminMaxMem:              p.AdminMaxMem,
 		ViewerMaxFileSize:        p.ViewerMaxFileSize,
 		OperatorMaxFileSize:      p.OperatorMaxFileSize,
 		AdminMaxFileSize:         p.AdminMaxFileSize,
 		QuickExportMaxRows:       p.QuickExportMaxRows,
+		TaskRetentionDays:        p.TaskRetentionDays,
 		HasOverrides:             p.HasOverrides,
 		UpdatedAt:                p.UpdatedAt,
 	}
@@ -313,6 +350,42 @@ func ValidateExportPathPolicy(outputPath string, role auth.Role, osUser string, 
 	return nil
 }
 
+// ValidateMemExpr 校验导数 JVM 内存配额表达式格式（支持 M/MB/G/GB，范围 256M ~ 64G）。
+func ValidateMemExpr(expr string) error {
+	s := strings.ToUpper(strings.TrimSpace(expr))
+	if s == "" {
+		return fmt.Errorf("内存配额不能为空")
+	}
+	cut := len(s)
+	for i, r := range s {
+		if !unicode.IsDigit(r) {
+			cut = i
+			break
+		}
+	}
+	if cut == 0 {
+		return fmt.Errorf("无效的内存表达式 %q（示例: 512M / 2G / 4G）", expr)
+	}
+	num, err := strconv.ParseInt(s[:cut], 10, 64)
+	if err != nil || num <= 0 {
+		return fmt.Errorf("无效的内存数值 %q", expr)
+	}
+	unit := strings.TrimSpace(s[cut:])
+	var mb int64
+	switch unit {
+	case "M", "MB":
+		mb = num
+	case "G", "GB":
+		mb = num * 1024
+	default:
+		return fmt.Errorf("不支持的内存单位 %q（仅支持 M/MB/G/GB）", unit)
+	}
+	if mb < 256 || mb > 64*1024 {
+		return fmt.Errorf("内存配额 %q 超出允许范围 (256M ~ 64G)", expr)
+	}
+	return nil
+}
+
 // ValidatePolicyUpdate 校验在线修改策略请求的合法性，防止误配敏感系统目录或无效阈值。
 func ValidatePolicyUpdate(req protocol.TransferPolicyUpdateReq) error {
 	if req.DefaultExportDir != nil {
@@ -336,6 +409,26 @@ func ValidatePolicyUpdate(req protocol.TransferPolicyUpdateReq) error {
 			return fmt.Errorf("磁盘最大使用率红线必须为 0（不限）或 1~99 之间的整数")
 		}
 	}
+	for label, ptr := range map[string]*int{
+		"viewer":   req.ViewerMaxThread,
+		"operator": req.OperatorMaxThread,
+		"admin":    req.AdminMaxThread,
+	} {
+		if ptr != nil && (*ptr < 1 || *ptr > 64) {
+			return fmt.Errorf("%s 角色最大并发线程数必须在 1 ~ 64 之间", label)
+		}
+	}
+	for label, ptr := range map[string]*string{
+		"viewer":   req.ViewerMaxMem,
+		"operator": req.OperatorMaxMem,
+		"admin":    req.AdminMaxMem,
+	} {
+		if ptr != nil {
+			if err := ValidateMemExpr(*ptr); err != nil {
+				return fmt.Errorf("%s 角色内存配额格式错误: %w", label, err)
+			}
+		}
+	}
 	for label, ptr := range map[string]*string{
 		"viewer":   req.ViewerMaxFileSize,
 		"operator": req.OperatorMaxFileSize,
@@ -351,6 +444,12 @@ func ValidatePolicyUpdate(req protocol.TransferPolicyUpdateReq) error {
 		rows := *req.QuickExportMaxRows
 		if rows < 1 || rows > 10000000 {
 			return fmt.Errorf("轻量快导行数上限必须在 1 ~ 10000000 之间")
+		}
+	}
+	if req.TaskRetentionDays != nil {
+		days := *req.TaskRetentionDays
+		if days == 0 || days > 3650 {
+			return fmt.Errorf("任务历史日志保留天数必须为负数（禁用自动清理）或 1 ~ 3650 之间的整数")
 		}
 	}
 	return nil

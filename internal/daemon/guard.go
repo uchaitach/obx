@@ -57,6 +57,7 @@ func defaultGuardPolicy(env string) protocol.GuardPolicyInfo {
 			AuthFailThresholdSys:        2,
 			AuthFailThresholdTenant:     3,
 			AuthCooldownMinutes:         10,
+			MaxOnboardProbeAttempts:     3,
 			InternalQueryTimeoutSeconds: 15,
 			ExecMaxRows:                 10000,
 			PTYIdleTimeoutMinutes:       30,
@@ -73,6 +74,7 @@ func defaultGuardPolicy(env string) protocol.GuardPolicyInfo {
 		AuthFailThresholdSys:        5,
 		AuthFailThresholdTenant:     5,
 		AuthCooldownMinutes:         3,
+		MaxOnboardProbeAttempts:     3,
 		InternalQueryTimeoutSeconds: 15,
 		ExecMaxRows:                 10000,
 		PTYIdleTimeoutMinutes:       0,
@@ -109,6 +111,7 @@ func (g *GuardManager) ResolvePolicy() protocol.GuardPolicyInfo {
 	applyPos(&pol.AuthFailThresholdSys, ov.AuthFailThresholdSys)
 	applyPos(&pol.AuthFailThresholdTenant, ov.AuthFailThresholdTenant)
 	applyPos(&pol.AuthCooldownMinutes, ov.AuthCooldownMinutes)
+	applyPos(&pol.MaxOnboardProbeAttempts, ov.MaxOnboardProbeAttempts)
 	applyPos(&pol.InternalQueryTimeoutSeconds, ov.InternalQueryTimeoutSeconds)
 	applyPos(&pol.ExecMaxRows, ov.ExecMaxRows)
 	if ov.PTYIdleTimeoutMinutes != nil && *ov.PTYIdleTimeoutMinutes >= 0 {
@@ -156,6 +159,9 @@ func ValidateGuardPolicyUpdate(req protocol.GuardPolicyUpdateReq) error {
 		return err
 	}
 	if err := checkRange("auth_cooldown_minutes", req.AuthCooldownMinutes, 1, 1440); err != nil {
+		return err
+	}
+	if err := checkRange("max_onboard_probe_attempts", req.MaxOnboardProbeAttempts, 1, 20); err != nil {
 		return err
 	}
 	if err := checkRange("internal_query_timeout_seconds", req.InternalQueryTimeoutSeconds, 3, 300); err != nil {

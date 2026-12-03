@@ -652,6 +652,14 @@ docker exec obx-lab-prod sh -c '
     exit 1
   fi
   printf "VaultLook#2026\n" | obx --config /tmp/vp_test/config.yaml --socket /tmp/vp_test/obxd.sock --non-interactive --passphrase-stdin \
+       secret policy set --burn-seconds 45 >/dev/null
+  burn_show="$(obx --config /tmp/vp_test/config.yaml --socket /tmp/vp_test/obxd.sock --non-interactive secret policy show)"
+  printf "%s\n" "$burn_show" | grep -Fq -- "45 秒" || { kill "$VP_PID" 2>/dev/null || true; exit 1; }
+  printf "VaultLook#2026\n" | obx --config /tmp/vp_test/config.yaml --socket /tmp/vp_test/obxd.sock --non-interactive --passphrase-stdin \
+       secret policy set --reset >/dev/null
+  burn_rst="$(obx --config /tmp/vp_test/config.yaml --socket /tmp/vp_test/obxd.sock --non-interactive secret policy show)"
+  printf "%s\n" "$burn_rst" | grep -Fq -- "30 秒" || { kill "$VP_PID" 2>/dev/null || true; exit 1; }
+  printf "VaultLook#2026\n" | obx --config /tmp/vp_test/config.yaml --socket /tmp/vp_test/obxd.sock --non-interactive --passphrase-stdin \
        key rotate >/dev/null
   ok_rev="$(printf "VaultLook#2026\n" | obx --config /tmp/vp_test/config.yaml --socket /tmp/vp_test/obxd.sock --non-interactive --passphrase-stdin \
        secret reveal vp_cl/sys -u root --plain)"
@@ -1250,11 +1258,15 @@ docker exec obx-lab-prod obx --non-interactive transfer-policy set \
   --enforce-export-dir=true \
   --min-free-mb 100 \
   --max-usage-percent 95 \
-  --viewer-max-size 16B >/dev/null
+  --viewer-max-thread 2 \
+  --viewer-max-mem 1G \
+  --viewer-max-size 16B \
+  --task-retention-days 14 >/dev/null
 
 pol_show_after="$(docker exec -u view obx-lab-prod obx --non-interactive transfer-policy show)"
 assert_contains "$pol_show_after" "/tmp/obx_exports/view" "策略展开 {user} 后对 view 应映射为 /tmp/obx_exports/view"
-assert_contains "$pol_show_after" "16B" "在线修改 viewer_max_file_size=16B 应即时生效"
+assert_contains "$pol_show_after" "2线程/1G内存/16B体积" "在线修改 viewer 并发/内存/体积配额应即时生效"
+assert_contains "$pol_show_after" "14 天" "在线修改 task_retention_days=14 应即时生效"
 
 # 路径隔离越权与 ../ 逃逸拦截
 if docker exec -u view obx-lab-prod obx --non-interactive dump aptv4/t_pay_01 \
@@ -1292,6 +1304,8 @@ pol_reset_out="$(docker exec obx-lab-prod obx --non-interactive transfer-policy 
 docker exec obx-lab-prod rm -rf /tmp/obx_exports >/dev/null 2>&1 || true
 assert_contains "$pol_reset_out" "2048 MB" "transfer-policy reset 后应恢复默认 2048 MB"
 assert_contains "$pol_reset_out" "90%" "transfer-policy reset 后应恢复默认 90%"
+assert_contains "$pol_reset_out" "4线程/2G内存/2G体积" "transfer-policy reset 后应恢复默认 viewer 配额"
+assert_contains "$pol_reset_out" "30 天" "transfer-policy reset 后应恢复默认 30 天日志保留"
 assert_not_contains "$pol_reset_out" "在线热配置" "reset 后不应再标为在线热配置"
 
 docker exec obx-lab-prod obpty --timeout 12s \
@@ -1486,9 +1500,9 @@ if docker exec -u obuser obx-lab-prod obx --non-interactive guard status >/dev/n
 fi
 assert_not_contains "$op_help2" "  guard " "非 admin 角色帮助菜单应动态隐藏 guard 命令"
 
-guard_set="$(docker exec obx-lab-prod obx --non-interactive guard policy set --cluster-max 6 --auth-fail-tenant 2 --auth-cooldown 15)"
+guard_set="$(docker exec obx-lab-prod obx --non-interactive guard policy set --cluster-max 6 --auth-fail-tenant 2 --auth-cooldown 15 --max-probe-attempts 6)"
 assert_contains "$guard_set" "单集群=6" "guard policy set 应即时生效"
-assert_contains "$guard_set" "租户阈值=2次 | 冷却=15分钟" "guard policy set 应更新认证熔断阈值与冷却时长"
+assert_contains "$guard_set" "租户阈值=2次 | 冷却=15分钟 | 纳管探测上限=6次" "guard policy set 应更新认证熔断阈值、冷却时长与探测上限"
 
 # 在 t_pay_01 创建测试只读账号并用错误密码池触发冷却熔断 -> 验证冷却拦截 -> 手动解锁恢复
 docker exec obx-lab-prod obx --non-interactive exec aptv4/t_pay_01 -u root -e "CREATE USER 'ro_cd_test'@'%' IDENTIFIED BY 'RealGuardPwd#1'" >/dev/null
@@ -1513,6 +1527,7 @@ assert_contains "$after_unlock_rescan" '"newly_managed":1' "解锁后传入正�
 
 guard_rst="$(docker exec obx-lab-prod obx --non-interactive guard policy reset)"
 assert_contains "$guard_rst" "单集群=4" "guard policy reset 后应恢复 prod 默认单集群并发=4"
+assert_contains "$guard_rst" "纳管探测上限=3次" "guard policy reset 后应恢复默认纳管探测上限=3次"
 pass "12.7 生产连接护栏 (obx guard 状态/热配置/RBAC/错密冷却拦截与手动解锁) 验证通过"
 
 printf "\n\033[32m🎉 Docker Linux 全功能仿真测试矩阵全部通过 (共 %d 项实测 [PASS])！\033[0m\n" "$PASS_COUNT"

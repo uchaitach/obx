@@ -268,7 +268,6 @@ func TestCleanupExpiredTaskDirsAndCleanedLogHint(t *testing.T) {
 	workRoot := filepath.Join(dir, "jobs")
 	cfg, _ := config.DefaultConfig(config.EnvProd)
 	cfg.Daemon.TaskWorkDir = workRoot
-	cfg.Daemon.TaskRetentionDays = 30
 
 	st, err := store.Open(filepath.Join(dir, "obx.db"))
 	if err != nil {
@@ -430,5 +429,25 @@ func TestCompileDumpWeakReadPolicy(t *testing.T) {
 	cTestExplicit := compile(cfgTest, auth.RoleOperator, "biz", false, &trueVal)
 	if !cTestExplicit.Quota.WeakRead {
 		t.Fatalf("test env explicit weak-read=true should enable weak read")
+	}
+
+	// 6. 在线策略热调整角色 max_thread / max_mem 应立即影响参数编译
+	customPol := DefaultTransferPolicy()
+	customPol.OperatorMaxThread = 3
+	customPol.OperatorMaxMem = "1G"
+	cHot, err := CompileDumpCommand(CompileDumpInput{
+		Req: protocol.TransferDumpReq{
+			Engine: "obdumper", ClusterName: "c1", TenantName: "t1", Database: "db1",
+			ContentMode: "data", Format: "csv", ObjectNames: []string{"t_orders"},
+			Thread: 8, Mem: "4G", OutputPath: "/tmp/out_hot",
+		},
+		Host: "127.0.0.1", Port: 2883, ClusterName: "c1", TenantName: "t1", CompatMode: "mysql",
+		OBVersion: "4.3.5.0", AccountUser: "u1", Tool: tvNew, Role: auth.RoleOperator, Cfg: cfgProd, Policy: &customPol,
+	})
+	if err != nil {
+		t.Fatalf("CompileDumpCommand hot quota err: %v", err)
+	}
+	if cHot.Quota.Thread != 3 || cHot.Quota.Mem != "1G" {
+		t.Fatalf("expected hot quota clamped to thread=3 mem=1G, got %+v", cHot.Quota)
 	}
 }

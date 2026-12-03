@@ -136,17 +136,22 @@ func TestGuardHTTPRoutesAndAutoClearOnCredentialUpdate(t *testing.T) {
 
 	// 热调整策略与解锁受 Vault local_admin 门禁保护
 	newMax := 3
+	newProbe := 7
 	if _, err := cli.UpdateGuardPolicy(ctx, protocol.GuardPolicyUpdateReq{SysMaxConcurrency: &newMax}); !client.IsVaultPassphraseRequired(err) {
 		t.Fatalf("expected vault_passphrase_required for UpdateGuardPolicy, got %v", err)
 	}
-	pol, err := cli.UpdateGuardPolicy(authCtx, protocol.GuardPolicyUpdateReq{SysMaxConcurrency: &newMax})
-	if err != nil || pol.SysMaxConcurrency != 3 || !pol.HasOverrides {
+	pol, err := cli.UpdateGuardPolicy(authCtx, protocol.GuardPolicyUpdateReq{
+		SysMaxConcurrency:       &newMax,
+		MaxOnboardProbeAttempts: &newProbe,
+	})
+	if err != nil || pol.SysMaxConcurrency != 3 || pol.MaxOnboardProbeAttempts != 7 || !pol.HasOverrides {
 		t.Fatalf("UpdateGuardPolicy failed: pol=%+v err=%v", pol, err)
 	}
 	if _, err := cli.ResetGuardPolicy(authCtx); err != nil {
 		t.Fatalf("ResetGuardPolicy failed: %v", err)
 	}
-	if srv.guard.ResolvePolicy().SysMaxConcurrency != 1 {
-		t.Fatalf("expected reset back to prod default 1")
+	rstPol := srv.guard.ResolvePolicy()
+	if rstPol.SysMaxConcurrency != 1 || rstPol.MaxOnboardProbeAttempts != 3 {
+		t.Fatalf("expected reset back to prod defaults (sys=1, probe=3), got %+v", rstPol)
 	}
 }

@@ -145,9 +145,6 @@ func runNonInteractiveInit(envName, cfgFile, dataDir, sockPath string, withRevea
 		if err := st.SetMeta(store.MetaKeyRevealPassphraseHash, h); err != nil {
 			return err
 		}
-		cfg.Security.RequireVaultPassphraseForReveal = true
-	} else {
-		cfg.Security.RequireVaultPassphraseForReveal = false
 	}
 
 	if err := config.Save(cfgFile, cfg); err != nil {
@@ -353,14 +350,11 @@ func runInitWizard() error {
 			revealPass = p1
 			break
 		}
-		cfg.Security.RequireVaultPassphraseForReveal = true
 		if envName == config.EnvProd {
 			fmt.Println("  ✓ prod 默认开启全部 4 组门禁（明文暴露 / 密钥凭据 / 远端变更 / 删库策略），后续可通过 obx secret policy 调整")
 		} else {
 			fmt.Println("  ✓ test 默认开启「明文暴露」门禁，后续可通过 obx secret policy 随时调整")
 		}
-	} else {
-		cfg.Security.RequireVaultPassphraseForReveal = false
 	}
 
 	// Step 5: Generate master.key, templates, DB, config.yaml

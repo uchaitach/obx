@@ -8,6 +8,7 @@ import (
 	"os"
 	"os/user"
 	"strconv"
+	"strings"
 	"time"
 
 	"github.com/spf13/cobra"
@@ -135,9 +136,10 @@ func buildVaultPolicyCmd() *cobra.Command {
 	}
 
 	var fReveal, fSecretMutate, fRemoteChange, fLocalAdmin, fReset bool
+	var fBurnSeconds int
 	setCmd := &cobra.Command{
 		Use:   "set",
-		Short: "在线更新 4 个高危功能域的 Vault 门禁开关（修改需验证当前密码）",
+		Short: "在线更新 Vault 门禁开关或阅后即焚倒计时（开启门禁时修改需验证当前密码）",
 		RunE: func(cmd *cobra.Command, args []string) error {
 			ctx := context.Background()
 			cli := newClient()
@@ -157,37 +159,47 @@ func buildVaultPolicyCmd() *cobra.Command {
 			if err != nil {
 				return err
 			}
+			req := protocol.VaultPolicyUpdateReq{Action: "update_guards"}
 			guards := cur.Guards
+			guardsChanged := false
 			changed := false
 			if f.Changed("reveal") {
 				guards.Reveal = fReveal
+				guardsChanged = true
 				changed = true
 			}
 			if f.Changed("secret-mutate") {
 				guards.SecretMutate = fSecretMutate
+				guardsChanged = true
 				changed = true
 			}
 			if f.Changed("remote-change") {
 				guards.RemoteChange = fRemoteChange
+				guardsChanged = true
 				changed = true
 			}
 			if f.Changed("local-admin") {
 				guards.LocalAdmin = fLocalAdmin
+				guardsChanged = true
+				changed = true
+			}
+			if guardsChanged {
+				req.Guards = &guards
+			}
+			if f.Changed("burn-seconds") {
+				req.RevealBurnSeconds = &fBurnSeconds
 				changed = true
 			}
 			if !changed {
-				return fmt.Errorf("请至少传入一项开关参数（--reveal / --secret-mutate / --remote-change / --local-admin / --reset）")
+				return fmt.Errorf("请至少传入一项参数（--reveal / --secret-mutate / --remote-change / --local-admin / --burn-seconds / --reset）")
 			}
-			pol, err := callWithVaultGuard(ctx, "更新 Vault 门禁分组开关", func(gctx context.Context) (*protocol.VaultPolicyInfo, error) {
-				return cli.UpdateVaultPolicy(gctx, protocol.VaultPolicyUpdateReq{
-					Action: "update_guards",
-					Guards: &guards,
-				})
+			pol, err := callWithVaultGuard(ctx, "更新 Vault 安全策略", func(gctx context.Context) (*protocol.VaultPolicyInfo, error) {
+				return cli.UpdateVaultPolicy(gctx, req)
 			})
 			if err != nil {
 				return err
 			}
-			fmt.Println("✓ Vault 门禁分组策略已更新并即时生效：")
+			fmt.Println("✓ Vault 安全策略已更新并即时生效：")
 			printVaultPolicy(pol)
 			return nil
 		},
@@ -196,6 +208,7 @@ func buildVaultPolicyCmd() *cobra.Command {
 	setCmd.Flags().BoolVar(&fSecretMutate, "secret-mutate", true, "分组 2：密钥与凭据变更（key rotate / 预设 / 密码池 / 已有密码覆盖）")
 	setCmd.Flags().BoolVar(&fRemoteChange, "remote-change", true, "分组 3：远端集群与租户变更（建租户 / 续跑 / 基线修复）")
 	setCmd.Flags().BoolVar(&fLocalAdmin, "local-admin", true, "分组 4：本地资产删除与导数保护策略变更")
+	setCmd.Flags().IntVar(&fBurnSeconds, "burn-seconds", 30, "查密阅后即焚倒计时秒数 (5~300)")
 	setCmd.Flags().BoolVar(&fReset, "reset", false, "恢复当前环境默认策略（移除在线覆写）")
 
 	policyCmd.AddCommand(showCmd, enableCmd, disableCmd, passwdCmd, setCmd)
@@ -266,7 +279,7 @@ func printVaultPolicy(pol *protocol.VaultPolicyInfo) {
 	} else if pol.HasPassphrase {
 		state = "已暂停（存在已设口令）"
 	}
-	src := "环境默认 / config.yaml"
+	src := "环境内置默认"
 	if pol.HasOverrides {
 		src = "在线热配置 (SQLite 覆写)"
 		if pol.UpdatedAt != "" {
@@ -275,6 +288,7 @@ func printVaultPolicy(pol *protocol.VaultPolicyInfo) {
 	}
 	fmt.Printf("  门禁总开关       : %s\n", state)
 	fmt.Printf("  策略来源         : %s\n", src)
+	fmt.Printf("  阅后即焚倒计时   : %d 秒\n", pol.RevealBurnSeconds)
 	fmt.Printf("  分组1 明文暴露   : %s\n", formatGuardStatus(pol.Guards.Reveal))
 	fmt.Printf("  分组2 密钥凭据   : %s\n", formatGuardStatus(pol.Guards.SecretMutate))
 	fmt.Printf("  分组3 远端变更   : %s\n", formatGuardStatus(pol.Guards.RemoteChange))
@@ -300,13 +314,15 @@ func runVaultPolicyMenu(ctx context.Context, cli *client.Client) error {
 				tui.Option{ID: "toggle_secret", Label: "密钥与凭据变更门禁: " + formatGuardStatus(pol.Guards.SecretMutate), Detail: "key rotate、预设密码、探测密码池及已有密码的覆盖清空"},
 				tui.Option{ID: "toggle_remote", Label: "远端集群与租户变更门禁: " + formatGuardStatus(pol.Guards.RemoteChange), Detail: "标准化建租户、断点续跑及基线一键修复 (baseline fix)"},
 				tui.Option{ID: "toggle_local", Label: "本地资产删除与策略变更门禁: " + formatGuardStatus(pol.Guards.LocalAdmin), Detail: "下线集群/租户/OCP 数据源，以及修改或重置导数保护策略"},
+				tui.Option{ID: "set_burn", Label: fmt.Sprintf("调整查密阅后即焚倒计时: %d 秒", pol.RevealBurnSeconds), Detail: "控制 obx secret reveal 终端展示明文密码的自动清屏时间 (5~300 秒)"},
 				tui.Option{ID: "passwd", Label: "修改 Vault 密码", Detail: "验证当前密码后更新为新密码"},
-				tui.Option{ID: "reset", Label: "恢复当前环境默认分组策略", Detail: "prod 默认全开四组；test 默认仅开明文暴露"},
+				tui.Option{ID: "reset", Label: "恢复当前环境默认分组与倒计时", Detail: "prod 默认全开四组，test 默认仅开明文暴露，倒计时恢复 30 秒"},
 				tui.Option{ID: "disable", Label: "关闭 Vault 密码门禁", Detail: "验证当前密码后关闭门禁并清除口令"},
 			)
 		} else {
 			opts = append(opts,
 				tui.Option{ID: "enable", Label: "启用并设置 Vault 密码门禁", Detail: "设置独立口令并立即激活高危操作保护"},
+				tui.Option{ID: "set_burn", Label: fmt.Sprintf("调整查密阅后即焚倒计时: %d 秒", pol.RevealBurnSeconds), Detail: "控制 obx secret reveal 终端展示明文密码的自动清屏时间 (5~300 秒)"},
 			)
 		}
 
@@ -397,6 +413,37 @@ func runVaultPolicyMenu(ctx context.Context, cli *client.Client) error {
 			} else if err == nil {
 				fmt.Println("✓ 已恢复当前环境默认门禁分组")
 				pauseBeforeMenu()
+			}
+
+		case "set_burn":
+			val, back, err := askInput(
+				"设置查密阅后即焚倒计时（秒）",
+				"允许范围 5 ~ 300 秒",
+				"30",
+				strconv.Itoa(pol.RevealBurnSeconds),
+				func(raw string) error {
+					n, perr := strconv.Atoi(strings.TrimSpace(raw))
+					if perr != nil || n < 5 || n > 300 {
+						return fmt.Errorf("请输入 5 ~ 300 之间的整数")
+					}
+					return nil
+				},
+			)
+			if err != nil {
+				return err
+			}
+			if !back {
+				sec, _ := strconv.Atoi(strings.TrimSpace(val))
+				_, err = callWithVaultGuard(ctx, "调整查密阅后即焚倒计时", func(gctx context.Context) (*protocol.VaultPolicyInfo, error) {
+					return cli.UpdateVaultPolicy(gctx, protocol.VaultPolicyUpdateReq{
+						Action:            "update_guards",
+						RevealBurnSeconds: &sec,
+					})
+				})
+				if err != nil && !errors.Is(err, tui.ErrCancelled) {
+					fmt.Fprintf(os.Stderr, "更新失败: %v\n", err)
+					pauseBeforeMenu()
+				}
 			}
 
 		case "toggle_reveal", "toggle_secret", "toggle_remote", "toggle_local":

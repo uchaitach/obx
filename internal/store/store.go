@@ -17,8 +17,9 @@ import (
 )
 
 const (
-	MetaKeyRevealPassphraseHash          = "vault_reveal_passphrase_hash"
-	MetaKeyVaultPolicyOverride           = "vault_guard_policy_override"
+	MetaKeyRevealPassphraseHash            = "vault_reveal_passphrase_hash"
+	MetaKeyVaultPolicyOverride             = "vault_guard_policy_override"
+	MetaKeyConfigMigrationRuntimePoliciesV1 = "config_migration_runtime_policies_v1"
 	metaKeyMigrationProvisionAbandonedV1 = "schema_migration_provision_jobs_abandoned_v1"
 	metaKeyMigrationBaselineModelV2      = "schema_migration_baseline_model_v2"
 	metaKeyMigrationOCPAdminCredsV1      = "schema_migration_ocp_admin_creds_v1"
@@ -669,8 +670,9 @@ func (s *Store) DeleteMeta(key string) error {
 
 // VaultPolicyOverride 表示持久化在 meta_kv 中的 Vault 门禁策略热覆写配置。
 type VaultPolicyOverride struct {
-	Enabled *bool                 `json:"enabled,omitempty"`
-	Guards  *protocol.VaultGuards `json:"guards,omitempty"`
+	Enabled           *bool                 `json:"enabled,omitempty"`
+	Guards            *protocol.VaultGuards `json:"guards,omitempty"`
+	RevealBurnSeconds *int                  `json:"reveal_burn_seconds,omitempty"`
 }
 
 // GetVaultPolicyOverride 读取持久化的 Vault 门禁策略覆写项及更新时间。
@@ -705,7 +707,7 @@ func (s *Store) SaveVaultPolicyOverride(ov VaultPolicyOverride) error {
 	return s.SetMeta(MetaKeyVaultPolicyOverride, string(data))
 }
 
-// ResetVaultPolicyOverride 清空在线策略覆写，恢复为 config.yaml 与环境默认值。
+// ResetVaultPolicyOverride 清空在线策略覆写，恢复为当前环境内置默认值。
 func (s *Store) ResetVaultPolicyOverride() error {
 	if s == nil || s.db == nil {
 		return errors.New("store 未初始化")

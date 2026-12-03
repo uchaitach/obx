@@ -6,20 +6,12 @@ daemon:
   master_key_path: /etc/obx/master.key
   runner_user: _obxrunner            # 用于降权拉起 obclient / obdumper / obloader
   task_work_dir: /var/lib/obx/jobs
-  task_retention_days: 30            # 导数任务历史日志目录保留天数（默认 30，负数禁用自动清理）
 
 security:
-  require_vault_passphrase_for_reveal: true   # 是否启用独立 Vault 密码安全门禁
-  # vault_guards:                             # 可选：按 4 个高危功能域覆写默认门禁开关（prod 默认全开；test 默认仅开 reveal）
-  #   reveal: true                            # 分组 1：明文密码暴露（secret reveal / 安全交付单）
-  #   secret_mutate: true                     # 分组 2：密钥与凭据变更（key rotate / 预设密码 / 密码池 / 已有密码覆盖）
-  #   remote_change: true                     # 分组 3：远端集群与租户变更（标准化建租户 / 续跑 / 基线一键修复）
-  #   local_admin: true                       # 分组 4：本地资产删除与导数保护策略变更
-  reveal_burn_seconds: 30                     # TUI 阅后即焚倒计时
+  # 仅保留需由 root 修改配置文件并重启 obxd 方可放宽的 OS 层安全边界开关；
+  # Vault 门禁开关、阅后即焚倒计时、导数配额/保护策略、连接护栏与探测上限均通过 obx 在线管理（持久化于 SQLite meta_kv）
   allow_manual_pwd_for_unmanaged_in_test: true
-  max_onboard_probe_attempts: 3               # 防锁号单账号最大探测上限
   allow_operator_load_in_prod: false          # 生产环境默认仅限 admin 导入（true 可放开 operator）
-  quick_export_max_rows: 100000               # 轻量快导安全行数上限（超限自动引导专业 obdumper）
 
 os_role_mapping:
   admin:
@@ -31,23 +23,6 @@ os_role_mapping:
   viewer:
     users: ["view"]                  # 测试环境可留空
     groups: []
-
-transfer_quotas:
-  viewer:
-    force_weak_read: true
-    max_thread: 4
-    max_mem: "2G"
-    max_file_size: "2G"
-  operator:
-    force_weak_read: false
-    max_thread: 8
-    max_mem: "4G"
-    max_file_size: "10G"
-  admin:
-    force_weak_read: false
-    max_thread: 16
-    max_mem: "8G"
-    max_file_size: "50G"
 
 templates:
   baselines_dir: /etc/obx/templates/baselines

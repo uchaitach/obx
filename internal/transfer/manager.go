@@ -157,7 +157,7 @@ func (m *Manager) StartDump(sc StartContext, req protocol.TransferDumpReq) (*pro
 	}
 	req.Engine = engine
 
-	policy, err := ResolveTransferPolicy(m.cfg, m.st)
+	policy, err := ResolveTransferPolicy(m.st)
 	if err != nil {
 		return nil, fmt.Errorf("读取导出保护策略失败: %w", err)
 	}
@@ -216,6 +216,7 @@ func (m *Manager) StartDump(sc StartContext, req protocol.TransferDumpReq) (*pro
 		Tool:            tool,
 		Role:            sc.Role,
 		Cfg:             m.cfg,
+		Policy:          &policy,
 	})
 	if err != nil {
 		return nil, err
@@ -305,6 +306,11 @@ func (m *Manager) StartLoad(sc StartContext, req protocol.TransferLoadReq) (*pro
 		return nil, err
 	}
 
+	policy, err := ResolveTransferPolicy(m.st)
+	if err != nil {
+		return nil, fmt.Errorf("读取导出保护策略失败: %w", err)
+	}
+
 	compiled, err := CompileLoadCommand(CompileLoadInput{
 		Req:         req,
 		Host:        sc.Cluster.OBProxyHost,
@@ -318,6 +324,7 @@ func (m *Manager) StartLoad(sc StartContext, req protocol.TransferLoadReq) (*pro
 		Tool:        tv,
 		Role:        sc.Role,
 		Cfg:         m.cfg,
+		Policy:      &policy,
 	})
 	if err != nil {
 		return nil, err
@@ -756,12 +763,15 @@ func (m *Manager) CancelTask(taskID string) error {
 
 // CleanupExpiredTaskDirs 清理超过保留天数的已结束导数任务磁盘工作目录及孤儿目录（保留数据库摘要与审计日志）。
 func (m *Manager) CleanupExpiredTaskDirs(now time.Time) (int, error) {
-	days := m.cfg.Daemon.TaskRetentionDays
+	days := DefaultTaskRetentionDays
+	if policy, perr := ResolveTransferPolicy(m.st); perr == nil && policy.TaskRetentionDays != 0 {
+		days = policy.TaskRetentionDays
+	}
 	if days < 0 {
 		return 0, nil
 	}
 	if days == 0 {
-		days = 30
+		days = DefaultTaskRetentionDays
 	}
 	cutoff := now.AddDate(0, 0, -days)
 	workRoot := m.taskWorkRoot()

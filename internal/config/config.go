@@ -4,7 +4,7 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
-	"strings"
+	"sort"
 
 	"gopkg.in/yaml.v3"
 )
@@ -16,29 +16,16 @@ const (
 )
 
 type DaemonConfig struct {
-	SocketPath        string `yaml:"socket_path"`
-	DBPath            string `yaml:"db_path"`
-	MasterKeyPath     string `yaml:"master_key_path"`
-	RunnerUser        string `yaml:"runner_user"`
-	TaskWorkDir       string `yaml:"task_work_dir"`
-	TaskRetentionDays int    `yaml:"task_retention_days,omitempty"` // 导数历史日志目录保留天数（默认 30，负数禁用自动清理）
-}
-
-type VaultGuardsConfig struct {
-	Reveal       *bool `yaml:"reveal,omitempty"`        // 分组 1：明文密码暴露
-	SecretMutate *bool `yaml:"secret_mutate,omitempty"` // 分组 2：密钥与凭据变更
-	RemoteChange *bool `yaml:"remote_change,omitempty"` // 分组 3：远端集群与租户变更
-	LocalAdmin   *bool `yaml:"local_admin,omitempty"`   // 分组 4：本地资产删除与策略变更
+	SocketPath    string `yaml:"socket_path"`
+	DBPath        string `yaml:"db_path"`
+	MasterKeyPath string `yaml:"master_key_path"`
+	RunnerUser    string `yaml:"runner_user"`
+	TaskWorkDir   string `yaml:"task_work_dir"`
 }
 
 type SecurityConfig struct {
-	RequireVaultPassphraseForReveal bool              `yaml:"require_vault_passphrase_for_reveal"`
-	VaultGuards                     VaultGuardsConfig `yaml:"vault_guards,omitempty"`
-	RevealBurnSeconds               int               `yaml:"reveal_burn_seconds"`
-	AllowManualPwdForUnmanagedTest  bool              `yaml:"allow_manual_pwd_for_unmanaged_in_test"`
-	MaxOnboardProbeAttempts         int               `yaml:"max_onboard_probe_attempts"`
-	AllowOperatorLoadInProd         bool              `yaml:"allow_operator_load_in_prod"`
-	QuickExportMaxRows              int               `yaml:"quick_export_max_rows"`
+	AllowManualPwdForUnmanagedTest bool `yaml:"allow_manual_pwd_for_unmanaged_in_test"`
+	AllowOperatorLoadInProd        bool `yaml:"allow_operator_load_in_prod"`
 }
 
 type RoleSubject struct {
@@ -52,63 +39,197 @@ type OSRoleMapping struct {
 	Viewer   RoleSubject `yaml:"viewer"`
 }
 
-type QuotaConfig struct {
-	ForceWeakRead bool   `yaml:"force_weak_read"`
-	MaxThread     int    `yaml:"max_thread"`
-	MaxMem        string `yaml:"max_mem"`
-	MaxFileSize   string `yaml:"max_file_size"`
-}
-
-type TransferQuotas struct {
-	Viewer   QuotaConfig `yaml:"viewer"`
-	Operator QuotaConfig `yaml:"operator"`
-	Admin    QuotaConfig `yaml:"admin"`
-}
-
 type TemplatesConfig struct {
 	BaselinesDir string `yaml:"baselines_dir"`
 	RolesFile    string `yaml:"roles_file"`
 }
 
-type TransferConfig struct {
-	DefaultExportDir            string `yaml:"default_export_dir,omitempty"`
-	EnforceExportDirForNonAdmin *bool  `yaml:"enforce_export_dir_for_non_admin,omitempty"`
-	MinFreeDiskMB               uint64 `yaml:"min_free_disk_mb,omitempty"`
-	MaxDiskUsagePercent         int    `yaml:"max_disk_usage_percent,omitempty"`
+// LegacyVaultGuards 记录旧版 config.yaml 中已废弃但仍可能残留的 Vault 分组开关配置。
+type LegacyVaultGuards struct {
+	Reveal       *bool `yaml:"reveal"`
+	SecretMutate *bool `yaml:"secret_mutate"`
+	RemoteChange *bool `yaml:"remote_change"`
+	LocalAdmin   *bool `yaml:"local_admin"`
 }
 
-// EnforceExportDirEnabled 返回非管理员导出路径锁定是否启用（配置了默认导出目录时默认启用）。
-func (c *Config) EnforceExportDirEnabled() bool {
-	if c == nil || c.Transfer.EnforceExportDirForNonAdmin == nil {
-		return true
-	}
-	return *c.Transfer.EnforceExportDirForNonAdmin
+// LegacyRuntimeOverrides 保存从旧版 config.yaml 解析出的已迁移或已废弃运维配置，供启动一次性迁移与告警使用。
+type LegacyRuntimeOverrides struct {
+	DeprecatedKeys []string
+
+	TaskRetentionDays               *int
+	RequireVaultPassphraseForReveal *bool
+	VaultGuards                     *LegacyVaultGuards
+	RevealBurnSeconds               *int
+	MaxOnboardProbeAttempts         *int
+	QuickExportMaxRows              *int
+
+	DefaultExportDir            *string
+	EnforceExportDirForNonAdmin *bool
+	MinFreeDiskMB               *uint64
+	MaxDiskUsagePercent         *int
+
+	ViewerMaxThread   *int
+	ViewerMaxMem      *string
+	ViewerMaxFileSize *string
+
+	OperatorMaxThread   *int
+	OperatorMaxMem      *string
+	OperatorMaxFileSize *string
+
+	AdminMaxThread   *int
+	AdminMaxMem      *string
+	AdminMaxFileSize *string
 }
 
 type Config struct {
-	Env            string          `yaml:"env"`
-	Daemon         DaemonConfig    `yaml:"daemon"`
-	Security       SecurityConfig  `yaml:"security"`
-	OSRoleMapping  OSRoleMapping   `yaml:"os_role_mapping"`
-	TransferQuotas TransferQuotas  `yaml:"transfer_quotas"`
-	Transfer       TransferConfig  `yaml:"transfer,omitempty"`
-	Templates      TemplatesConfig `yaml:"templates"`
+	Env           string                  `yaml:"env"`
+	Daemon        DaemonConfig            `yaml:"daemon"`
+	Security      SecurityConfig          `yaml:"security"`
+	OSRoleMapping OSRoleMapping           `yaml:"os_role_mapping"`
+	Templates     TemplatesConfig         `yaml:"templates"`
+	Legacy        *LegacyRuntimeOverrides `yaml:"-"`
 }
 
-// ResolveDefaultExportDir returns the configured default export base directory
-// with {user} replaced by osUser, or "" when unset.
-func (c *Config) ResolveDefaultExportDir(osUser string) string {
-	if c == nil {
-		return ""
+type legacyRawQuota struct {
+	ForceWeakRead *bool   `yaml:"force_weak_read"`
+	MaxThread     *int    `yaml:"max_thread"`
+	MaxMem        *string `yaml:"max_mem"`
+	MaxFileSize   *string `yaml:"max_file_size"`
+}
+
+type legacyRawConfig struct {
+	Daemon *struct {
+		TaskRetentionDays *int `yaml:"task_retention_days"`
+	} `yaml:"daemon"`
+	Security *struct {
+		RequireVaultPassphraseForReveal *bool              `yaml:"require_vault_passphrase_for_reveal"`
+		VaultGuards                     *LegacyVaultGuards `yaml:"vault_guards"`
+		RevealBurnSeconds               *int               `yaml:"reveal_burn_seconds"`
+		MaxOnboardProbeAttempts         *int               `yaml:"max_onboard_probe_attempts"`
+		QuickExportMaxRows              *int               `yaml:"quick_export_max_rows"`
+	} `yaml:"security"`
+	Transfer *struct {
+		DefaultExportDir            *string `yaml:"default_export_dir"`
+		EnforceExportDirForNonAdmin *bool   `yaml:"enforce_export_dir_for_non_admin"`
+		MinFreeDiskMB               *uint64 `yaml:"min_free_disk_mb"`
+		MaxDiskUsagePercent         *int    `yaml:"max_disk_usage_percent"`
+	} `yaml:"transfer"`
+	TransferQuotas *struct {
+		Viewer   *legacyRawQuota `yaml:"viewer"`
+		Operator *legacyRawQuota `yaml:"operator"`
+		Admin    *legacyRawQuota `yaml:"admin"`
+	} `yaml:"transfer_quotas"`
+}
+
+func extractLegacyOverrides(data []byte) (*LegacyRuntimeOverrides, error) {
+	var raw legacyRawConfig
+	if err := yaml.Unmarshal(data, &raw); err != nil {
+		return nil, err
 	}
-	dir := strings.TrimSpace(c.Transfer.DefaultExportDir)
-	if dir == "" {
-		return ""
+	leg := &LegacyRuntimeOverrides{}
+	keySet := make(map[string]struct{})
+	addKey := func(k string) {
+		keySet[k] = struct{}{}
 	}
-	if strings.TrimSpace(osUser) != "" {
-		dir = strings.ReplaceAll(dir, "{user}", osUser)
+
+	if raw.Daemon != nil && raw.Daemon.TaskRetentionDays != nil {
+		leg.TaskRetentionDays = raw.Daemon.TaskRetentionDays
+		addKey("daemon.task_retention_days")
 	}
-	return filepath.Clean(dir)
+	if raw.Security != nil {
+		if raw.Security.RequireVaultPassphraseForReveal != nil {
+			leg.RequireVaultPassphraseForReveal = raw.Security.RequireVaultPassphraseForReveal
+			addKey("security.require_vault_passphrase_for_reveal")
+		}
+		if raw.Security.VaultGuards != nil {
+			vg := raw.Security.VaultGuards
+			hasVG := false
+			if vg.Reveal != nil {
+				addKey("security.vault_guards.reveal")
+				hasVG = true
+			}
+			if vg.SecretMutate != nil {
+				addKey("security.vault_guards.secret_mutate")
+				hasVG = true
+			}
+			if vg.RemoteChange != nil {
+				addKey("security.vault_guards.remote_change")
+				hasVG = true
+			}
+			if vg.LocalAdmin != nil {
+				addKey("security.vault_guards.local_admin")
+				hasVG = true
+			}
+			if hasVG {
+				leg.VaultGuards = vg
+			}
+		}
+		if raw.Security.RevealBurnSeconds != nil {
+			leg.RevealBurnSeconds = raw.Security.RevealBurnSeconds
+			addKey("security.reveal_burn_seconds")
+		}
+		if raw.Security.MaxOnboardProbeAttempts != nil {
+			leg.MaxOnboardProbeAttempts = raw.Security.MaxOnboardProbeAttempts
+			addKey("security.max_onboard_probe_attempts")
+		}
+		if raw.Security.QuickExportMaxRows != nil {
+			leg.QuickExportMaxRows = raw.Security.QuickExportMaxRows
+			addKey("security.quick_export_max_rows")
+		}
+	}
+	if raw.Transfer != nil {
+		if raw.Transfer.DefaultExportDir != nil {
+			leg.DefaultExportDir = raw.Transfer.DefaultExportDir
+			addKey("transfer.default_export_dir")
+		}
+		if raw.Transfer.EnforceExportDirForNonAdmin != nil {
+			leg.EnforceExportDirForNonAdmin = raw.Transfer.EnforceExportDirForNonAdmin
+			addKey("transfer.enforce_export_dir_for_non_admin")
+		}
+		if raw.Transfer.MinFreeDiskMB != nil {
+			leg.MinFreeDiskMB = raw.Transfer.MinFreeDiskMB
+			addKey("transfer.min_free_disk_mb")
+		}
+		if raw.Transfer.MaxDiskUsagePercent != nil {
+			leg.MaxDiskUsagePercent = raw.Transfer.MaxDiskUsagePercent
+			addKey("transfer.max_disk_usage_percent")
+		}
+	}
+	if raw.TransferQuotas != nil {
+		collectQuota := func(role string, q *legacyRawQuota, dstThread **int, dstMem, dstSize **string) {
+			if q == nil {
+				return
+			}
+			if q.ForceWeakRead != nil {
+				addKey("transfer_quotas." + role + ".force_weak_read")
+			}
+			if q.MaxThread != nil {
+				*dstThread = q.MaxThread
+				addKey("transfer_quotas." + role + ".max_thread")
+			}
+			if q.MaxMem != nil {
+				*dstMem = q.MaxMem
+				addKey("transfer_quotas." + role + ".max_mem")
+			}
+			if q.MaxFileSize != nil {
+				*dstSize = q.MaxFileSize
+				addKey("transfer_quotas." + role + ".max_file_size")
+			}
+		}
+		collectQuota("viewer", raw.TransferQuotas.Viewer, &leg.ViewerMaxThread, &leg.ViewerMaxMem, &leg.ViewerMaxFileSize)
+		collectQuota("operator", raw.TransferQuotas.Operator, &leg.OperatorMaxThread, &leg.OperatorMaxMem, &leg.OperatorMaxFileSize)
+		collectQuota("admin", raw.TransferQuotas.Admin, &leg.AdminMaxThread, &leg.AdminMaxMem, &leg.AdminMaxFileSize)
+	}
+
+	if len(keySet) == 0 {
+		return nil, nil
+	}
+	leg.DeprecatedKeys = make([]string, 0, len(keySet))
+	for k := range keySet {
+		leg.DeprecatedKeys = append(leg.DeprecatedKeys, k)
+	}
+	sort.Strings(leg.DeprecatedKeys)
+	return leg, nil
 }
 
 func DefaultConfig(env string) (*Config, error) {
@@ -125,34 +246,20 @@ func DefaultConfig(env string) (*Config, error) {
 	return &Config{
 		Env: env,
 		Daemon: DaemonConfig{
-			SocketPath:        "/run/obx/obxd.sock",
-			DBPath:            "/var/lib/obx/obx.db",
-			MasterKeyPath:     "/etc/obx/master.key",
-			RunnerUser:        "_obxrunner",
-			TaskWorkDir:       "/var/lib/obx/jobs",
-			TaskRetentionDays: 30,
+			SocketPath:    "/run/obx/obxd.sock",
+			DBPath:        "/var/lib/obx/obx.db",
+			MasterKeyPath: "/etc/obx/master.key",
+			RunnerUser:    "_obxrunner",
+			TaskWorkDir:   "/var/lib/obx/jobs",
 		},
 		Security: SecurityConfig{
-			RequireVaultPassphraseForReveal: true,
-			RevealBurnSeconds:               30,
-			AllowManualPwdForUnmanagedTest:  true,
-			MaxOnboardProbeAttempts:         3,
-			AllowOperatorLoadInProd:         false,
-			QuickExportMaxRows:              100000,
+			AllowManualPwdForUnmanagedTest: true,
+			AllowOperatorLoadInProd:        false,
 		},
 		OSRoleMapping: OSRoleMapping{
 			Admin:    RoleSubject{Users: []string{"root"}, Groups: []string{}},
 			Operator: RoleSubject{Users: operatorUsers, Groups: []string{}},
 			Viewer:   RoleSubject{Users: viewerUsers, Groups: []string{}},
-		},
-		TransferQuotas: TransferQuotas{
-			Viewer:   QuotaConfig{ForceWeakRead: true, MaxThread: 4, MaxMem: "2G", MaxFileSize: "2G"},
-			Operator: QuotaConfig{ForceWeakRead: false, MaxThread: 8, MaxMem: "4G", MaxFileSize: "10G"},
-			Admin:    QuotaConfig{ForceWeakRead: false, MaxThread: 16, MaxMem: "8G", MaxFileSize: "50G"},
-		},
-		Transfer: TransferConfig{
-			MinFreeDiskMB:       2048,
-			MaxDiskUsagePercent: 90,
 		},
 		Templates: TemplatesConfig{
 			BaselinesDir: "/etc/obx/templates/baselines",
@@ -173,18 +280,11 @@ func Load(path string) (*Config, error) {
 	if cfg.Env != EnvProd && cfg.Env != EnvTest {
 		return nil, fmt.Errorf("invalid env %q in %s: must be 'prod' or 'test'", cfg.Env, path)
 	}
-	if cfg.Security.RevealBurnSeconds <= 0 {
-		cfg.Security.RevealBurnSeconds = 30
+	leg, err := extractLegacyOverrides(data)
+	if err != nil {
+		return nil, fmt.Errorf("parse legacy config fields %s: %w", path, err)
 	}
-	if cfg.Security.MaxOnboardProbeAttempts <= 0 {
-		cfg.Security.MaxOnboardProbeAttempts = 3
-	}
-	if cfg.Security.QuickExportMaxRows <= 0 {
-		cfg.Security.QuickExportMaxRows = 100000
-	}
-	if cfg.Daemon.TaskRetentionDays == 0 {
-		cfg.Daemon.TaskRetentionDays = 30
-	}
+	cfg.Legacy = leg
 	return &cfg, nil
 }
 

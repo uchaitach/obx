@@ -27,19 +27,21 @@ type VaultGuards struct {
 
 // VaultPolicyInfo 表示当前生效的 Vault 密码门禁策略。
 type VaultPolicyInfo struct {
-	Enabled       bool        `json:"enabled"`
-	HasPassphrase bool        `json:"has_passphrase"`
-	Guards        VaultGuards `json:"guards"`
-	HasOverrides  bool        `json:"has_overrides"`
-	UpdatedAt     string      `json:"updated_at,omitempty"`
+	Enabled           bool        `json:"enabled"`
+	HasPassphrase     bool        `json:"has_passphrase"`
+	Guards            VaultGuards `json:"guards"`
+	RevealBurnSeconds int         `json:"reveal_burn_seconds"`
+	HasOverrides      bool        `json:"has_overrides"`
+	UpdatedAt         string      `json:"updated_at,omitempty"`
 }
 
-// VaultPolicyUpdateReq 用于在线更新 Vault 密码门禁开关、启停门禁或修改 Vault 口令。
+// VaultPolicyUpdateReq 用于在线更新 Vault 密码门禁开关、启停门禁、阅后即焚倒计时或修改 Vault 口令。
 type VaultPolicyUpdateReq struct {
-	Action         string       `json:"action"` // update_guards | enable | disable | change_passphrase
-	Guards         *VaultGuards `json:"guards,omitempty"`
-	NewPassphrase  string       `json:"new_passphrase,omitempty"`
-	ResetOverrides bool         `json:"reset_overrides,omitempty"`
+	Action            string       `json:"action"` // update_guards | enable | disable | change_passphrase | reset
+	Guards            *VaultGuards `json:"guards,omitempty"`
+	RevealBurnSeconds *int         `json:"reveal_burn_seconds,omitempty"`
+	NewPassphrase     string       `json:"new_passphrase,omitempty"`
+	ResetOverrides    bool         `json:"reset_overrides,omitempty"`
 }
 
 type SessionProfile struct {
@@ -1193,10 +1195,17 @@ type TransferPolicyInfo struct {
 	EnforceExportDirNonAdmin bool   `json:"enforce_export_dir_for_non_admin"`
 	MinFreeDiskMB            uint64 `json:"min_free_disk_mb"`
 	MaxDiskUsagePercent      int    `json:"max_disk_usage_percent"`
+	ViewerMaxThread          int    `json:"viewer_max_thread"`
+	OperatorMaxThread        int    `json:"operator_max_thread"`
+	AdminMaxThread           int    `json:"admin_max_thread"`
+	ViewerMaxMem             string `json:"viewer_max_mem"`
+	OperatorMaxMem           string `json:"operator_max_mem"`
+	AdminMaxMem              string `json:"admin_max_mem"`
 	ViewerMaxFileSize        string `json:"viewer_max_file_size"`
 	OperatorMaxFileSize      string `json:"operator_max_file_size"`
 	AdminMaxFileSize         string `json:"admin_max_file_size"`
 	QuickExportMaxRows       int    `json:"quick_export_max_rows"`
+	TaskRetentionDays        int    `json:"task_retention_days"`
 	HasOverrides             bool   `json:"has_overrides"`
 	UpdatedAt                string `json:"updated_at,omitempty"`
 }
@@ -1206,10 +1215,17 @@ type TransferPolicyUpdateReq struct {
 	EnforceExportDirNonAdmin *bool   `json:"enforce_export_dir_for_non_admin,omitempty"`
 	MinFreeDiskMB            *uint64 `json:"min_free_disk_mb,omitempty"`
 	MaxDiskUsagePercent      *int    `json:"max_disk_usage_percent,omitempty"`
+	ViewerMaxThread          *int    `json:"viewer_max_thread,omitempty"`
+	OperatorMaxThread        *int    `json:"operator_max_thread,omitempty"`
+	AdminMaxThread           *int    `json:"admin_max_thread,omitempty"`
+	ViewerMaxMem             *string `json:"viewer_max_mem,omitempty"`
+	OperatorMaxMem           *string `json:"operator_max_mem,omitempty"`
+	AdminMaxMem              *string `json:"admin_max_mem,omitempty"`
 	ViewerMaxFileSize        *string `json:"viewer_max_file_size,omitempty"`
 	OperatorMaxFileSize      *string `json:"operator_max_file_size,omitempty"`
 	AdminMaxFileSize         *string `json:"admin_max_file_size,omitempty"`
 	QuickExportMaxRows       *int    `json:"quick_export_max_rows,omitempty"`
+	TaskRetentionDays        *int    `json:"task_retention_days,omitempty"`
 }
 
 // --- 生产连接安全与性能护栏策略及熔断观测 ---
@@ -1225,6 +1241,7 @@ type GuardPolicyInfo struct {
 	AuthFailThresholdSys        int    `json:"auth_fail_threshold_sys"`
 	AuthFailThresholdTenant     int    `json:"auth_fail_threshold_tenant"`
 	AuthCooldownMinutes         int    `json:"auth_cooldown_minutes"`
+	MaxOnboardProbeAttempts     int    `json:"max_onboard_probe_attempts"`
 	InternalQueryTimeoutSeconds int    `json:"internal_query_timeout_seconds"`
 	ExecMaxRows                 int    `json:"exec_max_rows"`
 	PTYIdleTimeoutMinutes       int    `json:"pty_idle_timeout_minutes"`
@@ -1242,6 +1259,7 @@ type GuardPolicyUpdateReq struct {
 	AuthFailThresholdSys        *int `json:"auth_fail_threshold_sys,omitempty"`
 	AuthFailThresholdTenant     *int `json:"auth_fail_threshold_tenant,omitempty"`
 	AuthCooldownMinutes         *int `json:"auth_cooldown_minutes,omitempty"`
+	MaxOnboardProbeAttempts     *int `json:"max_onboard_probe_attempts,omitempty"`
 	InternalQueryTimeoutSeconds *int `json:"internal_query_timeout_seconds,omitempty"`
 	ExecMaxRows                 *int `json:"exec_max_rows,omitempty"`
 	PTYIdleTimeoutMinutes       *int `json:"pty_idle_timeout_minutes,omitempty"`
