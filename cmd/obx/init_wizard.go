@@ -547,6 +547,29 @@ func interactiveOCPSetupAndSync(ctx context.Context, cli *client.Client) error {
 	skOrPass = ""
 	fmt.Printf("  ✓ OCP 数据源 %s 已验证并加密保存\n", ocpName)
 
+	addAdmin, cancelled, err := askConfirm("是否现在配置独立的管理/建租户凭证?", "仅在发起建租户时需要；也可稍后在 obx ocp 编辑菜单补配", false)
+	if err != nil {
+		return err
+	}
+	if !cancelled && addAdmin {
+		aType, aAK, aSK, aCancelled, aErr := promptOCPCredentialFields("管理（建租户）", "ak_sk", "", false)
+		if aErr != nil {
+			return aErr
+		}
+		if !aCancelled {
+			if err := updateOCPSourceWithSkipPrompt(ctx, cli, ocpName, "配置 OCP 管理凭证 "+ocpName, protocol.OCPSourceUpdateReq{
+				AdminAuthType: &aType,
+				AdminAKOrUser: &aAK,
+				AdminSKOrPass: &aSK,
+			}); err != nil && !errors.Is(err, tui.ErrCancelled) {
+				fmt.Fprintf(os.Stderr, "  ⚠ 配置管理凭证未完成: %v（可稍后通过 obx ocp edit %s 补配）\n", err, ocpName)
+			} else if err == nil {
+				fmt.Printf("  ✓ OCP [%s] 管理凭证已保存\n", ocpName)
+			}
+			aSK = ""
+		}
+	}
+
 	return interactiveSyncOCPClusters(ctx, cli, ocpName, false)
 }
 

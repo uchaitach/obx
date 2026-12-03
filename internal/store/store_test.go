@@ -563,3 +563,112 @@ func TestGovernanceRuleListSortEnabledFirst(t *testing.T) {
 		t.Fatalf("disabled role rule #%d missing from ListAccountRoleRules", disabledRoleID)
 	}
 }
+
+func TestOCPSourceAdminMigrationUpdateAndRotate(t *testing.T) {
+	dir := t.TempDir()
+	dbPath := filepath.Join(dir, "ocp_legacy.db")
+
+	// 1. 构造不含 admin_* 列的旧版 ocp_sources 表与存量记录
+	st1, err := Open(dbPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	k1, _ := vault.GenerateMasterKey(filepath.Join(dir, "m1.key"))
+	v1, _ := vault.New(k1)
+	defer v1.Close()
+	qCT, qNonce, _ := v1.Encrypt([]byte("QuerySK#1"), vault.OCPSourceAAD("legacy-ocp"))
+
+	_, err = st1.db.Exec(`
+		DELETE FROM meta_kv WHERE k = ?;
+		DROP TABLE ocp_sources;
+		CREATE TABLE ocp_sources (
+			id              INTEGER PRIMARY KEY AUTOINCREMENT,
+			name            TEXT NOT NULL UNIQUE,
+			endpoint        TEXT NOT NULL,
+			auth_type       TEXT NOT NULL CHECK (auth_type IN ('ak_sk', 'basic')),
+			ak_or_user      TEXT NOT NULL,
+			sk_ciphertext   BLOB NOT NULL,
+			sk_nonce        BLOB NOT NULL,
+			insecure_tls    INTEGER NOT NULL DEFAULT 0,
+			enabled         INTEGER NOT NULL DEFAULT 1,
+			last_sync_at    DATETIME,
+			created_at      DATETIME NOT NULL DEFAULT CURRENT_TIMESTAMP
+		);
+	`, metaKeyMigrationOCPAdminCredsV1)
+	if err != nil {
+		t.Fatalf("setup legacy ocp_sources: %v", err)
+	}
+	if _, err := st1.db.Exec(
+		`INSERT INTO ocp_sources (name, endpoint, auth_type, ak_or_user, sk_ciphertext, sk_nonce) VALUES (?, ?, ?, ?, ?, ?)`,
+		"legacy-ocp", "http://10.0.0.10:8080", "ak_sk", "q-ak", qCT, qNonce,
+	); err != nil {
+		t.Fatalf("insert legacy row: %v", err)
+	}
+	_ = st1.Close()
+
+	// 2. 重开 Store 自动无损迁移，且二次重开不报错
+	st2, err := Open(dbPath)
+	if err != nil {
+		t.Fatalf("re-open migrated db failed: %v", err)
+	}
+	_ = st2.Close()
+	st3, err := Open(dbPath)
+	if err != nil {
+		t.Fatalf("second re-open failed: %v", err)
+	}
+	defer st3.Close()
+
+	rec, err := st3.GetOCPSourceByName("legacy-ocp")
+	if err != nil || rec == nil {
+		t.Fatalf("GetOCPSourceByName after migration failed: %+v err=%v", rec, err)
+	}
+	if rec.HasAdminCredential() || rec.AKOrUser != "q-ak" {
+		t.Fatalf("unexpected migrated ocp record: %+v", rec)
+	}
+
+	// 3. 配置独立管理凭证并验证 ListOCPSources 与 RotateMasterKey 双密文重加密
+	aCT, aNonce, _ := v1.Encrypt([]byte("AdminPass#1"), vault.OCPSourceAdminAAD("legacy-ocp"))
+	rec.AdminAuthType = "basic"
+	rec.AdminAKOrUser = "ocp_admin"
+	rec.AdminSKCiphertext = aCT
+	rec.AdminSKNonce = aNonce
+	if err := st3.UpdateOCPSource(*rec); err != nil {
+		t.Fatalf("UpdateOCPSource failed: %v", err)
+	}
+
+	list, err := st3.ListOCPSources()
+	if err != nil || len(list) != 1 || !list[0].AdminConfigured || list[0].AdminAuthType != "basic" || list[0].AdminAKOrUser != "ocp_admin" {
+		t.Fatalf("ListOCPSources unexpected: %+v err=%v", list, err)
+	}
+
+	k2, _ := vault.GenerateMasterKey(filepath.Join(dir, "m2.key"))
+	v2, _ := vault.New(k2)
+	defer v2.Close()
+	rotated, err := st3.RotateMasterKey(v1, v2)
+	if err != nil || rotated != 2 {
+		t.Fatalf("expected 2 rotated OCP secrets (query+admin), got %d err=%v", rotated, err)
+	}
+
+	recAfter, _ := st3.GetOCPSourceByName("legacy-ocp")
+	qPT, err := v2.Decrypt(recAfter.SKCiphertext, recAfter.SKNonce, vault.OCPSourceAAD("legacy-ocp"))
+	if err != nil || string(qPT) != "QuerySK#1" {
+		t.Fatalf("query secret decrypt after rotate failed: %q err=%v", qPT, err)
+	}
+	aPT, err := v2.Decrypt(recAfter.AdminSKCiphertext, recAfter.AdminSKNonce, vault.OCPSourceAdminAAD("legacy-ocp"))
+	if err != nil || string(aPT) != "AdminPass#1" {
+		t.Fatalf("admin secret decrypt after rotate failed: %q err=%v", aPT, err)
+	}
+
+	// 4. 清空管理凭证
+	recAfter.AdminAuthType = ""
+	recAfter.AdminAKOrUser = ""
+	recAfter.AdminSKCiphertext = nil
+	recAfter.AdminSKNonce = nil
+	if err := st3.UpdateOCPSource(*recAfter); err != nil {
+		t.Fatalf("clear admin failed: %v", err)
+	}
+	recCleared, _ := st3.GetOCPSourceByName("legacy-ocp")
+	if recCleared.HasAdminCredential() {
+		t.Fatalf("expected HasAdminCredential=false after clear")
+	}
+}

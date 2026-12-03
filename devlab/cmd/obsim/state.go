@@ -43,6 +43,10 @@ type SimState struct {
 	mu               sync.RWMutex
 	AK               string
 	SK               string
+	AdminAK          string
+	AdminSK          string
+	BasicROU         string
+	BasicROP         string
 	BasicU           string
 	BasicP           string
 	Clusters         map[string]*SimCluster // key: clusterName
@@ -63,6 +67,10 @@ func NewDefaultSimState(obproxyHost string, obproxyPort int) *SimState {
 	s := &SimState{
 		AK:         "lab-ak",
 		SK:         "lab-sk-secret",
+		AdminAK:    "lab-admin-ak",
+		AdminSK:    "lab-admin-sk-secret",
+		BasicROU:   "ro_user",
+		BasicROP:   "OcpRo#1",
 		BasicU:     "admin",
 		BasicP:     "OcpAdmin#1",
 		Clusters:   make(map[string]*SimCluster),

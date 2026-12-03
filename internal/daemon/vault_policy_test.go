@@ -236,6 +236,42 @@ func TestVaultPolicyProdAllFourGuardsAndPrecheck(t *testing.T) {
 		t.Fatalf("expected OCP API NOT called when vault passphrase missing")
 	}
 
+	// 首次补录管理凭证放行；修改已有管理凭证、清空管理凭证、修改 endpoint 均在调用 OCP API 之前拦截
+	admType := "basic"
+	admUser := "adm1"
+	admPass := "adm_pass_1"
+	if err := cli.UpdateOCPSource(ctx, "ocp1", protocol.OCPSourceUpdateReq{
+		AdminAuthType: &admType, AdminAKOrUser: &admUser, AdminSKOrPass: &admPass,
+	}); err != nil {
+		t.Fatalf("first-time admin credential config should pass without passphrase: %v", err)
+	}
+	callsAfterFirstAdmin := ocpCalls.Load()
+	admPass2 := "adm_pass_2"
+	err = cli.UpdateOCPSource(ctx, "ocp1", protocol.OCPSourceUpdateReq{
+		AdminAuthType: &admType, AdminAKOrUser: &admUser, AdminSKOrPass: &admPass2,
+	})
+	if !client.IsVaultPassphraseRequired(err) {
+		t.Fatalf("expected vault_passphrase_required on overwriting existing OCP admin cred, got %v", err)
+	}
+	if ocpCalls.Load() != callsAfterFirstAdmin {
+		t.Fatalf("expected OCP API NOT called when vault passphrase missing on admin overwrite")
+	}
+	err = cli.UpdateOCPSource(ctx, "ocp1", protocol.OCPSourceUpdateReq{ClearAdmin: true})
+	if !client.IsVaultPassphraseRequired(err) {
+		t.Fatalf("expected vault_passphrase_required on ClearAdmin, got %v", err)
+	}
+	diffEP := mockOCP.URL + "/v1"
+	err = cli.UpdateOCPSource(ctx, "ocp1", protocol.OCPSourceUpdateReq{Endpoint: &diffEP})
+	if !client.IsVaultPassphraseRequired(err) {
+		t.Fatalf("expected vault_passphrase_required on endpoint change, got %v", err)
+	}
+	if ocpCalls.Load() != callsAfterFirstAdmin {
+		t.Fatalf("expected OCP API NOT called when vault passphrase missing on endpoint change")
+	}
+	if err := cli.UpdateOCPSource(authCtx, "ocp1", protocol.OCPSourceUpdateReq{ClearAdmin: true}); err != nil {
+		t.Fatalf("ClearAdmin with vault passphrase should succeed: %v", err)
+	}
+
 	// key rotate / preset / probe pool 拦截
 	if _, err := cli.RotateKey(ctx); !client.IsVaultPassphraseRequired(err) {
 		t.Fatalf("expected vault_passphrase_required for key rotate, got %v", err)

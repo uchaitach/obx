@@ -8,17 +8,21 @@ CREATE TABLE IF NOT EXISTS meta_kv (
 );
 
 CREATE TABLE IF NOT EXISTS ocp_sources (
-    id              INTEGER PRIMARY KEY AUTOINCREMENT,
-    name            TEXT NOT NULL UNIQUE,
-    endpoint        TEXT NOT NULL,
-    auth_type       TEXT NOT NULL CHECK (auth_type IN ('ak_sk', 'basic')),
-    ak_or_user      TEXT NOT NULL,
-    sk_ciphertext   BLOB NOT NULL,
-    sk_nonce        BLOB NOT NULL,
-    insecure_tls    INTEGER NOT NULL DEFAULT 0,
-    enabled         INTEGER NOT NULL DEFAULT 1,
-    last_sync_at    DATETIME,
-    created_at      DATETIME NOT NULL DEFAULT CURRENT_TIMESTAMP
+    id                  INTEGER PRIMARY KEY AUTOINCREMENT,
+    name                TEXT NOT NULL UNIQUE,
+    endpoint            TEXT NOT NULL,
+    auth_type           TEXT NOT NULL CHECK (auth_type IN ('ak_sk', 'basic')),
+    ak_or_user          TEXT NOT NULL,
+    sk_ciphertext       BLOB NOT NULL,
+    sk_nonce            BLOB NOT NULL,
+    admin_auth_type     TEXT NOT NULL DEFAULT '' CHECK (admin_auth_type IN ('', 'ak_sk', 'basic')),
+    admin_ak_or_user    TEXT NOT NULL DEFAULT '',
+    admin_sk_ciphertext BLOB,
+    admin_sk_nonce      BLOB,
+    insecure_tls        INTEGER NOT NULL DEFAULT 0,
+    enabled             INTEGER NOT NULL DEFAULT 1,
+    last_sync_at        DATETIME,
+    created_at          DATETIME NOT NULL DEFAULT CURRENT_TIMESTAMP
 );
 
 CREATE TABLE IF NOT EXISTS clusters (

@@ -344,6 +344,16 @@ func (c *Client) UpsertOCPSource(ctx context.Context, req protocol.OCPSourceUpse
 	return c.doJSON(ctx, http.MethodPost, "/v1/ocp/sources", req, nil)
 }
 
+func (c *Client) UpdateOCPSource(ctx context.Context, name string, req protocol.OCPSourceUpdateReq) error {
+	return c.doJSON(ctx, http.MethodPut, "/v1/ocp/sources/"+url.PathEscape(name), req, nil)
+}
+
+func (c *Client) TestOCPSource(ctx context.Context, name string) (*protocol.OCPSourceTestResp, error) {
+	var out protocol.OCPSourceTestResp
+	err := c.doJSON(ctx, http.MethodPost, "/v1/ocp/sources/"+url.PathEscape(name)+"/test", nil, &out)
+	return &out, err
+}
+
 func (c *Client) DeleteOCPSource(ctx context.Context, name string) error {
 	return c.doJSON(ctx, http.MethodDelete, "/v1/ocp/sources/"+url.PathEscape(name), nil, nil)
 }

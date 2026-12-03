@@ -950,12 +950,12 @@ func runOCPInteractiveMenu(ctx context.Context, cli *client.Client) error {
 			opts = append(opts, tui.Option{
 				ID:      "ocp:" + s.Name,
 				Label:   s.Name,
-				Columns: []string{s.Name, s.Endpoint, s.AuthType, s.AKOrUser, ls},
+				Columns: []string{s.Name, s.Endpoint, s.AuthType + ":" + s.AKOrUser, formatOCPAdminSummary(s), ls},
 			})
 		}
 
 		subtitle := fmt.Sprintf("已配置 %d 个 OCP 数据源 - 选择进行操作或新增（Esc 返回）", len(sources))
-		headers := []string{"数据源名", "OCP 地址", "鉴权", "账号/AK", "最近同步"}
+		headers := []string{"数据源名", "OCP 地址", "查询凭证", "管理凭证", "最近同步"}
 		sel, err := tui.SelectTable("OCP 4.x 平台接入管理 (obx ocp)", subtitle, headers, opts, false)
 		if err != nil {
 			return err
@@ -974,29 +974,49 @@ func runOCPInteractiveMenu(ctx context.Context, cli *client.Client) error {
 			continue
 		}
 		ocpName := strings.TrimPrefix(sel.ID, "ocp:")
-		var current *protocol.OCPSourceInfo
-		for i := range sources {
-			if sources[i].Name == ocpName {
-				current = &sources[i]
-				break
-			}
-		}
-		if current != nil {
-			if err := runOCPDetailMenu(ctx, cli, *current); err != nil {
-				fmt.Fprintf(os.Stderr, "操作提示: %v\n", err)
-				pauseBeforeMenu()
-			}
+		if err := runOCPDetailMenu(ctx, cli, ocpName); err != nil {
+			fmt.Fprintf(os.Stderr, "操作提示: %v\n", err)
+			pauseBeforeMenu()
 		}
 	}
 }
 
-func runOCPDetailMenu(ctx context.Context, cli *client.Client, src protocol.OCPSourceInfo) error {
+func formatOCPAdminSummary(s protocol.OCPSourceInfo) string {
+	if !s.AdminConfigured {
+		return "未配置"
+	}
+	return s.AdminAuthType + ":" + s.AdminAKOrUser
+}
+
+func findOCPSourceByName(ctx context.Context, cli *client.Client, name string) (*protocol.OCPSourceInfo, error) {
+	sources, err := cli.ListOCPSources(ctx)
+	if err != nil {
+		return nil, err
+	}
+	for i := range sources {
+		if sources[i].Name == name {
+			return &sources[i], nil
+		}
+	}
+	return nil, fmt.Errorf("OCP 数据源 %q 不存在", name)
+}
+
+func runOCPDetailMenu(ctx context.Context, cli *client.Client, name string) error {
 	for {
-		subtitle := fmt.Sprintf("地址: %s | 鉴权: %s (%s)", src.Endpoint, src.AuthType, src.AKOrUser)
+		src, err := findOCPSourceByName(ctx, cli, name)
+		if err != nil {
+			return err
+		}
+		adminLabel := "未配置 (禁止建租户)"
+		if src.AdminConfigured {
+			adminLabel = fmt.Sprintf("%s(%s)", src.AdminAuthType, src.AdminAKOrUser)
+		}
+		subtitle := fmt.Sprintf("地址: %s | 查询: %s(%s) | 管理: %s", src.Endpoint, src.AuthType, src.AKOrUser, adminLabel)
 		opts := []tui.Option{
 			{ID: "sync", Label: "发现并勾选同步集群", Detail: "保留本地手工修改过的 OBProxy 地址"},
 			{ID: "sync_overwrite", Label: "同步集群并刷新接入地址", Detail: "用 OCP 最新 OBProxy 地址覆盖本地接入点 (--overwrite-endpoint)"},
-			{ID: "discover", Label: "测试连通性并预览 OCP 集群列表", Detail: "仅调用 OCP 接口预览，不写库"},
+			{ID: "edit", Label: "编辑数据源配置", Detail: "修改连接地址/TLS、查询凭证或配置/清空管理（建租户）凭证"},
+			{ID: "test", Label: "测试连通性并预览 OCP 集群列表", Detail: "分别校验查询凭证与管理凭证连通性（仅测试不写库）"},
 			{ID: "delete", Label: "删除本地 OCP 数据源配置", Detail: "仅删 OCP 连接配置，已同步的本地集群会保留"},
 		}
 		sel, err := tui.SelectOne(fmt.Sprintf("OCP 数据源 — %s", src.Name), subtitle, opts, false)
@@ -1020,19 +1040,18 @@ func runOCPDetailMenu(ctx context.Context, cli *client.Client, src protocol.OCPS
 				fmt.Fprintf(os.Stderr, "同步失败: %v\n", err)
 			}
 			pauseBeforeMenu()
-		case "discover":
-			discovered, err := cli.DiscoverOCPClusters(ctx, src.Name)
-			if err != nil {
-				fmt.Fprintf(os.Stderr, "OCP 连通性检查失败: %v\n", err)
+		case "edit":
+			if err := runOCPEditMenuByName(ctx, cli, src.Name); err != nil && !errors.Is(err, tui.ErrCancelled) {
+				fmt.Fprintf(os.Stderr, "编辑失败: %v\n", err)
+				pauseBeforeMenu()
+			}
+		case "test":
+			printCLITip("obx ocp test " + src.Name)
+			resp, terr := cli.TestOCPSource(ctx, src.Name)
+			if terr != nil {
+				fmt.Fprintf(os.Stderr, "OCP 连通性测试请求失败: %v\n", terr)
 			} else {
-				fmt.Printf("✓ OCP [%s] 连通正常，共发现 %d 个集群:\n", src.Name, len(discovered))
-				w := tabwriter.NewWriter(os.Stdout, 0, 2, 2, ' ', 0)
-				fmt.Fprintln(w, "OCP_ID\tCLUSTER\tOB_VERSION\tSTATUS\tTENANTS\tOBPROXY\tSOURCE")
-				for _, d := range discovered {
-					fmt.Fprintf(w, "%d\t%s\t%s\t%s\t%d\t%s:%d\t%s\n",
-						d.OCPClusterID, d.ClusterName, d.OBVersion, d.Status, d.TenantCount, d.OBProxyHost, d.OBProxyPort, d.EndpointSource)
-				}
-				_ = w.Flush()
+				printOCPTestReport(resp)
 			}
 			pauseBeforeMenu()
 		case "delete":
@@ -1050,6 +1069,232 @@ func runOCPDetailMenu(ctx context.Context, cli *client.Client, src protocol.OCPS
 				}
 			}
 		}
+	}
+}
+
+func runOCPEditMenuByName(ctx context.Context, cli *client.Client, name string) error {
+	for {
+		src, err := findOCPSourceByName(ctx, cli, name)
+		if err != nil {
+			return err
+		}
+		adminLabel := "未配置"
+		if src.AdminConfigured {
+			adminLabel = src.AdminAuthType + ":" + src.AdminAKOrUser
+		}
+		subtitle := fmt.Sprintf("地址: %s (TLS跳过:%t) | 查询: %s:%s | 管理: %s",
+			src.Endpoint, src.InsecureTLS, src.AuthType, src.AKOrUser, adminLabel)
+		opts := []tui.Option{
+			{ID: "conn", Label: "修改连接地址与 TLS 设置", Detail: fmt.Sprintf("当前: %s (insecure_tls=%t)", src.Endpoint, src.InsecureTLS)},
+			{ID: "query", Label: "修改查询（只读）凭证", Detail: fmt.Sprintf("当前: %s (%s)", src.AuthType, src.AKOrUser)},
+			{ID: "admin", Label: "配置 / 修改管理（建租户）凭证", Detail: "当前: " + adminLabel},
+		}
+		if src.AdminConfigured {
+			opts = append(opts, tui.Option{
+				ID:     "clear_admin",
+				Label:  "清空管理（建租户）凭证",
+				Detail: "移除独立管理凭证后，该数据源将禁止发起建租户操作",
+			})
+		}
+		sel, err := tui.SelectOne("编辑 OCP 数据源 — "+src.Name, subtitle, opts, false)
+		if err != nil || sel == nil {
+			return err
+		}
+
+		switch sel.ID {
+		case "conn":
+			ep, cancelled, ierr := askInput("输入 OCP 访问地址", "例如 http://10.0.0.10:8080", "必填，Esc 取消", src.Endpoint, validateNonEmpty("OCP 访问地址"))
+			if ierr != nil {
+				return ierr
+			}
+			if cancelled {
+				continue
+			}
+			insec := src.InsecureTLS
+			if strings.HasPrefix(strings.ToLower(ep), "https://") || src.InsecureTLS {
+				yes, c2, cerr := askConfirm("是否跳过 HTTPS 证书校验?", "使用自签证书时建议开启", src.InsecureTLS)
+				if cerr != nil {
+					return cerr
+				}
+				if c2 {
+					continue
+				}
+				insec = yes
+			}
+			req := protocol.OCPSourceUpdateReq{Endpoint: &ep, InsecureTLS: &insec}
+			if err := updateOCPSourceWithSkipPrompt(ctx, cli, src.Name, "更新 OCP 连接设置 "+src.Name, req); err != nil {
+				if !errors.Is(err, tui.ErrCancelled) {
+					fmt.Fprintf(os.Stderr, "更新失败: %v\n", err)
+					pauseBeforeMenu()
+				}
+				continue
+			}
+			fmt.Printf("✓ OCP [%s] 连接设置已更新\n", src.Name)
+			printCLITip(fmt.Sprintf("obx ocp edit %s --endpoint %s --insecure-tls=%t", src.Name, ep, insec))
+			pauseBeforeMenu()
+
+		case "query":
+			authType, ak, sk, cancelled, cerr := promptOCPCredentialFields("查询（只读）", src.AuthType, src.AKOrUser, true)
+			if cerr != nil {
+				return cerr
+			}
+			if cancelled {
+				continue
+			}
+			req := protocol.OCPSourceUpdateReq{AuthType: &authType, AKOrUser: &ak}
+			if sk != "" {
+				req.SKOrPass = &sk
+			}
+			if err := execWithVaultGuard(ctx, "更新 OCP 查询凭证 "+src.Name, func(gctx context.Context) error {
+				return cli.UpdateOCPSource(gctx, src.Name, req)
+			}); err != nil {
+				fmt.Fprintf(os.Stderr, "更新失败: %v\n", err)
+				pauseBeforeMenu()
+				continue
+			}
+			sk = ""
+			fmt.Printf("✓ OCP [%s] 查询凭证已更新\n", src.Name)
+			printCLITip(fmt.Sprintf("obx ocp edit %s --auth-type %s --ak-or-user %s", src.Name, authType, ak))
+			pauseBeforeMenu()
+
+		case "admin":
+			curAuth := src.AdminAuthType
+			if curAuth == "" {
+				curAuth = "ak_sk"
+			}
+			authType, ak, sk, cancelled, cerr := promptOCPCredentialFields("管理（建租户）", curAuth, src.AdminAKOrUser, src.AdminConfigured)
+			if cerr != nil {
+				return cerr
+			}
+			if cancelled {
+				continue
+			}
+			req := protocol.OCPSourceUpdateReq{AdminAuthType: &authType, AdminAKOrUser: &ak}
+			if sk != "" {
+				req.AdminSKOrPass = &sk
+			}
+			if err := updateOCPSourceWithSkipPrompt(ctx, cli, src.Name, "更新 OCP 管理凭证 "+src.Name, req); err != nil {
+				if !errors.Is(err, tui.ErrCancelled) {
+					fmt.Fprintf(os.Stderr, "更新失败: %v\n", err)
+					pauseBeforeMenu()
+				}
+				continue
+			}
+			sk = ""
+			fmt.Printf("✓ OCP [%s] 管理凭证已更新\n", src.Name)
+			printCLITip(fmt.Sprintf("obx ocp edit %s --admin-auth-type %s --admin-ak-or-user %s", src.Name, authType, ak))
+			pauseBeforeMenu()
+
+		case "clear_admin":
+			yes, cancelled, cerr := askConfirm("确认清空管理（建租户）凭证?", "清空后，关联此 OCP 的集群将禁止发起建租户操作", false)
+			if cerr != nil {
+				return cerr
+			}
+			if cancelled || !yes {
+				continue
+			}
+			if err := execWithVaultGuard(ctx, "清空 OCP 管理凭证 "+src.Name, func(gctx context.Context) error {
+				return cli.UpdateOCPSource(gctx, src.Name, protocol.OCPSourceUpdateReq{ClearAdmin: true})
+			}); err != nil {
+				fmt.Fprintf(os.Stderr, "清空失败: %v\n", err)
+				pauseBeforeMenu()
+				continue
+			}
+			fmt.Printf("✓ OCP [%s] 管理凭证已清空\n", src.Name)
+			printCLITip("obx ocp edit " + src.Name + " --clear-admin")
+			pauseBeforeMenu()
+		}
+	}
+}
+
+func promptOCPCredentialFields(roleLabel, defaultAuth, defaultAK string, allowKeepSecret bool) (authType, ak, sk string, cancelled bool, err error) {
+	opts := []tui.Option{
+		{ID: "ak_sk", Label: "AK/SK 签名鉴权 (推荐)", Detail: "使用 AccessKey 与 SecretKey"},
+		{ID: "basic", Label: "HTTP Basic 账号密码", Detail: "使用 OCP 平台用户名与密码"},
+	}
+	if defaultAuth == "basic" {
+		opts = []tui.Option{opts[1], opts[0]}
+	}
+	authSel, err := tui.SelectOne("选择"+roleLabel+"鉴权方式", "", opts, false)
+	if err != nil {
+		return "", "", "", false, err
+	}
+	if authSel == nil {
+		return "", "", "", true, nil
+	}
+	authType = authSel.ID
+	akTitle := "输入" + roleLabel + " AccessKey (AK)"
+	skTitle := "输入" + roleLabel + " SecretKey (SK)"
+	if authType == "basic" {
+		akTitle = "输入" + roleLabel + " OCP 用户名"
+		skTitle = "输入" + roleLabel + " OCP 密码"
+	}
+	ak, cancelled, err = askInput(akTitle, "", "必填，Esc 取消", defaultAK, validateNonEmpty("账号/AK"))
+	if err != nil || cancelled {
+		return "", "", "", cancelled, err
+	}
+
+	identityUnchanged := allowKeepSecret && defaultAK != "" && authType == defaultAuth && ak == defaultAK
+	skHint := "必填，Esc 取消"
+	if identityUnchanged {
+		skHint = "直接回车沿用原密文；按 Esc 取消"
+	}
+	for {
+		sk, cancelled, err = askPassword(skTitle, skHint)
+		if err != nil || cancelled {
+			return "", "", "", cancelled, err
+		}
+		if sk != "" || identityUnchanged {
+			break
+		}
+		fmt.Fprintln(os.Stderr, "  鉴权方式或账号已变更（或首次配置），必须输入新的 SecretKey / 密码")
+	}
+	return authType, ak, sk, false, nil
+}
+
+func updateOCPSourceWithSkipPrompt(ctx context.Context, cli *client.Client, name, opDesc string, req protocol.OCPSourceUpdateReq) error {
+	err := execWithVaultGuard(ctx, opDesc, func(gctx context.Context) error {
+		return cli.UpdateOCPSource(gctx, name, req)
+	})
+	if err != nil && strings.Contains(err.Error(), "OCP 管理凭证连通性校验失败") {
+		fmt.Fprintf(os.Stderr, "  ⚠ %v\n", err)
+		yes, cancelled, cerr := askConfirm("管理凭证连通性校验未通过，是否跳过校验强制保存?", "仅当该管理账号确无集群列表只读权限时选择跳过", false)
+		if cerr != nil {
+			return cerr
+		}
+		if cancelled || !yes {
+			return tui.ErrCancelled
+		}
+		req.SkipAdminVerify = true
+		return execWithVaultGuard(ctx, opDesc, func(gctx context.Context) error {
+			return cli.UpdateOCPSource(gctx, name, req)
+		})
+	}
+	return err
+}
+
+func printOCPTestReport(resp *protocol.OCPSourceTestResp) {
+	fmt.Printf("OCP 数据源 [%s] (%s) 连通性测试结果:\n", resp.Name, resp.Endpoint)
+	if resp.QueryOK {
+		fmt.Printf("  ✓ 查询凭证 [%s:%s]: 连通正常（发现 %d 个集群）\n", resp.QueryAuthType, resp.QueryAKOrUser, resp.ClusterCount)
+	} else {
+		fmt.Printf("  ✗ 查询凭证 [%s:%s]: 校验失败 — %s\n", resp.QueryAuthType, resp.QueryAKOrUser, resp.QueryError)
+	}
+	if !resp.AdminConfigured {
+		fmt.Printf("  - 管理凭证: 未配置（禁止发起建租户，可通过 obx ocp edit %s 补配）\n", resp.Name)
+	} else if resp.AdminOK {
+		fmt.Printf("  ✓ 管理凭证 [%s:%s]: 连通正常\n", resp.AdminAuthType, resp.AdminAKOrUser)
+	} else {
+		fmt.Printf("  ✗ 管理凭证 [%s:%s]: 校验失败 — %s\n", resp.AdminAuthType, resp.AdminAKOrUser, resp.AdminError)
+	}
+	if len(resp.Clusters) > 0 {
+		w := tabwriter.NewWriter(os.Stdout, 0, 2, 2, ' ', 0)
+		fmt.Fprintln(w, "OCP_ID\tCLUSTER\tOB_VERSION\tSTATUS\tTENANTS\tOBPROXY\tSOURCE")
+		for _, d := range resp.Clusters {
+			fmt.Fprintf(w, "%d\t%s\t%s\t%s\t%d\t%s:%d\t%s\n",
+				d.OCPClusterID, d.ClusterName, d.OBVersion, d.Status, d.TenantCount, d.OBProxyHost, d.OBProxyPort, d.EndpointSource)
+		}
+		_ = w.Flush()
 	}
 }
 

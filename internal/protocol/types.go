@@ -130,23 +130,59 @@ type ClusterProbeSysResp struct {
 }
 
 type OCPSourceUpsertReq struct {
-	Name        string `json:"name"`
-	Endpoint    string `json:"endpoint"`
-	AuthType    string `json:"auth_type"` // ak_sk | basic
-	AKOrUser    string `json:"ak_or_user"`
-	SKOrPass    string `json:"sk_or_pass"`
-	InsecureTLS bool   `json:"insecure_tls"`
+	Name            string `json:"name"`
+	Endpoint        string `json:"endpoint"`
+	AuthType        string `json:"auth_type"` // ak_sk | basic
+	AKOrUser        string `json:"ak_or_user"`
+	SKOrPass        string `json:"sk_or_pass"`
+	InsecureTLS     bool   `json:"insecure_tls"`
+	AdminAuthType   string `json:"admin_auth_type,omitempty"`   // ak_sk | basic
+	AdminAKOrUser   string `json:"admin_ak_or_user,omitempty"`
+	AdminSKOrPass   string `json:"admin_sk_or_pass,omitempty"`
+	SkipAdminVerify bool   `json:"skip_admin_verify,omitempty"`
+}
+
+type OCPSourceUpdateReq struct {
+	Endpoint        *string `json:"endpoint,omitempty"`
+	InsecureTLS     *bool   `json:"insecure_tls,omitempty"`
+	AuthType        *string `json:"auth_type,omitempty"`
+	AKOrUser        *string `json:"ak_or_user,omitempty"`
+	SKOrPass        *string `json:"sk_or_pass,omitempty"`
+	AdminAuthType   *string `json:"admin_auth_type,omitempty"`
+	AdminAKOrUser   *string `json:"admin_ak_or_user,omitempty"`
+	AdminSKOrPass   *string `json:"admin_sk_or_pass,omitempty"`
+	ClearAdmin      bool    `json:"clear_admin,omitempty"`
+	SkipAdminVerify bool    `json:"skip_admin_verify,omitempty"`
 }
 
 type OCPSourceInfo struct {
-	ID          int64      `json:"id"`
-	Name        string     `json:"name"`
-	Endpoint    string     `json:"endpoint"`
-	AuthType    string     `json:"auth_type"`
-	AKOrUser    string     `json:"ak_or_user"`
-	InsecureTLS bool       `json:"insecure_tls"`
-	Enabled     bool       `json:"enabled"`
-	LastSyncAt  *time.Time `json:"last_sync_at,omitempty"`
+	ID              int64      `json:"id"`
+	Name            string     `json:"name"`
+	Endpoint        string     `json:"endpoint"`
+	AuthType        string     `json:"auth_type"`
+	AKOrUser        string     `json:"ak_or_user"`
+	AdminConfigured bool       `json:"admin_configured"`
+	AdminAuthType   string     `json:"admin_auth_type,omitempty"`
+	AdminAKOrUser   string     `json:"admin_ak_or_user,omitempty"`
+	InsecureTLS     bool       `json:"insecure_tls"`
+	Enabled         bool       `json:"enabled"`
+	LastSyncAt      *time.Time `json:"last_sync_at,omitempty"`
+}
+
+type OCPSourceTestResp struct {
+	Name            string                 `json:"name"`
+	Endpoint        string                 `json:"endpoint"`
+	QueryOK         bool                   `json:"query_ok"`
+	QueryAuthType   string                 `json:"query_auth_type"`
+	QueryAKOrUser   string                 `json:"query_ak_or_user"`
+	QueryError      string                 `json:"query_error,omitempty"`
+	ClusterCount    int                    `json:"cluster_count"`
+	AdminConfigured bool                   `json:"admin_configured"`
+	AdminOK         bool                   `json:"admin_ok"`
+	AdminAuthType   string                 `json:"admin_auth_type,omitempty"`
+	AdminAKOrUser   string                 `json:"admin_ak_or_user,omitempty"`
+	AdminError      string                 `json:"admin_error,omitempty"`
+	Clusters        []OCPDiscoveredCluster `json:"clusters,omitempty"`
 }
 
 type OCPDiscoveredCluster struct {
@@ -568,6 +604,8 @@ type ProvisionMetaResp struct {
 	OBVersion          string                `json:"ob_version"`
 	SupportsLoadType   bool                  `json:"supports_load_type"` // true when OB >= 4.3
 	OCPClusterID       int64                 `json:"ocp_cluster_id"`
+	OCPSourceName      string                `json:"ocp_source_name,omitempty"`
+	OCPAdminConfigured bool                  `json:"ocp_admin_configured"`
 	Zones              []OCPZoneInfo         `json:"zones"`
 	PrimaryZoneOptions []PrimaryZoneOption   `json:"primary_zone_options"`
 	ZoneTenantCounts   map[string]int        `json:"zone_tenant_counts"`

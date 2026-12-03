@@ -152,6 +152,10 @@ func OCPSourceAAD(name string) string {
 	return fmt.Sprintf("ocp:%s", name)
 }
 
+func OCPSourceAdminAAD(name string) string {
+	return fmt.Sprintf("ocp_admin:%s", name)
+}
+
 func PresetAAD(name string) string {
 	return fmt.Sprintf("preset:%s", name)
 }

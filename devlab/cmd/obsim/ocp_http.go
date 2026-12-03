@@ -1,6 +1,7 @@
 package main
 
 import (
+	"context"
 	"crypto/hmac"
 	"crypto/sha1"
 	"encoding/base64"
@@ -36,22 +37,40 @@ func (s *SimState) NewHTTPHandler() http.Handler {
 	return mux
 }
 
+type ocpRoleCtxKey struct{}
+
 func (s *SimState) withOCPAuth(next http.HandlerFunc) http.HandlerFunc {
 	return func(w http.ResponseWriter, r *http.Request) {
 		authHdr := r.Header.Get("Authorization")
 		if strings.HasPrefix(authHdr, "Basic ") {
 			u, p, ok := r.BasicAuth()
-			if !ok || u != s.BasicU || p != s.BasicP {
-				writeJSONResp(w, http.StatusUnauthorized, map[string]any{"successful": false, "status": 401, "error": map[string]any{"code": 401, "message": "invalid basic auth"}})
+			if ok && u == s.BasicU && p == s.BasicP {
+				next(w, r.WithContext(context.WithValue(r.Context(), ocpRoleCtxKey{}, "admin")))
 				return
 			}
-			next(w, r)
+			if ok && u == s.BasicROU && p == s.BasicROP {
+				next(w, r.WithContext(context.WithValue(r.Context(), ocpRoleCtxKey{}, "readonly")))
+				return
+			}
+			writeJSONResp(w, http.StatusUnauthorized, map[string]any{"successful": false, "status": 401, "error": map[string]any{"code": 401, "message": "invalid basic auth"}})
 			return
 		}
 		if strings.HasPrefix(authHdr, "OCP-ACCESS-KEY-HMACSHA1 ") {
 			cred := strings.TrimPrefix(authHdr, "OCP-ACCESS-KEY-HMACSHA1 ")
 			parts := strings.SplitN(cred, ":", 2)
-			if len(parts) != 2 || parts[0] != s.AK {
+			if len(parts) != 2 {
+				writeJSONResp(w, http.StatusUnauthorized, map[string]any{"successful": false, "status": 401, "error": map[string]any{"code": 401, "message": "unknown access key"}})
+				return
+			}
+			var sk, role string
+			switch parts[0] {
+			case s.AK:
+				sk = s.SK
+				role = "readonly"
+			case s.AdminAK:
+				sk = s.AdminSK
+				role = "admin"
+			default:
 				writeJSONResp(w, http.StatusUnauthorized, map[string]any{"successful": false, "status": 401, "error": map[string]any{"code": 401, "message": "unknown access key"}})
 				return
 			}
@@ -65,14 +84,14 @@ func (s *SimState) withOCPAuth(next http.HandlerFunc) http.HandlerFunc {
 				"",
 				r.URL.Path + cq,
 			}, "\n")
-			mac := hmac.New(sha1.New, []byte(s.SK))
+			mac := hmac.New(sha1.New, []byte(sk))
 			_, _ = mac.Write([]byte(msg))
 			expectedSig := base64.StdEncoding.EncodeToString(mac.Sum(nil))
 			if parts[1] != expectedSig {
 				writeJSONResp(w, http.StatusUnauthorized, map[string]any{"successful": false, "status": 401, "error": map[string]any{"code": 401, "message": "HMAC-SHA1 signature mismatch"}})
 				return
 			}
-			next(w, r)
+			next(w, r.WithContext(context.WithValue(r.Context(), ocpRoleCtxKey{}, role)))
 			return
 		}
 		writeJSONResp(w, http.StatusUnauthorized, map[string]any{"successful": false, "status": 401, "error": map[string]any{"code": 401, "message": "missing Authorization header"}})
@@ -312,6 +331,15 @@ func (s *SimState) handleOCPClusterSubroute(w http.ResponseWriter, r *http.Reque
 }
 
 func (s *SimState) handleOCPCreateTenant(w http.ResponseWriter, r *http.Request, cid int64) {
+	role, _ := r.Context().Value(ocpRoleCtxKey{}).(string)
+	if role != "admin" {
+		writeJSONResp(w, http.StatusForbidden, map[string]any{
+			"successful": false,
+			"status":     403,
+			"error":      map[string]any{"code": 403, "message": "insufficient privileges: tenant admin required"},
+		})
+		return
+	}
 	var req struct {
 		Name         string `json:"name"`
 		Mode         string `json:"mode"`

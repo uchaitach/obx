@@ -136,6 +136,50 @@ cl_ep_over="$(docker exec obx-lab-prod obx --non-interactive cluster list | grep
 assert_contains "$cl_ep_over" "obsim:2883" "--overwrite-endpoint 必须用 OCP 地址覆盖本地接入点"
 pass "2.3 cluster set-endpoint 保护与 --overwrite-endpoint 覆盖验证通过"
 
+# 2.4 OCP 数据源编辑、双凭证连通测试与读写权限严格隔离
+test_q_only="$(docker exec obx-lab-prod obx --non-interactive ocp test lab-ocp)"
+assert_contains "$test_q_only" "查询凭证 [ak_sk:lab-ak]: 连通正常" "ocp test 应验证查询凭证连通"
+assert_contains "$test_q_only" "管理凭证: 未配置" "未配置管理凭证时 ocp test 应给出提示"
+
+docker exec obx-lab-prod obx --non-interactive ocp edit lab-ocp --insecure-tls=true >/dev/null
+docker exec obx-lab-prod obx --non-interactive ocp edit lab-ocp \
+  --auth-type basic --ak-or-user ro_user --sk-or-pass 'OcpRo#1' >/dev/null
+ocp_list_switched="$(docker exec obx-lab-prod obx --non-interactive ocp list)"
+assert_contains "$ocp_list_switched" "basic" "ocp edit 应支持切换查询鉴权方式"
+assert_contains "$ocp_list_switched" "ro_user" "ocp edit 应支持切换查询用户名"
+docker exec obx-lab-prod obx --non-interactive ocp edit lab-ocp \
+  --auth-type ak_sk --ak-or-user lab-ak --sk-or-pass lab-sk-secret >/dev/null
+
+if blk_create="$(docker exec obx-lab-prod obx --non-interactive tenant create \
+  --cluster aptv4 --name t_blk_test --system sys --mode mysql \
+  --unit-spec 4C16G --biz-users app_rw 2>&1)"; then
+  fail "未配置管理凭证时 tenant create 必须被严格拦截"
+fi
+assert_contains "$blk_create" "尚未配置独立的管理/建租户凭证" "拦截提示应明确引导配置管理凭证"
+
+# 将只读账号错配作管理凭证时，建租户应走管理凭证并在 OCP 侧返回 403
+docker exec obx-lab-prod obx --non-interactive ocp edit lab-ocp \
+  --admin-auth-type basic --admin-ak-or-user ro_user --admin-sk-or-pass 'OcpRo#1' >/dev/null
+if ro_create="$(docker exec obx-lab-prod obx --non-interactive tenant create \
+  --cluster aptv4 --name t_ro_403 --system sys --mode mysql \
+  --unit-spec 4C16G --biz-users app_rw 2>&1)"; then
+  fail "只读凭证作为管理凭证发起建租户时 OCP 必须拒绝 (403)"
+fi
+assert_contains "$ro_create" "403" "只读管理凭证建租户应返回 OCP 403"
+
+# 测试 --clear-admin 清空管理凭证，再配回独立高权管理凭证（查询 ak_sk + 管理 basic 跨方式隔离）
+docker exec obx-lab-prod obx --non-interactive ocp edit lab-ocp --clear-admin >/dev/null
+for box in obx-lab-prod obx-lab-test; do
+  docker exec "$box" obx --non-interactive ocp edit lab-ocp \
+    --admin-auth-type basic --admin-ak-or-user admin --admin-sk-or-pass 'OcpAdmin#1' >/dev/null
+done
+test_dual="$(docker exec obx-lab-prod obx --non-interactive ocp test lab-ocp)"
+assert_contains "$test_dual" "查询凭证 [ak_sk:lab-ak]: 连通正常" "双凭证配置后查询凭证应连通"
+assert_contains "$test_dual" "管理凭证 [basic:admin]: 连通正常" "双凭证配置后管理凭证应连通"
+ocp_list_dual="$(docker exec obx-lab-prod obx --non-interactive ocp list)"
+assert_contains "$ocp_list_dual" "basic:admin" "ocp list 应展示独立管理凭证"
+pass "2.4 OCP 增量编辑、双凭证 test 与只读/管理严格隔离验证通过"
+
 # 第 1 层 ocp_meta 忽略及取消忽略后恢复校验
 for box in obx-lab-prod obx-lab-test; do
   docker exec "$box" obx --non-interactive cluster delete ocp_meta --force --yes >/dev/null
@@ -729,6 +773,7 @@ pass "9.1 数据库化角色模板(按类预存密)、Excel/CSV 与 SQL/k=v 批�
 
 # 9.2 Primary Zone 双主 Zone 均衡推荐 + OB 4.2 MySQL (不传 workload 与 loadType) 完整建租户 + 双交付单安全边界
 meta_42="$(docker exec obx-lab-prod obuds GET '/v1/provision/meta?cluster=aptv4')"
+assert_contains "$meta_42" '"ocp_admin_configured":true' "provision meta 应标记管理凭证已配置"
 assert_contains "$meta_42" '"supports_load_type":false' "OB 4.2 集群不应启用 loadType"
 assert_contains "$meta_42" '"primary_zone":"zone2;zone1","recommended":true' "Primary Zone 应按 zone1/zone2 业务租户数均衡置顶推荐 zone2;zone1"
 

@@ -206,7 +206,7 @@ obtool/
 1. **权限与范围硬限制**：`obx secret reveal` 仅 `admin`（`root`）可调用；**严格单次仅允许查询 1 个租户下的 1 个账号**，接口层与 CLI 层均禁止批量解密或全库导出。
 2. **可配置的 4 组高危操作门禁（`obx secret policy`）**：在 `obx init` 或通过 `obx secret policy` 在线热配中，由 DBA 按需启用独立 Vault 密码（`Argon2id` 哈希存储）并配置以下 4 个高危功能域分组（`prod` 环境默认全部开启，`test` 环境默认仅开启分组 1）：
    - **分组 1（明文密码暴露 `reveal`）**：单账号明文密码解密（`secret reveal`）、历史重打交付单，以及新建租户/断点续跑当次完成后的明文安全交付单（同一操作流前序已校验过口令时不重复输入）。
-   - **分组 2（密钥与凭据变更 `secret_mutate`）**：在线轮换主密钥（`obx key rotate`）、预设密码增删改、探测密码池修改/清空，以及已有集群 `sys`、OCP SK、租户账号密码的覆盖或清空（首次纳管探测与未纳管账号首次补录不拦截）。
+   - **分组 2（密钥与凭据变更 `secret_mutate`）**：在线轮换主密钥（`obx key rotate`）、预设密码增删改、探测密码池修改/清空，以及已有集群 `sys`、OCP 查询/管理凭据（含已有管理凭据覆盖/清空与修改 OCP `endpoint`）、租户账号密码的覆盖或清空（首次纳管探测、未纳管账号首次补录与首次补配 OCP 管理凭证不拦截）。
    - **分组 3（远端集群与租户变更 `remote_change`）**：标准化建租户（`provision execute`）、部署断点续跑（`provision resume`）、基线一键修复（`baseline fix`）。
    - **分组 4（本地资产删除与策略变更 `local_admin`）**：下线/删除本地集群、租户、OCP 数据源记录及其关联密文，以及修改/重置导数与磁盘保护策略（`transfer_policy`）。
    - **策略管理底线与应急恢复**：门禁启用状态下，修改分组开关、修改或关闭 Vault 密码本身始终强制校验当前 Vault 密码；CLI 非交互场景通过 `--passphrase-stdin` 从标准输入读取口令（不提供明文命令行参数）。若遗忘密码，提供受控本机离线命令 `obx secret reset-passphrase`，强制要求先停止 `obxd` 服务并校验主机 `master.key`/`obx.db` 读写权限与手打确认词后重置，并写入 `vault.passphrase.reset` 高危审计日志。
@@ -225,7 +225,9 @@ obtool/
 为兼顾「已接入 OCP 的规范集群」与「未接入 OCP 的独立集群」，采用 **OCP 优先 + 直连兜底** 的混合资产引擎：
 
 1. **OCP OpenAPI 对接规范（基于 OCP V4.1+ / V4.5）**：
-   - **认证方式**：优先使用 **AK/SK 签名认证**（`Authorization: OCP-ACCESS-KEY-HMACSHA1 {AK}:{Signature}` + RFC1123 `Date`，严格按请求方法、Content-MD5、Content-Type、Date、Host、`x-ocp-headers`、URI+排序 Query 构造 `message` 计算 `HMAC-SHA1`），兼容 HTTP Basic 认证（AK/SK 加密存于 Vault）。
+   - **认证与读写双凭证隔离**：支持 **AK/SK 签名认证**（`Authorization: OCP-ACCESS-KEY-HMACSHA1 {AK}:{Signature}` + RFC1123 `Date`，严格按请求方法、Content-MD5、Content-Type、Date、Host、`x-ocp-headers`、URI+排序 Query 构造 `message` 计算 `HMAC-SHA1`）与 HTTP Basic 认证。每个 `ocp_sources` 数据源采用**双槽位凭证模型**，并允许两套凭证独立选择鉴权方式：
+     - **查询（只读）凭证（必填）**：使用独立 AAD `ocp:<name>` 加密存储于 Vault；用于集群与 OBProxy 发现同步、租户列表扫描，以及建租户前拓扑/租户分布/Unit 规格只读拉取。
+     - **管理（建租户）凭证（可选）**：使用独立 AAD `ocp_admin:<name>` 加密存储于 Vault；专用于发起建租户（`POST /api/v2/ob/clusters/{id}/tenants`）及轮询该建租户异步任务（`GET /api/v2/tasks/instances/{taskId}`）。执行**严格隔离拦截**——未配置管理凭证的数据源禁止发起建租户并引导通过 `obx ocp edit` 补配；保存管理凭证默认调 `GET /api/v2/ob/clusters` 验通，同时支持 `--skip-verify` 以兼容无集群列表只读权限的专用账号。
    - **流控与容错**：识别 `HTTP 429` 与 `RateLimit-Reset` 响应头做指数退避重试，常规元数据同步缓存至本地元库，避免高频请求打满 OCP 限流窗口。
    - **核心使用接口**：
      - 集群与版本/Zone 拓扑发现：`GET /api/v2/ob/clusters`、`GET /api/v2/ob/clusters/{id}`
@@ -241,7 +243,7 @@ obtool/
 ### 4.2 租户标准化部署（新建租户，仅 `admin`）
 
 #### 4.2.1 标准化部署流水线（选择为主、两阶段容错）
-1. **选择目标集群（仅 OCP 纳管集群）**：从已关联 OCP 的集群中选取目标集群，自动识别 OB 版本，并**实时调用 OCP API 拉取集群 Zone 拓扑、副本形态与可用 Unit 规格列表**。
+1. **选择目标集群（仅 OCP 纳管集群）**：从已关联 OCP 的集群中选取目标集群（需关联数据源已配置独立管理/建租户凭证），自动识别 OB 版本，并**实时调用 OCP 查询凭证 API 拉取集群 Zone 拓扑、副本形态与可用 Unit 规格列表**。
 2. **选择资源与基础规范（尽量免手输）**：
    - **Zone 副本形态**：跟随目标集群的 Zone 分布自动确定，无需逐 Zone 手工配置；
    - **Unit 数量**：默认固定 `1`（当前不展开 `unit_num > 1`）；
@@ -476,19 +478,23 @@ CREATE TABLE IF NOT EXISTS meta_kv (
     updated_at  DATETIME NOT NULL DEFAULT CURRENT_TIMESTAMP
 );
 
--- 2. OCP 数据源配置
+-- 2. OCP 数据源配置（含独立查询凭证与可选管理/建租户凭证）
 CREATE TABLE IF NOT EXISTS ocp_sources (
-    id              INTEGER PRIMARY KEY AUTOINCREMENT,
-    name            TEXT NOT NULL UNIQUE,
-    endpoint        TEXT NOT NULL,
-    auth_type       TEXT NOT NULL CHECK (auth_type IN ('ak_sk', 'basic')),
-    ak_or_user      TEXT NOT NULL,
-    sk_ciphertext   BLOB NOT NULL,
-    sk_nonce        BLOB NOT NULL,
-    insecure_tls    INTEGER NOT NULL DEFAULT 0,
-    enabled         INTEGER NOT NULL DEFAULT 1,
-    last_sync_at    DATETIME,
-    created_at      DATETIME NOT NULL DEFAULT CURRENT_TIMESTAMP
+    id                  INTEGER PRIMARY KEY AUTOINCREMENT,
+    name                TEXT NOT NULL UNIQUE,
+    endpoint            TEXT NOT NULL,
+    auth_type           TEXT NOT NULL CHECK (auth_type IN ('ak_sk', 'basic')),
+    ak_or_user          TEXT NOT NULL,
+    sk_ciphertext       BLOB NOT NULL,
+    sk_nonce            BLOB NOT NULL,
+    admin_auth_type     TEXT NOT NULL DEFAULT '' CHECK (admin_auth_type IN ('', 'ak_sk', 'basic')),
+    admin_ak_or_user    TEXT NOT NULL DEFAULT '',
+    admin_sk_ciphertext BLOB,
+    admin_sk_nonce      BLOB,
+    insecure_tls        INTEGER NOT NULL DEFAULT 0,
+    enabled             INTEGER NOT NULL DEFAULT 1,
+    last_sync_at        DATETIME,
+    created_at          DATETIME NOT NULL DEFAULT CURRENT_TIMESTAMP
 );
 
 -- 3. OB 集群元数据
@@ -768,7 +774,7 @@ CREATE TABLE IF NOT EXISTS account_role_rules (
 | `obx template [roles \| validate]` | 工具内定制数据库化角色模板（含按类预存密码绑定），与初始化配置文件零明文校验 | `admin` |
 | `obx secret [reveal \| preset \| policy \| reset-passphrase]` | 无参进入凭据交互菜单；`reveal` 单账号阅后即焚查密；`preset` 管理 `vault_preset`；`policy` 在线配置 Vault 门禁分组与改密；`reset-passphrase` 停服离线应急重置 | `admin` |
 | `obx key [rotate]` | 主密钥在线重加密轮换 | `admin` |
-| `obx ocp [add \| sync \| list \| delete]` | 无参进入 OCP 数据源列表交互菜单；管理 OCP 4.x 接入与集群勾选同步 | `admin` |
+| `obx ocp [add \| edit \| test \| sync \| list \| delete]` | 无参进入 OCP 数据源列表交互菜单；支持增量编辑地址/TLS与读写双凭证、双凭证连通性测试及集群勾选同步 | `admin` |
 | `obx cluster [add \| list \| set-endpoint \| set-sys \| probe-sys \| delete]` | 无参进入集群资源列表交互菜单；支持 `sys` 凭证纳管、接入点覆盖与本地安全下线（`--force` 级联清理本地记录，绝不动远端 OB） | `admin` |
 | `obx tool [register \| list \| check]` | 无参进入工具注册表交互菜单；注册与体检多版本 `ob-loader-dumper` 与 `obclient` | `admin` |
 | `obx transfer-policy [show \| set \| reset]` | 在线查看与热更新默认导出目录、非管理员路径锁定、磁盘水位红线与角色体积上限（免重启 `obxd`） | `show` 全角色；`set`/`reset` 仅 `admin` |

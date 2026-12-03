@@ -1319,7 +1319,8 @@ func buildOCPCmd() *cobra.Command {
 	}
 
 	var name, endpoint, authType, akOrUser, skOrPass string
-	var insecureTLS, noSync bool
+	var adminAuthType, adminAKOrUser, adminSKOrPass string
+	var insecureTLS, noSync, skipAdminVerify bool
 	addCmd := &cobra.Command{
 		Use:   "add",
 		Short: "接入 OCP 4.x 数据源并交互同步集群（支持交互引导或全参数模式）",
@@ -1333,21 +1334,31 @@ func buildOCPCmd() *cobra.Command {
 				return fmt.Errorf("--name, --endpoint, --ak-or-user 必填（或无参运行进入交互引导）")
 			}
 			if skOrPass == "" && term.IsTerminal(int(os.Stdin.Fd())) && !flagNonInteractive {
-				p, err := promptHidden("输入 OCP SecretKey / 密码: ")
+				p, err := promptHidden("输入 OCP 查询 SecretKey / 密码: ")
 				if err != nil {
 					return err
 				}
 				skOrPass = p
 			}
+			if adminAKOrUser != "" && adminSKOrPass == "" && term.IsTerminal(int(os.Stdin.Fd())) && !flagNonInteractive {
+				p, err := promptHidden("输入 OCP 管理 SecretKey / 密码: ")
+				if err != nil {
+					return err
+				}
+				adminSKOrPass = p
+			}
 			if err := execWithVaultGuard(ctx, "保存 OCP 数据源 "+name, func(gctx context.Context) error {
 				return cli.UpsertOCPSource(gctx, protocol.OCPSourceUpsertReq{
 					Name: name, Endpoint: endpoint, AuthType: authType,
 					AKOrUser: akOrUser, SKOrPass: skOrPass, InsecureTLS: insecureTLS,
+					AdminAuthType: adminAuthType, AdminAKOrUser: adminAKOrUser,
+					AdminSKOrPass: adminSKOrPass, SkipAdminVerify: skipAdminVerify,
 				})
 			}); err != nil {
 				return err
 			}
 			skOrPass = ""
+			adminSKOrPass = ""
 			fmt.Printf("OCP 数据源 %s 已验证并保存\n", name)
 			if !noSync && term.IsTerminal(int(os.Stdin.Fd())) && !flagNonInteractive {
 				return interactiveSyncOCPClusters(ctx, cli, name, false)
@@ -1357,12 +1368,17 @@ func buildOCPCmd() *cobra.Command {
 	}
 	addCmd.Flags().StringVar(&name, "name", "default-ocp", "数据源名称")
 	addCmd.Flags().StringVar(&endpoint, "endpoint", "", "OCP URL (如 http://10.0.0.10:8080)")
-	addCmd.Flags().StringVar(&authType, "auth-type", "ak_sk", "鉴权类型 (ak_sk | basic)")
-	addCmd.Flags().StringVar(&akOrUser, "ak-or-user", "", "AccessKey 或 OCP 用户名")
-	addCmd.Flags().StringVar(&skOrPass, "sk-or-pass", "", "SecretKey 或 OCP 密码")
+	addCmd.Flags().StringVar(&authType, "auth-type", "ak_sk", "查询凭证鉴权类型 (ak_sk | basic)")
+	addCmd.Flags().StringVar(&akOrUser, "ak-or-user", "", "查询凭证 AccessKey 或 OCP 用户名")
+	addCmd.Flags().StringVar(&skOrPass, "sk-or-pass", "", "查询凭证 SecretKey 或 OCP 密码")
+	addCmd.Flags().StringVar(&adminAuthType, "admin-auth-type", "", "管理凭证鉴权类型 (ak_sk | basic，可选，用于建租户)")
+	addCmd.Flags().StringVar(&adminAKOrUser, "admin-ak-or-user", "", "管理凭证 AccessKey 或 OCP 用户名（可选，用于建租户）")
+	addCmd.Flags().StringVar(&adminSKOrPass, "admin-sk-or-pass", "", "管理凭证 SecretKey 或 OCP 密码")
 	addCmd.Flags().BoolVar(&insecureTLS, "insecure-tls", false, "跳过 HTTPS 证书校验")
+	addCmd.Flags().BoolVar(&skipAdminVerify, "skip-admin-verify", false, "跳过管理凭证集群列表连通性校验")
 	addCmd.Flags().BoolVar(&noSync, "no-sync", false, "仅保存数据源，暂不同步集群")
 	_ = addCmd.Flags().MarkHidden("sk-or-pass")
+	_ = addCmd.Flags().MarkHidden("admin-sk-or-pass")
 
 	listCmd := &cobra.Command{
 		Use:   "list",
@@ -1373,15 +1389,137 @@ func buildOCPCmd() *cobra.Command {
 				return err
 			}
 			w := tabwriter.NewWriter(os.Stdout, 0, 2, 2, ' ', 0)
-			fmt.Fprintln(w, "NAME\tENDPOINT\tAUTH_TYPE\tAK_OR_USER\tLAST_SYNC")
+			fmt.Fprintln(w, "NAME\tENDPOINT\tAUTH_TYPE\tAK_OR_USER\tADMIN_CRED\tLAST_SYNC")
 			for _, o := range list {
 				ls := "-"
 				if o.LastSyncAt != nil {
 					ls = o.LastSyncAt.Format("2006-01-02 15:04:05")
 				}
-				fmt.Fprintf(w, "%s\t%s\t%s\t%s\t%s\n", o.Name, o.Endpoint, o.AuthType, o.AKOrUser, ls)
+				adm := "-"
+				if o.AdminConfigured {
+					adm = o.AdminAuthType + ":" + o.AdminAKOrUser
+				}
+				fmt.Fprintf(w, "%s\t%s\t%s\t%s\t%s\t%s\n", o.Name, o.Endpoint, o.AuthType, o.AKOrUser, adm, ls)
 			}
 			return w.Flush()
+		},
+	}
+
+	var edEndpoint, edAuthType, edAK, edSK string
+	var edAdminAuthType, edAdminAK, edAdminSK string
+	var edInsecureTLS, edClearAdmin, edSkipVerify bool
+	editCmd := &cobra.Command{
+		Use:   "edit <ocp_name>",
+		Short: "编辑已有 OCP 数据源（修改地址/TLS、查询凭证或配置/清空管理凭证）",
+		Args:  cobra.ExactArgs(1),
+		RunE: func(cmd *cobra.Command, args []string) error {
+			ctx := context.Background()
+			cli := newClient()
+			ocpName := args[0]
+
+			hasFlag := false
+			for _, fn := range []string{
+				"endpoint", "insecure-tls",
+				"auth-type", "ak-or-user", "sk-or-pass",
+				"admin-auth-type", "admin-ak-or-user", "admin-sk-or-pass",
+				"clear-admin",
+			} {
+				if cmd.Flags().Changed(fn) {
+					hasFlag = true
+					break
+				}
+			}
+			if !hasFlag {
+				if isInteractiveTTY() {
+					return runOCPEditMenuByName(ctx, cli, ocpName)
+				}
+				return fmt.Errorf("请至少指定一项修改参数（如 --endpoint / --auth-type / --admin-ak-or-user / --clear-admin）")
+			}
+
+			var req protocol.OCPSourceUpdateReq
+			req.ClearAdmin = edClearAdmin
+			req.SkipAdminVerify = edSkipVerify
+			if cmd.Flags().Changed("endpoint") {
+				req.Endpoint = &edEndpoint
+			}
+			if cmd.Flags().Changed("insecure-tls") {
+				req.InsecureTLS = &edInsecureTLS
+			}
+			if cmd.Flags().Changed("auth-type") {
+				req.AuthType = &edAuthType
+			}
+			if cmd.Flags().Changed("ak-or-user") {
+				req.AKOrUser = &edAK
+			}
+			if cmd.Flags().Changed("sk-or-pass") {
+				req.SKOrPass = &edSK
+			} else if (cmd.Flags().Changed("auth-type") || cmd.Flags().Changed("ak-or-user")) && isInteractiveTTY() {
+				p, err := promptHidden("输入新的查询 SecretKey / 密码: ")
+				if err != nil {
+					return err
+				}
+				edSK = p
+				req.SKOrPass = &edSK
+			}
+
+			if cmd.Flags().Changed("admin-auth-type") {
+				req.AdminAuthType = &edAdminAuthType
+			}
+			if cmd.Flags().Changed("admin-ak-or-user") {
+				req.AdminAKOrUser = &edAdminAK
+			}
+			if cmd.Flags().Changed("admin-sk-or-pass") {
+				req.AdminSKOrPass = &edAdminSK
+			} else if !edClearAdmin && (cmd.Flags().Changed("admin-auth-type") || cmd.Flags().Changed("admin-ak-or-user")) && isInteractiveTTY() {
+				p, err := promptHidden("输入管理 SecretKey / 密码: ")
+				if err != nil {
+					return err
+				}
+				edAdminSK = p
+				req.AdminSKOrPass = &edAdminSK
+			}
+
+			if err := execWithVaultGuard(ctx, "更新 OCP 数据源 "+ocpName, func(gctx context.Context) error {
+				return cli.UpdateOCPSource(gctx, ocpName, req)
+			}); err != nil {
+				return err
+			}
+			edSK = ""
+			edAdminSK = ""
+			fmt.Printf("✓ OCP 数据源 %s 配置已更新\n", ocpName)
+			return nil
+		},
+	}
+	editCmd.Flags().StringVar(&edEndpoint, "endpoint", "", "更新 OCP URL")
+	editCmd.Flags().BoolVar(&edInsecureTLS, "insecure-tls", false, "跳过 HTTPS 证书校验")
+	editCmd.Flags().StringVar(&edAuthType, "auth-type", "", "查询凭证鉴权类型 (ak_sk | basic)")
+	editCmd.Flags().StringVar(&edAK, "ak-or-user", "", "查询凭证 AccessKey 或 OCP 用户名")
+	editCmd.Flags().StringVar(&edSK, "sk-or-pass", "", "查询凭证 SecretKey 或 OCP 密码")
+	editCmd.Flags().StringVar(&edAdminAuthType, "admin-auth-type", "", "管理凭证鉴权类型 (ak_sk | basic)")
+	editCmd.Flags().StringVar(&edAdminAK, "admin-ak-or-user", "", "管理凭证 AccessKey 或 OCP 用户名")
+	editCmd.Flags().StringVar(&edAdminSK, "admin-sk-or-pass", "", "管理凭证 SecretKey 或 OCP 密码")
+	editCmd.Flags().BoolVar(&edClearAdmin, "clear-admin", false, "清空管理（建租户）凭证")
+	editCmd.Flags().BoolVar(&edSkipVerify, "skip-verify", false, "跳过管理凭证集群列表连通性校验")
+	_ = editCmd.Flags().MarkHidden("sk-or-pass")
+	_ = editCmd.Flags().MarkHidden("admin-sk-or-pass")
+
+	testCmd := &cobra.Command{
+		Use:   "test <ocp_name>",
+		Short: "分别测试 OCP 查询凭证与管理凭证连通性并预览集群列表",
+		Args:  cobra.ExactArgs(1),
+		RunE: func(cmd *cobra.Command, args []string) error {
+			resp, err := newClient().TestOCPSource(context.Background(), args[0])
+			if err != nil {
+				return err
+			}
+			printOCPTestReport(resp)
+			if !resp.QueryOK {
+				return fmt.Errorf("OCP 查询凭证连通性测试失败: %s", resp.QueryError)
+			}
+			if resp.AdminConfigured && !resp.AdminOK {
+				return fmt.Errorf("OCP 管理凭证连通性测试失败: %s", resp.AdminError)
+			}
+			return nil
 		},
 	}
 
@@ -1431,7 +1569,7 @@ func buildOCPCmd() *cobra.Command {
 	}
 	delCmd.Flags().BoolVarP(&ocpDelYes, "yes", "y", false, "跳过名称二次确认")
 
-	ocpCmd.AddCommand(addCmd, listCmd, syncCmd, delCmd)
+	ocpCmd.AddCommand(addCmd, editCmd, testCmd, listCmd, syncCmd, delCmd)
 	return ocpCmd
 }
 

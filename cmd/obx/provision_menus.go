@@ -125,6 +125,9 @@ func runProvisionWizard(ctx context.Context, cli *client.Client, prof *protocol.
 	if err != nil {
 		return err
 	}
+	if !meta.OCPAdminConfigured {
+		return fmt.Errorf("OCP 数据源 %q 尚未配置独立的管理/建租户凭证，无法发起建租户（请先执行 obx ocp edit %s 或在 obx ocp 编辑菜单配置管理凭证）", meta.OCPSourceName, meta.OCPSourceName)
+	}
 
 	req := protocol.ProvisionReq{
 		ClusterName: clusterName,

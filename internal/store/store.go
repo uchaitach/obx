@@ -21,6 +21,7 @@ const (
 	MetaKeyVaultPolicyOverride           = "vault_guard_policy_override"
 	metaKeyMigrationProvisionAbandonedV1 = "schema_migration_provision_jobs_abandoned_v1"
 	metaKeyMigrationBaselineModelV2      = "schema_migration_baseline_model_v2"
+	metaKeyMigrationOCPAdminCredsV1      = "schema_migration_ocp_admin_creds_v1"
 	metaKeySeedRoleTemplatesV1           = "seed_role_templates_v1"
 	metaKeySeedBaselinesV1               = "seed_baseline_profiles_v1"
 )
@@ -106,7 +107,49 @@ func migrateSchema(db *sql.DB) error {
 	if err := migrateBaselineModelV2(db); err != nil {
 		return err
 	}
+	if err := migrateOCPAdminCredsV1(db); err != nil {
+		return err
+	}
 	return nil
+}
+
+// migrateOCPAdminCredsV1 为存量数据库一次性向 ocp_sources 补齐独立管理凭证列。
+func migrateOCPAdminCredsV1(db *sql.DB) error {
+	var done string
+	err := db.QueryRow(`SELECT v FROM meta_kv WHERE k = ?`, metaKeyMigrationOCPAdminCredsV1).Scan(&done)
+	if err == nil && done != "" {
+		return nil
+	}
+	if err != nil && !errors.Is(err, sql.ErrNoRows) {
+		return fmt.Errorf("check migration %s: %w", metaKeyMigrationOCPAdminCredsV1, err)
+	}
+
+	ocpCols, err := tableColumns(db, "ocp_sources")
+	if err != nil {
+		return err
+	}
+	additions := []struct {
+		col string
+		ddl string
+	}{
+		{"admin_auth_type", `ALTER TABLE ocp_sources ADD COLUMN admin_auth_type TEXT NOT NULL DEFAULT '' CHECK (admin_auth_type IN ('', 'ak_sk', 'basic'))`},
+		{"admin_ak_or_user", `ALTER TABLE ocp_sources ADD COLUMN admin_ak_or_user TEXT NOT NULL DEFAULT ''`},
+		{"admin_sk_ciphertext", `ALTER TABLE ocp_sources ADD COLUMN admin_sk_ciphertext BLOB`},
+		{"admin_sk_nonce", `ALTER TABLE ocp_sources ADD COLUMN admin_sk_nonce BLOB`},
+	}
+	for _, a := range additions {
+		if !ocpCols[a.col] {
+			if _, err := db.Exec(a.ddl); err != nil {
+				return fmt.Errorf("add column ocp_sources.%s: %w", a.col, err)
+			}
+		}
+	}
+
+	_, err = db.Exec(`
+		INSERT INTO meta_kv (k, v, updated_at) VALUES (?, 'done', CURRENT_TIMESTAMP)
+		ON CONFLICT(k) DO UPDATE SET v = excluded.v, updated_at = CURRENT_TIMESTAMP
+	`, metaKeyMigrationOCPAdminCredsV1)
+	return err
 }
 
 // migrateProvisionJobsAbandonedStage 为存量数据库一次性升级 provision_jobs.stage 约束，支持 'abandoned' 终态。
@@ -512,16 +555,24 @@ func (s *Store) ResetVaultPolicyOverride() error {
 }
 
 type OCPSourceRecord struct {
-	ID           int64
-	Name         string
-	Endpoint     string
-	AuthType     string
-	AKOrUser     string
-	SKCiphertext []byte
-	SKNonce      []byte
-	InsecureTLS  bool
-	Enabled      bool
-	LastSyncAt   *time.Time
+	ID                int64
+	Name              string
+	Endpoint          string
+	AuthType          string
+	AKOrUser          string
+	SKCiphertext      []byte
+	SKNonce           []byte
+	AdminAuthType     string
+	AdminAKOrUser     string
+	AdminSKCiphertext []byte
+	AdminSKNonce      []byte
+	InsecureTLS       bool
+	Enabled           bool
+	LastSyncAt        *time.Time
+}
+
+func (o *OCPSourceRecord) HasAdminCredential() bool {
+	return o != nil && o.AdminAKOrUser != "" && len(o.AdminSKCiphertext) > 0 && len(o.AdminSKNonce) > 0
 }
 
 func (s *Store) UpsertOCPSource(o OCPSourceRecord) (int64, error) {
@@ -537,17 +588,27 @@ func (s *Store) UpsertOCPSource(o OCPSourceRecord) (int64, error) {
 		en = 0
 	}
 	_, err := s.db.Exec(`
-		INSERT INTO ocp_sources (name, endpoint, auth_type, ak_or_user, sk_ciphertext, sk_nonce, insecure_tls, enabled)
-		VALUES (?, ?, ?, ?, ?, ?, ?, ?)
+		INSERT INTO ocp_sources (
+			name, endpoint, auth_type, ak_or_user, sk_ciphertext, sk_nonce,
+			admin_auth_type, admin_ak_or_user, admin_sk_ciphertext, admin_sk_nonce,
+			insecure_tls, enabled
+		)
+		VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
 		ON CONFLICT(name) DO UPDATE SET
 			endpoint = excluded.endpoint,
 			auth_type = excluded.auth_type,
 			ak_or_user = excluded.ak_or_user,
 			sk_ciphertext = CASE WHEN length(excluded.sk_ciphertext) > 0 THEN excluded.sk_ciphertext ELSE ocp_sources.sk_ciphertext END,
 			sk_nonce = CASE WHEN length(excluded.sk_nonce) > 0 THEN excluded.sk_nonce ELSE ocp_sources.sk_nonce END,
+			admin_auth_type = CASE WHEN excluded.admin_ak_or_user != '' AND length(COALESCE(excluded.admin_sk_ciphertext, X'')) > 0 THEN excluded.admin_auth_type ELSE ocp_sources.admin_auth_type END,
+			admin_ak_or_user = CASE WHEN excluded.admin_ak_or_user != '' AND length(COALESCE(excluded.admin_sk_ciphertext, X'')) > 0 THEN excluded.admin_ak_or_user ELSE ocp_sources.admin_ak_or_user END,
+			admin_sk_ciphertext = CASE WHEN excluded.admin_ak_or_user != '' AND length(COALESCE(excluded.admin_sk_ciphertext, X'')) > 0 THEN excluded.admin_sk_ciphertext ELSE ocp_sources.admin_sk_ciphertext END,
+			admin_sk_nonce = CASE WHEN excluded.admin_ak_or_user != '' AND length(COALESCE(excluded.admin_sk_ciphertext, X'')) > 0 THEN excluded.admin_sk_nonce ELSE ocp_sources.admin_sk_nonce END,
 			insecure_tls = excluded.insecure_tls,
 			enabled = excluded.enabled
-	`, o.Name, o.Endpoint, o.AuthType, o.AKOrUser, o.SKCiphertext, o.SKNonce, insec, en)
+	`, o.Name, o.Endpoint, o.AuthType, o.AKOrUser, o.SKCiphertext, o.SKNonce,
+		o.AdminAuthType, o.AdminAKOrUser, o.AdminSKCiphertext, o.AdminSKNonce,
+		insec, en)
 	if err != nil {
 		return 0, err
 	}
@@ -556,12 +617,51 @@ func (s *Store) UpsertOCPSource(o OCPSourceRecord) (int64, error) {
 	return id, err
 }
 
+func (s *Store) UpdateOCPSource(o OCPSourceRecord) error {
+	if o.AuthType == "" {
+		o.AuthType = "ak_sk"
+	}
+	insec := 0
+	if o.InsecureTLS {
+		insec = 1
+	}
+	en := 1
+	if !o.Enabled {
+		en = 0
+	}
+	res, err := s.db.Exec(`
+		UPDATE ocp_sources SET
+			endpoint = ?,
+			auth_type = ?,
+			ak_or_user = ?,
+			sk_ciphertext = ?,
+			sk_nonce = ?,
+			admin_auth_type = ?,
+			admin_ak_or_user = ?,
+			admin_sk_ciphertext = ?,
+			admin_sk_nonce = ?,
+			insecure_tls = ?,
+			enabled = ?
+		WHERE name = ?
+	`, o.Endpoint, o.AuthType, o.AKOrUser, o.SKCiphertext, o.SKNonce,
+		o.AdminAuthType, o.AdminAKOrUser, o.AdminSKCiphertext, o.AdminSKNonce,
+		insec, en, o.Name)
+	if err != nil {
+		return err
+	}
+	n, _ := res.RowsAffected()
+	if n == 0 {
+		return fmt.Errorf("ocp source %q not found", o.Name)
+	}
+	return nil
+}
+
 func (s *Store) GetOCPSourceByName(name string) (*OCPSourceRecord, error) {
-	return s.scanOCPSource(`SELECT id, name, endpoint, auth_type, ak_or_user, sk_ciphertext, sk_nonce, insecure_tls, enabled, last_sync_at FROM ocp_sources WHERE name = ?`, name)
+	return s.scanOCPSource(`SELECT id, name, endpoint, auth_type, ak_or_user, sk_ciphertext, sk_nonce, admin_auth_type, admin_ak_or_user, admin_sk_ciphertext, admin_sk_nonce, insecure_tls, enabled, last_sync_at FROM ocp_sources WHERE name = ?`, name)
 }
 
 func (s *Store) GetOCPSourceByID(id int64) (*OCPSourceRecord, error) {
-	return s.scanOCPSource(`SELECT id, name, endpoint, auth_type, ak_or_user, sk_ciphertext, sk_nonce, insecure_tls, enabled, last_sync_at FROM ocp_sources WHERE id = ?`, id)
+	return s.scanOCPSource(`SELECT id, name, endpoint, auth_type, ak_or_user, sk_ciphertext, sk_nonce, admin_auth_type, admin_ak_or_user, admin_sk_ciphertext, admin_sk_nonce, insecure_tls, enabled, last_sync_at FROM ocp_sources WHERE id = ?`, id)
 }
 
 func (s *Store) scanOCPSource(query string, arg any) (*OCPSourceRecord, error) {
@@ -569,7 +669,9 @@ func (s *Store) scanOCPSource(query string, arg any) (*OCPSourceRecord, error) {
 	var insec, en int
 	var lastSync sql.NullTime
 	err := s.db.QueryRow(query, arg).Scan(
-		&o.ID, &o.Name, &o.Endpoint, &o.AuthType, &o.AKOrUser, &o.SKCiphertext, &o.SKNonce, &insec, &en, &lastSync,
+		&o.ID, &o.Name, &o.Endpoint, &o.AuthType, &o.AKOrUser, &o.SKCiphertext, &o.SKNonce,
+		&o.AdminAuthType, &o.AdminAKOrUser, &o.AdminSKCiphertext, &o.AdminSKNonce,
+		&insec, &en, &lastSync,
 	)
 	if errors.Is(err, sql.ErrNoRows) {
 		return nil, nil
@@ -587,7 +689,13 @@ func (s *Store) scanOCPSource(query string, arg any) (*OCPSourceRecord, error) {
 }
 
 func (s *Store) ListOCPSources() ([]protocol.OCPSourceInfo, error) {
-	rows, err := s.db.Query(`SELECT id, name, endpoint, auth_type, ak_or_user, insecure_tls, enabled, last_sync_at FROM ocp_sources ORDER BY name`)
+	rows, err := s.db.Query(`
+		SELECT id, name, endpoint, auth_type, ak_or_user,
+		       admin_auth_type, admin_ak_or_user,
+		       length(COALESCE(admin_sk_ciphertext, X'')) > 0 AND length(COALESCE(admin_sk_nonce, X'')) > 0,
+		       insecure_tls, enabled, last_sync_at
+		FROM ocp_sources ORDER BY name
+	`)
 	if err != nil {
 		return nil, err
 	}
@@ -595,10 +703,20 @@ func (s *Store) ListOCPSources() ([]protocol.OCPSourceInfo, error) {
 	var out []protocol.OCPSourceInfo
 	for rows.Next() {
 		var item protocol.OCPSourceInfo
+		var hasAdminSK bool
 		var insec, en int
 		var lastSync sql.NullTime
-		if err := rows.Scan(&item.ID, &item.Name, &item.Endpoint, &item.AuthType, &item.AKOrUser, &insec, &en, &lastSync); err != nil {
+		if err := rows.Scan(
+			&item.ID, &item.Name, &item.Endpoint, &item.AuthType, &item.AKOrUser,
+			&item.AdminAuthType, &item.AdminAKOrUser, &hasAdminSK,
+			&insec, &en, &lastSync,
+		); err != nil {
 			return nil, err
+		}
+		item.AdminConfigured = item.AdminAKOrUser != "" && hasAdminSK
+		if !item.AdminConfigured {
+			item.AdminAuthType = ""
+			item.AdminAKOrUser = ""
 		}
 		item.InsecureTLS = insec == 1
 		item.Enabled = en == 1
@@ -1331,21 +1449,23 @@ func (s *Store) RotateMasterKey(oldVault, newVault *vault.Vault) (int, error) {
 		rotated++
 	}
 
-	// 2. ocp_sources.sk_*
+	// 2. ocp_sources.sk_* 与 admin_sk_*
 	type ocpRow struct {
-		id    int64
-		name  string
-		ct    []byte
-		nonce []byte
+		id         int64
+		name       string
+		ct         []byte
+		nonce      []byte
+		adminCT    []byte
+		adminNonce []byte
 	}
 	var ocpRows []ocpRow
-	r2, err := tx.Query(`SELECT id, name, sk_ciphertext, sk_nonce FROM ocp_sources`)
+	r2, err := tx.Query(`SELECT id, name, sk_ciphertext, sk_nonce, admin_sk_ciphertext, admin_sk_nonce FROM ocp_sources`)
 	if err != nil {
 		return 0, err
 	}
 	for r2.Next() {
 		var or ocpRow
-		if err := r2.Scan(&or.id, &or.name, &or.ct, &or.nonce); err != nil {
+		if err := r2.Scan(&or.id, &or.name, &or.ct, &or.nonce, &or.adminCT, &or.adminNonce); err != nil {
 			_ = r2.Close()
 			return 0, err
 		}
@@ -1367,6 +1487,23 @@ func (s *Store) RotateMasterKey(oldVault, newVault *vault.Vault) (int, error) {
 			return 0, err
 		}
 		rotated++
+
+		if len(or.adminCT) > 0 && len(or.adminNonce) > 0 {
+			adminAAD := vault.OCPSourceAdminAAD(or.name)
+			apt, err := oldVault.Decrypt(or.adminCT, or.adminNonce, adminAAD)
+			if err != nil {
+				return 0, fmt.Errorf("decrypt ocp admin %s: %w", or.name, err)
+			}
+			newAdminCT, newAdminNonce, err := newVault.Encrypt(apt, adminAAD)
+			vault.ZeroBytes(apt)
+			if err != nil {
+				return 0, err
+			}
+			if _, err := tx.Exec(`UPDATE ocp_sources SET admin_sk_ciphertext = ?, admin_sk_nonce = ? WHERE id = ?`, newAdminCT, newAdminNonce, or.id); err != nil {
+				return 0, err
+			}
+			rotated++
+		}
 	}
 
 	// 3. tenant_accounts.pwd_*

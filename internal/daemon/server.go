@@ -1588,6 +1588,10 @@ func (s *Server) handleClusterProbeSys(w http.ResponseWriter, r *http.Request) {
 	writeJSON(w, http.StatusOK, resp)
 }
 
+func isValidOCPAuthType(t string) bool {
+	return t == "ak_sk" || t == "basic"
+}
+
 func (s *Server) handleOCPSources(w http.ResponseWriter, r *http.Request) {
 	switch r.Method {
 	case http.MethodGet:
@@ -1611,6 +1615,10 @@ func (s *Server) handleOCPSources(w http.ResponseWriter, r *http.Request) {
 			writeError(w, http.StatusBadRequest, err.Error())
 			return
 		}
+		req.Name = strings.TrimSpace(req.Name)
+		req.Endpoint = strings.TrimRight(strings.TrimSpace(req.Endpoint), "/")
+		req.AKOrUser = strings.TrimSpace(req.AKOrUser)
+		req.AdminAKOrUser = strings.TrimSpace(req.AdminAKOrUser)
 		if req.Name == "" || req.Endpoint == "" || req.AKOrUser == "" || req.SKOrPass == "" {
 			writeError(w, http.StatusBadRequest, "name, endpoint, ak_or_user, sk_or_pass are required")
 			return
@@ -1618,9 +1626,24 @@ func (s *Server) handleOCPSources(w http.ResponseWriter, r *http.Request) {
 		if req.AuthType == "" {
 			req.AuthType = "ak_sk"
 		}
-		if req.AuthType != "ak_sk" && req.AuthType != "basic" {
+		if !isValidOCPAuthType(req.AuthType) {
 			writeError(w, http.StatusBadRequest, "auth_type must be ak_sk or basic")
 			return
+		}
+
+		hasAdminInput := req.AdminAKOrUser != "" || req.AdminSKOrPass != "" || req.AdminAuthType != ""
+		if hasAdminInput {
+			if req.AdminAKOrUser == "" || req.AdminSKOrPass == "" {
+				writeError(w, http.StatusBadRequest, "配置管理凭证时，admin_ak_or_user 与 admin_sk_or_pass 必须同时提供")
+				return
+			}
+			if req.AdminAuthType == "" {
+				req.AdminAuthType = "ak_sk"
+			}
+			if !isValidOCPAuthType(req.AdminAuthType) {
+				writeError(w, http.StatusBadRequest, "admin_auth_type must be ak_sk or basic")
+				return
+			}
 		}
 
 		if existing, _ := s.st.GetOCPSourceByName(req.Name); existing != nil && len(existing.SKCiphertext) > 0 {
@@ -1639,21 +1662,44 @@ func (s *Server) handleOCPSources(w http.ResponseWriter, r *http.Request) {
 			writeError(w, http.StatusBadRequest, fmt.Sprintf("OCP connectivity check failed: %v", err))
 			return
 		}
+		if hasAdminInput && !req.SkipAdminVerify {
+			adminCli := ocp.NewClient(req.Endpoint, ocp.AuthType(req.AdminAuthType), req.AdminAKOrUser, req.AdminSKOrPass, req.InsecureTLS)
+			if _, err := adminCli.ListClusters(r.Context()); err != nil {
+				_ = s.st.InsertAuditLog(protocol.AuditLogEntry{
+					OSUID: pc.Identity.UID, OSUser: pc.Identity.Username, Role: string(pc.Role),
+					Action: "ocp.add", TargetCluster: req.Name, Result: "failed", ErrorMessage: "admin verify: " + err.Error(),
+				})
+				writeError(w, http.StatusBadRequest, fmt.Sprintf("OCP 管理凭证连通性校验失败: %v（如需跳过校验可开启 --skip-admin-verify）", err))
+				return
+			}
+		}
 
 		ct, nonce, err := s.currentVault().Encrypt([]byte(req.SKOrPass), vault.OCPSourceAAD(req.Name))
 		if err != nil {
 			writeError(w, http.StatusInternalServerError, err.Error())
 			return
 		}
+		var adminCT, adminNonce []byte
+		if hasAdminInput {
+			adminCT, adminNonce, err = s.currentVault().Encrypt([]byte(req.AdminSKOrPass), vault.OCPSourceAdminAAD(req.Name))
+			if err != nil {
+				writeError(w, http.StatusInternalServerError, err.Error())
+				return
+			}
+		}
 		id, err := s.st.UpsertOCPSource(store.OCPSourceRecord{
-			Name:         req.Name,
-			Endpoint:     strings.TrimRight(req.Endpoint, "/"),
-			AuthType:     req.AuthType,
-			AKOrUser:     req.AKOrUser,
-			SKCiphertext: ct,
-			SKNonce:      nonce,
-			InsecureTLS:  req.InsecureTLS,
-			Enabled:      true,
+			Name:              req.Name,
+			Endpoint:          req.Endpoint,
+			AuthType:          req.AuthType,
+			AKOrUser:          req.AKOrUser,
+			SKCiphertext:      ct,
+			SKNonce:           nonce,
+			AdminAuthType:     req.AdminAuthType,
+			AdminAKOrUser:     req.AdminAKOrUser,
+			AdminSKCiphertext: adminCT,
+			AdminSKNonce:      adminNonce,
+			InsecureTLS:       req.InsecureTLS,
+			Enabled:           true,
 		})
 		if err != nil {
 			writeError(w, http.StatusInternalServerError, err.Error())
@@ -1661,7 +1707,7 @@ func (s *Server) handleOCPSources(w http.ResponseWriter, r *http.Request) {
 		}
 		_ = s.st.InsertAuditLog(protocol.AuditLogEntry{
 			OSUID: pc.Identity.UID, OSUser: pc.Identity.Username, Role: string(pc.Role),
-			Action: "ocp.add", TargetCluster: req.Name, DetailJSON: fmt.Sprintf(`{"endpoint":%q,"auth_type":%q}`, req.Endpoint, req.AuthType), Result: "success",
+			Action: "ocp.add", TargetCluster: req.Name, DetailJSON: fmt.Sprintf(`{"endpoint":%q,"auth_type":%q,"admin_configured":%t,"admin_auth_type":%q}`, req.Endpoint, req.AuthType, hasAdminInput, req.AdminAuthType), Result: "success",
 		})
 		writeJSON(w, http.StatusOK, map[string]any{"id": id, "name": req.Name})
 
@@ -1678,6 +1724,11 @@ func (s *Server) handleOCPSourceAction(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	name := parts[0]
+
+	if len(parts) == 1 && r.Method == http.MethodPut {
+		s.handleUpdateOCPSource(w, r, name)
+		return
+	}
 
 	if len(parts) == 1 && r.Method == http.MethodDelete {
 		pc, ok := s.requireRole(w, r, auth.ActionConfigManage, name, "", "")
@@ -1704,6 +1755,11 @@ func (s *Server) handleOCPSourceAction(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	action := parts[1]
+
+	if action == "test" {
+		s.handleTestOCPSource(w, r, name)
+		return
+	}
 
 	pc, ok := s.requireRole(w, r, auth.ActionConfigManage, name, "", "")
 	if !ok {
@@ -1797,6 +1853,303 @@ func (s *Server) handleOCPSourceAction(w http.ResponseWriter, r *http.Request) {
 		SyncedCount: len(syncedNames),
 		Clusters:    syncedNames,
 	})
+}
+
+func (s *Server) handleUpdateOCPSource(w http.ResponseWriter, r *http.Request, name string) {
+	pc, ok := s.requireRole(w, r, auth.ActionConfigManage, name, "", "")
+	if !ok {
+		return
+	}
+	var req protocol.OCPSourceUpdateReq
+	if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
+		writeError(w, http.StatusBadRequest, err.Error())
+		return
+	}
+	src, err := s.st.GetOCPSourceByName(name)
+	if err != nil {
+		writeError(w, http.StatusInternalServerError, err.Error())
+		return
+	}
+	if src == nil {
+		writeError(w, http.StatusNotFound, fmt.Sprintf("ocp source %q not found", name))
+		return
+	}
+
+	if req.ClearAdmin && (req.AdminAuthType != nil || req.AdminAKOrUser != nil || req.AdminSKOrPass != nil) {
+		writeError(w, http.StatusBadRequest, "clear_admin 不能与管理凭证参数同时使用")
+		return
+	}
+
+	targetEndpoint := src.Endpoint
+	if req.Endpoint != nil {
+		targetEndpoint = strings.TrimRight(strings.TrimSpace(*req.Endpoint), "/")
+		if targetEndpoint == "" {
+			writeError(w, http.StatusBadRequest, "endpoint 不能为空")
+			return
+		}
+	}
+	changesEndpoint := targetEndpoint != src.Endpoint
+
+	targetInsecure := src.InsecureTLS
+	if req.InsecureTLS != nil {
+		targetInsecure = *req.InsecureTLS
+	}
+	changesTLS := targetInsecure != src.InsecureTLS
+
+	targetAuthType := src.AuthType
+	if req.AuthType != nil {
+		targetAuthType = strings.TrimSpace(*req.AuthType)
+		if !isValidOCPAuthType(targetAuthType) {
+			writeError(w, http.StatusBadRequest, "auth_type must be ak_sk or basic")
+			return
+		}
+	}
+	targetAK := src.AKOrUser
+	if req.AKOrUser != nil {
+		targetAK = strings.TrimSpace(*req.AKOrUser)
+		if targetAK == "" {
+			writeError(w, http.StatusBadRequest, "ak_or_user 不能为空")
+			return
+		}
+	}
+	queryIdentityChanged := (targetAuthType != src.AuthType) || (targetAK != src.AKOrUser)
+	querySecretChanged := req.SKOrPass != nil && *req.SKOrPass != ""
+	if queryIdentityChanged && !querySecretChanged {
+		writeError(w, http.StatusBadRequest, "修改查询鉴权方式或账号时必须同时提供新的 SecretKey / 密码")
+		return
+	}
+
+	targetAdminAuthType := src.AdminAuthType
+	targetAdminAK := src.AdminAKOrUser
+	targetAdminCT := src.AdminSKCiphertext
+	targetAdminNonce := src.AdminSKNonce
+	adminSKProvided := req.AdminSKOrPass != nil && *req.AdminSKOrPass != ""
+	hasAdminInput := req.AdminAuthType != nil || req.AdminAKOrUser != nil || adminSKProvided
+
+	var adminFirstSet, adminMutatedExisting bool
+	if req.ClearAdmin {
+		targetAdminAuthType = ""
+		targetAdminAK = ""
+		targetAdminCT = nil
+		targetAdminNonce = nil
+		adminMutatedExisting = src.HasAdminCredential()
+	} else if hasAdminInput {
+		if req.AdminAuthType != nil {
+			targetAdminAuthType = strings.TrimSpace(*req.AdminAuthType)
+		}
+		if targetAdminAuthType == "" {
+			targetAdminAuthType = "ak_sk"
+		}
+		if !isValidOCPAuthType(targetAdminAuthType) {
+			writeError(w, http.StatusBadRequest, "admin_auth_type must be ak_sk or basic")
+			return
+		}
+		if req.AdminAKOrUser != nil {
+			targetAdminAK = strings.TrimSpace(*req.AdminAKOrUser)
+		}
+		if targetAdminAK == "" {
+			writeError(w, http.StatusBadRequest, "admin_ak_or_user 不能为空")
+			return
+		}
+		if !src.HasAdminCredential() {
+			if !adminSKProvided {
+				writeError(w, http.StatusBadRequest, "首次配置管理凭证时必须同时提供 admin_ak_or_user 与 admin_sk_or_pass")
+				return
+			}
+			adminFirstSet = true
+		} else {
+			adminIdentityChanged := (targetAdminAuthType != src.AdminAuthType) || (targetAdminAK != src.AdminAKOrUser)
+			if adminIdentityChanged && !adminSKProvided {
+				writeError(w, http.StatusBadRequest, "修改管理鉴权方式或账号时必须同时提供新的 SecretKey / 密码")
+				return
+			}
+			adminMutatedExisting = adminIdentityChanged || adminSKProvided
+		}
+	}
+
+	mutatesQuerySecret := querySecretChanged || queryIdentityChanged
+	if mutatesQuerySecret || adminMutatedExisting || changesEndpoint {
+		if _, ok := s.requireVaultPassphrase(w, r, pc, vaultGuardSecretMutate, "", "ocp.edit", name, "", ""); !ok {
+			return
+		}
+	}
+
+	// Verify query credential connectivity if endpoint/TLS or query credentials changed.
+	if changesEndpoint || changesTLS || mutatesQuerySecret {
+		var querySK string
+		if querySecretChanged {
+			querySK = *req.SKOrPass
+		} else {
+			skBytes, decErr := s.currentVault().Decrypt(src.SKCiphertext, src.SKNonce, vault.OCPSourceAAD(src.Name))
+			if decErr != nil {
+				writeError(w, http.StatusInternalServerError, decErr.Error())
+				return
+			}
+			querySK = string(skBytes)
+			vault.ZeroBytes(skBytes)
+		}
+		queryCli := ocp.NewClient(targetEndpoint, ocp.AuthType(targetAuthType), targetAK, querySK, targetInsecure)
+		querySK = ""
+		if _, err := queryCli.ListClusters(r.Context()); err != nil {
+			_ = s.st.InsertAuditLog(protocol.AuditLogEntry{
+				OSUID: pc.Identity.UID, OSUser: pc.Identity.Username, Role: string(pc.Role),
+				Action: "ocp.edit", TargetCluster: name, Result: "failed", ErrorMessage: "query verify: " + err.Error(),
+			})
+			writeError(w, http.StatusBadRequest, fmt.Sprintf("OCP 查询凭证连通性校验失败: %v", err))
+			return
+		}
+	}
+
+	// Verify admin credential connectivity if configured/updated or endpoint/TLS changed, unless skipped.
+	needAdminVerify := !req.ClearAdmin && !req.SkipAdminVerify &&
+		(adminFirstSet || adminMutatedExisting || ((changesEndpoint || changesTLS) && src.HasAdminCredential()))
+	if needAdminVerify {
+		var adminSK string
+		if adminSKProvided {
+			adminSK = *req.AdminSKOrPass
+		} else {
+			askBytes, decErr := s.currentVault().Decrypt(src.AdminSKCiphertext, src.AdminSKNonce, vault.OCPSourceAdminAAD(src.Name))
+			if decErr != nil {
+				writeError(w, http.StatusInternalServerError, decErr.Error())
+				return
+			}
+			adminSK = string(askBytes)
+			vault.ZeroBytes(askBytes)
+		}
+		adminCli := ocp.NewClient(targetEndpoint, ocp.AuthType(targetAdminAuthType), targetAdminAK, adminSK, targetInsecure)
+		adminSK = ""
+		if _, err := adminCli.ListClusters(r.Context()); err != nil {
+			_ = s.st.InsertAuditLog(protocol.AuditLogEntry{
+				OSUID: pc.Identity.UID, OSUser: pc.Identity.Username, Role: string(pc.Role),
+				Action: "ocp.edit", TargetCluster: name, Result: "failed", ErrorMessage: "admin verify: " + err.Error(),
+			})
+			writeError(w, http.StatusBadRequest, fmt.Sprintf("OCP 管理凭证连通性校验失败: %v（如该账号无集群列表只读权限，可传 --skip-verify 跳过校验）", err))
+			return
+		}
+	}
+
+	targetCT := src.SKCiphertext
+	targetNonce := src.SKNonce
+	if querySecretChanged {
+		ct, nonce, err := s.currentVault().Encrypt([]byte(*req.SKOrPass), vault.OCPSourceAAD(name))
+		if err != nil {
+			writeError(w, http.StatusInternalServerError, err.Error())
+			return
+		}
+		targetCT, targetNonce = ct, nonce
+	}
+
+	if !req.ClearAdmin && hasAdminInput && adminSKProvided {
+		act, anonce, err := s.currentVault().Encrypt([]byte(*req.AdminSKOrPass), vault.OCPSourceAdminAAD(name))
+		if err != nil {
+			writeError(w, http.StatusInternalServerError, err.Error())
+			return
+		}
+		targetAdminCT, targetAdminNonce = act, anonce
+	}
+
+	if err := s.st.UpdateOCPSource(store.OCPSourceRecord{
+		Name:              name,
+		Endpoint:          targetEndpoint,
+		AuthType:          targetAuthType,
+		AKOrUser:          targetAK,
+		SKCiphertext:      targetCT,
+		SKNonce:           targetNonce,
+		AdminAuthType:     targetAdminAuthType,
+		AdminAKOrUser:     targetAdminAK,
+		AdminSKCiphertext: targetAdminCT,
+		AdminSKNonce:      targetAdminNonce,
+		InsecureTLS:       targetInsecure,
+		Enabled:           src.Enabled,
+	}); err != nil {
+		writeError(w, http.StatusInternalServerError, err.Error())
+		return
+	}
+
+	_ = s.st.InsertAuditLog(protocol.AuditLogEntry{
+		OSUID: pc.Identity.UID, OSUser: pc.Identity.Username, Role: string(pc.Role),
+		Action: "ocp.edit", TargetCluster: name,
+		DetailJSON: fmt.Sprintf(`{"endpoint":%q,"auth_type":%q,"admin_configured":%t,"admin_auth_type":%q,"clear_admin":%t,"skip_admin_verify":%t}`,
+			targetEndpoint, targetAuthType, targetAdminAK != "" && len(targetAdminCT) > 0, targetAdminAuthType, req.ClearAdmin, req.SkipAdminVerify),
+		Result: "success",
+	})
+	writeJSON(w, http.StatusOK, map[string]any{"name": name, "status": "updated"})
+}
+
+func (s *Server) handleTestOCPSource(w http.ResponseWriter, r *http.Request, name string) {
+	pc, ok := s.requireRole(w, r, auth.ActionConfigManage, name, "", "")
+	if !ok {
+		return
+	}
+	src, err := s.st.GetOCPSourceByName(name)
+	if err != nil {
+		writeError(w, http.StatusInternalServerError, err.Error())
+		return
+	}
+	if src == nil {
+		writeError(w, http.StatusNotFound, fmt.Sprintf("ocp source %q not found", name))
+		return
+	}
+
+	resp := protocol.OCPSourceTestResp{
+		Name:            src.Name,
+		Endpoint:        src.Endpoint,
+		QueryAuthType:   src.AuthType,
+		QueryAKOrUser:   src.AKOrUser,
+		AdminConfigured: src.HasAdminCredential(),
+		AdminAuthType:   src.AdminAuthType,
+		AdminAKOrUser:   src.AdminAKOrUser,
+	}
+
+	skBytes, err := s.currentVault().Decrypt(src.SKCiphertext, src.SKNonce, vault.OCPSourceAAD(src.Name))
+	if err != nil {
+		resp.QueryError = err.Error()
+	} else {
+		sk := string(skBytes)
+		vault.ZeroBytes(skBytes)
+		qCli := ocp.NewClient(src.Endpoint, ocp.AuthType(src.AuthType), src.AKOrUser, sk, src.InsecureTLS)
+		sk = ""
+		discovered, derr := qCli.DiscoverClusters(r.Context())
+		if derr != nil {
+			resp.QueryError = derr.Error()
+		} else {
+			resp.QueryOK = true
+			resp.Clusters = discovered
+			resp.ClusterCount = len(discovered)
+		}
+	}
+
+	if resp.AdminConfigured {
+		askBytes, decErr := s.currentVault().Decrypt(src.AdminSKCiphertext, src.AdminSKNonce, vault.OCPSourceAdminAAD(src.Name))
+		if decErr != nil {
+			resp.AdminError = decErr.Error()
+		} else {
+			ask := string(askBytes)
+			vault.ZeroBytes(askBytes)
+			aCli := ocp.NewClient(src.Endpoint, ocp.AuthType(src.AdminAuthType), src.AdminAKOrUser, ask, src.InsecureTLS)
+			ask = ""
+			if _, aerr := aCli.ListClusters(r.Context()); aerr != nil {
+				resp.AdminError = aerr.Error()
+			} else {
+				resp.AdminOK = true
+			}
+		}
+	}
+
+	result := "success"
+	errMsg := ""
+	if !resp.QueryOK || (resp.AdminConfigured && !resp.AdminOK) {
+		result = "failed"
+		errMsg = strings.TrimSpace(strings.Trim(resp.QueryError+"; "+resp.AdminError, "; "))
+	}
+	_ = s.st.InsertAuditLog(protocol.AuditLogEntry{
+		OSUID: pc.Identity.UID, OSUser: pc.Identity.Username, Role: string(pc.Role),
+		Action: "ocp.test", TargetCluster: name,
+		DetailJSON:   fmt.Sprintf(`{"query_ok":%t,"admin_configured":%t,"admin_ok":%t,"cluster_count":%d}`, resp.QueryOK, resp.AdminConfigured, resp.AdminOK, resp.ClusterCount),
+		Result:       result,
+		ErrorMessage: errMsg,
+	})
+	writeJSON(w, http.StatusOK, resp)
 }
 
 func (s *Server) handleIgnoredAssets(w http.ResponseWriter, r *http.Request) {

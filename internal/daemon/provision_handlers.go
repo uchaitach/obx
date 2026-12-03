@@ -19,7 +19,7 @@ import (
 	"obtool/internal/vault"
 )
 
-func (s *Server) ocpClientForCluster(c *store.ClusterRecord) (*ocp.Client, error) {
+func (s *Server) ocpSourceForCluster(c *store.ClusterRecord) (*store.OCPSourceRecord, error) {
 	if c == nil || c.OCPSourceID <= 0 || c.OCPClusterID <= 0 {
 		return nil, fmt.Errorf("集群 %q 未关联 OCP 数据源（租户标准化创建当前仅支持 OCP 纳管集群）", func() string {
 			if c != nil {
@@ -35,14 +35,40 @@ func (s *Server) ocpClientForCluster(c *store.ClusterRecord) (*ocp.Client, error
 	if src == nil {
 		return nil, fmt.Errorf("集群 %q 绑定的 OCP 数据源不存在", c.ClusterName)
 	}
+	return src, nil
+}
+
+func (s *Server) ocpQueryClientForCluster(c *store.ClusterRecord) (*ocp.Client, *store.OCPSourceRecord, error) {
+	src, err := s.ocpSourceForCluster(c)
+	if err != nil {
+		return nil, nil, err
+	}
 	skBytes, err := s.currentVault().Decrypt(src.SKCiphertext, src.SKNonce, vault.OCPSourceAAD(src.Name))
 	if err != nil {
-		return nil, fmt.Errorf("解密 OCP 凭证失败: %w", err)
+		return nil, nil, fmt.Errorf("解密 OCP 查询凭证失败: %w", err)
 	}
 	sk := string(skBytes)
 	vault.ZeroBytes(skBytes)
 	cli := ocp.NewClient(src.Endpoint, ocp.AuthType(src.AuthType), src.AKOrUser, sk, src.InsecureTLS)
-	return cli, nil
+	return cli, src, nil
+}
+
+func (s *Server) ocpAdminClientForCluster(c *store.ClusterRecord) (*ocp.Client, *store.OCPSourceRecord, error) {
+	src, err := s.ocpSourceForCluster(c)
+	if err != nil {
+		return nil, nil, err
+	}
+	if !src.HasAdminCredential() {
+		return nil, nil, fmt.Errorf("OCP 数据源 %q 尚未配置独立的管理/建租户凭证，无法执行建租户操作（请先执行 obx ocp edit %s 或在 obx ocp 菜单中配置管理凭证）", src.Name, src.Name)
+	}
+	skBytes, err := s.currentVault().Decrypt(src.AdminSKCiphertext, src.AdminSKNonce, vault.OCPSourceAdminAAD(src.Name))
+	if err != nil {
+		return nil, nil, fmt.Errorf("解密 OCP 管理凭证失败: %w", err)
+	}
+	sk := string(skBytes)
+	vault.ZeroBytes(skBytes)
+	cli := ocp.NewClient(src.Endpoint, ocp.AuthType(src.AdminAuthType), src.AdminAKOrUser, sk, src.InsecureTLS)
+	return cli, src, nil
 }
 
 func (s *Server) handleRoleTemplates(w http.ResponseWriter, r *http.Request) {
@@ -347,14 +373,14 @@ func (s *Server) handleUpdateTenantWorkload(w http.ResponseWriter, r *http.Reque
 	writeJSON(w, http.StatusOK, map[string]string{"status": "updated"})
 }
 
-func (s *Server) fetchClusterZonesAndTenants(ctx context.Context, cluster *store.ClusterRecord) ([]protocol.OCPZoneInfo, []string, []ocp.TenantItem, []protocol.OCPUnitSpecInfo, error) {
-	ocpCli, err := s.ocpClientForCluster(cluster)
+func (s *Server) fetchClusterZonesAndTenants(ctx context.Context, cluster *store.ClusterRecord) (*store.OCPSourceRecord, []protocol.OCPZoneInfo, []string, []ocp.TenantItem, []protocol.OCPUnitSpecInfo, error) {
+	ocpCli, src, err := s.ocpQueryClientForCluster(cluster)
 	if err != nil {
-		return nil, nil, nil, nil, err
+		return nil, nil, nil, nil, nil, err
 	}
 	detail, err := ocpCli.GetClusterDetail(ctx, cluster.OCPClusterID)
 	if err != nil {
-		return nil, nil, nil, nil, fmt.Errorf("查询 OCP 集群拓扑失败: %w", err)
+		return nil, nil, nil, nil, nil, fmt.Errorf("查询 OCP 集群拓扑失败: %w", err)
 	}
 	var zones []protocol.OCPZoneInfo
 	var zoneNames []string
@@ -378,9 +404,9 @@ func (s *Server) fetchClusterZonesAndTenants(ctx context.Context, cluster *store
 	tenants, _ := ocpCli.ListClusterTenants(ctx, cluster.OCPClusterID)
 	specs, err := ocpCli.ListUnitSpecs(ctx)
 	if err != nil {
-		return nil, nil, nil, nil, fmt.Errorf("拉取 OCP Unit 规格列表失败: %w", err)
+		return nil, nil, nil, nil, nil, fmt.Errorf("拉取 OCP Unit 规格列表失败: %w", err)
 	}
-	return zones, zoneNames, tenants, specs, nil
+	return src, zones, zoneNames, tenants, specs, nil
 }
 
 func (s *Server) handleProvisionMeta(w http.ResponseWriter, r *http.Request) {
@@ -406,7 +432,7 @@ func (s *Server) handleProvisionMeta(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	zones, zoneNames, tenants, specs, err := s.fetchClusterZonesAndTenants(r.Context(), cluster)
+	src, zones, zoneNames, tenants, specs, err := s.fetchClusterZonesAndTenants(r.Context(), cluster)
 	if err != nil {
 		writeError(w, http.StatusBadRequest, err.Error())
 		return
@@ -421,6 +447,8 @@ func (s *Server) handleProvisionMeta(w http.ResponseWriter, r *http.Request) {
 		OBVersion:          cluster.OBVersion,
 		SupportsLoadType:   provision.SupportsLoadType(cluster.OBVersion),
 		OCPClusterID:       cluster.OCPClusterID,
+		OCPSourceName:      src.Name,
+		OCPAdminConfigured: src.HasAdminCredential(),
 		Zones:              zones,
 		PrimaryZoneOptions: pzOpts,
 		ZoneTenantCounts:   zoneCounts,
@@ -449,7 +477,7 @@ func (s *Server) handleProvisionPlan(w http.ResponseWriter, r *http.Request) {
 		writeError(w, http.StatusNotFound, fmt.Sprintf("集群 %q 不存在", req.ClusterName))
 		return
 	}
-	_, zoneNames, _, _, err := s.fetchClusterZonesAndTenants(r.Context(), cluster)
+	_, _, zoneNames, _, _, err := s.fetchClusterZonesAndTenants(r.Context(), cluster)
 	if err != nil {
 		writeError(w, http.StatusBadRequest, err.Error())
 		return
@@ -485,12 +513,17 @@ func (s *Server) handleProvisionExecute(w http.ResponseWriter, r *http.Request) 
 		writeError(w, http.StatusNotFound, fmt.Sprintf("集群 %q 不存在", req.ClusterName))
 		return
 	}
-	ocpCli, err := s.ocpClientForCluster(cluster)
+	adminCli, _, err := s.ocpAdminClientForCluster(cluster)
 	if err != nil {
 		writeError(w, http.StatusBadRequest, err.Error())
 		return
 	}
-	detail, err := ocpCli.GetClusterDetail(r.Context(), cluster.OCPClusterID)
+	queryCli, _, err := s.ocpQueryClientForCluster(cluster)
+	if err != nil {
+		writeError(w, http.StatusBadRequest, err.Error())
+		return
+	}
+	detail, err := queryCli.GetClusterDetail(r.Context(), cluster.OCPClusterID)
 	if err != nil {
 		writeError(w, http.StatusBadRequest, fmt.Sprintf("查询 OCP 集群拓扑失败: %v", err))
 		return
@@ -503,7 +536,7 @@ func (s *Server) handleProvisionExecute(w http.ResponseWriter, r *http.Request) 
 	resp, execErr := provision.Execute(r.Context(), provision.ExecuteInput{
 		Store:         s.st,
 		Vault:         s.currentVault(),
-		OCPClient:     ocpCli,
+		OCPClient:     adminCli,
 		SQLOpener:     provision.LiveSQLOpener{},
 		Cluster:       *cluster,
 		Zones:         zoneNames,

@@ -841,3 +841,186 @@ func TestTransferPolicyHotConfigAndRBAC(t *testing.T) {
 		t.Fatalf("SessionProfile did not restore defaults: %+v", profAfterRst)
 	}
 }
+
+func TestOCPSourceEditDualCredsTestAndProvisionIsolation(t *testing.T) {
+	_, cli, _, _ := startTestServer(t, "admin", false)
+	ctx := context.Background()
+
+	var createCaller string
+	mockOCP := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		authHdr := r.Header.Get("Authorization")
+		isQueryAK := strings.HasPrefix(authHdr, "OCP-ACCESS-KEY-HMACSHA1 q-ak:")
+		isQueryBasic := false
+		isAdminBasic := false
+		if u, p, ok := r.BasicAuth(); ok {
+			if u == "q_ro" && p == "q_pass" {
+				isQueryBasic = true
+			}
+			if u == "t_adm" && p == "adm_pass" {
+				isAdminBasic = true
+			}
+		}
+
+		// unverified-adm 故意拒绝集群列表以测试 SkipAdminVerify
+		if u, p, ok := r.BasicAuth(); ok && u == "unverified_adm" && p == "adm_pass" {
+			w.WriteHeader(http.StatusForbidden)
+			return
+		}
+		if !isQueryAK && !isQueryBasic && !isAdminBasic {
+			w.WriteHeader(http.StatusUnauthorized)
+			return
+		}
+
+		switch {
+		case r.URL.Path == "/api/v2/ob/clusters" && r.Method == http.MethodGet:
+			_ = json.NewEncoder(w).Encode(map[string]any{
+				"successful": true,
+				"data": map[string]any{
+					"contents": []map[string]any{
+						{"id": 101, "name": "ob_c1", "obClusterId": 1, "obVersion": "4.3.5.0", "status": "RUNNING"},
+					},
+				},
+			})
+		case r.URL.Path == "/api/v2/obproxy/clusters":
+			_ = json.NewEncoder(w).Encode(map[string]any{
+				"successful": true,
+				"data": map[string]any{
+					"contents": []map[string]any{
+						{"id": 1, "name": "px1", "address": "10.0.0.10", "port": 2883, "obLinks": []map[string]any{{"clusterId": 101}}},
+					},
+				},
+			})
+		case r.URL.Path == "/api/v2/ob/clusters/101" && r.Method == http.MethodGet:
+			_ = json.NewEncoder(w).Encode(map[string]any{
+				"successful": true,
+				"data": map[string]any{
+					"id": 101, "name": "ob_c1", "obVersion": "4.3.5.0",
+					"zones": []map[string]any{{"name": "zone1"}, {"name": "zone2"}, {"name": "zone3"}},
+				},
+			})
+		case r.URL.Path == "/api/v2/ob/clusters/101/tenants" && r.Method == http.MethodGet:
+			_ = json.NewEncoder(w).Encode(map[string]any{"successful": true, "data": map[string]any{"contents": []any{}}})
+		case r.URL.Path == "/api/v2/ob/unitSpecs":
+			_ = json.NewEncoder(w).Encode(map[string]any{
+				"successful": true,
+				"data": map[string]any{
+					"contents": []map[string]any{{"name": "4C16G", "minCpuCores": 4, "maxCpuCores": 4, "minMemoryGb": 16, "maxMemoryGb": 16}},
+				},
+			})
+		case r.URL.Path == "/api/v2/ob/clusters/101/tenants" && r.Method == http.MethodPost:
+			if isAdminBasic {
+				createCaller = "admin_basic"
+			} else {
+				createCaller = "query"
+			}
+			w.WriteHeader(http.StatusInternalServerError) // 仅验证已用正确管理凭证路由到建租户接口即可
+		default:
+			w.WriteHeader(http.StatusNotFound)
+		}
+	}))
+	defer mockOCP.Close()
+
+	// 0. 新增 OCP 数据源（仅查询凭证）并同步集群
+	if err := cli.UpsertOCPSource(ctx, protocol.OCPSourceUpsertReq{
+		Name: "ocp1", Endpoint: mockOCP.URL, AuthType: "ak_sk",
+		AKOrUser: "q-ak", SKOrPass: "q-sk", InsecureTLS: false,
+	}); err != nil {
+		t.Fatalf("UpsertOCPSource failed: %v", err)
+	}
+	if _, err := cli.SyncOCPClusters(ctx, "ocp1", protocol.OCPSyncReq{}); err != nil {
+		t.Fatalf("SyncOCPClusters failed: %v", err)
+	}
+
+	// 1. 仅修改 TLS 设置时留空密钥应沿用原查询密文
+	insec := true
+	if err := cli.UpdateOCPSource(ctx, "ocp1", protocol.OCPSourceUpdateReq{InsecureTLS: &insec}); err != nil {
+		t.Fatalf("UpdateOCPSource TLS only failed: %v", err)
+	}
+
+	// 2. 切换查询鉴权方式不带新密码必须被拒绝
+	bType := "basic"
+	bUser := "q_ro"
+	if err := cli.UpdateOCPSource(ctx, "ocp1", protocol.OCPSourceUpdateReq{AuthType: &bType, AKOrUser: &bUser}); err == nil {
+		t.Fatalf("expected error when switching auth_type/ak without secret")
+	}
+
+	// 3. 切换查询鉴权方式带新密码成功
+	bPass := "q_pass"
+	if err := cli.UpdateOCPSource(ctx, "ocp1", protocol.OCPSourceUpdateReq{AuthType: &bType, AKOrUser: &bUser, SKOrPass: &bPass}); err != nil {
+		t.Fatalf("UpdateOCPSource switch query auth failed: %v", err)
+	}
+
+	// 4. 未配管理凭证时：meta 标记 ocp_admin_configured=false，建租户严格拦截
+	meta, err := cli.GetProvisionMeta(ctx, "ob_c1")
+	if err != nil {
+		t.Fatalf("GetProvisionMeta failed: %v", err)
+	}
+	if meta.OCPAdminConfigured || meta.OCPSourceName != "ocp1" {
+		t.Fatalf("expected OCPAdminConfigured=false and OCPSourceName=ocp1, got %+v", meta)
+	}
+	_, execErr := cli.ExecuteProvision(ctx, protocol.ProvisionReq{
+		ClusterName: "ob_c1", TenantName: "t_new", SystemAlias: "sys",
+		CompatMode: "mysql", UnitSpecName: "4C16G", PrimaryZone: "zone1;zone2",
+		BizUsers: []protocol.ProvisionBizUserSpec{{Username: "app_rw"}},
+	})
+	if execErr == nil || !strings.Contains(execErr.Error(), "尚未配置独立的管理/建租户凭证") {
+		t.Fatalf("expected strict isolation error when admin cred missing, got: %v", execErr)
+	}
+
+	// 5. 无列表权限的专用管理账号：默认验通失败，开启 SkipAdminVerify 可保存
+	admType := "basic"
+	unvUser := "unverified_adm"
+	admPass := "adm_pass"
+	if err := cli.UpdateOCPSource(ctx, "ocp1", protocol.OCPSourceUpdateReq{
+		AdminAuthType: &admType, AdminAKOrUser: &unvUser, AdminSKOrPass: &admPass,
+	}); err == nil || !strings.Contains(err.Error(), "OCP 管理凭证连通性校验失败") {
+		t.Fatalf("expected admin verify failure, got: %v", err)
+	}
+	if err := cli.UpdateOCPSource(ctx, "ocp1", protocol.OCPSourceUpdateReq{
+		AdminAuthType: &admType, AdminAKOrUser: &unvUser, AdminSKOrPass: &admPass, SkipAdminVerify: true,
+	}); err != nil {
+		t.Fatalf("UpdateOCPSource with SkipAdminVerify failed: %v", err)
+	}
+
+	// 6. TestOCPSource 验证双凭证测试报告
+	testResp1, err := cli.TestOCPSource(ctx, "ocp1")
+	if err != nil {
+		t.Fatalf("TestOCPSource failed: %v", err)
+	}
+	if !testResp1.QueryOK || !testResp1.AdminConfigured || testResp1.AdminOK {
+		t.Fatalf("expected QueryOK=true, AdminConfigured=true, AdminOK=false, got: %+v", testResp1)
+	}
+
+	// 7. 改为有效管理凭证后 TestOCPSource 双通过，建租户请求实际携带管理凭证
+	admUser := "t_adm"
+	if err := cli.UpdateOCPSource(ctx, "ocp1", protocol.OCPSourceUpdateReq{
+		AdminAuthType: &admType, AdminAKOrUser: &admUser, AdminSKOrPass: &admPass,
+	}); err != nil {
+		t.Fatalf("UpdateOCPSource valid admin failed: %v", err)
+	}
+	testResp2, err := cli.TestOCPSource(ctx, "ocp1")
+	if err != nil || !testResp2.QueryOK || !testResp2.AdminOK {
+		t.Fatalf("expected both query and admin OK, got: %+v err=%v", testResp2, err)
+	}
+	meta2, err := cli.GetProvisionMeta(ctx, "ob_c1")
+	if err != nil || !meta2.OCPAdminConfigured {
+		t.Fatalf("expected OCPAdminConfigured=true, got %+v err=%v", meta2, err)
+	}
+	_, _ = cli.ExecuteProvision(ctx, protocol.ProvisionReq{
+		ClusterName: "ob_c1", TenantName: "t_new", SystemAlias: "sys",
+		CompatMode: "mysql", UnitSpecName: "4C16G", PrimaryZone: "zone1;zone2",
+		BizUsers: []protocol.ProvisionBizUserSpec{{Username: "app_rw"}},
+	})
+	if createCaller != "admin_basic" {
+		t.Fatalf("expected POST /tenants called with admin credential, got %q", createCaller)
+	}
+
+	// 8. 清空管理凭证后再次恢复拦截
+	if err := cli.UpdateOCPSource(ctx, "ocp1", protocol.OCPSourceUpdateReq{ClearAdmin: true}); err != nil {
+		t.Fatalf("ClearAdmin failed: %v", err)
+	}
+	testResp3, _ := cli.TestOCPSource(ctx, "ocp1")
+	if testResp3.AdminConfigured {
+		t.Fatalf("expected AdminConfigured=false after ClearAdmin")
+	}
+}
