@@ -12,6 +12,7 @@ import (
 	"time"
 
 	"obtool/internal/auth"
+	"obtool/internal/ob"
 	"obtool/internal/ocp"
 	"obtool/internal/protocol"
 	"obtool/internal/provision"
@@ -254,7 +255,8 @@ func (s *Server) handleBaselineDiff(w http.ResponseWriter, r *http.Request) {
 	if !ok {
 		return
 	}
-	resp, err := provision.DiffBaseline(r.Context(), s.st, s.currentVault(), req)
+	pctx := ob.WithOpContext(r.Context(), "baseline_diff", pc.Identity.Username)
+	resp, err := provision.DiffBaseline(pctx, s.st, s.currentVault(), req)
 	if err != nil {
 		_ = s.st.InsertAuditLog(protocol.AuditLogEntry{
 			OSUID: pc.Identity.UID, OSUser: pc.Identity.Username, Role: string(pc.Role),
@@ -288,7 +290,8 @@ func (s *Server) handleBaselineBatchDiff(w http.ResponseWriter, r *http.Request)
 	if !ok {
 		return
 	}
-	resp, err := provision.BatchDiffBaselines(r.Context(), s.st, s.currentVault(), req)
+	pctx := ob.WithOpContext(r.Context(), "baseline_batch", pc.Identity.Username)
+	resp, err := provision.BatchDiffBaselines(pctx, s.st, s.currentVault(), req)
 	if err != nil {
 		writeError(w, http.StatusInternalServerError, err.Error())
 		return
@@ -320,7 +323,8 @@ func (s *Server) handleBaselineFix(w http.ResponseWriter, r *http.Request) {
 	if _, ok := s.requireVaultPassphrase(w, r, pc, vaultGuardRemoteChange, "", "baseline.fix", req.ClusterName, req.TenantName, ""); !ok {
 		return
 	}
-	resp, err := provision.ExecuteBaselineFix(r.Context(), s.cfg, s.st, s.currentVault(), req)
+	pctx := ob.WithOpContext(r.Context(), "baseline_fix", pc.Identity.Username)
+	resp, err := provision.ExecuteBaselineFix(pctx, s.cfg, s.st, s.currentVault(), req)
 	if err != nil {
 		_ = s.st.InsertAuditLog(protocol.AuditLogEntry{
 			OSUID: pc.Identity.UID, OSUser: pc.Identity.Username, Role: string(pc.Role),

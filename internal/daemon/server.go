@@ -45,6 +45,7 @@ type Server struct {
 	resolver    *auth.Resolver
 	prober      onboard.Prober
 	transferMgr *transfer.Manager
+	guard       *GuardManager
 
 	vaultMu sync.RWMutex
 	vault   *vault.Vault
@@ -55,13 +56,18 @@ type Server struct {
 }
 
 func NewServer(cfg *config.Config, st *store.Store, v *vault.Vault) *Server {
+	guard := NewGuardManager(cfg, st)
+	tm := transfer.NewManager(cfg, st)
+	tm.SetSlotGuard(guard.AcquireTransferSlot)
+
 	s := &Server{
 		cfg:         cfg,
 		st:          st,
 		vault:       v,
 		resolver:    auth.NewResolver(cfg.OSRoleMapping),
 		prober:      onboard.LiveProber{},
-		transferMgr: transfer.NewManager(cfg, st),
+		transferMgr: tm,
+		guard:       guard,
 	}
 	ob.ConfigureRuntime(ob.RuntimeConfig{
 		RunnerUser: cfg.Daemon.RunnerUser,
@@ -71,6 +77,7 @@ func NewServer(cfg *config.Config, st *store.Store, v *vault.Vault) *Server {
 		GovernanceProvider: func() ob.GovernancePolicy {
 			return st.LoadGovernancePolicy()
 		},
+		Guard: guard,
 	})
 	mux := http.NewServeMux()
 	mux.HandleFunc("/v1/session/profile", s.handleSessionProfile)
@@ -128,6 +135,10 @@ func NewServer(cfg *config.Config, st *store.Store, v *vault.Vault) *Server {
 	mux.HandleFunc("/v1/transfer/tasks/", s.handleTransferTaskAction)
 	mux.HandleFunc("/v1/transfer/policy", s.handleTransferPolicy)
 	mux.HandleFunc("/v1/transfer/policy/reset", s.handleTransferPolicyReset)
+	mux.HandleFunc("/v1/guard/status", s.handleGuardStatus)
+	mux.HandleFunc("/v1/guard/policy", s.handleGuardPolicy)
+	mux.HandleFunc("/v1/guard/policy/reset", s.handleGuardPolicyReset)
+	mux.HandleFunc("/v1/guard/unlock", s.handleGuardUnlock)
 	mux.HandleFunc("/v1/governance/filters", s.handleGovernanceFilters)
 	mux.HandleFunc("/v1/governance/filters/", s.handleGovernanceFilterAction)
 	mux.HandleFunc("/v1/governance/role-rules", s.handleGovernanceRoleRules)
@@ -390,6 +401,9 @@ func (s *Server) handleClusters(w http.ResponseWriter, r *http.Request) {
 			writeError(w, http.StatusInternalServerError, err.Error())
 			return
 		}
+		if req.SysPassword != "" {
+			_ = s.st.ClearAuthBreaker(req.ClusterName, "sys", req.SysUser)
+		}
 		writeJSON(w, http.StatusOK, map[string]any{"id": id, "cluster_name": req.ClusterName})
 
 	default:
@@ -522,7 +536,8 @@ func (s *Server) handleOnboardScan(w http.ResponseWriter, r *http.Request) {
 	if !ok {
 		return
 	}
-	plan, err := onboard.ScanCluster(r.Context(), s.st, s.currentVault(), req.ClusterName, req.AdminPasswords, req.ScanUsers)
+	pctx := ob.WithOpContext(r.Context(), "onboard_scan", pc.Identity.Username)
+	plan, err := onboard.ScanCluster(pctx, s.st, s.currentVault(), req.ClusterName, req.AdminPasswords, req.ScanUsers)
 	res := "success"
 	errMsg := ""
 	if err != nil {
@@ -554,7 +569,8 @@ func (s *Server) handleOnboardApply(w http.ResponseWriter, r *http.Request) {
 	if !ok {
 		return
 	}
-	resp, err := onboard.ApplyPlan(r.Context(), s.st, s.currentVault(), s.prober, onboard.ApplyInput{
+	pctx := ob.WithOpContext(r.Context(), "onboard_apply", pc.Identity.Username)
+	resp, err := onboard.ApplyPlan(pctx, s.st, s.currentVault(), s.prober, onboard.ApplyInput{
 		PlanYAML:          req.PlanYAML,
 		AdminPasswords:    req.AdminPasswords,
 		ReadonlyPasswords: req.ReadonlyPasswords,
@@ -653,13 +669,16 @@ func (s *Server) handleAddAccount(w http.ResponseWriter, r *http.Request) {
 	var verifiedAt *time.Time
 	if req.Password != "" {
 		if !req.SkipVerify {
-			if err := s.prober.Ping(r.Context(), *cluster, req.TenantName, compatMode, req.Username, req.Password); err != nil {
+			pctx, cancel := context.WithTimeout(ob.WithBypassCooldown(ob.WithOpContext(r.Context(), "add_account", pc.Identity.Username)), s.guard.InternalQueryTimeout())
+			perr := s.prober.Ping(pctx, *cluster, req.TenantName, compatMode, req.Username, req.Password)
+			cancel()
+			if perr != nil {
 				_ = s.st.InsertAuditLog(protocol.AuditLogEntry{
 					OSUID: pc.Identity.UID, OSUser: pc.Identity.Username, Role: string(pc.Role),
 					Action: "onboard.add_account", TargetCluster: req.ClusterName, TargetTenant: req.TenantName, TargetUser: req.Username,
-					Result: "failed", ErrorMessage: err.Error(),
+					Result: "failed", ErrorMessage: perr.Error(),
 				})
-				writeError(w, http.StatusBadRequest, fmt.Sprintf("credential verification failed: %v", err))
+				writeError(w, http.StatusBadRequest, fmt.Sprintf("credential verification failed: %v", perr))
 				return
 			}
 			now := time.Now()
@@ -686,6 +705,9 @@ func (s *Server) handleAddAccount(w http.ResponseWriter, r *http.Request) {
 	if err != nil {
 		writeError(w, http.StatusInternalServerError, err.Error())
 		return
+	}
+	if credStatus == "managed" {
+		_ = s.st.ClearAuthBreaker(req.ClusterName, req.TenantName, req.Username)
 	}
 	_ = s.st.InsertAuditLog(protocol.AuditLogEntry{
 		OSUID: pc.Identity.UID, OSUser: pc.Identity.Username, Role: string(pc.Role),
@@ -844,6 +866,9 @@ func (s *Server) handleConnectPTY(w http.ResponseWriter, r *http.Request) {
 
 	obclientBin := s.resolveOBClientBin(c.OBVersion)
 	weakRead := shouldDefaultWeakRead(s.cfg.Env, pc.Role, acc.RoleType)
+	unregisterPTY := s.guard.RegisterPTY(c.ClusterName, t.TenantName, acc.Username, pc.Identity.Username)
+	defer unregisterPTY()
+	pol := s.guard.ResolvePolicy()
 	exitCode := ptyrunner.RunOBClientPTY(conn, ptyrunner.ConnectParams{
 		Env:         s.cfg.Env,
 		RunnerUser:  s.cfg.Daemon.RunnerUser,
@@ -859,6 +884,7 @@ func (s *Server) handleConnectPTY(w http.ResponseWriter, r *http.Request) {
 		WeakRead:    weakRead,
 		Rows:        req.Rows,
 		Cols:        req.Cols,
+		IdleTimeout: time.Duration(pol.PTYIdleTimeoutMinutes) * time.Minute,
 	})
 	pwd = ""
 
@@ -921,7 +947,9 @@ func (s *Server) handleExec(w http.ResponseWriter, r *http.Request) {
 	if pc.Role != auth.RoleViewer && req.StrongRead {
 		weakRead = false
 	}
-	resp, err := ptyrunner.ExecSQL(r.Context(), c.OBProxyHost, c.OBProxyPort, c.ClusterName, t.TenantName, t.CompatMode, acc.Username, pwd, req.Database, req.SQL, pc.Role == auth.RoleViewer, weakRead)
+	execCtx := ob.WithOpContext(r.Context(), "exec_sql", pc.Identity.Username)
+	maxRows := s.guard.ResolvePolicy().ExecMaxRows
+	resp, err := ptyrunner.ExecSQLWithLimit(execCtx, c.OBProxyHost, c.OBProxyPort, c.ClusterName, t.TenantName, t.CompatMode, acc.Username, pwd, req.Database, req.SQL, pc.Role == auth.RoleViewer, weakRead, maxRows)
 	pwd = ""
 	res := "success"
 	errMsg := ""
@@ -1468,13 +1496,16 @@ func (s *Server) handleClusterSetSys(w http.ResponseWriter, r *http.Request) {
 	}
 
 	if !req.SkipVerify {
-		if err := s.prober.Ping(r.Context(), *cluster, "sys", "mysql", req.Username, req.Password); err != nil {
+		pctx, cancel := context.WithTimeout(ob.WithBypassCooldown(ob.WithOpContext(r.Context(), "set_sys", pc.Identity.Username)), s.guard.InternalQueryTimeout())
+		perr := s.prober.Ping(pctx, *cluster, "sys", "mysql", req.Username, req.Password)
+		cancel()
+		if perr != nil {
 			_ = s.st.InsertAuditLog(protocol.AuditLogEntry{
 				OSUID: pc.Identity.UID, OSUser: pc.Identity.Username, Role: string(pc.Role),
 				Action: "cluster.set_sys", TargetCluster: req.ClusterName, TargetTenant: "sys", TargetUser: req.Username,
-				Result: "failed", ErrorMessage: err.Error(),
+				Result: "failed", ErrorMessage: perr.Error(),
 			})
-			writeError(w, http.StatusBadRequest, fmt.Sprintf("sys credential verification failed: %v", err))
+			writeError(w, http.StatusBadRequest, fmt.Sprintf("sys credential verification failed: %v", perr))
 			return
 		}
 	}
@@ -1488,6 +1519,7 @@ func (s *Server) handleClusterSetSys(w http.ResponseWriter, r *http.Request) {
 		writeError(w, http.StatusInternalServerError, err.Error())
 		return
 	}
+	_ = s.st.ClearAuthBreaker(cluster.ClusterName, "sys", req.Username)
 	_ = s.st.InsertAuditLog(protocol.AuditLogEntry{
 		OSUID: pc.Identity.UID, OSUser: pc.Identity.Username, Role: string(pc.Role),
 		Action: "cluster.set_sys", TargetCluster: cluster.ClusterName, TargetTenant: "sys", TargetUser: req.Username,
@@ -1549,14 +1581,17 @@ func (s *Server) handleClusterProbeSys(w http.ResponseWriter, r *http.Request) {
 		var lastErr error
 		matched := ""
 		for i := 0; i < tries; i++ {
-			if err := s.prober.Ping(r.Context(), *c, "sys", "mysql", username, pool[i]); err == nil {
+			pctx, cancel := context.WithTimeout(ob.WithOpContext(r.Context(), "probe_sys", pc.Identity.Username), s.guard.InternalQueryTimeout())
+			perr := s.prober.Ping(pctx, *c, "sys", "mysql", username, pool[i])
+			cancel()
+			if perr == nil {
 				matched = pool[i]
 				break
-			} else {
-				lastErr = err
-				if strings.Contains(strings.ToLower(err.Error()), "locked") {
-					break
-				}
+			}
+			lastErr = perr
+			kind := ob.ClassifyConnError(perr)
+			if ob.IsCooldownError(perr) || ob.IsConcurrencyLimitError(perr) || kind == ob.ErrKindLocked || kind == ob.ErrKindConnectivity {
+				break
 			}
 		}
 		if matched == "" {
@@ -2433,14 +2468,17 @@ func (s *Server) handleOnboardCoverage(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	clusterName := r.URL.Query().Get("cluster")
-	if _, ok := s.requireRole(w, r, auth.ActionOnboard, clusterName, "", ""); !ok {
+	pc, ok := s.requireRole(w, r, auth.ActionOnboard, clusterName, "", "")
+	if !ok {
 		return
 	}
 	if clusterName == "" {
 		writeError(w, http.StatusBadRequest, "cluster query parameter is required")
 		return
 	}
-	resp, err := onboard.InspectClusterTenantCoverage(r.Context(), s.st, s.currentVault(), clusterName)
+	pctx, cancel := context.WithTimeout(ob.WithOpContext(r.Context(), "onboard_coverage", pc.Identity.Username), s.guard.InternalQueryTimeout())
+	defer cancel()
+	resp, err := onboard.InspectClusterTenantCoverage(pctx, s.st, s.currentVault(), clusterName)
 	if err != nil {
 		writeError(w, http.StatusBadRequest, err.Error())
 		return
@@ -2492,14 +2530,21 @@ func (s *Server) handleOnboardCluster(w http.ResponseWriter, r *http.Request) {
 	// Enforce environment rule server-side: prod MUST NEVER blindly probe biz usernames as passwords.
 	trySameNameBiz := s.cfg.Env == config.EnvTest && req.TryUsernameAsBizPwd
 
-	resp, err := onboard.OnboardClusterTenants(r.Context(), s.st, s.currentVault(), s.prober, onboard.OnboardClusterInput{
+	conc := req.Concurrency
+	maxClusterConc := s.guard.ResolvePolicy().ClusterMaxConcurrency
+	if conc <= 0 || conc > maxClusterConc {
+		conc = maxClusterConc
+	}
+	pctx := ob.WithOpContext(r.Context(), "onboard_cluster", pc.Identity.Username)
+
+	resp, err := onboard.OnboardClusterTenants(pctx, s.st, s.currentVault(), s.prober, onboard.OnboardClusterInput{
 		ClusterName:         req.ClusterName,
 		TenantNames:         req.TenantNames,
 		AdminPasswords:      adminPool,
 		RolePools:           rolePools,
 		TryUsernameAsBizPwd: trySameNameBiz,
 		MaxProbeAttempts:    s.cfg.Security.MaxOnboardProbeAttempts,
-		Concurrency:         req.Concurrency,
+		Concurrency:         conc,
 	})
 	res := "success"
 	errMsg := ""
@@ -2551,7 +2596,8 @@ func (s *Server) handleOnboardRescanTenant(w http.ResponseWriter, r *http.Reques
 	defer wipeRoleStrings(rolePools)
 	trySameNameBiz := s.cfg.Env == config.EnvTest && req.TryUsernameAsBizPwd
 
-	resp, err := onboard.RescanManagedTenant(r.Context(), s.st, s.currentVault(), s.prober, onboard.RescanTenantInput{
+	pctx := ob.WithOpContext(r.Context(), "rescan_tenant", pc.Identity.Username)
+	resp, err := onboard.RescanManagedTenant(pctx, s.st, s.currentVault(), s.prober, onboard.RescanTenantInput{
 		ClusterName:         req.ClusterName,
 		TenantName:          req.TenantName,
 		RolePools:           rolePools,
@@ -2697,14 +2743,20 @@ func (s *Server) handleOnboardRescanBatch(w http.ResponseWriter, r *http.Request
 	defer wipeRoleStrings(rolePools)
 
 	trySameNameBiz := s.cfg.Env == config.EnvTest && req.TryUsernameAsBizPwd
-	resp, err := onboard.BatchGovManagedTenants(r.Context(), s.st, s.currentVault(), s.prober, onboard.BatchGovInput{
+	conc := req.Concurrency
+	maxClusterConc := s.guard.ResolvePolicy().ClusterMaxConcurrency
+	if conc <= 0 || conc > maxClusterConc {
+		conc = maxClusterConc
+	}
+	pctx := ob.WithOpContext(r.Context(), "rescan_batch", pc.Identity.Username)
+	resp, err := onboard.BatchGovManagedTenants(pctx, s.st, s.currentVault(), s.prober, onboard.BatchGovInput{
 		Targets:             targets,
 		Mode:                mode,
 		TargetRoles:         validRoles,
 		RolePools:           rolePools,
 		TryUsernameAsBizPwd: trySameNameBiz,
 		MaxProbeAttempts:    s.cfg.Security.MaxOnboardProbeAttempts,
-		Concurrency:         req.Concurrency,
+		Concurrency:         conc,
 	})
 	if err != nil {
 		_ = s.st.InsertAuditLog(protocol.AuditLogEntry{

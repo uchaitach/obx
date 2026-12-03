@@ -172,6 +172,7 @@ func buildRootCmd() *cobra.Command {
 	upgradeCmd := buildUpgradeCmd()
 	toolCmd := buildToolCmd()
 	transferPolicyCmd := buildTransferPolicyCmd()
+	guardCmd := buildGuardCmd()
 	templateCmd := buildTemplateCmd()
 	baselineCmd := buildBaselineCmd()
 	verCmd := &cobra.Command{
@@ -186,12 +187,13 @@ func buildRootCmd() *cobra.Command {
 	upgradeCmd.GroupID = "system"
 	toolCmd.GroupID = "system"
 	transferPolicyCmd.GroupID = "system"
+	guardCmd.GroupID = "system"
 	templateCmd.GroupID = "system"
 	baselineCmd.GroupID = "assets"
 
 	root.AddCommand(
 		connCmd, execCmd, dumpCmd, loadCmd, taskCmd, tenantCmd, clusterCmd, ocpCmd, onboardCmd, filterCmd, baselineCmd,
-		secretCmd, auditCmd, keyCmd, initCmd, upgradeCmd, toolCmd, transferPolicyCmd, templateCmd, verCmd,
+		secretCmd, auditCmd, keyCmd, initCmd, upgradeCmd, toolCmd, transferPolicyCmd, guardCmd, templateCmd, verCmd,
 	)
 
 	// Dynamically hide restricted commands in --help based on obxd session profile when daemon is reachable
@@ -210,6 +212,7 @@ func buildRootCmd() *cobra.Command {
 			auditCmd.Hidden = true
 			toolCmd.Hidden = true
 			transferPolicyCmd.Hidden = true
+			guardCmd.Hidden = true
 			templateCmd.Hidden = true
 			initCmd.Hidden = true
 			upgradeCmd.Hidden = true

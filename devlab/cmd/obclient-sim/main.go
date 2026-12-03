@@ -26,7 +26,7 @@ func main() {
 		a := args[i]
 		switch {
 		case a == "--help" || a == "-?":
-			fmt.Println("obclient-sim: OceanBase lab CLI simulator (--defaults-extra-file, -h, -P, -u, -D, -e, -B, --quick, --local-infile, --prompt, --init-command)")
+			fmt.Println("obclient-sim: OceanBase lab CLI simulator (--defaults-extra-file, -h, -P, -u, -D, -e, -B, --quick, --local-infile, --connect-timeout, --prompt, --init-command)")
 			os.Exit(0)
 		case strings.HasPrefix(a, "--defaults-extra-file="):
 			defaultsFile = strings.TrimPrefix(a, "--defaults-extra-file=")
@@ -64,7 +64,9 @@ func main() {
 			batchMode = true
 		case a == "-B" || a == "--batch":
 			batchMode = true
-		case a == "--quick" || a == "-q" || a == "-A" || a == "--sandbox" || a == "--local-infile" || strings.HasPrefix(a, "--local-infile="):
+		case a == "--quick" || a == "-q" || a == "-A" || a == "--sandbox" || a == "--local-infile" || strings.HasPrefix(a, "--local-infile=") || strings.HasPrefix(a, "--connect-timeout="):
+		case a == "--connect-timeout" && i+1 < len(args):
+			i++
 		case a == "-N" || a == "--skip-column-names":
 			skipColNames = true
 		case strings.HasPrefix(a, "--prompt="):
@@ -96,7 +98,7 @@ func main() {
 
 	clusterName, tenantName, username := splitOBUser(fullUser)
 	ctx := context.Background()
-	dsn := ob.BuildDSN(host, port, username, tenantName, clusterName, password, database) + "&connectionAttributes=_client_name:libobclient"
+	dsn := ob.BuildDSNWithAttrs(host, port, username, tenantName, clusterName, password, database, map[string]string{"_client_name": "libobclient"})
 	password = ""
 	db, err := sql.Open("mysql", dsn)
 	if err != nil {

@@ -1,11 +1,18 @@
 package ptyrunner
 
 import (
+	"context"
+	"fmt"
+	"net"
 	"os"
 	"path/filepath"
 	"runtime"
 	"strings"
+	"sync/atomic"
 	"testing"
+	"time"
+
+	"obtool/internal/ob"
 )
 
 func TestBuildOBClientPromptAndBanner(t *testing.T) {
@@ -128,3 +135,86 @@ func TestShouldWipeAuthOutput(t *testing.T) {
 		t.Fatal("ERROR output should trigger wipe")
 	}
 }
+
+type fakeStreamSess struct {
+	cols []string
+	rows int
+}
+
+func (f *fakeStreamSess) Ping(context.Context) error { return nil }
+func (f *fakeStreamSess) Query(context.Context, string) (*ob.QueryResult, error) {
+	return &ob.QueryResult{}, nil
+}
+func (f *fakeStreamSess) Exec(context.Context, string) (int64, error) { return 0, nil }
+func (f *fakeStreamSess) Close() error                                { return nil }
+func (f *fakeStreamSess) QueryStream(_ context.Context, _ string, fn func([]string, []ob.Cell) error) error {
+	if err := fn(f.cols, nil); err != nil {
+		return err
+	}
+	for i := 0; i < f.rows; i++ {
+		if err := fn(f.cols, []ob.Cell{{Valid: true, Text: fmt.Sprintf("v%d", i)}}); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
+func TestExecSessionMaxRowsGuard(t *testing.T) {
+	sess := &fakeStreamSess{cols: []string{"c1"}, rows: 10}
+	resp, err := execSessionWithLimit(context.Background(), sess, "mysql", "SELECT c1 FROM t1", false, false, 10, time.Now())
+	if err != nil || len(resp.Rows) != 10 {
+		t.Fatalf("expected 10 rows within limit, got resp=%+v err=%v", resp, err)
+	}
+
+	sessOver := &fakeStreamSess{cols: []string{"c1"}, rows: 50}
+	_, err = execSessionWithLimit(context.Background(), sessOver, "mysql", "SELECT c1 FROM t1", false, false, 5, time.Now())
+	if err == nil || !strings.Contains(err.Error(), "单次展示上限 5 行") {
+		t.Fatalf("expected max rows error, got %v", err)
+	}
+}
+
+func TestRunOBClientPTYIdleTimeout(t *testing.T) {
+	if runtime.GOOS == "windows" {
+		t.Skip("unix pty test")
+	}
+	dir := t.TempDir()
+	fakeBin := filepath.Join(dir, "fake-obclient")
+	script := "#!/bin/sh\necho 'Welcome to fake obclient'\nsleep 5\n"
+	if err := os.WriteFile(fakeBin, []byte(script), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	c1, c2 := net.Pipe()
+	defer c1.Close()
+	defer c2.Close()
+
+	// Drain client side frames in background so writes never block
+	doneDrain := make(chan struct{})
+	var seenIdleNotice atomic.Bool
+	go func() {
+		defer close(doneDrain)
+		for {
+			typ, payload, err := ReadFrame(c2)
+			if err != nil {
+				return
+			}
+			if typ == FrameData && strings.Contains(string(payload), "空闲超过") {
+				seenIdleNotice.Store(true)
+			}
+		}
+	}()
+
+	code := RunOBClientPTY(c1, ConnectParams{
+		Env: "prod", OBClientBin: fakeBin, Host: "127.0.0.1", Port: 2883,
+		ClusterName: "c1", TenantName: "t1", CompatMode: "mysql", Username: "ro", Password: "pwd",
+		IdleTimeout: 150 * time.Millisecond,
+	})
+	_ = c1.Close()
+	<-doneDrain
+	if code != 124 {
+		t.Fatalf("expected exit code 124 on idle timeout, got %d", code)
+	}
+	if !seenIdleNotice.Load() {
+		t.Fatalf("expected idle timeout notice frame")
+	}
+}
+

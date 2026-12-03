@@ -330,3 +330,110 @@ func TestMultiRoleOnboardAndBatchGovernance(t *testing.T) {
 		t.Fatalf("unexpected batch rescan_and_probe result: %+v", batchRescan)
 	}
 }
+
+type guardAwareProber struct {
+	errByKey       map[string]error
+	usersByTenant  map[string][]ob.DiscoveredUser
+	pingCallsByKey map[string]int
+	listCalls      int
+	lockCalls      int
+}
+
+func (p *guardAwareProber) Ping(_ context.Context, _ store.ClusterRecord, tenantName, _ string, username, _ string) error {
+	if p.pingCallsByKey == nil {
+		p.pingCallsByKey = make(map[string]int)
+	}
+	k := tenantName + ":" + username
+	p.pingCallsByKey[k]++
+	if err, ok := p.errByKey[k]; ok {
+		return err
+	}
+	return nil
+}
+
+func (p *guardAwareProber) LockoutThreshold(_ context.Context, _ store.ClusterRecord, _ string, _ string, _ string, _ string) int {
+	p.lockCalls++
+	return 5
+}
+
+func (p *guardAwareProber) ListUsers(_ context.Context, _ store.ClusterRecord, tenantName, _ string, _ string, _ string) ([]ob.DiscoveredUser, error) {
+	p.listCalls++
+	return p.usersByTenant[tenantName], nil
+}
+
+func (p *guardAwareProber) InspectTenantWithAdmin(_ context.Context, _ store.ClusterRecord, tenantName, _ string, _ string, _ string) ([]ob.DiscoveredUser, int, error) {
+	p.listCalls++
+	return p.usersByTenant[tenantName], 5, nil
+}
+
+func TestOnboardConnectivityShortCircuitAndCooldownSkip(t *testing.T) {
+	st, err := store.Open(filepath.Join(t.TempDir(), "obx.db"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer st.Close()
+	v, _ := vault.New([]byte("01234567890123456789012345678901"))
+	_, _ = st.UpsertCluster(store.ClusterRecord{
+		ClusterName: "cg", SourceType: "direct", OBVersion: "4.3.5.0", OBProxyHost: "127.0.0.1", OBProxyPort: 2883,
+	})
+	c, _ := st.GetClusterByName("cg")
+	tid, _ := st.UpsertTenant(store.TenantRecord{
+		ClusterID: c.ID, TenantName: "t_gov", CompatMode: "mysql", Status: "active", OnboardSource: "onboarded",
+	})
+	_, _ = st.UpsertTenantAccount(store.AccountRecord{TenantID: tid, RoleType: "readonly", Username: "ro1", CredentialStatus: "unmanaged"})
+	_, _ = st.UpsertTenantAccount(store.AccountRecord{TenantID: tid, RoleType: "sync", Username: "sync1", CredentialStatus: "unmanaged"})
+	_, _ = st.UpsertTenantAccount(store.AccountRecord{TenantID: tid, RoleType: "monitor", Username: "mon1", CredentialStatus: "unmanaged"})
+
+	// 1. 网络超时短路：任意首个账号遇到 i/o timeout 时，不应继续试其第2/3个密码，且应直接短路中止同租户下的其余账号
+	gp := &guardAwareProber{
+		errByKey: map[string]error{
+			"t_gov:mon1":  context.DeadlineExceeded,
+			"t_gov:ro1":   context.DeadlineExceeded,
+			"t_gov:sync1": context.DeadlineExceeded,
+		},
+	}
+	_, err = BatchGovManagedTenants(context.Background(), st, v, gp, BatchGovInput{
+		Targets: []protocol.TenantKeyTarget{{ClusterName: "cg", TenantName: "t_gov"}},
+		Mode:    "probe_only",
+		RolePools: map[string][]string{
+			"readonly": {"p1", "p2", "p3"},
+			"sync":     {"s1", "s2"},
+			"monitor":  {"m1", "m2"},
+		},
+		MaxProbeAttempts: 3,
+	})
+	if err != nil {
+		t.Fatalf("BatchGovManagedTenants unexpected top-level err: %v", err)
+	}
+	totalPings := 0
+	for _, cnt := range gp.pingCallsByKey {
+		totalPings += cnt
+	}
+	if totalPings != 1 {
+		t.Fatalf("expected connectivity short-circuit after exactly 1st timeout ping, got total=%d calls=%+v", totalPings, gp.pingCallsByKey)
+	}
+
+	// 2. 冷却跳过：ro1 命中 CooldownError 时跳过且继续探测 sync1，并在结果中体现冷却跳过提示
+	gp2 := &guardAwareProber{
+		errByKey: map[string]error{
+			"t_gov:ro1": &ob.CooldownError{ClusterName: "cg", TenantName: "t_gov", Username: "ro1", FailCount: 3, CooldownUntil: "2099-01-01T00:00:00Z"},
+		},
+	}
+	batchResp, err := BatchGovManagedTenants(context.Background(), st, v, gp2, BatchGovInput{
+		Targets: []protocol.TenantKeyTarget{{ClusterName: "cg", TenantName: "t_gov"}},
+		Mode:    "probe_only",
+		RolePools: map[string][]string{
+			"readonly": {"p1", "p2"},
+			"sync":     {"s1"},
+			"monitor":  {"m1"},
+		},
+		MaxProbeAttempts: 3,
+	})
+	if err != nil || batchResp.NewlyManaged != 2 || len(batchResp.Results) != 1 {
+		t.Fatalf("expected sync1+mon1 managed while skipping cooled ro1, got resp=%+v err=%v", batchResp, err)
+	}
+	if gp2.pingCallsByKey["t_gov:ro1"] != 1 {
+		t.Fatalf("cooled account must stop after first CooldownError without trying remaining pool, got %d", gp2.pingCallsByKey["t_gov:ro1"])
+	}
+}
+

@@ -101,12 +101,15 @@ type StartContext struct {
 	HasSysCred  bool
 }
 
+type TransferSlotAcquirer func(taskID, cluster, tenant, user, osUser, taskType string) (release func(), err error)
+
 type Manager struct {
 	cfg *config.Config
 	st  *store.Store
 
-	mu      sync.RWMutex
-	running map[string]*runningState
+	mu          sync.RWMutex
+	running     map[string]*runningState
+	slotAcquire TransferSlotAcquirer
 }
 
 func NewManager(cfg *config.Config, st *store.Store) *Manager {
@@ -115,6 +118,23 @@ func NewManager(cfg *config.Config, st *store.Store) *Manager {
 		st:      st,
 		running: make(map[string]*runningState),
 	}
+}
+
+// SetSlotGuard 注册并发任务闸门回调，限制同时执行的导数/导入任务总数与单租户并发数。
+func (m *Manager) SetSlotGuard(fn TransferSlotAcquirer) {
+	m.mu.Lock()
+	m.slotAcquire = fn
+	m.mu.Unlock()
+}
+
+func (m *Manager) acquireSlot(taskID string, sc StartContext, taskType string) (func(), error) {
+	m.mu.RLock()
+	fn := m.slotAcquire
+	m.mu.RUnlock()
+	if fn == nil {
+		return func() {}, nil
+	}
+	return fn(taskID, sc.Cluster.ClusterName, sc.Tenant.TenantName, sc.Account.Username, sc.OSUser, taskType)
 }
 
 func (m *Manager) taskWorkRoot() string {
@@ -205,8 +225,13 @@ func (m *Manager) StartDump(sc StartContext, req protocol.TransferDumpReq) (*pro
 	}
 
 	taskID := newTaskID("dump")
+	releaseSlot, err := m.acquireSlot(taskID, sc, "dump")
+	if err != nil {
+		return nil, err
+	}
 	taskDir := filepath.Join(m.taskWorkRoot(), taskID)
 	if err := os.MkdirAll(taskDir, 0o700); err != nil {
+		releaseSlot()
 		return nil, fmt.Errorf("创建任务工作目录失败: %w", err)
 	}
 	logPath := filepath.Join(taskDir, "task.log")
@@ -229,6 +254,8 @@ func (m *Manager) StartDump(sc StartContext, req protocol.TransferDumpReq) (*pro
 		StartedAt:     time.Now(),
 	}
 	if err := m.st.CreateTransferTask(rec); err != nil {
+		releaseSlot()
+		_ = os.RemoveAll(taskDir)
 		return nil, err
 	}
 
@@ -243,9 +270,9 @@ func (m *Manager) StartDump(sc StartContext, req protocol.TransferDumpReq) (*pro
 	m.mu.Unlock()
 
 	if engine == "quick" {
-		go m.runQuickDump(ctx, taskID, logPath, rs, sc, req, compiled, policy, maxBytes)
+		go m.runQuickDump(ctx, taskID, logPath, rs, sc, req, compiled, policy, maxBytes, releaseSlot)
 	} else {
-		go m.runProProcess(ctx, taskID, taskDir, logPath, rs, sc, compiled, &req, nil, true, policy, maxExpr, maxBytes)
+		go m.runProProcess(ctx, taskID, taskDir, logPath, rs, sc, compiled, &req, nil, true, policy, maxExpr, maxBytes, releaseSlot)
 	}
 
 	return m.buildTaskInfo(rec), nil
@@ -300,8 +327,13 @@ func (m *Manager) StartLoad(sc StartContext, req protocol.TransferLoadReq) (*pro
 	}
 
 	taskID := newTaskID("load")
+	releaseSlot, err := m.acquireSlot(taskID, sc, "load")
+	if err != nil {
+		return nil, err
+	}
 	taskDir := filepath.Join(m.taskWorkRoot(), taskID)
 	if err := os.MkdirAll(taskDir, 0o700); err != nil {
+		releaseSlot()
 		return nil, fmt.Errorf("创建任务工作目录失败: %w", err)
 	}
 	logPath := filepath.Join(taskDir, "task.log")
@@ -324,6 +356,8 @@ func (m *Manager) StartLoad(sc StartContext, req protocol.TransferLoadReq) (*pro
 		StartedAt:     time.Now(),
 	}
 	if err := m.st.CreateTransferTask(rec); err != nil {
+		releaseSlot()
+		_ = os.RemoveAll(taskDir)
 		return nil, err
 	}
 
@@ -337,12 +371,15 @@ func (m *Manager) StartLoad(sc StartContext, req protocol.TransferLoadReq) (*pro
 	m.running[taskID] = rs
 	m.mu.Unlock()
 
-	go m.runProProcess(ctx, taskID, taskDir, logPath, rs, sc, compiled, nil, &req, false, EffectiveTransferPolicy{}, "", 0)
+	go m.runProProcess(ctx, taskID, taskDir, logPath, rs, sc, compiled, nil, &req, false, EffectiveTransferPolicy{}, "", 0, releaseSlot)
 	return m.buildTaskInfo(rec), nil
 }
 
-func (m *Manager) runQuickDump(ctx context.Context, taskID, logPath string, rs *runningState, sc StartContext, req protocol.TransferDumpReq, compiled *CompiledCommand, policy EffectiveTransferPolicy, maxBytes int64) {
+func (m *Manager) runQuickDump(ctx context.Context, taskID, logPath string, rs *runningState, sc StartContext, req protocol.TransferDumpReq, compiled *CompiledCommand, policy EffectiveTransferPolicy, maxBytes int64, releaseSlot func()) {
 	defer func() {
+		if releaseSlot != nil {
+			releaseSlot()
+		}
 		m.mu.Lock()
 		delete(m.running, taskID)
 		m.mu.Unlock()
@@ -410,8 +447,11 @@ func (m *Manager) runQuickDump(ctx context.Context, taskID, logPath string, rs *
 	_ = m.st.UpdateTransferTaskStatus(taskID, "success", "")
 }
 
-func (m *Manager) runProProcess(ctx context.Context, taskID, taskDir, logPath string, rs *runningState, sc StartContext, compiled *CompiledCommand, dumpReq *protocol.TransferDumpReq, loadReq *protocol.TransferLoadReq, isDump bool, policy EffectiveTransferPolicy, maxExpr string, maxBytes int64) {
+func (m *Manager) runProProcess(ctx context.Context, taskID, taskDir, logPath string, rs *runningState, sc StartContext, compiled *CompiledCommand, dumpReq *protocol.TransferDumpReq, loadReq *protocol.TransferLoadReq, isDump bool, policy EffectiveTransferPolicy, maxExpr string, maxBytes int64, releaseSlot func()) {
 	defer func() {
+		if releaseSlot != nil {
+			releaseSlot()
+		}
 		m.mu.Lock()
 		delete(m.running, taskID)
 		m.mu.Unlock()

@@ -520,4 +520,31 @@ func TestCharsetCollationValidationAndSkipFlags(t *testing.T) {
 	if !strings.Contains(strings.Join(fConn.execed, "\n"), "CREATE DATABASE IF NOT EXISTS `db_col` DEFAULT CHARACTER SET utf8mb4 COLLATE utf8mb4_bin") {
 		t.Fatalf("expected live CREATE DATABASE with COLLATE, got:\n%v", fConn.execed)
 	}
+
+	// 7) 路由探活若遇到 1045 认证失败，应立即中止重试而非撞满 RouteRetries 次
+	authFailOpener := &countingFailOpener{err: errors.New("Error 1045 (28000): Access denied for user 'root'@'%'")}
+	_, err = Execute(context.Background(), ExecuteInput{
+		Store: st, Vault: v, OCPClient: fOCP, SQLOpener: authFailOpener,
+		Cluster: *cl, Zones: []string{"zone1"},
+		Request: protocol.ProvisionReq{
+			ClusterName: "apv43", TenantName: "t_auth_abort", CompatMode: "mysql",
+			UnitSpecName: "4C16G", PrimaryZone: "zone1",
+			SkipBaseline: true, SkipLoadType: true,
+		},
+		PollInterval: time.Millisecond, RouteWaitStep: time.Millisecond, RouteRetries: 8,
+	})
+	if err == nil || authFailOpener.calls != 1 {
+		t.Fatalf("expected immediate abort on 1045 auth error (1 call), got calls=%d err=%v", authFailOpener.calls, err)
+	}
 }
+
+type countingFailOpener struct {
+	calls int
+	err   error
+}
+
+func (o *countingFailOpener) OpenAdmin(context.Context, store.ClusterRecord, string, string, string, string) (SQLConn, error) {
+	o.calls++
+	return nil, o.err
+}
+

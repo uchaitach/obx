@@ -360,6 +360,10 @@ func runInitSteps(
 		if lastErr == nil {
 			break
 		}
+		kind := ob.ClassifyConnError(lastErr)
+		if ob.IsCooldownError(lastErr) || kind == ob.ErrKindAuth || kind == ob.ErrKindLocked {
+			break
+		}
 		select {
 		case <-ctx.Done():
 			return ctx.Err()

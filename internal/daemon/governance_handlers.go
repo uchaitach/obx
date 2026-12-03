@@ -8,7 +8,6 @@ import (
 	"net/http"
 	"strconv"
 	"strings"
-	"time"
 
 	"obtool/internal/auth"
 	"obtool/internal/ob"
@@ -271,7 +270,7 @@ func (s *Server) handleGovernanceReconcile(w http.ResponseWriter, r *http.Reques
 			adminPwd := string(pt)
 			vault.ZeroBytes(pt)
 
-			qctx, cancel := context.WithTimeout(r.Context(), 3*time.Second)
+			qctx, cancel := context.WithTimeout(ob.WithOpContext(r.Context(), "reconcile", pc.Identity.Username), s.guard.InternalQueryTimeout())
 			discovered, lerr := s.prober.ListUsers(qctx, *cRec, tRec.TenantName, tRec.CompatMode, a.Username, adminPwd)
 			cancel()
 			adminPwd = ""

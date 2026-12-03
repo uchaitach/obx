@@ -172,6 +172,12 @@ func parseOBUser(full string) (clusterName, tenantName, username string) {
 }
 
 func (s *SimState) handleQuery(conn net.Conn, seq byte, cluster *SimCluster, tenant *SimTenant, username, sqlText string, readOnly *bool) {
+	// Strip trailing /* obx:... */ observability tags before simulator SQL matching
+	if idx := strings.LastIndex(sqlText, "/* obx:"); idx >= 0 {
+		if endIdx := strings.Index(sqlText[idx:], "*/"); endIdx >= 0 && strings.TrimSpace(strings.TrimRight(sqlText[idx+endIdx+2:], "; \t\r\n")) == "" {
+			sqlText = strings.TrimSpace(sqlText[:idx])
+		}
+	}
 	upper := strings.ToUpper(strings.TrimSpace(sqlText))
 	upper = strings.TrimRight(upper, "; \t\r\n")
 
@@ -207,6 +213,30 @@ func (s *SimState) handleQuery(conn net.Conn, seq byte, cluster *SimCluster, ten
 		} else {
 			_ = writeMySQLPacket(conn, seq, buildOKPacket(0, 0))
 		}
+	case upper == "SHOW GLOBAL VARIABLES":
+		defaults := []struct{ k, v string }{
+			{"time_zone", "+08:00"},
+			{"ob_query_timeout", "30000000"},
+			{"ob_trx_timeout", "86400000000"},
+			{"ob_trx_idle_timeout", "86400000000"},
+			{"wait_timeout", "28800"},
+			{"nls_date_format", "YYYY-MM-DD HH24:MI:SS"},
+			{"nls_timestamp_format", "YYYY-MM-DD HH24:MI:SS.FF6"},
+		}
+		seen := make(map[string]bool)
+		var rows [][]string
+		s.mu.RLock()
+		for k, v := range tenant.GlobalVars {
+			seen[strings.ToLower(k)] = true
+			rows = append(rows, []string{k, v})
+		}
+		s.mu.RUnlock()
+		for _, d := range defaults {
+			if !seen[d.k] {
+				rows = append(rows, []string{d.k, d.v})
+			}
+		}
+		_ = writeResultSet(conn, seq, []string{"Variable_name", "Value"}, rows)
 	case strings.HasPrefix(upper, "SHOW GLOBAL VARIABLES LIKE"):
 		vn := extractFirstSingleQuoted(sqlText)
 		s.mu.RLock()
@@ -239,42 +269,20 @@ func (s *SimState) handleQuery(conn net.Conn, seq byte, cluster *SimCluster, ten
 			_ = writeResultSet(conn, seq, []string{"Variable_name", "Value"}, nil)
 		}
 	case strings.Contains(upper, "GV$OB_PARAMETERS"):
+		if strings.Contains(upper, "NAME IN (") || strings.Contains(upper, "NAME IN(") {
+			names := extractAllSingleQuoted(sqlText)
+			var rows [][]string
+			for _, pn := range names {
+				val, editLevel := s.lookupSimParam(tenant, pn)
+				if val != "" {
+					rows = append(rows, []string{pn, val, editLevel})
+				}
+			}
+			_ = writeResultSet(conn, seq, []string{"NAME", "VALUE", "EDIT_LEVEL"}, rows)
+			return
+		}
 		pn := extractFirstSingleQuoted(sqlText)
-		s.mu.RLock()
-		val := ""
-		if tenant.Params != nil {
-			val = tenant.Params[pn]
-		}
-		s.mu.RUnlock()
-		editLevel := "DYNAMIC_EFFECTIVE"
-		switch strings.ToLower(pn) {
-		case "enable_sql_audit":
-			if val == "" {
-				val = "ON" // semantically equivalent to true
-			}
-		case "undo_retention":
-			if val == "" {
-				val = "900" // deliberate dynamic drift vs 1800
-			}
-		case "default_progressive_merge_num":
-			if val == "" {
-				val = "2" // deliberate static drift vs 0
-			}
-			editLevel = "STATIC_EFFECTIVE"
-		case "enable_syslog_recycle":
-			if val == "" {
-				val = "True"
-			}
-		case "syslog_level":
-			if val == "" {
-				val = "INFO" // deliberate dynamic cluster drift vs WDIAG
-			}
-		case "max_syslog_file_count":
-			if val == "" {
-				val = "50" // deliberate readonly cluster drift vs 100
-			}
-			editLevel = "READONLY"
-		}
+		val, editLevel := s.lookupSimParam(tenant, pn)
 		if strings.Contains(upper, "EDIT_LEVEL") {
 			if val != "" {
 				_ = writeResultSet(conn, seq, []string{"VALUE", "EDIT_LEVEL"}, [][]string{{val, editLevel}})
@@ -578,6 +586,63 @@ func (s *SimState) handleSetGlobalVar(tenant *SimTenant, sqlText string) {
 		tenant.GlobalVars = make(map[string]string)
 	}
 	tenant.GlobalVars[k] = v
+}
+
+func (s *SimState) lookupSimParam(tenant *SimTenant, pn string) (string, string) {
+	s.mu.RLock()
+	val := ""
+	if tenant.Params != nil {
+		val = tenant.Params[pn]
+	}
+	s.mu.RUnlock()
+	editLevel := "DYNAMIC_EFFECTIVE"
+	switch strings.ToLower(pn) {
+	case "enable_sql_audit":
+		if val == "" {
+			val = "ON"
+		}
+	case "undo_retention":
+		if val == "" {
+			val = "900"
+		}
+	case "default_progressive_merge_num":
+		if val == "" {
+			val = "2"
+		}
+		editLevel = "STATIC_EFFECTIVE"
+	case "enable_syslog_recycle":
+		if val == "" {
+			val = "True"
+		}
+	case "syslog_level":
+		if val == "" {
+			val = "INFO"
+		}
+	case "max_syslog_file_count":
+		if val == "" {
+			val = "50"
+		}
+		editLevel = "READONLY"
+	}
+	return val, editLevel
+}
+
+func extractAllSingleQuoted(s string) []string {
+	var out []string
+	for {
+		i := strings.IndexByte(s, '\'')
+		if i < 0 {
+			break
+		}
+		rest := s[i+1:]
+		j := strings.IndexByte(rest, '\'')
+		if j < 0 {
+			break
+		}
+		out = append(out, rest[:j])
+		s = rest[j+1:]
+	}
+	return out
 }
 
 func extractFirstSingleQuoted(s string) string {

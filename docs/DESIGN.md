@@ -208,13 +208,45 @@ obtool/
    - **分组 1（明文密码暴露 `reveal`）**：单账号明文密码解密（`secret reveal`）、历史重打交付单，以及新建租户/断点续跑当次完成后的明文安全交付单（同一操作流前序已校验过口令时不重复输入）。
    - **分组 2（密钥与凭据变更 `secret_mutate`）**：在线轮换主密钥（`obx key rotate`）、预设密码增删改、探测密码池修改/清空/从预设导入，以及已有集群 `sys`、OCP 查询/管理凭据（含已有管理凭据覆盖/清空与修改 OCP `endpoint`）、租户账号密码的覆盖或清空（首次纳管探测、未纳管账号首次补录与首次补配 OCP 管理凭证不拦截）。
    - **分组 3（远端集群与租户变更 `remote_change`）**：标准化建租户（`provision execute`）、部署断点续跑（`provision resume`）、基线一键修复（`baseline fix`）。
-   - **分组 4（本地资产删除与策略变更 `local_admin`）**：下线/删除本地集群、租户、OCP 数据源记录及其关联密文，以及修改/重置导数与磁盘保护策略（`transfer_policy`）。
+   - **分组 4（本地资产删除与策略变更 `local_admin`）**：下线/删除本地集群、租户、OCP 数据源记录及其关联密文，修改/重置导数与磁盘保护策略（`transfer_policy`），以及在线调整/重置数据库连接护栏策略与手动解除认证冷却熔断（`obx guard`）。
    - **策略管理底线与应急恢复**：门禁启用状态下，修改分组开关、修改或关闭 Vault 密码本身始终强制校验当前 Vault 密码；CLI 非交互场景通过 `--passphrase-stdin` 从标准输入读取口令（不提供明文命令行参数）。若遗忘密码，提供受控本机离线命令 `obx secret reset-passphrase`，强制要求先停止 `obxd` 服务并校验主机 `master.key`/`obx.db` 读写权限与手打确认词后重置，并写入 `vault.passphrase.reset` 高危审计日志。
 3. **可选用途与单号**：支持通过 `--reason` / `--ticket`（或 TUI 表单可选项）记录查看原因与变更单号。
 4. **防留痕阅后即焚展示**：
    - **默认模式**：进入 TUI **Alternate Screen（备用屏幕缓冲区）** 弹窗显示连接串与明文密码，启动 **30 秒倒计时**（按任意键或倒计时归零自动退出清屏），**明文绝不留在终端滚屏历史（scrollback）与普通会话录屏正文外**。
    - **显式复制模式**：提供 `--plain` 显式参数，仅在特殊复制需求下输出单行明文（终端给出风险提示）。
 5. **高危审计留痕**：无论成功操作还是 Vault 密码校验失败，全部强制写入高危级别审计日志（记录操作时间、动作、受控分组或展示模式、目标 `集群/租户/账号`、可选用途/单号、校验结果）。
+
+### 3.6 生产数据库连接安全与性能护栏
+
+为防止 `obx` / `obxd` 直连生产 `sys` 租户与业务租户时因错密重连、并发叠加或空闲会话占用对线上数据库产生连接句柄与资源冲击，建立从底层驱动到守护进程闸门的全链路护栏体系：
+
+1. **连接句柄收口与短连接压缩**：
+   - **MySQL 单连接收口**：`ob.OpenDB` 显式配置 `SetMaxOpenConns(1)`、`SetMaxIdleConns(0)`、`SetConnMaxLifetime(2m)`，且所有内部数据库访问统一收敛至受控 `ob.OpenSession` 入口，杜绝连接池多开与空闲连接残留。
+   - **Oracle `obclient` 建连超时与进程组回收**：启动前探测并缓存 `--connect-timeout=5`；批处理运行在独立进程组（`Setpgid`），上下文超时或流式中断时强杀进程组。
+   - **压缩无谓短连接**：基线漂移巡检（`baseline diff`）对 `OB >= 4` 参数合并为单条 `GV$OB_PARAMETERS WHERE NAME IN (...)` 批量查询，对全局变量优先执行单次 `SHOW GLOBAL VARIABLES`，将 Oracle 租户的几十次 `obclient` 建连压缩至 1~2 次；托管与第 3 层批量账号治理优先复用同一个 `admin` 会话一次拉取用户清单与锁号阈值。
+
+2. **错误分类快断与 SQLite 持久化冷却熔断**：
+   - **精确错误分类**：将建连/鉴权异常精确区分为认证失败（`1045` / `ORA-01017` / `Access denied`）、账号锁定（`ORA-28000` / `locked`）、网络/路由连通故障（`i/o timeout` / `ECONNREFUSED` / `Unknown tenant` 等）与其他 SQL 报错。
+   - **同请求短路**：批量托管与第 3 层批量治理（`rescan_and_probe` / `probe_only`）中，同一账号遇非密码错误或冷却拦截立即终止后续候选密码，若为连通性故障则立即整租户短路；建租户阶段 2 路由探活遇 `1045`/锁号立即中止重试。
+   - **跨请求持久化冷却（`auth_circuit_breakers`）**：按 `(cluster_name, tenant_name, username)` 在 SQLite 持久化连续认证失败次数与 `cooldown_until`（`obxd` 重启不丢失），网络故障不计数，锁号立即冷却；冷却期内阻断自动探测/巡检撞库；更新或验证正确密码（使用 `BypassCooldown`）成功后自动清除，也可由 `admin` 通过 `obx guard unlock` 手动解除。
+
+3. **跨用户分层并发闸门（`obxd` 全局协调，参数存于 SQLite `meta_kv` 在线热生效）**：
+
+| 护栏维度 | `prod` 默认值 | `test` 默认值 | 超限行为 |
+| :--- | :---: | :---: | :--- |
+| 单集群 `sys` 租户内部短连接并发上限 | `1`（严格串行） | `2` | 排队等待（默认 `5s`），超时拦截返回 |
+| 单集群内部短连接并发上限 | `4` | `8` | 排队等待（默认 `5s`），超时拦截返回 |
+| 单租户内部短连接并发上限 | `2` | `4` | 排队等待（默认 `5s`），超时拦截返回 |
+| 导数/导入并发任务数（全局 / 单租户） | `2` / `1` | `4` / `2` | 立即拒绝并列出当前正在运行的任务 |
+| 认证失败熔断阈值（`sys` / 业务租户） | `2` 次 / `3` 次 | `5` 次 / `5` 次 | 触发冷却（`prod` `10m` / `test` `3m`） |
+| 内部短查询上下文超时 / `obx exec` 行数上限 | `15s` / `10000` 行 | `15s` / `10000` 行 | 上下文取消 / 超限中断流式读取引导 `dump` |
+| 交互式 PTY 空闲自动断开（`obx conn`） | `30` 分钟 | `0`（不限制） | 超时提醒并关闭 `ptmx`、强杀 `obclient` 进程组 |
+
+   - `obx exec` 与 `obx conn` 不覆写数据库端自身的 `ob_query_timeout`，直接尊重租户既有超时基线；客户端 UDS 断连时同样立即回收 `obclient` 进程组。
+
+4. **生产侧来源标识与运维止血入口（`obx guard`）**：
+   - MySQL DSN 默认注入 `connectionAttributes=program_name:obx`；内部只读 SQL 在语句尾部安全追加 `/* obx:<op> user=<os_user> */` 注释（不破坏 `/*+ HINT */` 与 OBProxy 前缀路由），便于 DBA 在 `GV$OB_PROCESSLIST` 与 `GV$OB_SQL_AUDIT` 中检索定位。
+   - 管理员可通过管理中心「连接护栏与熔断管理」面板或 `obx guard` CLI（接入 `local_admin` Vault 门禁）实时查看活跃短连接/PTY/导数任务与熔断列表、在线热调全部护栏参数或一键恢复默认、以及手动解锁冷却记录。
 
 ---
 
@@ -731,6 +763,19 @@ CREATE TABLE IF NOT EXISTS account_role_rules (
     updated_at  DATETIME NOT NULL DEFAULT CURRENT_TIMESTAMP,
     UNIQUE(role_type, pattern)
 );
+
+-- 19. 认证失败冷却熔断表（防生产错密连续撞库，重启不丢失）
+CREATE TABLE IF NOT EXISTS auth_circuit_breakers (
+    cluster_name    TEXT NOT NULL,
+    tenant_name     TEXT NOT NULL,
+    username        TEXT NOT NULL,
+    fail_count      INTEGER NOT NULL DEFAULT 0,
+    threshold       INTEGER NOT NULL DEFAULT 0,
+    last_error      TEXT NOT NULL DEFAULT '',
+    cooldown_until  TEXT NOT NULL DEFAULT '',
+    updated_at      TEXT NOT NULL DEFAULT '',
+    PRIMARY KEY (cluster_name, tenant_name, username)
+);
 ```
 
 ### 5.2 `obx` ↔ `obxd` Unix Domain Socket 通信协议
@@ -783,6 +828,7 @@ CREATE TABLE IF NOT EXISTS account_role_rules (
 | `obx cluster [add \| list \| set-endpoint \| set-sys \| probe-sys \| delete]` | 无参进入集群资源列表交互菜单；支持 `sys` 凭证纳管、接入点覆盖与本地安全下线（`--force` 级联清理本地记录，绝不动远端 OB） | `admin` |
 | `obx tool [register \| list \| check]` | 无参进入工具注册表交互菜单；注册与体检多版本 `ob-loader-dumper` 与 `obclient` | `admin` |
 | `obx transfer-policy [show \| set \| reset]` | 在线查看与热更新默认导出目录、非管理员路径锁定、磁盘水位红线与角色体积上限（免重启 `obxd`） | `show` 全角色；`set`/`reset` 仅 `admin` |
+| `obx guard [status \| policy [set \| reset] \| unlock]` | 查看实时活跃连接/导数占用与认证熔断清单、在线热调连接护栏参数与手动解锁冷却（免重启 `obxd`） | `admin` |
 | `obx audit [list]` | 无参进入审计交互菜单；按动作筛选查询操作审计日志 | `admin` |
 | `obx init [--env prod\|test]` | 一站式交互引导初始化跳板机环境（或非交互参数模式） | `admin` |
 | `obx upgrade \| update [--from dir]` | 一键无损升级 `obx`/`obxd`（自动备份 DB、原子替换、重启健康检查与失败自动回滚） | `admin` |

@@ -1211,3 +1211,82 @@ type TransferPolicyUpdateReq struct {
 	AdminMaxFileSize         *string `json:"admin_max_file_size,omitempty"`
 	QuickExportMaxRows       *int    `json:"quick_export_max_rows,omitempty"`
 }
+
+// --- 生产连接安全与性能护栏策略及熔断观测 ---
+
+type GuardPolicyInfo struct {
+	Env                         string `json:"env"`
+	SysMaxConcurrency           int    `json:"sys_max_concurrency"`
+	ClusterMaxConcurrency       int    `json:"cluster_max_concurrency"`
+	TenantMaxConcurrency        int    `json:"tenant_max_concurrency"`
+	QueueWaitSeconds            int    `json:"queue_wait_seconds"`
+	TransferGlobalMax           int    `json:"transfer_global_max"`
+	TransferTenantMax           int    `json:"transfer_tenant_max"`
+	AuthFailThresholdSys        int    `json:"auth_fail_threshold_sys"`
+	AuthFailThresholdTenant     int    `json:"auth_fail_threshold_tenant"`
+	AuthCooldownMinutes         int    `json:"auth_cooldown_minutes"`
+	InternalQueryTimeoutSeconds int    `json:"internal_query_timeout_seconds"`
+	ExecMaxRows                 int    `json:"exec_max_rows"`
+	PTYIdleTimeoutMinutes       int    `json:"pty_idle_timeout_minutes"`
+	HasOverrides                bool   `json:"has_overrides"`
+	UpdatedAt                   string `json:"updated_at,omitempty"`
+}
+
+type GuardPolicyUpdateReq struct {
+	SysMaxConcurrency           *int `json:"sys_max_concurrency,omitempty"`
+	ClusterMaxConcurrency       *int `json:"cluster_max_concurrency,omitempty"`
+	TenantMaxConcurrency        *int `json:"tenant_max_concurrency,omitempty"`
+	QueueWaitSeconds            *int `json:"queue_wait_seconds,omitempty"`
+	TransferGlobalMax           *int `json:"transfer_global_max,omitempty"`
+	TransferTenantMax           *int `json:"transfer_tenant_max,omitempty"`
+	AuthFailThresholdSys        *int `json:"auth_fail_threshold_sys,omitempty"`
+	AuthFailThresholdTenant     *int `json:"auth_fail_threshold_tenant,omitempty"`
+	AuthCooldownMinutes         *int `json:"auth_cooldown_minutes,omitempty"`
+	InternalQueryTimeoutSeconds *int `json:"internal_query_timeout_seconds,omitempty"`
+	ExecMaxRows                 *int `json:"exec_max_rows,omitempty"`
+	PTYIdleTimeoutMinutes       *int `json:"pty_idle_timeout_minutes,omitempty"`
+}
+
+type AuthCircuitBreakerItem struct {
+	ClusterName   string `json:"cluster_name"`
+	TenantName    string `json:"tenant_name"`
+	Username      string `json:"username"`
+	FailCount     int    `json:"fail_count"`
+	Threshold     int    `json:"threshold"`
+	LastError     string `json:"last_error,omitempty"`
+	CooldownUntil string `json:"cooldown_until,omitempty"`
+	UpdatedAt     string `json:"updated_at,omitempty"`
+	IsActive      bool   `json:"is_active"`
+}
+
+type ActiveSessionItem struct {
+	Kind        string `json:"kind"` // query | pty | transfer
+	ID          string `json:"id"`
+	ClusterName string `json:"cluster_name"`
+	TenantName  string `json:"tenant_name"`
+	Username    string `json:"username,omitempty"`
+	OSUser      string `json:"os_user,omitempty"`
+	Op          string `json:"op,omitempty"`
+	StartedAt   string `json:"started_at"`
+}
+
+type GuardStatusResp struct {
+	Policy          GuardPolicyInfo          `json:"policy"`
+	ActiveQueries   int                      `json:"active_queries"`
+	ActivePTYs      int                      `json:"active_ptys"`
+	ActiveTransfers int                      `json:"active_transfers"`
+	ActiveItems     []ActiveSessionItem      `json:"active_items"`
+	Breakers        []AuthCircuitBreakerItem `json:"breakers"`
+}
+
+type GuardUnlockReq struct {
+	ClusterName string `json:"cluster_name,omitempty"`
+	TenantName  string `json:"tenant_name,omitempty"`
+	Username    string `json:"username,omitempty"`
+	All         bool   `json:"all,omitempty"`
+}
+
+type GuardUnlockResp struct {
+	UnlockedCount int    `json:"unlocked_count"`
+	Message       string `json:"message"`
+}

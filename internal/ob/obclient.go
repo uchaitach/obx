@@ -13,13 +13,36 @@ import (
 	"path/filepath"
 	"strconv"
 	"strings"
+	"sync"
 	"syscall"
+	"time"
 )
 
 var defaultOBClientPaths = []string{
 	"/u01/obclient/bin/obclient",
 	"/usr/bin/obclient",
 	"/usr/local/bin/obclient",
+}
+
+var connectTimeoutSupportCache sync.Map
+
+func supportsConnectTimeoutFlag(bin string) bool {
+	if bin == "" {
+		return false
+	}
+	if cached, ok := connectTimeoutSupportCache.Load(bin); ok {
+		if b, ok2 := cached.(bool); ok2 {
+			return b
+		}
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), 3*time.Second)
+	defer cancel()
+	out, _ := exec.CommandContext(ctx, bin, "--help").CombinedOutput()
+	supported := strings.Contains(string(out), "--connect-timeout")
+	if ctx.Err() == nil {
+		connectTimeoutSupportCache.Store(bin, supported)
+	}
+	return supported
 }
 
 // FormatMyCNFPassword formats a password inside double quotes with INI escapes
@@ -115,12 +138,15 @@ func decodeBatchCell(field string) Cell {
 }
 
 type obclientSession struct {
-	cfg        ConnConfig
-	bin        string
-	runnerUser string
+	cfg            ConnConfig
+	bin            string
+	runnerUser     string
+	meta           SessionMeta
+	release        func()
+	connectTimeout bool
 }
 
-func openOBClientSession(ctx context.Context, cfg ConnConfig) (Session, error) {
+func openOBClientSession(ctx context.Context, cfg ConnConfig, meta SessionMeta, release func()) (Session, error) {
 	bin := strings.TrimSpace(cfg.OBClientBin)
 	if bin == "" {
 		bin = ResolveOBClientBin()
@@ -133,9 +159,12 @@ func openOBClientSession(ctx context.Context, cfg ConnConfig) (Session, error) {
 		runnerUser = strings.TrimSpace(getRuntimeConfig().RunnerUser)
 	}
 	sess := &obclientSession{
-		cfg:        cfg,
-		bin:        bin,
-		runnerUser: runnerUser,
+		cfg:            cfg,
+		bin:            bin,
+		runnerUser:     runnerUser,
+		meta:           meta,
+		release:        release,
+		connectTimeout: supportsConnectTimeoutFlag(bin),
 	}
 	if err := sess.Ping(ctx); err != nil {
 		return nil, err
@@ -144,11 +173,11 @@ func openOBClientSession(ctx context.Context, cfg ConnConfig) (Session, error) {
 }
 
 func (s *obclientSession) Ping(ctx context.Context) error {
-	_, err := s.Query(ctx, "SELECT 1 FROM DUAL")
+	_, err := s.runQueryRaw(ctx, "SELECT 1 FROM DUAL")
 	return err
 }
 
-func (s *obclientSession) Query(ctx context.Context, sqlStr string) (*QueryResult, error) {
+func (s *obclientSession) runQueryRaw(ctx context.Context, sqlStr string) (*QueryResult, error) {
 	res := &QueryResult{}
 	err := s.runBatch(ctx, sqlStr, func(cols []string, row []Cell, hasRow bool) error {
 		if len(res.Columns) == 0 && len(cols) > 0 {
@@ -165,8 +194,14 @@ func (s *obclientSession) Query(ctx context.Context, sqlStr string) (*QueryResul
 	return res, nil
 }
 
+func (s *obclientSession) Query(ctx context.Context, sqlStr string) (*QueryResult, error) {
+	tagged := TagReadOnlySQL(sqlStr, s.meta.Op, s.meta.OSUser)
+	return s.runQueryRaw(ctx, tagged)
+}
+
 func (s *obclientSession) QueryStream(ctx context.Context, sqlStr string, fn func(columns []string, row []Cell) error) error {
-	return s.runBatch(ctx, sqlStr, func(cols []string, row []Cell, hasRow bool) error {
+	tagged := TagReadOnlySQL(sqlStr, s.meta.Op, s.meta.OSUser)
+	return s.runBatch(ctx, tagged, func(cols []string, row []Cell, hasRow bool) error {
 		if !hasRow {
 			return fn(cols, nil)
 		}
@@ -180,6 +215,9 @@ func (s *obclientSession) Exec(ctx context.Context, sqlStr string) (int64, error
 }
 
 func (s *obclientSession) Close() error {
+	if s.release != nil {
+		s.release()
+	}
 	return nil
 }
 
@@ -212,6 +250,9 @@ func (s *obclientSession) runBatch(ctx context.Context, sqlStr string, onRow fun
 		"--quick",
 		"--local-infile=0",
 	}
+	if s.connectTimeout {
+		args = append(args, "--connect-timeout=5")
+	}
 	if s.cfg.Database != "" {
 		args = append(args, "-D", s.cfg.Database)
 	}
@@ -220,13 +261,13 @@ func (s *obclientSession) runBatch(ctx context.Context, sqlStr string, onRow fun
 	cmdCtx, cancel := context.WithCancel(ctx)
 	defer cancel()
 
-	cmd := exec.CommandContext(cmdCtx, s.bin, args...)
+	cmd := exec.Command(s.bin, args...)
 	cmd.Env = []string{
 		"PATH=" + os.Getenv("PATH"),
 		"LANG=en_US.UTF-8",
 	}
 	cmd.Stdin = strings.NewReader(stdinPayload)
-
+	sysAttr := &syscall.SysProcAttr{Setpgid: true}
 	if os.Geteuid() == 0 && s.runnerUser != "" {
 		if u, lerr := user.Lookup(s.runnerUser); lerr == nil {
 			uid, _ := strconv.ParseUint(u.Uid, 10, 32)
@@ -234,14 +275,13 @@ func (s *obclientSession) runBatch(ctx context.Context, sqlStr string, onRow fun
 			_ = os.Chown(tmpDir, int(uid), int(gid))
 			_ = os.Chown(defaultsFile, int(uid), int(gid))
 			_ = os.Chmod(tmpDir, 0o700)
-			cmd.SysProcAttr = &syscall.SysProcAttr{
-				Credential: &syscall.Credential{
-					Uid: uint32(uid),
-					Gid: uint32(gid),
-				},
+			sysAttr.Credential = &syscall.Credential{
+				Uid: uint32(uid),
+				Gid: uint32(gid),
 			}
 		}
 	}
+	cmd.SysProcAttr = sysAttr
 
 	stdoutPipe, err := cmd.StdoutPipe()
 	if err != nil {
@@ -253,6 +293,18 @@ func (s *obclientSession) runBatch(ctx context.Context, sqlStr string, onRow fun
 	if err := cmd.Start(); err != nil {
 		return fmt.Errorf("start obclient failed: %w", err)
 	}
+
+	doneCh := make(chan struct{})
+	defer close(doneCh)
+	go func() {
+		select {
+		case <-cmdCtx.Done():
+			if cmd.Process != nil && cmd.Process.Pid > 0 {
+				_ = syscall.Kill(-cmd.Process.Pid, syscall.SIGKILL)
+			}
+		case <-doneCh:
+		}
+	}()
 
 	var cols []string
 	var callbackErr error

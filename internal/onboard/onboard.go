@@ -87,6 +87,44 @@ func (LiveProber) ListUsers(ctx context.Context, c store.ClusterRecord, tenantNa
 	return ob.ListUsersInTenant(ctx, sess, compatMode)
 }
 
+type sessionProber interface {
+	InspectTenantWithAdmin(ctx context.Context, cluster store.ClusterRecord, tenantName, compatMode, adminUser, adminPwd string) ([]ob.DiscoveredUser, int, error)
+}
+
+func (LiveProber) InspectTenantWithAdmin(ctx context.Context, c store.ClusterRecord, tenantName, compatMode, adminUser, adminPwd string) ([]ob.DiscoveredUser, int, error) {
+	sess, err := ob.OpenSession(ctx, ob.ConnConfig{
+		Host:        c.OBProxyHost,
+		Port:        c.OBProxyPort,
+		ClusterName: c.ClusterName,
+		TenantName:  tenantName,
+		CompatMode:  compatMode,
+		Username:    adminUser,
+		Password:    adminPwd,
+	})
+	if err != nil {
+		return nil, 5, err
+	}
+	defer sess.Close()
+	users, uerr := ob.ListUsersInTenant(ctx, sess, compatMode)
+	if uerr != nil {
+		return nil, 5, uerr
+	}
+	th := ob.CheckLockoutThreshold(ctx, sess, compatMode)
+	return users, th, nil
+}
+
+func inspectTenantWithAdmin(ctx context.Context, prober Prober, c store.ClusterRecord, tenantName, compatMode, adminUser, adminPwd string) ([]ob.DiscoveredUser, int, error) {
+	if sp, ok := prober.(sessionProber); ok {
+		return sp.InspectTenantWithAdmin(ctx, c, tenantName, compatMode, adminUser, adminPwd)
+	}
+	users, err := prober.ListUsers(ctx, c, tenantName, compatMode, adminUser, adminPwd)
+	if err != nil {
+		return nil, 5, err
+	}
+	th := prober.LockoutThreshold(ctx, c, tenantName, compatMode, adminUser, adminPwd)
+	return users, th, nil
+}
+
 // DiscoverClusterTenants discovers live user tenants for a cluster (OCP API first, sys SQL fallback).
 func DiscoverClusterTenants(ctx context.Context, st *store.Store, v *vault.Vault, clusterName string) ([]ob.DiscoveredTenant, string, *store.ClusterRecord, error) {
 	cluster, err := st.GetClusterByName(clusterName)
@@ -138,14 +176,23 @@ func DiscoverClusterTenants(ctx context.Context, st *store.Store, v *vault.Vault
 	sysPwd := string(sysPwdBytes)
 	vault.ZeroBytes(sysPwdBytes)
 
-	sysDB, err := ob.OpenDB(ctx, cluster.OBProxyHost, cluster.OBProxyPort, cluster.SysUser, "sys", cluster.ClusterName, sysPwd, "")
+	sysSess, err := ob.OpenSession(ctx, ob.ConnConfig{
+		Host:        cluster.OBProxyHost,
+		Port:        cluster.OBProxyPort,
+		ClusterName: cluster.ClusterName,
+		TenantName:  "sys",
+		CompatMode:  "mysql",
+		Username:    cluster.SysUser,
+		Password:    sysPwd,
+	})
+	sysPwd = ""
 	if err != nil {
 		return nil, "", nil, fmt.Errorf("connect sys tenant of %s: %w", cluster.ClusterName, err)
 	}
-	defer sysDB.Close()
+	defer sysSess.Close()
 
 	obMajor := ob.ParseMajorVersion(cluster.OBVersion)
-	out, err := ob.ListTenantsFromSys(ctx, sysDB, obMajor)
+	out, err := ob.ListTenantsFromSysSession(ctx, sysSess, obMajor)
 	if err != nil {
 		return nil, "", nil, fmt.Errorf("list tenants from sys: %w", err)
 	}
@@ -408,24 +455,30 @@ func onboardSingleTenant(
 	}
 	res.ManagedAccounts++
 
-	th := prober.LockoutThreshold(ctx, cluster, dt.TenantName, dt.CompatMode, adminUser, matchedAdminPwd)
-	safeCap := computeSafeProbeCap(th, in.MaxProbeAttempts)
-
-	users, uerr := prober.ListUsers(ctx, cluster, dt.TenantName, dt.CompatMode, adminUser, matchedAdminPwd)
+	users, th, uerr := inspectTenantWithAdmin(ctx, prober, cluster, dt.TenantName, dt.CompatMode, adminUser, matchedAdminPwd)
 	matchedAdminPwd = ""
+	safeCap := computeSafeProbeCap(th, in.MaxProbeAttempts)
 	rolePools := normalizeRolePools(in.ReadonlyPasswords, in.RolePools)
 	defer wipeRolePools(rolePools)
 	allowedAllOps := buildRoleFilterSet(nil)
+	var stopMsg string
+	skippedCooldown := 0
 	if uerr == nil {
 		for _, du := range users {
-			accManaged, accErr := saveOrProbeDiscoveredUser(ctx, st, v, prober, cluster, dt.TenantName, dt.CompatMode, tid, du, rolePools, allowedAllOps, in.TryUsernameAsBizPwd, safeCap)
-			if accErr != nil {
-				continue
+			accManaged, stopTenant, cdSkipped, accErr := saveOrProbeDiscoveredUser(ctx, st, v, prober, cluster, dt.TenantName, dt.CompatMode, tid, du, rolePools, allowedAllOps, in.TryUsernameAsBizPwd, safeCap)
+			if cdSkipped {
+				skippedCooldown++
 			}
-			if accManaged {
-				res.ManagedAccounts++
-			} else {
-				res.UnmanagedAccounts++
+			if accErr == nil {
+				if accManaged {
+					res.ManagedAccounts++
+				} else {
+					res.UnmanagedAccounts++
+				}
+			}
+			if stopTenant {
+				stopMsg = fmt.Sprintf("探测连接异常已短路中止剩余账号：%v", accErr)
+				break
 			}
 		}
 	}
@@ -433,6 +486,10 @@ func onboardSingleTenant(
 	res.Status = "onboarded"
 	if uerr != nil {
 		res.Message = fmt.Sprintf("管理员已纳管（扫描内部用户提示: %v）", uerr)
+	} else if stopMsg != "" {
+		res.Message = fmt.Sprintf("管理员已纳管（%s）", stopMsg)
+	} else if skippedCooldown > 0 {
+		res.Message = fmt.Sprintf("冷却跳过 %d 个账号", skippedCooldown)
 	}
 	return res
 }
@@ -451,7 +508,7 @@ func saveOrProbeDiscoveredUser(
 	allowedRoles map[string]bool,
 	tryUsernameAsBiz bool,
 	safeCap int,
-) (managed bool, err error) {
+) (managed bool, stopTenant bool, cooldownSkipped bool, err error) {
 	role := du.SuggestedRole
 	if role == "" {
 		role = "biz"
@@ -463,18 +520,29 @@ func saveOrProbeDiscoveredUser(
 		if singleTry {
 			capLimit = 1
 		}
-		if ok, perr := probeAndManageAccount(ctx, st, v, prober, cluster, tenantID, tenantName, compatMode, du.Username, role, false, candidates, capLimit); perr != nil {
-			return false, perr
-		} else if ok {
-			return true, nil
+		ok, stop, cdSkipped, perr := probeAndManageAccount(ctx, st, v, prober, cluster, tenantID, tenantName, compatMode, du.Username, role, false, candidates, capLimit)
+		if stop {
+			// Still record the discovered user as unmanaged before short-circuiting the tenant
+			_, _ = st.UpsertTenantAccount(store.AccountRecord{
+				TenantID: tenantID, RoleType: role, Username: du.Username,
+				CredentialStatus: "unmanaged",
+			})
+			return false, true, cdSkipped, perr
 		}
+		if perr != nil && !cdSkipped {
+			return false, false, false, perr
+		}
+		if ok {
+			return true, false, false, nil
+		}
+		cooldownSkipped = cdSkipped
 	}
 
 	_, err = st.UpsertTenantAccount(store.AccountRecord{
 		TenantID: tenantID, RoleType: role, Username: du.Username,
 		CredentialStatus: "unmanaged",
 	})
-	return false, err
+	return false, false, cooldownSkipped, err
 }
 
 func probeAndManageAccount(
@@ -489,27 +557,35 @@ func probeAndManageAccount(
 	isDefault bool,
 	candidates []string,
 	capLimit int,
-) (bool, error) {
+) (managed bool, stopTenant bool, cooldownSkipped bool, err error) {
 	if len(candidates) == 0 || capLimit <= 0 {
-		return false, nil
+		return false, false, false, nil
 	}
-	pwd, ok, _ := probeWithCap(ctx, prober, c, tenantName, compatMode, username, candidates, capLimit)
+	pwd, ok, probeErr := probeWithCap(ctx, prober, c, tenantName, compatMode, username, candidates, capLimit)
 	if !ok {
-		return false, nil
+		if probeErr != nil {
+			if ob.IsCooldownError(probeErr) {
+				return false, false, true, probeErr
+			}
+			if ob.ClassifyConnError(probeErr) == ob.ErrKindConnectivity {
+				return false, true, false, probeErr
+			}
+		}
+		return false, false, false, nil
 	}
 	ct, nonce, err := v.Encrypt([]byte(pwd), vault.AccountAAD(c.ClusterName, tenantName, username))
 	pwd = ""
 	if err != nil {
-		return false, err
+		return false, false, false, err
 	}
 	now := time.Now()
 	if _, err := st.UpsertTenantAccount(store.AccountRecord{
 		TenantID: tenantID, RoleType: roleType, Username: username, IsDefault: isDefault,
 		CredentialStatus: "managed", PwdCiphertext: ct, PwdNonce: nonce, LastVerifiedAt: &now,
 	}); err != nil {
-		return false, err
+		return false, false, false, err
 	}
-	return true, nil
+	return true, false, false, nil
 }
 
 type RescanTenantInput struct {
@@ -610,13 +686,23 @@ func RescanManagedTenant(
 			return nil, fmt.Errorf("租户 %s/%s 锁定阈值过低，为防锁号已中止自动补探", c.ClusterName, t.TenantName)
 		}
 
+		skippedCooldown := 0
+		var shortCircuitErr error
 		for _, p := range pending {
 			capLimit := safeCap
 			if p.singleTry {
 				capLimit = 1
 			}
-			if ok, perr := probeAndManageAccount(ctx, st, v, prober, *c, t.ID, t.TenantName, t.CompatMode, p.acc.Username, p.acc.RoleType, p.acc.IsDefault, p.candidates, capLimit); perr == nil && ok {
+			ok, stopTenant, cdSkipped, perr := probeAndManageAccount(ctx, st, v, prober, *c, t.ID, t.TenantName, t.CompatMode, p.acc.Username, p.acc.RoleType, p.acc.IsDefault, p.candidates, capLimit)
+			if cdSkipped {
+				skippedCooldown++
+			}
+			if perr == nil && ok {
 				resp.NewlyManaged++
+			}
+			if stopTenant {
+				shortCircuitErr = perr
+				break
 			}
 		}
 
@@ -627,7 +713,13 @@ func RescanManagedTenant(
 				resp.RemainingUnmanaged++
 			}
 		}
+		if shortCircuitErr != nil {
+			return nil, fmt.Errorf("租户 %s/%s 补探连接异常已短路中止（本次已纳管 %d 个）: %w", c.ClusterName, t.TenantName, resp.NewlyManaged, shortCircuitErr)
+		}
 		resp.Message = fmt.Sprintf("补探完成：扫描 %d 个未纳管账号，新纳管凭证 %d 个，剩余未纳管 %d 个", len(pending), resp.NewlyManaged, resp.RemainingUnmanaged)
+		if skippedCooldown > 0 {
+			resp.Message += fmt.Sprintf("（冷却跳过 %d 个账号）", skippedCooldown)
+		}
 		return resp, nil
 	}
 
@@ -645,13 +737,11 @@ func RescanManagedTenant(
 	adminPwd := string(pt)
 	vault.ZeroBytes(pt)
 
-	users, err := prober.ListUsers(ctx, *c, t.TenantName, t.CompatMode, adminAcc.Username, adminPwd)
+	users, th, err := inspectTenantWithAdmin(ctx, prober, *c, t.TenantName, t.CompatMode, adminAcc.Username, adminPwd)
+	adminPwd = ""
 	if err != nil {
-		adminPwd = ""
 		return nil, fmt.Errorf("扫描租户用户失败: %w", err)
 	}
-	th := prober.LockoutThreshold(ctx, *c, t.TenantName, t.CompatMode, adminAcc.Username, adminPwd)
-	adminPwd = ""
 	safeCap := computeSafeProbeCap(th, in.MaxProbeAttempts)
 
 	existingByUser := make(map[string]store.AccountRecord, len(existingAccs))
@@ -659,6 +749,8 @@ func RescanManagedTenant(
 		existingByUser[a.Username] = a
 	}
 
+	skippedCooldown := 0
+	var shortCircuitErr error
 	for _, du := range users {
 		if ea, exists := existingByUser[du.Username]; exists {
 			if ea.CredentialStatus == "managed" {
@@ -670,19 +762,34 @@ func RescanManagedTenant(
 				if singleTry {
 					capLimit = 1
 				}
-				if ok, perr := probeAndManageAccount(ctx, st, v, prober, *c, t.ID, t.TenantName, t.CompatMode, ea.Username, ea.RoleType, ea.IsDefault, cands, capLimit); perr == nil && ok {
+				ok, stopTenant, cdSkipped, perr := probeAndManageAccount(ctx, st, v, prober, *c, t.ID, t.TenantName, t.CompatMode, ea.Username, ea.RoleType, ea.IsDefault, cands, capLimit)
+				if cdSkipped {
+					skippedCooldown++
+				}
+				if perr == nil && ok {
 					resp.NewlyManaged++
+				}
+				if stopTenant {
+					shortCircuitErr = perr
+					break
 				}
 			}
 			continue
 		}
 
-		managed, err := saveOrProbeDiscoveredUser(ctx, st, v, prober, *c, t.TenantName, t.CompatMode, t.ID, du, rolePools, allowedRoles, in.TryUsernameAsBizPwd, safeCap)
+		managed, stopTenant, cdSkipped, err := saveOrProbeDiscoveredUser(ctx, st, v, prober, *c, t.TenantName, t.CompatMode, t.ID, du, rolePools, allowedRoles, in.TryUsernameAsBizPwd, safeCap)
+		if cdSkipped {
+			skippedCooldown++
+		}
 		if err == nil {
 			resp.NewAccounts++
 			if managed {
 				resp.NewlyManaged++
 			}
+		}
+		if stopTenant {
+			shortCircuitErr = err
+			break
 		}
 	}
 
@@ -693,7 +800,13 @@ func RescanManagedTenant(
 			resp.RemainingUnmanaged++
 		}
 	}
+	if shortCircuitErr != nil {
+		return nil, fmt.Errorf("租户 %s/%s 重扫探测连接异常已短路中止（新发现 %d，已纳管 %d）: %w", c.ClusterName, t.TenantName, resp.NewAccounts, resp.NewlyManaged, shortCircuitErr)
+	}
 	resp.Message = fmt.Sprintf("重扫完成：新发现 %d 个账号，本次新纳管凭证 %d 个，总账号 %d 个", resp.NewAccounts, resp.NewlyManaged, resp.TotalAccounts)
+	if skippedCooldown > 0 {
+		resp.Message += fmt.Sprintf("（冷却跳过 %d 个账号）", skippedCooldown)
+	}
 	return resp, nil
 }
 
@@ -864,7 +977,13 @@ func ScanCluster(
 		}
 
 		if scanUsers && len(adminPool) > 0 {
-			for _, cand := range adminPool {
+			const legacyMaxProbe = 3
+			tries := len(adminPool)
+			if tries > legacyMaxProbe {
+				tries = legacyMaxProbe
+			}
+			for i := 0; i < tries; i++ {
+				cand := adminPool[i]
 				tsess, err := ob.OpenSession(ctx, ob.ConnConfig{
 					Host:        cluster.OBProxyHost,
 					Port:        cluster.OBProxyPort,
@@ -875,6 +994,10 @@ func ScanCluster(
 					Password:    cand,
 				})
 				if err != nil {
+					kind := ob.ClassifyConnError(err)
+					if ob.IsCooldownError(err) || kind == ob.ErrKindLocked || kind == ob.ErrKindConnectivity {
+						break
+					}
 					continue
 				}
 				users, uerr := ob.ListUsersInTenant(ctx, tsess, dt.CompatMode)
@@ -1122,7 +1245,11 @@ func probeWithCap(ctx context.Context, prober Prober, c store.ClusterRecord, ten
 			return pool[i], true, nil
 		}
 		lastErr = err
-		if strings.Contains(strings.ToLower(err.Error()), "locked") {
+		if ob.IsCooldownError(err) || ob.IsConcurrencyLimitError(err) {
+			return "", false, err
+		}
+		kind := ob.ClassifyConnError(err)
+		if kind == ob.ErrKindLocked || kind == ob.ErrKindConnectivity {
 			return "", false, err
 		}
 	}

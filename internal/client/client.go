@@ -602,6 +602,36 @@ func (c *Client) ResetTransferPolicy(ctx context.Context) (*protocol.TransferPol
 	return &out, err
 }
 
+func (c *Client) GetGuardStatus(ctx context.Context) (*protocol.GuardStatusResp, error) {
+	var out protocol.GuardStatusResp
+	err := c.doJSON(ctx, http.MethodGet, "/v1/guard/status", nil, &out)
+	return &out, err
+}
+
+func (c *Client) GetGuardPolicy(ctx context.Context) (*protocol.GuardPolicyInfo, error) {
+	var out protocol.GuardPolicyInfo
+	err := c.doJSON(ctx, http.MethodGet, "/v1/guard/policy", nil, &out)
+	return &out, err
+}
+
+func (c *Client) UpdateGuardPolicy(ctx context.Context, req protocol.GuardPolicyUpdateReq) (*protocol.GuardPolicyInfo, error) {
+	var out protocol.GuardPolicyInfo
+	err := c.doJSON(ctx, http.MethodPut, "/v1/guard/policy", req, &out)
+	return &out, err
+}
+
+func (c *Client) ResetGuardPolicy(ctx context.Context) (*protocol.GuardPolicyInfo, error) {
+	var out protocol.GuardPolicyInfo
+	err := c.doJSON(ctx, http.MethodPost, "/v1/guard/policy/reset", nil, &out)
+	return &out, err
+}
+
+func (c *Client) UnlockGuardBreakers(ctx context.Context, req protocol.GuardUnlockReq) (*protocol.GuardUnlockResp, error) {
+	var out protocol.GuardUnlockResp
+	err := c.doJSON(ctx, http.MethodPost, "/v1/guard/unlock", req, &out)
+	return &out, err
+}
+
 // ConnectPTY opens an interactive PTY bridge over the UDS socket.
 func (c *Client) ConnectPTY(req protocol.ConnectPTYReq) (int, error) {
 	fd := int(os.Stdin.Fd())

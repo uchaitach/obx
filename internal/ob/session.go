@@ -29,16 +29,19 @@ type QueryResult struct {
 
 // ConnConfig describes parameters required to open a tenant database session.
 type ConnConfig struct {
-	Host        string
-	Port        int
-	ClusterName string
-	TenantName  string
-	CompatMode  string
-	Username    string
-	Password    string
-	Database    string
-	OBClientBin string
-	RunnerUser  string
+	Host           string
+	Port           int
+	ClusterName    string
+	TenantName     string
+	CompatMode     string
+	Username       string
+	Password       string
+	Database       string
+	OBClientBin    string
+	RunnerUser     string
+	Op             string
+	OSUser         string
+	BypassCooldown bool
 }
 
 // Session abstracts SQL execution across MySQL (pure Go driver) and Oracle (obclient) tenants.
@@ -55,6 +58,7 @@ type RuntimeConfig struct {
 	RunnerUser         string
 	OBClientResolver   func() string
 	GovernanceProvider func() GovernancePolicy
+	Guard              GuardHook
 }
 
 var (
@@ -83,10 +87,56 @@ func IsOracleCompat(compatMode string) bool {
 
 // OpenSession opens and verifies a Session routed by tenant compatibility mode.
 func OpenSession(ctx context.Context, cfg ConnConfig) (Session, error) {
-	if IsOracleCompat(cfg.CompatMode) {
-		return openOBClientSession(ctx, cfg)
+	opCtx := OpContextFrom(ctx)
+	meta := SessionMeta{
+		ClusterName:    cfg.ClusterName,
+		TenantName:     cfg.TenantName,
+		Username:       cfg.Username,
+		CompatMode:     cfg.CompatMode,
+		Op:             cfg.Op,
+		OSUser:         cfg.OSUser,
+		BypassCooldown: cfg.BypassCooldown || opCtx.BypassCooldown,
 	}
-	return openMySQLSession(ctx, cfg)
+	if meta.Op == "" {
+		meta.Op = opCtx.Op
+	}
+	if meta.OSUser == "" {
+		meta.OSUser = opCtx.OSUser
+	}
+
+	hook := getRuntimeConfig().Guard
+	var releaseOnce sync.Once
+	var releaseFn func()
+	release := func() {
+		releaseOnce.Do(func() {
+			if releaseFn != nil {
+				releaseFn()
+			}
+		})
+	}
+	if hook != nil {
+		var err error
+		releaseFn, err = hook.BeforeOpen(ctx, meta)
+		if err != nil {
+			return nil, err
+		}
+	}
+
+	var sess Session
+	var openErr error
+	if IsOracleCompat(cfg.CompatMode) {
+		sess, openErr = openOBClientSession(ctx, cfg, meta, release)
+	} else {
+		sess, openErr = openMySQLSession(ctx, cfg, meta, release)
+	}
+	if hook != nil {
+		hook.ReportOpenResult(meta, openErr)
+	}
+	if openErr != nil {
+		release()
+		return nil, openErr
+	}
+	return sess, nil
 }
 
 // WrapSQLDB wraps an existing *sql.DB as a Session without taking ownership of closing it.
@@ -95,16 +145,18 @@ func WrapSQLDB(db *sql.DB) Session {
 }
 
 type mysqlSession struct {
-	db     *sql.DB
-	ownsDB bool
+	db      *sql.DB
+	ownsDB  bool
+	meta    SessionMeta
+	release func()
 }
 
-func openMySQLSession(ctx context.Context, cfg ConnConfig) (Session, error) {
+func openMySQLSession(ctx context.Context, cfg ConnConfig, meta SessionMeta, release func()) (Session, error) {
 	db, err := OpenDB(ctx, cfg.Host, cfg.Port, cfg.Username, cfg.TenantName, cfg.ClusterName, cfg.Password, cfg.Database)
 	if err != nil {
 		return nil, err
 	}
-	return &mysqlSession{db: db, ownsDB: true}, nil
+	return &mysqlSession{db: db, ownsDB: true, meta: meta, release: release}, nil
 }
 
 func (s *mysqlSession) Ping(ctx context.Context) error {
@@ -112,7 +164,8 @@ func (s *mysqlSession) Ping(ctx context.Context) error {
 }
 
 func (s *mysqlSession) Query(ctx context.Context, sqlStr string) (*QueryResult, error) {
-	rows, err := s.db.QueryContext(ctx, sqlStr)
+	tagged := TagReadOnlySQL(sqlStr, s.meta.Op, s.meta.OSUser)
+	rows, err := s.db.QueryContext(ctx, tagged)
 	if err != nil {
 		return nil, err
 	}
@@ -149,7 +202,8 @@ func (s *mysqlSession) Query(ctx context.Context, sqlStr string) (*QueryResult, 
 }
 
 func (s *mysqlSession) QueryStream(ctx context.Context, sqlStr string, fn func(columns []string, row []Cell) error) error {
-	rows, err := s.db.QueryContext(ctx, sqlStr)
+	tagged := TagReadOnlySQL(sqlStr, s.meta.Op, s.meta.OSUser)
+	rows, err := s.db.QueryContext(ctx, tagged)
 	if err != nil {
 		return err
 	}
@@ -199,8 +253,12 @@ func (s *mysqlSession) Exec(ctx context.Context, sqlStr string) (int64, error) {
 }
 
 func (s *mysqlSession) Close() error {
+	var err error
 	if s.ownsDB && s.db != nil {
-		return s.db.Close()
+		err = s.db.Close()
 	}
-	return nil
+	if s.release != nil {
+		s.release()
+	}
+	return err
 }

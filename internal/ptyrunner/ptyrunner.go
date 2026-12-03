@@ -3,6 +3,7 @@ package ptyrunner
 import (
 	"context"
 	"encoding/binary"
+	"errors"
 	"fmt"
 	"io"
 	"net"
@@ -14,6 +15,7 @@ import (
 	"strconv"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"syscall"
 	"time"
 
@@ -78,6 +80,7 @@ type ConnectParams struct {
 	WeakRead    bool
 	Rows        uint16
 	Cols        uint16
+	IdleTimeout time.Duration
 }
 
 var sandboxSupportCache sync.Map
@@ -340,6 +343,53 @@ func RunOBClientPTY(conn net.Conn, p ConnectParams) int {
 		_ = WriteFrame(conn, typ, data)
 	}
 
+	var termOnce sync.Once
+	terminatePTYProcess := func() {
+		termOnce.Do(func() {
+			_ = ptmx.Close()
+			if cmd.Process != nil && cmd.Process.Pid > 0 {
+				pid := cmd.Process.Pid
+				_ = syscall.Kill(-pid, syscall.SIGHUP)
+				time.AfterFunc(200*time.Millisecond, func() {
+					_ = syscall.Kill(-pid, syscall.SIGKILL)
+				})
+			}
+		})
+	}
+	defer terminatePTYProcess()
+
+	ptyDone := make(chan struct{})
+	defer close(ptyDone)
+
+	var idleResetCh chan struct{}
+	var idleTimedOut atomic.Bool
+	if p.IdleTimeout > 0 {
+		idleResetCh = make(chan struct{}, 1)
+		go func() {
+			timer := time.NewTimer(p.IdleTimeout)
+			defer timer.Stop()
+			for {
+				select {
+				case <-ptyDone:
+					return
+				case <-idleResetCh:
+					if !timer.Stop() {
+						select {
+						case <-timer.C:
+						default:
+						}
+					}
+					timer.Reset(p.IdleTimeout)
+				case <-timer.C:
+					idleTimedOut.Store(true)
+					sendFrame(FrameData, []byte(fmt.Sprintf("\r\n\x1b[33m[obx] 交互会话空闲超过 %s，已自动断开以释放数据库连接。\x1b[0m\r\n", p.IdleTimeout.Round(time.Second))))
+					terminatePTYProcess()
+					return
+				}
+			}
+		}()
+	}
+
 	var wg sync.WaitGroup
 	wg.Add(1)
 	go func() {
@@ -374,8 +424,14 @@ func RunOBClientPTY(conn net.Conn, p ConnectParams) int {
 		for {
 			typ, payload, rerr := ReadFrame(conn)
 			if rerr != nil {
-				_ = ptmx.Close()
+				terminatePTYProcess()
 				break
+			}
+			if idleResetCh != nil && typ == FrameData {
+				select {
+				case idleResetCh <- struct{}{}:
+				default:
+				}
 			}
 			switch typ {
 			case FrameData:
@@ -394,6 +450,9 @@ func RunOBClientPTY(conn net.Conn, p ConnectParams) int {
 	_ = ptmx.Close()
 	wg.Wait()
 
+	if idleTimedOut.Load() {
+		return 124
+	}
 	exitCode := 0
 	if waitErr != nil {
 		if ee, ok := waitErr.(*exec.ExitError); ok {
@@ -405,7 +464,16 @@ func RunOBClientPTY(conn net.Conn, p ConnectParams) int {
 	return exitCode
 }
 
+var errExecMaxRowsExceeded = errors.New("exec max rows exceeded")
+
 func ExecSQL(ctx context.Context, host string, port int, clusterName, tenantName, compatMode, username, password, database, rawSQL string, isViewer, weakRead bool) (*protocol.ExecResp, error) {
+	return ExecSQLWithLimit(ctx, host, port, clusterName, tenantName, compatMode, username, password, database, rawSQL, isViewer, weakRead, 10000)
+}
+
+func ExecSQLWithLimit(ctx context.Context, host string, port int, clusterName, tenantName, compatMode, username, password, database, rawSQL string, isViewer, weakRead bool, maxRows int) (*protocol.ExecResp, error) {
+	if maxRows <= 0 {
+		maxRows = 10000
+	}
 	start := time.Now()
 	trimmed := strings.TrimSpace(rawSQL)
 	if trimmed == "" {
@@ -430,6 +498,10 @@ func ExecSQL(ctx context.Context, host string, port int, clusterName, tenantName
 		return nil, err
 	}
 	defer sess.Close()
+	return execSessionWithLimit(ctx, sess, compatMode, trimmed, isViewer, weakRead, maxRows, start)
+}
+
+func execSessionWithLimit(ctx context.Context, sess ob.Session, compatMode, trimmed string, isViewer, weakRead bool, maxRows int, start time.Time) (*protocol.ExecResp, error) {
 
 	if !ob.IsOracleCompat(compatMode) {
 		if isViewer {
@@ -461,23 +533,35 @@ func ExecSQL(ctx context.Context, host string, port int, clusterName, tenantName
 				querySQL = strings.Join(pre, "\n") + "\n" + trimmed
 			}
 		}
-		res, err := sess.Query(ctx, querySQL)
-		if err != nil {
-			return nil, err
-		}
-		resp := &protocol.ExecResp{
-			Columns: res.Columns,
-		}
-		for _, row := range res.Rows {
-			rowStr := make([]string, len(res.Columns))
-			for i, c := range row {
-				if !c.Valid {
+		resp := &protocol.ExecResp{}
+		var rowCount int
+		err := sess.QueryStream(ctx, querySQL, func(cols []string, row []ob.Cell) error {
+			if len(resp.Columns) == 0 && len(cols) > 0 {
+				resp.Columns = cols
+			}
+			if row == nil {
+				return nil
+			}
+			if rowCount >= maxRows {
+				return errExecMaxRowsExceeded
+			}
+			rowStr := make([]string, len(resp.Columns))
+			for i := range resp.Columns {
+				if i >= len(row) || !row[i].Valid {
 					rowStr[i] = "NULL"
 				} else {
-					rowStr[i] = c.Text
+					rowStr[i] = row[i].Text
 				}
 			}
 			resp.Rows = append(resp.Rows, rowStr)
+			rowCount++
+			return nil
+		})
+		if errors.Is(err, errExecMaxRowsExceeded) {
+			return nil, fmt.Errorf("查询结果超过单次展示上限 %d 行，已中断读取以保护内存与数据库，请加 LIMIT 或改用 obx dump 导出", maxRows)
+		}
+		if err != nil {
+			return nil, err
 		}
 		resp.Duration = time.Since(start).Round(time.Millisecond).String()
 		return resp, nil

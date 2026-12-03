@@ -505,6 +505,7 @@ pass "6.2 obx exec -f SQL 脚本文件执行验证通过"
 # 6.3 真实 PTY 连库期间实时扫描 /proc/*/cmdline 确认无 -p 或明文密码且运行身份为 _obxrunner
 sec_pty="$(docker exec -u obuser obx-lab-prod obpty --timeout 20s --dump \
   --step "wait:Connected to aptv4/t_pay_01 as ro_app" \
+  --step "wait:Welcome to OceanBase Lab client" \
   --step "check-proc-has:obclient" \
   --step "check-proc-no-flag:-pRoPool#1" \
   --step "check-proc-no-flag:RoPool#1" \
@@ -1473,5 +1474,45 @@ fi
 op_help2="$(docker exec -u obuser obx-lab-prod obx -h)"
 assert_not_contains "$op_help2" "  filter " "非 admin 角色帮助菜单应动态隐藏 filter 命令"
 pass "12.6 全局可配置过滤（系统用户/库+Oracle联动+展开）/ 角色判角修复 / 存量台账 Reconcile 验证通过"
+
+# 12.7 生产连接护栏、在线热配置与认证失败冷却熔断 (obx guard)
+guard_pol="$(docker exec obx-lab-prod obx --non-interactive guard policy)"
+assert_contains "$guard_pol" "sys=1 | 单集群=4 | 单租户=2" "prod 默认短连接并发护栏应为 sys=1, 单集群=4, 单租户=2"
+assert_contains "$guard_pol" "全局=2 | 单租户=1" "prod 默认导数并发护栏应为 全局=2, 单租户=1"
+assert_contains "$guard_pol" "PTY空闲=30 分钟" "prod 默认 PTY 空闲阈值应为 30 分钟"
+
+if docker exec -u obuser obx-lab-prod obx --non-interactive guard status >/dev/null 2>&1; then
+  fail "非 admin 角色 (obuser) 严禁访问 obx guard"
+fi
+assert_not_contains "$op_help2" "  guard " "非 admin 角色帮助菜单应动态隐藏 guard 命令"
+
+guard_set="$(docker exec obx-lab-prod obx --non-interactive guard policy set --cluster-max 6 --auth-fail-tenant 2 --auth-cooldown 15)"
+assert_contains "$guard_set" "单集群=6" "guard policy set 应即时生效"
+assert_contains "$guard_set" "租户阈值=2次 | 冷却=15分钟" "guard policy set 应更新认证熔断阈值与冷却时长"
+
+# 在 t_pay_01 创建测试只读账号并用错误密码池触发冷却熔断 -> 验证冷却拦截 -> 手动解锁恢复
+docker exec obx-lab-prod obx --non-interactive exec aptv4/t_pay_01 -u root -e "CREATE USER 'ro_cd_test'@'%' IDENTIFIED BY 'RealGuardPwd#1'" >/dev/null
+docker exec obx-lab-prod obx --non-interactive exec aptv4/t_pay_01 -u root -e "GRANT SELECT ON *.* TO 'ro_cd_test'@'%'" >/dev/null
+docker exec obx-lab-prod obuds POST /v1/onboard/account '{"cluster_name":"aptv4","tenant_name":"t_pay_01","compat_mode":"mysql","username":"ro_cd_test","role_type":"readonly","skip_verify":true}' >/dev/null
+
+# 连续用 2 个错密通过 probe-only 触发 2 次失败达到 auth_fail_tenant=2 进入冷却
+docker exec obx-lab-prod obuds POST /v1/onboard/rescan-batch '{"targets":[{"cluster_name":"aptv4","tenant_name":"t_pay_01"}],"mode":"probe_only","target_roles":["readonly"],"use_saved_ops_pools":false,"role_passwords":{"readonly":["WrongPwd1","WrongPwd2"]}}' >/dev/null || true
+guard_st_cd="$(docker exec obx-lab-prod obx --non-interactive guard status)"
+assert_contains "$guard_st_cd" "ro_cd_test@t_pay_01#aptv4" "guard status 应列出认证失败冷却记录"
+assert_contains "$guard_st_cd" "冷却拦截至" "达到阈值后应处于冷却拦截状态"
+
+# 冷却期再次 probe-only（即便传入正确密码）也应被冷却拦截跳过
+cd_skip_out="$(docker exec obx-lab-prod obuds POST /v1/onboard/rescan-batch '{"targets":[{"cluster_name":"aptv4","tenant_name":"t_pay_01"}],"mode":"probe_only","target_roles":["readonly"],"use_saved_ops_pools":false,"role_passwords":{"readonly":["RealGuardPwd#1"]}}')"
+assert_contains "$cd_skip_out" "冷却跳过 1 个账号" "冷却期探测应跳过 ro_cd_test 并明确反馈冷却跳过"
+
+# 手动解锁后再次 probe-only 应成功纳管并清空熔断记录
+unlock_out="$(docker exec obx-lab-prod obx --non-interactive guard unlock --cluster aptv4 --tenant t_pay_01 --user ro_cd_test)"
+assert_contains "$unlock_out" "已解除 1 条熔断记录" "guard unlock 应成功解除目标熔断"
+after_unlock_rescan="$(docker exec obx-lab-prod obuds POST /v1/onboard/rescan-batch '{"targets":[{"cluster_name":"aptv4","tenant_name":"t_pay_01"}],"mode":"probe_only","target_roles":["readonly"],"use_saved_ops_pools":false,"role_passwords":{"readonly":["RealGuardPwd#1"]}}')"
+assert_contains "$after_unlock_rescan" '"newly_managed":1' "解锁后传入正确密码应立即纳管成功"
+
+guard_rst="$(docker exec obx-lab-prod obx --non-interactive guard policy reset)"
+assert_contains "$guard_rst" "单集群=4" "guard policy reset 后应恢复 prod 默认单集群并发=4"
+pass "12.7 生产连接护栏 (obx guard 状态/热配置/RBAC/错密冷却拦截与手动解锁) 验证通过"
 
 printf "\n\033[32m🎉 Docker Linux 全功能仿真测试矩阵全部通过 (共 %d 项实测 [PASS])！\033[0m\n" "$PASS_COUNT"

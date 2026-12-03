@@ -239,4 +239,16 @@ CREATE TABLE IF NOT EXISTS account_role_rules (
     updated_at  DATETIME NOT NULL DEFAULT CURRENT_TIMESTAMP,
     UNIQUE(role_type, pattern)
 );
+
+CREATE TABLE IF NOT EXISTS auth_circuit_breakers (
+    cluster_name    TEXT NOT NULL,
+    tenant_name     TEXT NOT NULL,
+    username        TEXT NOT NULL,
+    fail_count      INTEGER NOT NULL DEFAULT 0,
+    threshold       INTEGER NOT NULL DEFAULT 0,
+    last_error      TEXT NOT NULL DEFAULT '',
+    cooldown_until  TEXT NOT NULL DEFAULT '',
+    updated_at      TEXT NOT NULL DEFAULT '',
+    PRIMARY KEY (cluster_name, tenant_name, username)
+);
 `

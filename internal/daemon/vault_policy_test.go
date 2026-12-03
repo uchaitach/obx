@@ -355,6 +355,16 @@ func TestVaultPolicyProdAllFourGuardsAndPrecheck(t *testing.T) {
 	if _, err := cli.ResetTransferPolicy(ctx); !client.IsVaultPassphraseRequired(err) {
 		t.Fatalf("expected vault_passphrase_required for ResetTransferPolicy, got %v", err)
 	}
+	maxConc := 2
+	if _, err := cli.UpdateGuardPolicy(ctx, protocol.GuardPolicyUpdateReq{ClusterMaxConcurrency: &maxConc}); !client.IsVaultPassphraseRequired(err) {
+		t.Fatalf("expected vault_passphrase_required for UpdateGuardPolicy, got %v", err)
+	}
+	if _, err := cli.ResetGuardPolicy(ctx); !client.IsVaultPassphraseRequired(err) {
+		t.Fatalf("expected vault_passphrase_required for ResetGuardPolicy, got %v", err)
+	}
+	if _, err := cli.UnlockGuardBreakers(ctx, protocol.GuardUnlockReq{All: true}); !client.IsVaultPassphraseRequired(err) {
+		t.Fatalf("expected vault_passphrase_required for UnlockGuardBreakers, got %v", err)
+	}
 	if _, err := cli.DeleteTenant(ctx, "cl1", "t1"); !client.IsVaultPassphraseRequired(err) {
 		t.Fatalf("expected vault_passphrase_required for DeleteTenant, got %v", err)
 	}

@@ -229,12 +229,23 @@ func diffClusterBaseline(ctx context.Context, st *store.Store, v *vault.Vault, r
 		BaselineName: bp.Name,
 	}
 
+	var paramNames []string
+	for _, it := range bp.Items {
+		if it.ItemKind == "cluster_param" {
+			paramNames = append(paramNames, it.ParamName)
+		}
+	}
+	batchParams := batchQueryOBParameters(ctx, sess, obMajor, "mysql", paramNames, "CLUSTER")
+
 	var fixLines, rollbackLines []string
 	for _, it := range bp.Items {
 		if it.ItemKind != "cluster_param" {
 			continue
 		}
-		live := queryOBParameter(ctx, sess, obMajor, "mysql", it.ParamName, "CLUSTER")
+		live, ok := batchParams[strings.ToLower(strings.TrimSpace(it.ParamName))]
+		if !ok {
+			live = queryOBParameter(ctx, sess, obMajor, "mysql", it.ParamName, "CLUSTER")
+		}
 		item := evaluateDiffItem(it, live)
 		resp.Items = append(resp.Items, item)
 		accumulateDiffCounters(resp, item, &fixLines, &rollbackLines)
@@ -311,14 +322,34 @@ func diffTenantBaseline(ctx context.Context, st *store.Store, v *vault.Vault, re
 	defer sess.Close()
 
 	obMajor := ob.ParseMajorVersion(c.OBVersion)
+	var tenantParamNames, globalVarNames []string
+	for _, it := range bp.Items {
+		switch it.ItemKind {
+		case "tenant_param":
+			tenantParamNames = append(tenantParamNames, it.ParamName)
+		case "global_var":
+			globalVarNames = append(globalVarNames, it.ParamName)
+		}
+	}
+	batchParams := batchQueryOBParameters(ctx, sess, obMajor, t.CompatMode, tenantParamNames, "TENANT")
+	batchVars := batchQueryGlobalVars(ctx, sess, globalVarNames)
+
 	var fixLines, rollbackLines []string
 	for _, it := range bp.Items {
 		var live liveParamValue
 		switch it.ItemKind {
 		case "tenant_param":
-			live = queryOBParameter(ctx, sess, obMajor, t.CompatMode, it.ParamName, "TENANT")
+			var ok bool
+			live, ok = batchParams[strings.ToLower(strings.TrimSpace(it.ParamName))]
+			if !ok {
+				live = queryOBParameter(ctx, sess, obMajor, t.CompatMode, it.ParamName, "TENANT")
+			}
 		case "global_var":
-			live = queryGlobalVar(ctx, sess, it.ParamName)
+			var ok bool
+			live, ok = batchVars[strings.ToLower(strings.TrimSpace(it.ParamName))]
+			if !ok {
+				live = queryGlobalVar(ctx, sess, it.ParamName)
+			}
 		default:
 			continue
 		}
@@ -706,6 +737,86 @@ func formatSQLScript(title, cluster, tenant, baseline string, lines []string) st
 		sb.WriteString("\n\n")
 	}
 	return sb.String()
+}
+
+func batchQueryOBParameters(ctx context.Context, sess ob.Session, obMajor int, compatMode string, names []string, scope string) map[string]liveParamValue {
+	out := make(map[string]liveParamValue)
+	if obMajor < 4 || len(names) == 0 {
+		return out
+	}
+	seen := make(map[string]bool, len(names))
+	var quoted []string
+	for _, n := range names {
+		clean := strings.TrimSpace(n)
+		if clean == "" {
+			continue
+		}
+		key := strings.ToLower(clean)
+		if seen[key] {
+			continue
+		}
+		seen[key] = true
+		quoted = append(quoted, "'"+strings.ReplaceAll(clean, "'", "''")+"'")
+	}
+	if len(quoted) == 0 {
+		return out
+	}
+
+	isOracle := ob.IsOracleCompat(compatMode)
+	table := "oceanbase.GV$OB_PARAMETERS"
+	if isOracle {
+		table = "GV$OB_PARAMETERS"
+	}
+	q := fmt.Sprintf(`SELECT NAME, VALUE, EDIT_LEVEL FROM %s WHERE NAME IN (%s)`, table, strings.Join(quoted, ", "))
+	if scope != "" {
+		q += fmt.Sprintf(` AND UPPER(SCOPE) = '%s'`, strings.ToUpper(scope))
+	}
+	res, err := sess.Query(ctx, q)
+	if err != nil {
+		return out
+	}
+	for _, row := range res.Rows {
+		if len(row) < 2 || !row[0].Valid || !row[1].Valid {
+			continue
+		}
+		k := strings.ToLower(strings.TrimSpace(row[0].Text))
+		if _, exists := out[k]; exists {
+			continue
+		}
+		el := "DYNAMIC_EFFECTIVE"
+		if len(row) > 2 && row[2].Valid && strings.TrimSpace(row[2].Text) != "" {
+			el = strings.TrimSpace(row[2].Text)
+		}
+		out[k] = liveParamValue{Value: row[1].Text, EditLevel: el, Found: true}
+	}
+	return out
+}
+
+func batchQueryGlobalVars(ctx context.Context, sess ob.Session, names []string) map[string]liveParamValue {
+	out := make(map[string]liveParamValue)
+	if len(names) == 0 {
+		return out
+	}
+	wanted := make(map[string]bool, len(names))
+	for _, n := range names {
+		if k := strings.ToLower(strings.TrimSpace(n)); k != "" {
+			wanted[k] = true
+		}
+	}
+	res, err := sess.Query(ctx, `SHOW GLOBAL VARIABLES`)
+	if err != nil {
+		return out
+	}
+	for _, row := range res.Rows {
+		if len(row) < 2 || !row[0].Valid || !row[1].Valid {
+			continue
+		}
+		k := strings.ToLower(strings.TrimSpace(row[0].Text))
+		if wanted[k] {
+			out[k] = liveParamValue{Value: row[1].Text, EditLevel: "DYNAMIC_GLOBAL_VAR", Found: true}
+		}
+	}
+	return out
 }
 
 func queryOBParameter(ctx context.Context, sess ob.Session, obMajor int, compatMode, name, scope string) liveParamValue {

@@ -1,10 +1,12 @@
 package provision
 
 import (
+	"context"
 	"path/filepath"
 	"strings"
 	"testing"
 
+	"obtool/internal/ob"
 	"obtool/internal/protocol"
 	"obtool/internal/store"
 )
@@ -107,3 +109,53 @@ func TestVersionBasedBaselineMatchingRules(t *testing.T) {
 		t.Fatalf("OB 4.4 with workload=htap should match ob4.4-mysql-htap: bp=%+v needs=%v err=%v", bp44HTAP, needs44HTAP, err)
 	}
 }
+
+type batchCountingSession struct {
+	queries []string
+}
+
+func (f *batchCountingSession) Ping(context.Context) error                       { return nil }
+func (f *batchCountingSession) Exec(context.Context, string) (int64, error)      { return 0, nil }
+func (f *batchCountingSession) Close() error                                     { return nil }
+func (f *batchCountingSession) QueryStream(context.Context, string, func([]string, []ob.Cell) error) error {
+	return nil
+}
+func (f *batchCountingSession) Query(_ context.Context, sqlStr string) (*ob.QueryResult, error) {
+	f.queries = append(f.queries, sqlStr)
+	u := strings.ToUpper(sqlStr)
+	if strings.Contains(u, "GV$OB_PARAMETERS") && strings.Contains(u, "NAME IN (") {
+		return &ob.QueryResult{
+			Columns: []string{"NAME", "VALUE", "EDIT_LEVEL"},
+			Rows: [][]ob.Cell{
+				{{Valid: true, Text: "undo_retention"}, {Valid: true, Text: "900"}, {Valid: true, Text: "DYNAMIC_EFFECTIVE"}},
+				{{Valid: true, Text: "enable_sql_audit"}, {Valid: true, Text: "ON"}, {Valid: true, Text: "DYNAMIC_EFFECTIVE"}},
+			},
+		}, nil
+	}
+	if strings.TrimSpace(u) == "SHOW GLOBAL VARIABLES" {
+		return &ob.QueryResult{
+			Columns: []string{"Variable_name", "Value"},
+			Rows: [][]ob.Cell{
+				{{Valid: true, Text: "ob_query_timeout"}, {Valid: true, Text: "30000000"}},
+				{{Valid: true, Text: "time_zone"}, {Valid: true, Text: "+08:00"}},
+			},
+		}, nil
+	}
+	return &ob.QueryResult{}, nil
+}
+
+func TestBatchQueryOBParametersAndGlobalVarsCompressQueries(t *testing.T) {
+	sess := &batchCountingSession{}
+	params := batchQueryOBParameters(context.Background(), sess, 4, "oracle", []string{"undo_retention", "enable_sql_audit"}, "TENANT")
+	vars := batchQueryGlobalVars(context.Background(), sess, []string{"ob_query_timeout", "time_zone"})
+	if len(sess.queries) != 2 {
+		t.Fatalf("expected exactly 2 batch queries for params+vars, got %d (%v)", len(sess.queries), sess.queries)
+	}
+	if !params["undo_retention"].Found || params["undo_retention"].Value != "900" {
+		t.Fatalf("unexpected batch param result: %+v", params)
+	}
+	if !vars["ob_query_timeout"].Found || vars["time_zone"].Value != "+08:00" {
+		t.Fatalf("unexpected batch var result: %+v", vars)
+	}
+}
+

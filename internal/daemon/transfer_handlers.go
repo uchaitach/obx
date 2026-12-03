@@ -1,6 +1,7 @@
 package daemon
 
 import (
+	"context"
 	"encoding/json"
 	"fmt"
 	"net/http"
@@ -9,6 +10,7 @@ import (
 	"strings"
 
 	"obtool/internal/auth"
+	"obtool/internal/ob"
 	"obtool/internal/protocol"
 	"obtool/internal/store"
 	"obtool/internal/transfer"
@@ -68,7 +70,9 @@ func (s *Server) handleTransferInspectDatabases(w http.ResponseWriter, r *http.R
 	}
 	defer func() { pwd = "" }()
 
-	dbs, filteredCount, err := transfer.InspectDatabasesWithOptions(r.Context(), transfer.DBConnParams{
+	pctx, cancel := context.WithTimeout(ob.WithOpContext(r.Context(), "transfer_inspect_dbs", pc.Identity.Username), s.guard.InternalQueryTimeout())
+	defer cancel()
+	dbs, filteredCount, err := transfer.InspectDatabasesWithOptions(pctx, transfer.DBConnParams{
 		Host:        c.OBProxyHost,
 		Port:        c.OBProxyPort,
 		ClusterName: c.ClusterName,
@@ -115,7 +119,9 @@ func (s *Server) handleTransferInspectObjects(w http.ResponseWriter, r *http.Req
 	}
 	defer func() { pwd = "" }()
 
-	objs, err := transfer.InspectObjects(r.Context(), transfer.DBConnParams{
+	pctx, cancel := context.WithTimeout(ob.WithOpContext(r.Context(), "transfer_inspect_objs", pc.Identity.Username), s.guard.InternalQueryTimeout())
+	defer cancel()
+	objs, err := transfer.InspectObjects(pctx, transfer.DBConnParams{
 		Host:        c.OBProxyHost,
 		Port:        c.OBProxyPort,
 		ClusterName: c.ClusterName,
@@ -160,7 +166,9 @@ func (s *Server) handleTransferValidateObjects(w http.ResponseWriter, r *http.Re
 	}
 	defer func() { pwd = "" }()
 
-	resp, err := transfer.ValidateObjects(r.Context(), transfer.DBConnParams{
+	pctx, cancel := context.WithTimeout(ob.WithOpContext(r.Context(), "transfer_validate_objs", pc.Identity.Username), s.guard.InternalQueryTimeout())
+	defer cancel()
+	resp, err := transfer.ValidateObjects(pctx, transfer.DBConnParams{
 		Host:        c.OBProxyHost,
 		Port:        c.OBProxyPort,
 		ClusterName: c.ClusterName,

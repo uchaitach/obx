@@ -4,6 +4,8 @@ import (
 	"context"
 	"database/sql"
 	"fmt"
+	"net/url"
+	"sort"
 	"strconv"
 	"strings"
 	"time"
@@ -40,13 +42,36 @@ func BuildOBProxyUser(username, tenantName, clusterName string) string {
 }
 
 func BuildDSN(host string, port int, username, tenantName, clusterName, password, database string) string {
+	return BuildDSNWithAttrs(host, port, username, tenantName, clusterName, password, database, nil)
+}
+
+// BuildDSNWithAttrs builds a MySQL DSN with connectionAttributes (always including program_name:obx).
+func BuildDSNWithAttrs(host string, port int, username, tenantName, clusterName, password, database string, extraAttrs map[string]string) string {
 	fullUser := BuildOBProxyUser(username, tenantName, clusterName)
 	dbPart := ""
 	if database != "" {
 		dbPart = database
 	}
-	return fmt.Sprintf("%s:%s@tcp(%s:%d)/%s?timeout=5s&readTimeout=15s&writeTimeout=15s&parseTime=true",
-		fullUser, password, host, port, dbPart)
+	attrs := map[string]string{
+		"program_name": "obx",
+	}
+	for k, v := range extraAttrs {
+		if strings.TrimSpace(k) != "" && strings.TrimSpace(v) != "" {
+			attrs[strings.TrimSpace(k)] = strings.TrimSpace(v)
+		}
+	}
+	keys := make([]string, 0, len(attrs))
+	for k := range attrs {
+		keys = append(keys, k)
+	}
+	sort.Strings(keys)
+	pairs := make([]string, 0, len(keys))
+	for _, k := range keys {
+		pairs = append(pairs, k+":"+attrs[k])
+	}
+	attrVal := url.QueryEscape(strings.Join(pairs, ","))
+	return fmt.Sprintf("%s:%s@tcp(%s:%d)/%s?timeout=5s&readTimeout=15s&writeTimeout=15s&parseTime=true&connectionAttributes=%s",
+		fullUser, password, host, port, dbPart, attrVal)
 }
 
 func OpenDB(ctx context.Context, host string, port int, username, tenantName, clusterName, password, database string) (*sql.DB, error) {
@@ -55,6 +80,8 @@ func OpenDB(ctx context.Context, host string, port int, username, tenantName, cl
 	if err != nil {
 		return nil, err
 	}
+	db.SetMaxOpenConns(1)
+	db.SetMaxIdleConns(0)
 	db.SetConnMaxLifetime(2 * time.Minute)
 	if err := db.PingContext(ctx); err != nil {
 		_ = db.Close()
@@ -107,30 +134,37 @@ func DetectOBVersion(ctx context.Context, db *sql.DB) (string, error) {
 }
 
 func ListTenantsFromSys(ctx context.Context, sysDB *sql.DB, obMajor int) ([]DiscoveredTenant, error) {
+	return ListTenantsFromSysSession(ctx, WrapSQLDB(sysDB), obMajor)
+}
+
+// ListTenantsFromSysSession discovers user tenants through a guarded ob.Session on sys.
+func ListTenantsFromSysSession(ctx context.Context, sess Session, obMajor int) ([]DiscoveredTenant, error) {
 	var query string
 	if obMajor >= 4 {
 		query = `SELECT TENANT_NAME, LOWER(COMPATIBILITY_MODE) FROM oceanbase.DBA_OB_TENANTS WHERE TENANT_TYPE = 'USER' AND STATUS = 'NORMAL'`
 	} else {
 		query = `SELECT tenant_name, CASE compatibility_mode WHEN 1 THEN 'oracle' ELSE 'mysql' END FROM oceanbase.__all_tenant WHERE tenant_id > 1000`
 	}
-	rows, err := sysDB.QueryContext(ctx, query)
+	res, err := sess.Query(ctx, query)
 	if err != nil {
 		return nil, err
 	}
-	defer rows.Close()
 
 	var out []DiscoveredTenant
-	for rows.Next() {
-		var dt DiscoveredTenant
-		if err := rows.Scan(&dt.TenantName, &dt.CompatMode); err != nil {
-			return nil, err
+	for _, row := range res.Rows {
+		if len(row) < 2 {
+			continue
+		}
+		dt := DiscoveredTenant{
+			TenantName: row[0].String(),
+			CompatMode: row[1].String(),
 		}
 		if dt.CompatMode != "oracle" {
 			dt.CompatMode = "mysql"
 		}
 		out = append(out, dt)
 	}
-	return out, rows.Err()
+	return out, nil
 }
 
 func CheckLockoutThreshold(ctx context.Context, sess Session, compatMode string) int {
