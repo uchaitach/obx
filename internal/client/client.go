@@ -409,9 +409,9 @@ func (c *Client) DeleteBaseline(ctx context.Context, name string) error {
 	return c.doJSON(ctx, http.MethodDelete, "/v1/baselines/"+url.PathEscape(name), nil, nil)
 }
 
-func (c *Client) CaptureBaseline(ctx context.Context, req protocol.BaselineCaptureReq) (*protocol.BaselineProfileInfo, error) {
-	var out protocol.BaselineProfileInfo
-	err := c.doJSONWithTimeout(ctx, 2*time.Minute, http.MethodPost, "/v1/baselines/capture", req, &out)
+func (c *Client) ImportBaselines(ctx context.Context, req protocol.BaselineImportReq) (*protocol.BaselineImportResp, error) {
+	var out protocol.BaselineImportResp
+	err := c.doJSONWithTimeout(ctx, 2*time.Minute, http.MethodPost, "/v1/baselines/import", req, &out)
 	return &out, err
 }
 
@@ -435,18 +435,6 @@ func (c *Client) FixBaseline(ctx context.Context, req protocol.BaselineFixReq) (
 
 func (c *Client) UpdateTenantWorkload(ctx context.Context, req protocol.UpdateTenantWorkloadReq) error {
 	return c.doJSON(ctx, http.MethodPost, "/v1/tenants/workload", req, nil)
-}
-
-func (c *Client) ExportTemplateBundle(ctx context.Context) (*protocol.TemplateBundle, error) {
-	var out protocol.TemplateBundle
-	err := c.doJSON(ctx, http.MethodGet, "/v1/templates/bundle", nil, &out)
-	return &out, err
-}
-
-func (c *Client) ImportTemplateBundle(ctx context.Context, req protocol.TemplateBundle) (*protocol.TemplateBundleImportResp, error) {
-	var out protocol.TemplateBundleImportResp
-	err := c.doJSON(ctx, http.MethodPost, "/v1/templates/bundle", req, &out)
-	return &out, err
 }
 
 func (c *Client) GetProvisionMeta(ctx context.Context, clusterName string) (*protocol.ProvisionMetaResp, error) {

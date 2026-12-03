@@ -175,37 +175,43 @@ func (s *Server) handleBaselineByName(w http.ResponseWriter, r *http.Request) {
 	}
 }
 
-func (s *Server) handleBaselineCapture(w http.ResponseWriter, r *http.Request) {
+func (s *Server) handleBaselineImport(w http.ResponseWriter, r *http.Request) {
 	if r.Method != http.MethodPost {
 		writeError(w, http.StatusMethodNotAllowed, "method not allowed")
 		return
 	}
-	var req protocol.BaselineCaptureReq
+	pc, ok := s.requireRole(w, r, auth.ActionBaseline, "", "", "")
+	if !ok {
+		return
+	}
+	var req protocol.BaselineImportReq
 	if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
 		writeError(w, http.StatusBadRequest, err.Error())
 		return
 	}
-	pc, ok := s.requireRole(w, r, auth.ActionBaseline, req.ClusterName, req.TenantName, "")
-	if !ok {
-		return
-	}
-	saved, err := provision.CaptureBaselineFromTenant(r.Context(), s.st, s.currentVault(), req)
+	resp, err := s.st.BatchImportBaselines(req.Profiles, req.Mode, req.DryRun)
 	if err != nil {
-		_ = s.st.InsertAuditLog(protocol.AuditLogEntry{
-			OSUID: pc.Identity.UID, OSUser: pc.Identity.Username, Role: string(pc.Role),
-			Action: "baseline.capture", TargetCluster: req.ClusterName, TargetTenant: req.TenantName,
-			Result: "failed", ErrorMessage: err.Error(),
-		})
+		if !req.DryRun {
+			_ = s.st.InsertAuditLog(protocol.AuditLogEntry{
+				OSUID: pc.Identity.UID, OSUser: pc.Identity.Username, Role: string(pc.Role),
+				Action: "baseline.import", Result: "failed", ErrorMessage: err.Error(),
+			})
+		}
 		writeError(w, http.StatusBadRequest, err.Error())
 		return
 	}
-	_ = s.st.InsertAuditLog(protocol.AuditLogEntry{
-		OSUID: pc.Identity.UID, OSUser: pc.Identity.Username, Role: string(pc.Role),
-		Action: "baseline.capture", TargetCluster: req.ClusterName, TargetTenant: req.TenantName,
-		DetailJSON: fmt.Sprintf(`{"profile":%q,"items":%d}`, saved.Name, len(saved.Items)),
-		Result:     "success",
-	})
-	writeJSON(w, http.StatusOK, saved)
+	if !req.DryRun {
+		_ = s.st.InsertAuditLog(protocol.AuditLogEntry{
+			OSUID: pc.Identity.UID, OSUser: pc.Identity.Username, Role: string(pc.Role),
+			Action: "baseline.import",
+			DetailJSON: fmt.Sprintf(
+				`{"mode":%q,"profiles_created":%d,"profiles_updated":%d,"items_added":%d,"items_updated":%d,"items_kept":%d,"items_removed":%d}`,
+				resp.Mode, resp.ProfilesCreated, resp.ProfilesUpdated, resp.ItemsAdded, resp.ItemsUpdated, resp.ItemsKept, resp.ItemsRemoved,
+			),
+			Result: "success",
+		})
+	}
+	writeJSON(w, http.StatusOK, resp)
 }
 
 func (s *Server) handleBaselineDiff(w http.ResponseWriter, r *http.Request) {
@@ -339,68 +345,6 @@ func (s *Server) handleUpdateTenantWorkload(w http.ResponseWriter, r *http.Reque
 		Result:     "success",
 	})
 	writeJSON(w, http.StatusOK, map[string]string{"status": "updated"})
-}
-
-func (s *Server) handleTemplateBundle(w http.ResponseWriter, r *http.Request) {
-	switch r.Method {
-	case http.MethodGet:
-		if _, ok := s.requireRole(w, r, auth.ActionConfigManage, "", "", ""); !ok {
-			return
-		}
-		roles, err := s.st.ListRoleTemplates()
-		if err != nil {
-			writeError(w, http.StatusInternalServerError, err.Error())
-			return
-		}
-		baselines, err := s.st.ListBaselineProfiles("", "", "", "")
-		if err != nil {
-			writeError(w, http.StatusInternalServerError, err.Error())
-			return
-		}
-		writeJSON(w, http.StatusOK, protocol.TemplateBundle{
-			RoleTemplates: roles,
-			Baselines:     baselines,
-		})
-
-	case http.MethodPost:
-		pc, ok := s.requireRole(w, r, auth.ActionConfigManage, "", "", "")
-		if !ok {
-			return
-		}
-		var req protocol.TemplateBundle
-		if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
-			writeError(w, http.StatusBadRequest, err.Error())
-			return
-		}
-		rc, bc := 0, 0
-		for _, rt := range req.RoleTemplates {
-			if err := s.st.UpsertRoleTemplate(rt); err != nil {
-				writeError(w, http.StatusBadRequest, fmt.Sprintf("import role %s: %v", rt.RoleKey, err))
-				return
-			}
-			rc++
-		}
-		for _, bp := range req.Baselines {
-			if _, err := s.st.UpsertBaselineProfile(bp); err != nil {
-				writeError(w, http.StatusBadRequest, fmt.Sprintf("import baseline %s: %v", bp.Name, err))
-				return
-			}
-			bc++
-		}
-		_ = s.st.InsertAuditLog(protocol.AuditLogEntry{
-			OSUID: pc.Identity.UID, OSUser: pc.Identity.Username, Role: string(pc.Role),
-			Action: "template.bundle.import",
-			DetailJSON: fmt.Sprintf(`{"roles":%d,"baselines":%d}`, rc, bc),
-			Result:     "success",
-		})
-		writeJSON(w, http.StatusOK, protocol.TemplateBundleImportResp{
-			RolesImported:     rc,
-			BaselinesImported: bc,
-		})
-
-	default:
-		writeError(w, http.StatusMethodNotAllowed, "method not allowed")
-	}
 }
 
 func (s *Server) fetchClusterZonesAndTenants(ctx context.Context, cluster *store.ClusterRecord) ([]protocol.OCPZoneInfo, []string, []ocp.TenantItem, []protocol.OCPUnitSpecInfo, error) {

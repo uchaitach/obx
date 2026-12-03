@@ -38,8 +38,22 @@ func BuildPlan(st *store.Store, cluster store.ClusterRecord, zones []string, req
 	if req.CompatMode != "mysql" && req.CompatMode != "oracle" {
 		return nil, fmt.Errorf("compat_mode 必须为 mysql 或 oracle")
 	}
-	if req.WorkloadType != "tp" && req.WorkloadType != "ap" {
-		return nil, fmt.Errorf("workload_type 必须为 tp 或 ap")
+	if req.WorkloadType == "common" {
+		req.WorkloadType = ""
+	}
+	is44 := store.IsVersionAtLeast44(cluster.OBVersion)
+	rawWorkloadForLT := req.WorkloadType
+	if is44 {
+		switch req.WorkloadType {
+		case "oltp", "htap", "olap":
+		default:
+			return nil, fmt.Errorf("OB %s (>= 4.4) 租户创建必须指定 workload_type (oltp / htap / olap)", cluster.OBVersion)
+		}
+	} else {
+		if req.WorkloadType != "" && req.WorkloadType != "oltp" && req.WorkloadType != "htap" && req.WorkloadType != "olap" {
+			return nil, fmt.Errorf("workload_type %q 不合法（OB < 4.4 请留空或使用 oltp/htap/olap）", req.WorkloadType)
+		}
+		req.WorkloadType = ""
 	}
 	if req.UnitSpecName == "" {
 		return nil, fmt.Errorf("unit_spec_name 必填（须从 OCP 规格列表选择）")
@@ -188,8 +202,10 @@ func BuildPlan(st *store.Store, cluster store.ClusterRecord, zones []string, req
 	if SupportsLoadType(cluster.OBVersion) {
 		if strings.TrimSpace(req.OCPLoadType) != "" {
 			ocpLoadType = strings.ToUpper(strings.TrimSpace(req.OCPLoadType))
-		} else if baseline != nil {
+		} else if baseline != nil && strings.TrimSpace(baseline.OCPLoadType) != "" {
 			ocpLoadType = strings.ToUpper(strings.TrimSpace(baseline.OCPLoadType))
+		} else {
+			ocpLoadType = store.DefaultOCPLoadType(cluster.OBVersion, rawWorkloadForLT)
 		}
 	}
 

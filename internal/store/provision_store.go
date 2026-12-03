@@ -11,29 +11,43 @@ import (
 	"obtool/internal/protocol"
 )
 
-// seedProvisionDefaults populates built-in role templates and baseline profiles on first boot.
+// seedProvisionDefaults populates built-in role templates and baseline profiles once on first boot.
 func (s *Store) seedProvisionDefaults() error {
-	var roleCnt int
-	if err := s.db.QueryRow(`SELECT COUNT(*) FROM role_templates`).Scan(&roleCnt); err != nil {
+	if _, ok, err := s.GetMeta(metaKeySeedRoleTemplatesV1); err != nil {
 		return err
-	}
-	if roleCnt == 0 {
-		for _, rt := range defaultRoleTemplates() {
-			if err := s.UpsertRoleTemplate(rt); err != nil {
-				return fmt.Errorf("seed role template %s: %w", rt.RoleKey, err)
+	} else if !ok {
+		var roleCnt int
+		if err := s.db.QueryRow(`SELECT COUNT(*) FROM role_templates`).Scan(&roleCnt); err != nil {
+			return err
+		}
+		if roleCnt == 0 {
+			for _, rt := range defaultRoleTemplates() {
+				if err := s.UpsertRoleTemplate(rt); err != nil {
+					return fmt.Errorf("seed role template %s: %w", rt.RoleKey, err)
+				}
 			}
+		}
+		if err := s.SetMeta(metaKeySeedRoleTemplatesV1, "done"); err != nil {
+			return err
 		}
 	}
 
-	var baseCnt int
-	if err := s.db.QueryRow(`SELECT COUNT(*) FROM baseline_profiles`).Scan(&baseCnt); err != nil {
+	if _, ok, err := s.GetMeta(metaKeySeedBaselinesV1); err != nil {
 		return err
-	}
-	if baseCnt == 0 {
-		for _, bp := range defaultBaselineProfiles() {
-			if _, err := s.UpsertBaselineProfile(bp); err != nil {
-				return fmt.Errorf("seed baseline %s: %w", bp.Name, err)
+	} else if !ok {
+		var baseCnt int
+		if err := s.db.QueryRow(`SELECT COUNT(*) FROM baseline_profiles`).Scan(&baseCnt); err != nil {
+			return err
+		}
+		if baseCnt == 0 {
+			for _, bp := range defaultBaselineProfiles() {
+				if _, err := s.UpsertBaselineProfile(bp); err != nil {
+					return fmt.Errorf("seed baseline %s: %w", bp.Name, err)
+				}
 			}
+		}
+		if err := s.SetMeta(metaKeySeedBaselinesV1, "done"); err != nil {
+			return err
 		}
 	}
 	return nil
@@ -123,39 +137,55 @@ func defaultRoleTemplates() []protocol.RoleTemplateInfo {
 }
 
 func defaultBaselineProfiles() []protocol.BaselineProfileInfo {
-	tpMySQLParams := []protocol.BaselineItemInfo{
+	oltpMySQLParams := []protocol.BaselineItemInfo{
 		{ItemKind: "tenant_param", ParamName: "enable_sql_audit", ParamValue: "true", Comment: "开启 SQL 审计"},
 		{ItemKind: "tenant_param", ParamName: "undo_retention", ParamValue: "1800", Comment: "多版本保留 30 分钟"},
 		{ItemKind: "tenant_param", ParamName: "default_progressive_merge_num", ParamValue: "0", Comment: "关闭渐进合并"},
 		{ItemKind: "global_var", ParamName: "time_zone", ParamValue: "+08:00", Comment: "东八区时区"},
-		{ItemKind: "global_var", ParamName: "ob_query_timeout", ParamValue: "10000000", Comment: "TP 查询超时 10s"},
+		{ItemKind: "global_var", ParamName: "ob_query_timeout", ParamValue: "10000000", Comment: "OLTP 查询超时 10s"},
 		{ItemKind: "global_var", ParamName: "ob_trx_timeout", ParamValue: "86400000000", Comment: "事务超时 24h"},
 		{ItemKind: "global_var", ParamName: "ob_trx_idle_timeout", ParamValue: "86400000000", Comment: "空闲事务超时"},
 		{ItemKind: "global_var", ParamName: "wait_timeout", ParamValue: "28800", Comment: "连接空闲超时 8h"},
 	}
-	apMySQLParams := []protocol.BaselineItemInfo{
+	htapMySQLParams := []protocol.BaselineItemInfo{
 		{ItemKind: "tenant_param", ParamName: "enable_sql_audit", ParamValue: "true", Comment: "开启 SQL 审计"},
 		{ItemKind: "tenant_param", ParamName: "undo_retention", ParamValue: "1800", Comment: "多版本保留 30 分钟"},
 		{ItemKind: "global_var", ParamName: "time_zone", ParamValue: "+08:00", Comment: "东八区时区"},
-		{ItemKind: "global_var", ParamName: "ob_query_timeout", ParamValue: "3600000000", Comment: "AP 复杂查询超时 1h"},
+		{ItemKind: "global_var", ParamName: "ob_query_timeout", ParamValue: "300000000", Comment: "HTAP 混合查询超时 5m"},
 		{ItemKind: "global_var", ParamName: "ob_trx_timeout", ParamValue: "86400000000", Comment: "事务超时 24h"},
-		{ItemKind: "global_var", ParamName: "parallel_servers_target", ParamValue: "64", Comment: "AP 并行执行线程目标"},
+		{ItemKind: "global_var", ParamName: "parallel_servers_target", ParamValue: "32", Comment: "HTAP 并行执行线程目标"},
 	}
-	tpOracleParams := []protocol.BaselineItemInfo{
+	olapMySQLParams := []protocol.BaselineItemInfo{
 		{ItemKind: "tenant_param", ParamName: "enable_sql_audit", ParamValue: "true", Comment: "开启 SQL 审计"},
 		{ItemKind: "tenant_param", ParamName: "undo_retention", ParamValue: "1800", Comment: "多版本保留 30 分钟"},
 		{ItemKind: "global_var", ParamName: "time_zone", ParamValue: "+08:00", Comment: "东八区时区"},
-		{ItemKind: "global_var", ParamName: "ob_query_timeout", ParamValue: "10000000", Comment: "TP 查询超时 10s"},
+		{ItemKind: "global_var", ParamName: "ob_query_timeout", ParamValue: "3600000000", Comment: "OLAP 复杂查询超时 1h"},
+		{ItemKind: "global_var", ParamName: "ob_trx_timeout", ParamValue: "86400000000", Comment: "事务超时 24h"},
+		{ItemKind: "global_var", ParamName: "parallel_servers_target", ParamValue: "64", Comment: "OLAP 并行执行线程目标"},
+	}
+	oltpOracleParams := []protocol.BaselineItemInfo{
+		{ItemKind: "tenant_param", ParamName: "enable_sql_audit", ParamValue: "true", Comment: "开启 SQL 审计"},
+		{ItemKind: "tenant_param", ParamName: "undo_retention", ParamValue: "1800", Comment: "多版本保留 30 分钟"},
+		{ItemKind: "global_var", ParamName: "time_zone", ParamValue: "+08:00", Comment: "东八区时区"},
+		{ItemKind: "global_var", ParamName: "ob_query_timeout", ParamValue: "10000000", Comment: "OLTP 查询超时 10s"},
 		{ItemKind: "global_var", ParamName: "nls_date_format", ParamValue: "YYYY-MM-DD HH24:MI:SS", Comment: "Oracle 默认日期格式"},
 		{ItemKind: "global_var", ParamName: "nls_timestamp_format", ParamValue: "YYYY-MM-DD HH24:MI:SS.FF6", Comment: "Oracle 默认时间戳格式"},
 	}
-	apOracleParams := []protocol.BaselineItemInfo{
+	htapOracleParams := []protocol.BaselineItemInfo{
 		{ItemKind: "tenant_param", ParamName: "enable_sql_audit", ParamValue: "true", Comment: "开启 SQL 审计"},
 		{ItemKind: "tenant_param", ParamName: "undo_retention", ParamValue: "1800", Comment: "多版本保留 30 分钟"},
 		{ItemKind: "global_var", ParamName: "time_zone", ParamValue: "+08:00", Comment: "东八区时区"},
-		{ItemKind: "global_var", ParamName: "ob_query_timeout", ParamValue: "3600000000", Comment: "AP 复杂查询超时 1h"},
+		{ItemKind: "global_var", ParamName: "ob_query_timeout", ParamValue: "300000000", Comment: "HTAP 混合查询超时 5m"},
 		{ItemKind: "global_var", ParamName: "nls_date_format", ParamValue: "YYYY-MM-DD HH24:MI:SS", Comment: "Oracle 默认日期格式"},
-		{ItemKind: "global_var", ParamName: "parallel_servers_target", ParamValue: "64", Comment: "AP 并行执行线程目标"},
+		{ItemKind: "global_var", ParamName: "parallel_servers_target", ParamValue: "32", Comment: "HTAP 并行执行线程目标"},
+	}
+	olapOracleParams := []protocol.BaselineItemInfo{
+		{ItemKind: "tenant_param", ParamName: "enable_sql_audit", ParamValue: "true", Comment: "开启 SQL 审计"},
+		{ItemKind: "tenant_param", ParamName: "undo_retention", ParamValue: "1800", Comment: "多版本保留 30 分钟"},
+		{ItemKind: "global_var", ParamName: "time_zone", ParamValue: "+08:00", Comment: "东八区时区"},
+		{ItemKind: "global_var", ParamName: "ob_query_timeout", ParamValue: "3600000000", Comment: "OLAP 复杂查询超时 1h"},
+		{ItemKind: "global_var", ParamName: "nls_date_format", ParamValue: "YYYY-MM-DD HH24:MI:SS", Comment: "Oracle 默认日期格式"},
+		{ItemKind: "global_var", ParamName: "parallel_servers_target", ParamValue: "64", Comment: "OLAP 并行执行线程目标"},
 	}
 	clusterCommon := []protocol.BaselineItemInfo{
 		{ItemKind: "cluster_param", ParamName: "enable_syslog_recycle", ParamValue: "true", Comment: "开启日志自动回收"},
@@ -164,95 +194,73 @@ func defaultBaselineProfiles() []protocol.BaselineProfileInfo {
 	}
 
 	var out []protocol.BaselineProfileInfo
+	// 1. 集群基线：所有版本每个版本 1 套
 	for _, ver := range []string{"4.2", "4.3", "4.4"} {
-		tpLoad := ""
-		apLoad := ""
+		out = append(out, protocol.BaselineProfileInfo{
+			Name:        fmt.Sprintf("ob%s-cluster", ver),
+			Scope:       "cluster",
+			OBVersion:   ver,
+			IsDefault:   true,
+			Description: fmt.Sprintf("OB %s 集群参数标准基线（用于集群参数巡检与对齐）", ver),
+			Items:       clusterCommon,
+		})
+	}
+	// 2. OB < 4.4 租户基线：每个版本 × 兼容模式各 1 套（不拆负载场景）
+	for _, ver := range []string{"4.2", "4.3"} {
+		loadType := ""
 		if ver >= "4.3" {
-			tpLoad = "EXPRESS_OLTP"
-			apLoad = "OLAP"
+			loadType = "EXPRESS_OLTP"
 		}
 		out = append(out,
 			protocol.BaselineProfileInfo{
-				Name:         fmt.Sprintf("ob%s-cluster", ver),
-				Scope:        "cluster",
-				OBVersion:    ver,
-				CompatMode:   "common",
-				WorkloadType: "common",
-				IsDefault:    true,
-				Description:  fmt.Sprintf("OB %s 集群参数标准基线（用于集群参数巡检与对齐）", ver),
-				Items:        clusterCommon,
+				Name:        fmt.Sprintf("ob%s-mysql", ver),
+				Scope:       "tenant",
+				OBVersion:   ver,
+				CompatMode:  "mysql",
+				OCPLoadType: loadType,
+				IsDefault:   true,
+				Description: fmt.Sprintf("OB %s MySQL 模式标准租户基线", ver),
+				Items:       oltpMySQLParams,
 			},
 			protocol.BaselineProfileInfo{
-				Name:         fmt.Sprintf("ob%s-mysql-tp", ver),
-				Scope:        "tenant",
-				OBVersion:    ver,
-				CompatMode:   "mysql",
-				WorkloadType: "tp",
-				OCPLoadType:  tpLoad,
-				IsDefault:    true,
-				Description:  fmt.Sprintf("OB %s MySQL 模式 TP 场景租户基线", ver),
-				Items:        tpMySQLParams,
-			},
-			protocol.BaselineProfileInfo{
-				Name:         fmt.Sprintf("ob%s-mysql-ap", ver),
-				Scope:        "tenant",
-				OBVersion:    ver,
-				CompatMode:   "mysql",
-				WorkloadType: "ap",
-				OCPLoadType:  apLoad,
-				IsDefault:    true,
-				Description:  fmt.Sprintf("OB %s MySQL 模式 AP 场景租户基线", ver),
-				Items:        apMySQLParams,
-			},
-			protocol.BaselineProfileInfo{
-				Name:         fmt.Sprintf("ob%s-oracle-tp", ver),
-				Scope:        "tenant",
-				OBVersion:    ver,
-				CompatMode:   "oracle",
-				WorkloadType: "tp",
-				OCPLoadType:  tpLoad,
-				IsDefault:    true,
-				Description:  fmt.Sprintf("OB %s Oracle 模式 TP 场景租户基线", ver),
-				Items:        tpOracleParams,
-			},
-			protocol.BaselineProfileInfo{
-				Name:         fmt.Sprintf("ob%s-oracle-ap", ver),
-				Scope:        "tenant",
-				OBVersion:    ver,
-				CompatMode:   "oracle",
-				WorkloadType: "ap",
-				OCPLoadType:  apLoad,
-				IsDefault:    true,
-				Description:  fmt.Sprintf("OB %s Oracle 模式 AP 场景租户基线", ver),
-				Items:        apOracleParams,
+				Name:        fmt.Sprintf("ob%s-oracle", ver),
+				Scope:       "tenant",
+				OBVersion:   ver,
+				CompatMode:  "oracle",
+				OCPLoadType: loadType,
+				IsDefault:   true,
+				Description: fmt.Sprintf("OB %s Oracle 模式标准租户基线", ver),
+				Items:       oltpOracleParams,
 			},
 		)
 	}
-	// OB < 4.4 unified (version x compat_mode) common baselines for drift inspection (no TP/AP split required)
-	for _, ver := range []string{"4.2", "4.3"} {
-		out = append(out,
-			protocol.BaselineProfileInfo{
-				Name:         fmt.Sprintf("ob%s-mysql", ver),
-				Scope:        "tenant",
-				OBVersion:    ver,
-				CompatMode:   "mysql",
-				WorkloadType: "common",
-				IsDefault:    true,
-				Description:  fmt.Sprintf("OB %s MySQL 模式通用租户基线（< 4.4 不区分 TP/AP）", ver),
-				Items:        tpMySQLParams,
-			},
-			protocol.BaselineProfileInfo{
-				Name:         fmt.Sprintf("ob%s-oracle", ver),
-				Scope:        "tenant",
-				OBVersion:    ver,
-				CompatMode:   "oracle",
-				WorkloadType: "common",
-				IsDefault:    true,
-				Description:  fmt.Sprintf("OB %s Oracle 模式通用租户基线（< 4.4 不区分 TP/AP）", ver),
-				Items:        tpOracleParams,
-			},
-		)
-	}
+	// 3. OB >= 4.4 租户基线：每个兼容模式按 OLTP / HTAP / OLAP 各 1 套
+	out = append(out,
+		protocol.BaselineProfileInfo{
+			Name: "ob4.4-mysql-oltp", Scope: "tenant", OBVersion: "4.4", CompatMode: "mysql", WorkloadType: "oltp",
+			OCPLoadType: "EXPRESS_OLTP", IsDefault: true, Description: "OB 4.4 MySQL 模式 OLTP 交易场景租户基线", Items: oltpMySQLParams,
+		},
+		protocol.BaselineProfileInfo{
+			Name: "ob4.4-mysql-htap", Scope: "tenant", OBVersion: "4.4", CompatMode: "mysql", WorkloadType: "htap",
+			OCPLoadType: "HTAP", IsDefault: true, Description: "OB 4.4 MySQL 模式 HTAP 混合场景租户基线", Items: htapMySQLParams,
+		},
+		protocol.BaselineProfileInfo{
+			Name: "ob4.4-mysql-olap", Scope: "tenant", OBVersion: "4.4", CompatMode: "mysql", WorkloadType: "olap",
+			OCPLoadType: "OLAP", IsDefault: true, Description: "OB 4.4 MySQL 模式 OLAP 分析场景租户基线", Items: olapMySQLParams,
+		},
+		protocol.BaselineProfileInfo{
+			Name: "ob4.4-oracle-oltp", Scope: "tenant", OBVersion: "4.4", CompatMode: "oracle", WorkloadType: "oltp",
+			OCPLoadType: "EXPRESS_OLTP", IsDefault: true, Description: "OB 4.4 Oracle 模式 OLTP 交易场景租户基线", Items: oltpOracleParams,
+		},
+		protocol.BaselineProfileInfo{
+			Name: "ob4.4-oracle-htap", Scope: "tenant", OBVersion: "4.4", CompatMode: "oracle", WorkloadType: "htap",
+			OCPLoadType: "HTAP", IsDefault: true, Description: "OB 4.4 Oracle 模式 HTAP 混合场景租户基线", Items: htapOracleParams,
+		},
+		protocol.BaselineProfileInfo{
+			Name: "ob4.4-oracle-olap", Scope: "tenant", OBVersion: "4.4", CompatMode: "oracle", WorkloadType: "olap",
+			OCPLoadType: "OLAP", IsDefault: true, Description: "OB 4.4 Oracle 模式 OLAP 分析场景租户基线", Items: olapOracleParams,
+		},
+	)
 	return out
 }
 
@@ -366,23 +374,106 @@ func (s *Store) GetRoleTemplate(roleKey string) (*protocol.RoleTemplateInfo, err
 
 // --- Baseline Profiles & Items DAO ---
 
-func (s *Store) UpsertBaselineProfile(bp protocol.BaselineProfileInfo) (*protocol.BaselineProfileInfo, error) {
-	bp.Name = strings.TrimSpace(bp.Name)
-	if bp.Name == "" || bp.OBVersion == "" {
-		return nil, fmt.Errorf("baseline name and ob_version are required")
+// DefaultOCPLoadType 根据 OB 版本与负载场景推导默认的 OCP 建租户 loadType（OB < 4.3 返回空）。
+func DefaultOCPLoadType(obVersion, workloadType string) string {
+	if !isVersionAtLeast43(obVersion) {
+		return ""
 	}
+	switch strings.ToLower(strings.TrimSpace(workloadType)) {
+	case "olap":
+		return "OLAP"
+	case "htap":
+		return "HTAP"
+	default:
+		return "EXPRESS_OLTP"
+	}
+}
+
+// ValidateAndNormalizeBaselineProfile 校验并标准化基线元数据与条目归属。
+func ValidateAndNormalizeBaselineProfile(bp *protocol.BaselineProfileInfo) error {
+	bp.Name = strings.TrimSpace(bp.Name)
+	bp.OBVersion = extractMajorMinor(strings.TrimSpace(bp.OBVersion))
+	if bp.Name == "" || bp.OBVersion == "" {
+		return fmt.Errorf("基线名称与 OB 版本不能为空")
+	}
+	bp.Scope = strings.ToLower(strings.TrimSpace(bp.Scope))
 	if bp.Scope == "" {
 		bp.Scope = "tenant"
 	}
-	if bp.CompatMode == "" {
-		bp.CompatMode = "common"
+	if bp.Scope != "cluster" && bp.Scope != "tenant" {
+		return fmt.Errorf("基线作用域 %q 不合法（必须为 cluster 或 tenant）", bp.Scope)
 	}
-	if bp.WorkloadType == "" {
-		bp.WorkloadType = "common"
+	bp.CompatMode = strings.ToLower(strings.TrimSpace(bp.CompatMode))
+	if bp.CompatMode == "common" {
+		bp.CompatMode = ""
 	}
+	bp.WorkloadType = strings.ToLower(strings.TrimSpace(bp.WorkloadType))
+	if bp.WorkloadType == "common" {
+		bp.WorkloadType = ""
+	}
+
 	if bp.Scope == "cluster" {
-		bp.CompatMode = "common"
-		bp.WorkloadType = "common"
+		if bp.CompatMode != "" {
+			return fmt.Errorf("集群基线 %q 不支持设置 compat_mode (%q)，请留空", bp.Name, bp.CompatMode)
+		}
+		if bp.WorkloadType != "" {
+			return fmt.Errorf("集群基线 %q 不支持设置 workload_type (%q)，请留空", bp.Name, bp.WorkloadType)
+		}
+		bp.OCPLoadType = ""
+	} else {
+		if bp.CompatMode != "mysql" && bp.CompatMode != "oracle" {
+			return fmt.Errorf("租户基线 %q 的 compat_mode (%q) 必须为 mysql 或 oracle", bp.Name, bp.CompatMode)
+		}
+		if IsVersionAtLeast44(bp.OBVersion) {
+			switch bp.WorkloadType {
+			case "oltp", "htap", "olap":
+			default:
+				return fmt.Errorf("OB %s (>= 4.4) 租户基线 %q 的 workload_type 必须为 oltp、htap 或 olap", bp.OBVersion, bp.Name)
+			}
+		} else if bp.WorkloadType != "" {
+			return fmt.Errorf("OB %s (< 4.4) 租户基线 %q 不区分负载场景，workload_type 请留空", bp.OBVersion, bp.Name)
+		}
+		if !isVersionAtLeast43(bp.OBVersion) {
+			bp.OCPLoadType = ""
+		} else {
+			bp.OCPLoadType = strings.ToUpper(strings.TrimSpace(bp.OCPLoadType))
+		}
+	}
+
+	var normItems []protocol.BaselineItemInfo
+	for _, it := range bp.Items {
+		pname := strings.TrimSpace(it.ParamName)
+		if pname == "" {
+			continue
+		}
+		kind := strings.ToLower(strings.TrimSpace(it.ItemKind))
+		if kind == "" {
+			if bp.Scope == "cluster" {
+				kind = "cluster_param"
+			} else {
+				kind = "tenant_param"
+			}
+		}
+		if bp.Scope == "cluster" && kind != "cluster_param" {
+			return fmt.Errorf("集群基线 %q 不允许条目类型 %q（仅支持 cluster_param）", bp.Name, kind)
+		}
+		if bp.Scope == "tenant" && kind != "tenant_param" && kind != "global_var" {
+			return fmt.Errorf("租户基线 %q 不允许条目类型 %q（仅支持 tenant_param 或 global_var）", bp.Name, kind)
+		}
+		normItems = append(normItems, protocol.BaselineItemInfo{
+			ItemKind:   kind,
+			ParamName:  pname,
+			ParamValue: strings.TrimSpace(it.ParamValue),
+			Comment:    strings.TrimSpace(it.Comment),
+		})
+	}
+	bp.Items = normItems
+	return nil
+}
+
+func (s *Store) UpsertBaselineProfile(bp protocol.BaselineProfileInfo) (*protocol.BaselineProfileInfo, error) {
+	if err := ValidateAndNormalizeBaselineProfile(&bp); err != nil {
+		return nil, err
 	}
 
 	tx, err := s.db.Begin()
@@ -429,25 +520,13 @@ func (s *Store) UpsertBaselineProfile(bp protocol.BaselineProfileInfo) (*protoco
 		return nil, err
 	}
 	for _, it := range bp.Items {
-		pname := strings.TrimSpace(it.ParamName)
-		if pname == "" {
-			continue
-		}
-		kind := strings.TrimSpace(it.ItemKind)
-		if kind == "" {
-			if bp.Scope == "cluster" {
-				kind = "cluster_param"
-			} else {
-				kind = "tenant_param"
-			}
-		}
 		if _, err := tx.Exec(`
 			INSERT INTO baseline_items (profile_id, item_kind, param_name, param_value, comment)
 			VALUES (?, ?, ?, ?, ?)
 			ON CONFLICT(profile_id, item_kind, param_name) DO UPDATE SET
 				param_value = excluded.param_value,
 				comment = excluded.comment
-		`, profileID, kind, pname, it.ParamValue, it.Comment); err != nil {
+		`, profileID, it.ItemKind, it.ParamName, it.ParamValue, it.Comment); err != nil {
 			return nil, err
 		}
 	}
@@ -456,6 +535,205 @@ func (s *Store) UpsertBaselineProfile(bp protocol.BaselineProfileInfo) (*protoco
 		return nil, err
 	}
 	return s.GetBaselineProfileByName(bp.Name)
+}
+
+// BatchImportBaselines 批量导入一组基线（支持 merge 增量合并与 replace 整套替换，及 dryRun 预览）。
+func (s *Store) BatchImportBaselines(profiles []protocol.BaselineProfileInfo, mode string, dryRun bool) (*protocol.BaselineImportResp, error) {
+	mode = strings.ToLower(strings.TrimSpace(mode))
+	if mode == "" {
+		mode = "merge"
+	}
+	if mode != "merge" && mode != "replace" {
+		return nil, fmt.Errorf("导入模式 %q 不合法（仅支持 merge 或 replace）", mode)
+	}
+	if len(profiles) == 0 {
+		return nil, fmt.Errorf("待导入基线列表为空")
+	}
+
+	seenNames := make(map[string]bool, len(profiles))
+	normProfiles := make([]protocol.BaselineProfileInfo, 0, len(profiles))
+	for i := range profiles {
+		bp := profiles[i]
+		if err := ValidateAndNormalizeBaselineProfile(&bp); err != nil {
+			return nil, err
+		}
+		if seenNames[bp.Name] {
+			return nil, fmt.Errorf("导入批次中存在重复基线名 %q", bp.Name)
+		}
+		seenNames[bp.Name] = true
+		normProfiles = append(normProfiles, bp)
+	}
+
+	tx, err := s.db.Begin()
+	if err != nil {
+		return nil, err
+	}
+	defer tx.Rollback()
+
+	resp := &protocol.BaselineImportResp{
+		Mode:   mode,
+		DryRun: dryRun,
+	}
+
+	for _, bp := range normProfiles {
+		var existingID int64
+		var existingLoadType, existingDesc string
+		var existingDef int
+		err := tx.QueryRow(`
+			SELECT id, ocp_load_type, description, is_default
+			FROM baseline_profiles WHERE name = ?
+		`, bp.Name).Scan(&existingID, &existingLoadType, &existingDesc, &existingDef)
+		if err != nil && !errors.Is(err, sql.ErrNoRows) {
+			return nil, err
+		}
+		exists := !errors.Is(err, sql.ErrNoRows)
+
+		existingItems := make(map[string]protocol.BaselineItemInfo)
+		if exists {
+			rows, err := tx.Query(`SELECT item_kind, param_name, param_value, comment FROM baseline_items WHERE profile_id = ?`, existingID)
+			if err != nil {
+				return nil, err
+			}
+			for rows.Next() {
+				var it protocol.BaselineItemInfo
+				if err := rows.Scan(&it.ItemKind, &it.ParamName, &it.ParamValue, &it.Comment); err != nil {
+					_ = rows.Close()
+					return nil, err
+				}
+				existingItems[it.ItemKind+"|"+strings.ToLower(it.ParamName)] = it
+			}
+			if err := rows.Err(); err != nil {
+				_ = rows.Close()
+				return nil, err
+			}
+			_ = rows.Close()
+		}
+
+		preview := protocol.BaselineImportProfilePreview{
+			Name:         bp.Name,
+			Scope:        bp.Scope,
+			OBVersion:    bp.OBVersion,
+			CompatMode:   bp.CompatMode,
+			WorkloadType: bp.WorkloadType,
+			Action:       "create",
+		}
+		if exists {
+			preview.Action = "update"
+			resp.ProfilesUpdated++
+		} else {
+			resp.ProfilesCreated++
+		}
+
+		incomingKeys := make(map[string]bool, len(bp.Items))
+		for _, it := range bp.Items {
+			k := it.ItemKind + "|" + strings.ToLower(it.ParamName)
+			incomingKeys[k] = true
+			if _, ok := existingItems[k]; ok {
+				preview.ItemsUpdated++
+			} else {
+				preview.ItemsAdded++
+			}
+		}
+		for k := range existingItems {
+			if !incomingKeys[k] {
+				if mode == "replace" {
+					preview.ItemsRemoved++
+				} else {
+					preview.ItemsKept++
+				}
+			}
+		}
+
+		resp.ItemsAdded += preview.ItemsAdded
+		resp.ItemsUpdated += preview.ItemsUpdated
+		resp.ItemsKept += preview.ItemsKept
+		resp.ItemsRemoved += preview.ItemsRemoved
+		resp.Previews = append(resp.Previews, preview)
+
+		if dryRun {
+			continue
+		}
+
+		ocpLT := bp.OCPLoadType
+		desc := bp.Description
+		defInt := 0
+		if bp.IsDefault {
+			defInt = 1
+		}
+		if exists {
+			if ocpLT == "" && bp.Scope == "tenant" && isVersionAtLeast43(bp.OBVersion) {
+				ocpLT = existingLoadType
+			}
+			if desc == "" {
+				desc = existingDesc
+			}
+			if !bp.IsDefault && existingDef == 1 {
+				defInt = 1
+			}
+		} else if bp.Scope == "tenant" && ocpLT == "" {
+			ocpLT = DefaultOCPLoadType(bp.OBVersion, bp.WorkloadType)
+		}
+
+		if defInt == 1 {
+			if _, err := tx.Exec(`
+				UPDATE baseline_profiles SET is_default = 0
+				WHERE scope = ? AND ob_version = ? AND compat_mode = ? AND workload_type = ? AND name <> ?
+			`, bp.Scope, bp.OBVersion, bp.CompatMode, bp.WorkloadType, bp.Name); err != nil {
+				return nil, err
+			}
+		}
+
+		if _, err := tx.Exec(`
+			INSERT INTO baseline_profiles (
+				name, scope, ob_version, compat_mode, workload_type, ocp_load_type, is_default, description, updated_at
+			) VALUES (?, ?, ?, ?, ?, ?, ?, ?, CURRENT_TIMESTAMP)
+			ON CONFLICT(name) DO UPDATE SET
+				scope = excluded.scope,
+				ob_version = excluded.ob_version,
+				compat_mode = excluded.compat_mode,
+				workload_type = excluded.workload_type,
+				ocp_load_type = excluded.ocp_load_type,
+				is_default = excluded.is_default,
+				description = excluded.description,
+				updated_at = CURRENT_TIMESTAMP
+		`, bp.Name, bp.Scope, bp.OBVersion, bp.CompatMode, bp.WorkloadType, ocpLT, defInt, desc); err != nil {
+			return nil, err
+		}
+
+		var profileID int64
+		if err := tx.QueryRow(`SELECT id FROM baseline_profiles WHERE name = ?`, bp.Name).Scan(&profileID); err != nil {
+			return nil, err
+		}
+		if mode == "replace" {
+			if _, err := tx.Exec(`DELETE FROM baseline_items WHERE profile_id = ?`, profileID); err != nil {
+				return nil, err
+			}
+		}
+		for _, it := range bp.Items {
+			// 若与现有项仅大小写差异，保留更新语义先清理大小写异名旧项
+			if existing, ok := existingItems[it.ItemKind+"|"+strings.ToLower(it.ParamName)]; ok && existing.ParamName != it.ParamName {
+				if _, err := tx.Exec(`DELETE FROM baseline_items WHERE profile_id = ? AND item_kind = ? AND param_name = ?`, profileID, it.ItemKind, existing.ParamName); err != nil {
+					return nil, err
+				}
+			}
+			if _, err := tx.Exec(`
+				INSERT INTO baseline_items (profile_id, item_kind, param_name, param_value, comment)
+				VALUES (?, ?, ?, ?, ?)
+				ON CONFLICT(profile_id, item_kind, param_name) DO UPDATE SET
+					param_value = excluded.param_value,
+					comment = excluded.comment
+			`, profileID, it.ItemKind, it.ParamName, it.ParamValue, it.Comment); err != nil {
+				return nil, err
+			}
+		}
+	}
+
+	if !dryRun {
+		if err := tx.Commit(); err != nil {
+			return nil, err
+		}
+	}
+	return resp, nil
 }
 
 func (s *Store) ListBaselineProfiles(scope, obVersion, compatMode, workloadType string) ([]protocol.BaselineProfileInfo, error) {
@@ -574,18 +852,101 @@ func (s *Store) DeleteBaselineProfile(name string) error {
 	return nil
 }
 
-// MatchTenantBaseline finds the best matching tenant baseline for (obVersion, compatMode, workloadType).
-// It first matches major.minor (e.g. "4.3" from "4.3.5.3"), then falls back to same major version.
+func (s *Store) listBaselineProfilesExact(scope, obVersion, compatMode string, workloadFilter *string) ([]protocol.BaselineProfileInfo, error) {
+	q := `
+		SELECT id, name, scope, ob_version, compat_mode, workload_type, ocp_load_type, is_default, description, updated_at
+		FROM baseline_profiles
+		WHERE 1=1
+	`
+	var args []any
+	if scope != "" {
+		q += ` AND scope = ?`
+		args = append(args, scope)
+	}
+	if obVersion != "" {
+		q += ` AND ob_version = ?`
+		args = append(args, obVersion)
+	}
+	if compatMode != "" {
+		q += ` AND compat_mode = ?`
+		args = append(args, compatMode)
+	}
+	if workloadFilter != nil {
+		q += ` AND workload_type = ?`
+		args = append(args, *workloadFilter)
+	}
+	q += ` ORDER BY scope, ob_version DESC, compat_mode, workload_type, is_default DESC, name`
+
+	rows, err := s.db.Query(q, args...)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+
+	var out []protocol.BaselineProfileInfo
+	for rows.Next() {
+		var bp protocol.BaselineProfileInfo
+		var defInt int
+		if err := rows.Scan(
+			&bp.ID, &bp.Name, &bp.Scope, &bp.OBVersion, &bp.CompatMode,
+			&bp.WorkloadType, &bp.OCPLoadType, &defInt, &bp.Description, &bp.UpdatedAt,
+		); err != nil {
+			return nil, err
+		}
+		bp.IsDefault = defInt == 1
+		out = append(out, bp)
+	}
+	if err := rows.Err(); err != nil {
+		return nil, err
+	}
+	for i := range out {
+		items, err := s.listBaselineItems(out[i].ID)
+		if err != nil {
+			return nil, err
+		}
+		out[i].Items = items
+	}
+	return out, nil
+}
+
+// MatchTenantBaseline 按版本规则匹配租户基线：
+// - OB < 4.4：仅按 (OB版本 × compat_mode)，workload_type 为空；
+// - OB >= 4.4：按 (OB版本 × compat_mode × workload_type[oltp|htap|olap])。
 func (s *Store) MatchTenantBaseline(obVersion, compatMode, workloadType string) (*protocol.BaselineProfileInfo, error) {
 	mm := extractMajorMinor(obVersion)
-	list, err := s.ListBaselineProfiles("tenant", mm, compatMode, workloadType)
+	cm := strings.ToLower(strings.TrimSpace(compatMode))
+
+	if !IsVersionAtLeast44(obVersion) {
+		emptyWL := ""
+		list, err := s.listBaselineProfilesExact("tenant", mm, cm, &emptyWL)
+		if err != nil {
+			return nil, err
+		}
+		if len(list) > 0 {
+			return &list[0], nil
+		}
+		all, err := s.listBaselineProfilesExact("tenant", "", cm, &emptyWL)
+		if err != nil {
+			return nil, err
+		}
+		if len(all) > 0 {
+			return &all[0], nil
+		}
+		return nil, nil
+	}
+
+	wl := strings.ToLower(strings.TrimSpace(workloadType))
+	if wl == "" {
+		return nil, nil
+	}
+	list, err := s.listBaselineProfilesExact("tenant", mm, cm, &wl)
 	if err != nil {
 		return nil, err
 	}
 	if len(list) > 0 {
 		return &list[0], nil
 	}
-	all, err := s.ListBaselineProfiles("tenant", "", compatMode, workloadType)
+	all, err := s.listBaselineProfilesExact("tenant", "", cm, &wl)
 	if err != nil {
 		return nil, err
 	}
@@ -593,6 +954,21 @@ func (s *Store) MatchTenantBaseline(obVersion, compatMode, workloadType string) 
 		return &all[0], nil
 	}
 	return nil, nil
+}
+
+func isVersionAtLeast43(obVersion string) bool {
+	v := strings.TrimPrefix(strings.TrimSpace(obVersion), "v")
+	parts := strings.Split(v, ".")
+	if len(parts) < 2 {
+		return false
+	}
+	var maj, min int
+	_, _ = fmt.Sscanf(parts[0], "%d", &maj)
+	_, _ = fmt.Sscanf(parts[1], "%d", &min)
+	if maj != 4 {
+		return maj > 4
+	}
+	return min >= 3
 }
 
 // IsVersionAtLeast44 reports whether obVersion is OceanBase 4.4 or higher (unified TP/AP engine).
@@ -632,35 +1008,18 @@ func (s *Store) MatchClusterBaseline(obVersion string) (*protocol.BaselineProfil
 }
 
 // MatchTenantBaselineForDiff follows production version rules:
-// - OB < 4.4: matches by (version x compat_mode) with workload_type='common' (no TP/AP split).
-// - OB >= 4.4: requires the tenant's own explicit workload_type ('tp' or 'ap'); if unset, returns needsWorkload=true.
+// - OB < 4.4: matches by (version x compat_mode) with empty workload_type (no scenario split).
+// - OB >= 4.4: requires the tenant's own explicit workload_type ('oltp', 'htap', or 'olap'); if unset, returns needsWorkload=true.
 func (s *Store) MatchTenantBaselineForDiff(obVersion, compatMode, tenantWorkload string) (bp *protocol.BaselineProfileInfo, needsWorkload bool, err error) {
-	mm := extractMajorMinor(obVersion)
 	if IsVersionAtLeast44(obVersion) {
 		wl := strings.ToLower(strings.TrimSpace(tenantWorkload))
-		if wl != "tp" && wl != "ap" {
+		if wl != "oltp" && wl != "htap" && wl != "olap" {
 			return nil, true, nil
 		}
 		bp, err = s.MatchTenantBaseline(obVersion, compatMode, wl)
 		return bp, false, err
 	}
-
-	if list, lerr := s.ListBaselineProfiles("tenant", mm, compatMode, "common"); lerr != nil {
-		return nil, false, lerr
-	} else if len(list) > 0 {
-		return &list[0], false, nil
-	}
-	if list, lerr := s.ListBaselineProfiles("tenant", "", compatMode, "common"); lerr != nil {
-		return nil, false, lerr
-	} else if len(list) > 0 {
-		return &list[0], false, nil
-	}
-	if list, lerr := s.ListBaselineProfiles("tenant", mm, compatMode, ""); lerr != nil {
-		return nil, false, lerr
-	} else if len(list) > 0 {
-		return &list[0], false, nil
-	}
-	bp, err = s.MatchTenantBaseline(obVersion, compatMode, "tp")
+	bp, err = s.MatchTenantBaseline(obVersion, compatMode, "")
 	return bp, false, err
 }
 

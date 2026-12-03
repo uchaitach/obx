@@ -50,8 +50,9 @@ func runSingleBaselineDiffFlow(ctx context.Context, cli *client.Client, prof *pr
 				fmt.Sprintf("为 OB %s 租户 %s 标定独立的业务负载场景", resp.OBVersion, targetLabel),
 				"4.4+ 融合版本以租户自身独立场景匹配基线，标定后自动存入元库",
 				[]tui.Option{
-					{ID: "tp", Label: "TP 交易场景 (OLTP)", Detail: "匹配 ob4.4-*-tp 基线"},
-					{ID: "ap", Label: "AP 分析场景 (OLAP)", Detail: "匹配 ob4.4-*-ap 基线"},
+					{ID: "oltp", Label: "OLTP 交易场景", Detail: "匹配 ob4.4-*-oltp 基线"},
+					{ID: "htap", Label: "HTAP 混合场景", Detail: "匹配 ob4.4-*-htap 基线"},
+					{ID: "olap", Label: "OLAP 分析场景", Detail: "匹配 ob4.4-*-olap 基线"},
 				},
 				false,
 			)
@@ -149,7 +150,7 @@ func runSingleBaselineDiffFlow(ctx context.Context, cli *client.Client, prof *pr
 				bOpts = append(bOpts, tui.Option{
 					ID:     b.Name,
 					Label:  b.Name,
-					Detail: fmt.Sprintf("OB %s · %s/%s · %d 项", b.OBVersion, b.CompatMode, strings.ToUpper(b.WorkloadType), len(b.Items)),
+					Detail: fmt.Sprintf("OB %s · %s · %d 项", b.OBVersion, formatBaselineModeWorkload(b.CompatMode, b.WorkloadType), len(b.Items)),
 				})
 			}
 			bSel, _ := tui.SelectOne("选择要临时切换对比的基线模板", "", bOpts, true)
@@ -363,7 +364,7 @@ func printBaselineDiffReport(resp *protocol.BaselineDiffResp) {
 	}
 	fmt.Printf("\n── 基线漂移巡检报告: %s (%s) ─────────────────────────\n", target, resp.Scope)
 	fmt.Printf("  OB版本: %s | 兼容模式: %s | 租户场景: %s | 对比基线: %s\n",
-		resp.OBVersion, firstNonEmptyStr(resp.CompatMode, "-"), firstNonEmptyStr(resp.WorkloadType, "common"), resp.BaselineName)
+		resp.OBVersion, firstNonEmptyStr(resp.CompatMode, "-"), firstNonEmptyStr(strings.ToUpper(resp.WorkloadType), "-"), resp.BaselineName)
 	fmt.Printf("  统计  : MATCH=%d | DRIFT=%d (可在线修复=%d) | MISSING=%d\n\n",
 		resp.MatchCount, resp.DriftCount, resp.FixableCount, resp.MissingCount)
 

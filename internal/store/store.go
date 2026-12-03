@@ -20,6 +20,9 @@ const (
 	MetaKeyRevealPassphraseHash          = "vault_reveal_passphrase_hash"
 	MetaKeyVaultPolicyOverride           = "vault_guard_policy_override"
 	metaKeyMigrationProvisionAbandonedV1 = "schema_migration_provision_jobs_abandoned_v1"
+	metaKeyMigrationBaselineModelV2      = "schema_migration_baseline_model_v2"
+	metaKeySeedRoleTemplatesV1           = "seed_role_templates_v1"
+	metaKeySeedBaselinesV1               = "seed_baseline_profiles_v1"
 )
 
 type Store struct {
@@ -100,6 +103,9 @@ func migrateSchema(db *sql.DB) error {
 	if err := migrateProvisionJobsAbandonedStage(db); err != nil {
 		return err
 	}
+	if err := migrateBaselineModelV2(db); err != nil {
+		return err
+	}
 	return nil
 }
 
@@ -171,6 +177,240 @@ func migrateProvisionJobsAbandonedStage(db *sql.DB) error {
 		ON CONFLICT(k) DO UPDATE SET v = excluded.v, updated_at = CURRENT_TIMESTAMP
 	`, metaKeyMigrationProvisionAbandonedV1)
 	return err
+}
+
+// migrateBaselineModelV2 将存量数据库的 baseline_profiles / provision_jobs / tenants 从旧 common/tp/ap
+// 模型一次性迁移至版本化模型（集群与 <4.4 租户置空 workload_type，>=4.4 映射为 oltp/htap/olap）。
+func migrateBaselineModelV2(db *sql.DB) error {
+	var done string
+	err := db.QueryRow(`SELECT v FROM meta_kv WHERE k = ?`, metaKeyMigrationBaselineModelV2).Scan(&done)
+	if err == nil && done != "" {
+		return nil
+	}
+	if err != nil && !errors.Is(err, sql.ErrNoRows) {
+		return fmt.Errorf("check migration %s: %w", metaKeyMigrationBaselineModelV2, err)
+	}
+
+	var bpDDL, pjDDL string
+	if err := db.QueryRow(`SELECT COALESCE(sql, '') FROM sqlite_master WHERE type = 'table' AND name = 'baseline_profiles'`).Scan(&bpDDL); err != nil {
+		return fmt.Errorf("inspect baseline_profiles schema: %w", err)
+	}
+	if err := db.QueryRow(`SELECT COALESCE(sql, '') FROM sqlite_master WHERE type = 'table' AND name = 'provision_jobs'`).Scan(&pjDDL); err != nil {
+		return fmt.Errorf("inspect provision_jobs schema: %w", err)
+	}
+
+	needBP := strings.Contains(bpDDL, "'common'") || strings.Contains(bpDDL, "'tp'")
+	needPJ := strings.Contains(pjDDL, "'tp'")
+
+	if needBP || needPJ {
+		// 关闭外键约束防止重建 baseline_profiles 时触发 baseline_items 的 ON DELETE CASCADE 级联清空。
+		if _, err := db.Exec(`PRAGMA foreign_keys = OFF`); err != nil {
+			return fmt.Errorf("disable foreign_keys for migration: %w", err)
+		}
+		defer func() {
+			_, _ = db.Exec(`PRAGMA foreign_keys = ON`)
+		}()
+	}
+
+	type oldBP struct {
+		id           int64
+		name         string
+		scope        string
+		obVersion    string
+		compatMode   string
+		workloadType string
+		ocpLoadType  string
+		isDefault    int
+		description  string
+		updatedAt    string
+	}
+	var oldRows []oldBP
+	if needBP {
+		rows, err := db.Query(`
+			SELECT id, name, scope, ob_version, compat_mode, workload_type, ocp_load_type, is_default, description, updated_at
+			FROM baseline_profiles
+		`)
+		if err != nil {
+			return fmt.Errorf("read legacy baseline_profiles: %w", err)
+		}
+		for rows.Next() {
+			var r oldBP
+			if err := rows.Scan(&r.id, &r.name, &r.scope, &r.obVersion, &r.compatMode, &r.workloadType, &r.ocpLoadType, &r.isDefault, &r.description, &r.updatedAt); err != nil {
+				_ = rows.Close()
+				return err
+			}
+			oldRows = append(oldRows, r)
+		}
+		if err := rows.Err(); err != nil {
+			_ = rows.Close()
+			return err
+		}
+		_ = rows.Close()
+	}
+
+	tx, err := db.Begin()
+	if err != nil {
+		return err
+	}
+	defer tx.Rollback()
+
+	if needBP {
+		if _, err := tx.Exec(`
+			CREATE TABLE baseline_profiles_new (
+				id                INTEGER PRIMARY KEY AUTOINCREMENT,
+				name              TEXT NOT NULL UNIQUE,
+				scope             TEXT NOT NULL CHECK (scope IN ('cluster', 'tenant')),
+				ob_version        TEXT NOT NULL,
+				compat_mode       TEXT NOT NULL DEFAULT '' CHECK (compat_mode IN ('', 'mysql', 'oracle')),
+				workload_type     TEXT NOT NULL DEFAULT '' CHECK (workload_type IN ('', 'oltp', 'htap', 'olap')),
+				ocp_load_type     TEXT NOT NULL DEFAULT '',
+				is_default        INTEGER NOT NULL DEFAULT 0,
+				description       TEXT NOT NULL DEFAULT '',
+				updated_at        DATETIME NOT NULL DEFAULT CURRENT_TIMESTAMP
+			)
+		`); err != nil {
+			return fmt.Errorf("create baseline_profiles_new: %w", err)
+		}
+
+		// 若同一 <4.4 (ob_version, compat_mode) 下同时存在无后缀基线与旧 -tp/-ap 基线，优先保留无后缀为默认。
+		hasCanonical := make(map[string]bool)
+		for _, r := range oldRows {
+			if r.scope == "tenant" && !IsVersionAtLeast44(r.obVersion) && r.isDefault == 1 &&
+				!strings.HasSuffix(r.name, "-tp") && !strings.HasSuffix(r.name, "-ap") {
+				hasCanonical[extractMajorMinor(r.obVersion)+"|"+strings.ToLower(r.compatMode)] = true
+			}
+		}
+
+		for _, r := range oldRows {
+			cm := strings.ToLower(strings.TrimSpace(r.compatMode))
+			wl := strings.ToLower(strings.TrimSpace(r.workloadType))
+			lt := strings.TrimSpace(r.ocpLoadType)
+			isDef := r.isDefault
+			if r.scope == "cluster" {
+				cm = ""
+				wl = ""
+				lt = ""
+			} else {
+				if cm == "common" {
+					cm = ""
+				}
+				if !IsVersionAtLeast44(r.obVersion) {
+					wl = ""
+					if hasCanonical[extractMajorMinor(r.obVersion)+"|"+cm] &&
+						(strings.HasSuffix(r.name, "-tp") || strings.HasSuffix(r.name, "-ap")) {
+						isDef = 0
+					}
+				} else {
+					switch wl {
+					case "tp":
+						wl = "oltp"
+					case "ap":
+						wl = "olap"
+					case "common":
+						wl = ""
+					}
+				}
+			}
+			if _, err := tx.Exec(`
+				INSERT INTO baseline_profiles_new (
+					id, name, scope, ob_version, compat_mode, workload_type, ocp_load_type, is_default, description, updated_at
+				) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+			`, r.id, r.name, r.scope, r.obVersion, cm, wl, lt, isDef, r.description, r.updatedAt); err != nil {
+				return fmt.Errorf("migrate baseline_profiles row %s: %w", r.name, err)
+			}
+		}
+		if _, err := tx.Exec(`DROP TABLE baseline_profiles`); err != nil {
+			return fmt.Errorf("drop legacy baseline_profiles: %w", err)
+		}
+		if _, err := tx.Exec(`ALTER TABLE baseline_profiles_new RENAME TO baseline_profiles`); err != nil {
+			return fmt.Errorf("rename baseline_profiles_new: %w", err)
+		}
+	}
+
+	if needPJ {
+		stmts := []string{
+			`CREATE TABLE provision_jobs_new (
+				id              TEXT PRIMARY KEY,
+				os_uid          INTEGER NOT NULL,
+				os_user         TEXT NOT NULL,
+				cluster_name    TEXT NOT NULL,
+				tenant_name     TEXT NOT NULL,
+				system_alias    TEXT NOT NULL DEFAULT '',
+				compat_mode     TEXT NOT NULL CHECK (compat_mode IN ('mysql', 'oracle')),
+				workload_type   TEXT NOT NULL DEFAULT '' CHECK (workload_type IN ('', 'oltp', 'htap', 'olap')),
+				ocp_task_id     INTEGER NOT NULL DEFAULT 0,
+				stage           TEXT NOT NULL CHECK (stage IN ('ocp_creating', 'ocp_ready', 'initializing', 'completed', 'failed', 'abandoned')),
+				plan_json       TEXT NOT NULL,
+				steps_json      TEXT NOT NULL DEFAULT '[]',
+				error_message   TEXT NOT NULL DEFAULT '',
+				created_at      DATETIME NOT NULL DEFAULT CURRENT_TIMESTAMP,
+				updated_at      DATETIME NOT NULL DEFAULT CURRENT_TIMESTAMP
+			)`,
+			`INSERT INTO provision_jobs_new (
+				id, os_uid, os_user, cluster_name, tenant_name, system_alias,
+				compat_mode, workload_type, ocp_task_id, stage, plan_json, steps_json, error_message,
+				created_at, updated_at
+			) SELECT
+				id, os_uid, os_user, cluster_name, tenant_name, system_alias,
+				compat_mode,
+				CASE LOWER(workload_type)
+					WHEN 'tp' THEN 'oltp'
+					WHEN 'ap' THEN 'olap'
+					WHEN 'common' THEN ''
+					ELSE LOWER(workload_type)
+				END,
+				ocp_task_id, stage, plan_json, steps_json, error_message,
+				created_at, updated_at
+			FROM provision_jobs`,
+			`DROP TABLE provision_jobs`,
+			`ALTER TABLE provision_jobs_new RENAME TO provision_jobs`,
+		}
+		for _, q := range stmts {
+			if _, err := tx.Exec(q); err != nil {
+				return fmt.Errorf("migrate provision_jobs v2: %w", err)
+			}
+		}
+	}
+
+	if _, err := tx.Exec(`
+		UPDATE tenants
+		SET workload_type = CASE LOWER(workload_type)
+			WHEN 'tp' THEN 'oltp'
+			WHEN 'ap' THEN 'olap'
+			WHEN 'common' THEN ''
+			ELSE LOWER(workload_type)
+		END
+		WHERE LOWER(workload_type) IN ('tp', 'ap', 'common')
+	`); err != nil {
+		return fmt.Errorf("migrate tenants workload_type: %w", err)
+	}
+
+	if _, err := tx.Exec(`
+		INSERT INTO meta_kv (k, v, updated_at) VALUES (?, 'done', CURRENT_TIMESTAMP)
+		ON CONFLICT(k) DO UPDATE SET v = excluded.v, updated_at = CURRENT_TIMESTAMP
+	`, metaKeyMigrationBaselineModelV2); err != nil {
+		return err
+	}
+
+	if err := tx.Commit(); err != nil {
+		return err
+	}
+
+	if needBP || needPJ {
+		if _, err := db.Exec(`PRAGMA foreign_keys = ON`); err != nil {
+			return fmt.Errorf("re-enable foreign_keys: %w", err)
+		}
+		fkRows, err := db.Query(`PRAGMA foreign_key_check`)
+		if err != nil {
+			return fmt.Errorf("foreign_key_check: %w", err)
+		}
+		hasFKViolation := fkRows.Next()
+		_ = fkRows.Close()
+		if hasFKViolation {
+			return fmt.Errorf("foreign_key_check failed after baseline migration")
+		}
+	}
+	return nil
 }
 
 func tableColumns(db *sql.DB, table string) (map[string]bool, error) {
@@ -699,8 +939,8 @@ func (s *Store) UpsertTenant(t TenantRecord) (int64, error) {
 
 func (s *Store) UpdateTenantWorkloadType(clusterName, tenantName, workloadType string) error {
 	wl := strings.ToLower(strings.TrimSpace(workloadType))
-	if wl != "" && wl != "common" && wl != "tp" && wl != "ap" {
-		return fmt.Errorf("invalid workload_type %q (must be tp, ap, or common)", workloadType)
+	if wl != "" && wl != "oltp" && wl != "htap" && wl != "olap" {
+		return fmt.Errorf("invalid workload_type %q (must be oltp, htap, olap, or empty)", workloadType)
 	}
 	res, err := s.db.Exec(`
 		UPDATE tenants SET workload_type = ?, updated_at = CURRENT_TIMESTAMP

@@ -8,11 +8,11 @@ import (
 	"strings"
 	"text/tabwriter"
 
-	"gopkg.in/yaml.v3"
-
 	"obtool/internal/auth"
 	"obtool/internal/client"
 	"obtool/internal/protocol"
+	"obtool/internal/provision"
+	"obtool/internal/store"
 	"obtool/internal/tui"
 )
 
@@ -44,7 +44,7 @@ func runProvisionHubMenu(ctx context.Context, cli *client.Client) error {
 			{ID: "resume", Label: "断点续跑未完成部署任务", Detail: resumeDetail},
 			{ID: "jobs", Label: "历史部署记录与重打交付单", Detail: fmt.Sprintf("共 %d 条部署记录，可重新打印安全/研发交付单", len(jobs))},
 			{ID: "roles", Label: "角色模板管理 (含按类预存密码绑定)", Detail: "工具内定制 admin/readonly/sync/monitor/archive 命名、权限与预存密码"},
-			{ID: "baselines", Label: "参数与变量基线管理 (集群 / 租户 TP-AP)", Detail: "按 OB版本 × 模式 × TP/AP 维护基线，支持现网标杆抓取与 YAML 导入导出"},
+			{ID: "baselines", Label: "参数与变量基线管理 (集群 / 租户)", Detail: "按 OB版本 × 模式 / 场景(4.4+)维护基线，支持 Excel/CSV 与 SQL/k=v 批量导入导出"},
 		}
 		sel, err := tui.SelectOne("租户标准化部署中心 (obx tenant create)", "基于 OCP 4.x API · 数据库化模板 · 两阶段幂等容错（Esc 返回）", opts, false)
 		if err != nil {
@@ -131,8 +131,8 @@ func runProvisionWizard(ctx context.Context, cli *client.Client, prof *protocol.
 		Charset:     "utf8mb4",
 	}
 
-	// Step [2/6]: Compat mode + TP/AP workload
-	if ok, err := wizardStepModeAndWorkload(&req); err != nil || !ok {
+	// Step [2/6]: Compat mode + workload (OB >= 4.4)
+	if ok, err := wizardStepModeAndWorkload(meta, &req); err != nil || !ok {
 		return err
 	}
 
@@ -151,7 +151,7 @@ func runProvisionWizard(ctx context.Context, cli *client.Client, prof *protocol.
 		return err
 	}
 
-	// Step [6/6]: Match & confirm tenant baseline (OBVersion x Mode x TP/AP)
+	// Step [6/6]: Match & confirm tenant baseline
 	if ok, err := wizardStepBaseline(meta, &req); err != nil || !ok {
 		return err
 	}
@@ -221,8 +221,8 @@ func runProvisionWizard(ctx context.Context, cli *client.Client, prof *protocol.
 	}
 }
 
-func wizardStepModeAndWorkload(req *protocol.ProvisionReq) (bool, error) {
-	modeOpt, err := tui.SelectOne("[2/6] 选择租户兼容模式", "目标集群: "+req.ClusterName, []tui.Option{
+func wizardStepModeAndWorkload(meta *protocol.ProvisionMetaResp, req *protocol.ProvisionReq) (bool, error) {
+	modeOpt, err := tui.SelectOne("[2/6] 选择租户兼容模式", "目标集群: "+req.ClusterName+" (OB "+meta.OBVersion+")", []tui.Option{
 		{ID: "mysql", Label: "MySQL 兼容模式", Detail: "默认字符集 utf8mb4，支持独立业务库与库级读写授权"},
 		{ID: "oracle", Label: "Oracle 兼容模式", Detail: "用户即 Schema（默认大写），自动授予常用开发与只读字典权限"},
 	}, false)
@@ -231,14 +231,19 @@ func wizardStepModeAndWorkload(req *protocol.ProvisionReq) (bool, error) {
 	}
 	req.CompatMode = modeOpt.ID
 
-	wlOpt, err := tui.SelectOne("[2/6] 选择业务负载场景", "自动匹配对应版本基线，OB 4.3+ 自动联动 loadType", []tui.Option{
-		{ID: "tp", Label: "TP (OLTP 交易型场景)", Detail: "低延迟高并发交易，OB 4.3+ 默认联动 EXPRESS_OLTP"},
-		{ID: "ap", Label: "AP (OLAP 分析型场景)", Detail: "大查询高并行分析，OB 4.3+ 默认联动 OLAP"},
-	}, false)
-	if err != nil || wlOpt == nil {
-		return false, err
+	if store.IsVersionAtLeast44(meta.OBVersion) {
+		wlOpt, err := tui.SelectOne("[2/6] 选择业务负载场景 (OB >= 4.4)", "自动匹配对应场景基线并联动 OCP loadType", []tui.Option{
+			{ID: "oltp", Label: "OLTP (交易型场景)", Detail: "低延迟高并发交易，默认联动 EXPRESS_OLTP"},
+			{ID: "htap", Label: "HTAP (混合型场景)", Detail: "交易与分析混合负载，默认联动 HTAP"},
+			{ID: "olap", Label: "OLAP (分析型场景)", Detail: "大查询高并行分析，默认联动 OLAP"},
+		}, false)
+		if err != nil || wlOpt == nil {
+			return false, err
+		}
+		req.WorkloadType = wlOpt.ID
+	} else {
+		req.WorkloadType = ""
 	}
-	req.WorkloadType = wlOpt.ID
 	return true, nil
 }
 
@@ -296,21 +301,22 @@ func wizardStepResources(meta *protocol.ProvisionMetaResp, req *protocol.Provisi
 	}
 	req.Charset = csSel.ID
 
-	// 4. OB >= 4.3 loadType (default from matched baseline, allow dropdown tweak)
+	// 4. OB >= 4.3 loadType (default from matched baseline or workload, allow dropdown tweak)
 	req.OCPLoadType = ""
 	if meta.SupportsLoadType {
-		defLT := "EXPRESS_OLTP"
-		if req.WorkloadType == "ap" {
-			defLT = "OLAP"
-		}
+		defLT := store.DefaultOCPLoadType(meta.OBVersion, req.WorkloadType)
 		for _, b := range meta.Baselines {
-			if b.CompatMode == req.CompatMode && b.WorkloadType == req.WorkloadType && b.OCPLoadType != "" {
+			if b.Scope == "tenant" && b.CompatMode == req.CompatMode && b.WorkloadType == req.WorkloadType && b.OCPLoadType != "" {
 				defLT = b.OCPLoadType
 				break
 			}
 		}
+		ltDetail := "OB 4.3+ 创建默认建议值（建完后再由 obx 基线覆写最终规范）"
+		if req.WorkloadType != "" {
+			ltDetail = fmt.Sprintf("由 %s 场景基线自动联动（建完后再由 obx 基线覆写最终规范）", strings.ToUpper(req.WorkloadType))
+		}
 		ltOpts := []tui.Option{
-			{ID: defLT, Label: defLT + "  [场景推荐默认]", Detail: fmt.Sprintf("由 %s 场景基线自动联动（建完后再由 obx 基线覆写最终规范）", strings.ToUpper(req.WorkloadType))},
+			{ID: defLT, Label: defLT + "  [推荐默认]", Detail: ltDetail},
 			{ID: "EXPRESS_OLTP", Label: "EXPRESS_OLTP", Detail: "高吞吐核心交易型"},
 			{ID: "COMPLEX_OLTP", Label: "COMPLEX_OLTP", Detail: "复杂事务 / 联表交易型"},
 			{ID: "OLAP", Label: "OLAP", Detail: "纯分析 / 数仓型"},
@@ -601,23 +607,30 @@ func wizardStepRolesAndPasswords(meta *protocol.ProvisionMetaResp, req *protocol
 }
 
 func wizardStepBaseline(meta *protocol.ProvisionMetaResp, req *protocol.ProvisionReq) (bool, error) {
+	is44 := store.IsVersionAtLeast44(meta.OBVersion)
 	var opts []tui.Option
 	for _, b := range meta.Baselines {
 		if b.Scope != "tenant" || b.CompatMode != req.CompatMode {
 			continue
 		}
 		tag := ""
-		if b.WorkloadType == req.WorkloadType && strings.HasPrefix(meta.OBVersion, b.OBVersion) {
-			tag = "  [推荐匹配]"
+		if strings.HasPrefix(meta.OBVersion, b.OBVersion) {
+			if (!is44 && b.WorkloadType == "") || (is44 && b.WorkloadType == req.WorkloadType) {
+				tag = "  [推荐匹配]"
+			}
 		}
 		opts = append(opts, tui.Option{
 			ID:     b.Name,
 			Label:  b.Name + tag,
-			Detail: fmt.Sprintf("OB %s | %s | %s | %d项 | %s", b.OBVersion, b.CompatMode, strings.ToUpper(b.WorkloadType), len(b.Items), b.Description),
+			Detail: fmt.Sprintf("OB %s | %s | %d项 | %s", b.OBVersion, formatBaselineModeWorkload(b.CompatMode, b.WorkloadType), len(b.Items), b.Description),
 		})
 	}
 	opts = append(opts, tui.Option{ID: "", Label: "(暂不套用基线参数)", Detail: "仅建租户与账号，不下发参数与全局变量"})
-	sel, err := tui.SelectOne("[6/6] 确认要套用的租户参数与全局变量基线", "按 OB版本 × 兼容模式 × TP/AP 匹配（不区分 prod/test）", opts, len(opts) > 6)
+	sub := "OB < 4.4 按 OB版本 × 兼容模式匹配"
+	if is44 {
+		sub = "OB >= 4.4 按 OB版本 × 兼容模式 × 场景(OLTP/HTAP/OLAP)匹配"
+	}
+	sel, err := tui.SelectOne("[6/6] 确认要套用的租户参数与全局变量基线", sub, opts, len(opts) > 6)
 	if err != nil || sel == nil {
 		return false, err
 	}
@@ -629,7 +642,7 @@ func printProvisionDryRunCard(plan *protocol.ProvisionPlanResp) {
 	fmt.Println("\n==================== Dry-Run 部署确认卡片 ====================")
 	fmt.Printf("目标集群     : %s (OB %s)\n", plan.ClusterName, plan.OBVersion)
 	fmt.Printf("租户 / 系统名 : %s / %s\n", plan.TenantName, plan.SystemAlias)
-	fmt.Printf("模式 / 场景   : %s / %s\n", strings.ToUpper(plan.CompatMode), strings.ToUpper(plan.WorkloadType))
+	fmt.Printf("模式 / 场景   : %s / %s\n", strings.ToUpper(plan.CompatMode), firstNonEmptyStr(strings.ToUpper(plan.WorkloadType), "-"))
 	fmt.Printf("资源与拓扑   : Unit=%s (x%d) | Zones=%s | PrimaryZone=%s | 白名单=%s\n",
 		plan.UnitSpecName, plan.UnitCount, strings.Join(plan.Zones, ","), plan.PrimaryZone, plan.Whitelist)
 	if plan.OCPLoadType != "" {
@@ -801,7 +814,7 @@ func runProvisionJobsHistoryMenu(ctx context.Context, cli *client.Client, prof *
 				j.ID,
 				j.ClusterName + "/" + j.TenantName,
 				j.SystemAlias,
-				j.CompatMode + "/" + strings.ToUpper(j.WorkloadType),
+				j.CompatMode + "/" + firstNonEmptyStr(strings.ToUpper(j.WorkloadType), "-"),
 				j.Stage,
 				j.CreatedAt.Format("01-02 15:04"),
 			},
@@ -1050,7 +1063,7 @@ func runRoleTemplateManagerMenu(ctx context.Context, cli *client.Client) error {
 	}
 }
 
-// --- Database-backed Baseline Manager (Cluster & Tenant TP/AP) ---
+// --- Database-backed Baseline Manager (Cluster & Tenant) ---
 
 func runBaselineManagerMenu(ctx context.Context, cli *client.Client) error {
 	for {
@@ -1062,12 +1075,13 @@ func runBaselineManagerMenu(ctx context.Context, cli *client.Client) error {
 			{ID: "action:diff_tenant", Label: "[▶ 单租户基线漂移巡检与受控修复]", Detail: "只读对比 + 复选框多选修复 + 导出修复/回滚 SQL 与 Excel 报告", IsAction: true},
 			{ID: "action:diff_cluster", Label: "[▶ 集群级参数漂移巡检与受控修复]", Detail: "通过 sys 租户核对集群参数基线（含静态/只读参数护栏）", IsAction: true},
 			{ID: "action:diff_batch", Label: "[▶ 整集群 / 全量租户批量巡检与导出报告]", Detail: "并发巡检汇总表 + 一键导出多 Sheet Excel + 钻取单目标修复", IsAction: true},
-			{ID: "action:new", Label: "[+ 新建集群或租户基线模板]", Detail: "按 OB版本 / 作用域(cluster|tenant) / 模式 / TP-AP 创建", IsAction: true},
-			{ID: "action:capture", Label: "[+ 从现网标杆租户一键抓取基线]", Detail: "自动读取租户当前参数与全局变量存入元库", IsAction: true},
-			{ID: "action:export", Label: "[导出全部角色与基线模板为 YAML]", Detail: "用于备份或迁移至其他跳板机（零明文）", IsAction: true},
-			{ID: "action:import", Label: "[从 YAML 文件导入角色与基线模板]", Detail: "自动做零明文安全校验后写入元库", IsAction: true},
+			{ID: "action:new", Label: "[+ 新建集群或租户基线模板]", Detail: "按 OB版本 / 作用域(cluster|tenant) / 模式 / 场景(4.4+) 创建", IsAction: true},
+			{ID: "action:import_table", Label: "[↓ 从 Excel/CSV 规范表批量导入基线]", Detail: "支持 .xlsx / .csv 多基线总表；原子校验 + 增量合并/整套替换 + 预览确认", IsAction: true},
+			{ID: "action:export_table", Label: "[↑ 导出全部基线为 Excel/CSV 规范表]", Detail: "支持 .xlsx / .csv，用于评审或跨跳板机迁移", IsAction: true},
+			{ID: "action:gen_template", Label: "[+ 生成 Excel/CSV 多基线空模板]", Detail: "生成标准 9 列模板及填写示例", IsAction: true},
 		}
 		for _, b := range list {
+			modeWL := formatBaselineModeWorkload(b.CompatMode, b.WorkloadType)
 			opts = append(opts, tui.Option{
 				ID:    "bp:" + b.Name,
 				Label: b.Name,
@@ -1075,14 +1089,14 @@ func runBaselineManagerMenu(ctx context.Context, cli *client.Client) error {
 					b.Name,
 					b.Scope,
 					"OB " + b.OBVersion,
-					b.CompatMode + "/" + strings.ToUpper(b.WorkloadType),
+					modeWL,
 					firstNonEmptyStr(b.OCPLoadType, "-"),
 					fmt.Sprintf("%d 项", len(b.Items)),
 				},
-				SearchText: b.Name + " " + b.Scope + " " + b.OBVersion + " " + b.CompatMode + " " + b.WorkloadType,
+				SearchText: b.Name + " " + b.Scope + " " + b.OBVersion + " " + modeWL,
 			})
 		}
-		sel, err := tui.SelectTable("参数与变量基线管理 (obx baseline)", "不区分 prod/test；支持集群/租户基线管理、漂移巡检与受控对齐修复（Esc 返回）",
+		sel, err := tui.SelectTable("参数与变量基线管理 (obx baseline)", "集群按版本、租户 <4.4 按模式、>=4.4 按 OLTP/HTAP/OLAP 维护；支持 Excel/CSV 与 SQL/k=v 批量导入（Esc 返回）",
 			[]string{"基线名", "作用域", "OB版本", "模式/场景", "loadType", "条目数"}, opts, true)
 		if err != nil || sel == nil {
 			return err
@@ -1161,55 +1175,33 @@ func runBaselineManagerMenu(ctx context.Context, cli *client.Client) error {
 				pauseBeforeMenu()
 			}
 
-		case sel.ID == "action:capture":
-			tenants, err := cli.ListTenants(ctx)
-			if err != nil {
-				return err
+		case sel.ID == "action:import_table":
+			if err := runInteractiveBatchTableImport(ctx, cli, nil); err != nil {
+				fmt.Fprintf(os.Stderr, "导入失败:\n%v\n", err)
+				pauseBeforeMenu()
 			}
-			t, err := tui.PickTenantInteractive("选择要抓取参数/变量的现网标杆租户", tenants, "")
-			if err != nil || t == nil {
-				continue
-			}
-			wSel, _ := tui.SelectOne("归属场景", "", []tui.Option{{ID: "tp", Label: "TP"}, {ID: "ap", Label: "AP"}}, false)
-			if wSel == nil {
-				continue
-			}
-			pname, cancelled, perr := askInput("输入保存的基线名称", "将抓取现网参数与变量存入元库", "例如: cap-t_pay-tp", fmt.Sprintf("cap-%s-%s", t.TenantName, wSel.ID), validateNonEmpty("基线名称"))
-			if perr != nil || cancelled {
-				continue
-			}
-			saved, err := cli.CaptureBaseline(ctx, protocol.BaselineCaptureReq{
-				ClusterName: t.ClusterName, TenantName: t.TenantName, ProfileName: pname, WorkloadType: wSel.ID,
-			})
-			if err != nil {
-				fmt.Fprintf(os.Stderr, "抓取失败: %v\n", err)
-			} else {
-				fmt.Printf("✓ 已抓取 %d 项参数/变量并保存为基线 %s\n", len(saved.Items), saved.Name)
-			}
-			pauseBeforeMenu()
 
-		case sel.ID == "action:export":
-			outPath, cancelled, oerr := askInput("输入导出 YAML 文件路径", "零明文导出全部角色模板与基线", "例如: obx_templates_bundle.yaml", "obx_templates_bundle.yaml", validateNonEmpty("导出文件路径"))
+		case sel.ID == "action:export_table":
+			outPath, cancelled, oerr := askInput("输入导出文件路径 (.xlsx / .csv)", "导出全部基线为 9 列标准规范表", "例如: obx_baselines.xlsx", "obx_baselines.xlsx", validateNonEmpty("导出文件路径"))
 			if oerr != nil || cancelled {
 				continue
 			}
-			if err := exportBundleToFile(ctx, cli, outPath); err != nil {
+			if err := provision.ExportBaselinesTable(outPath, list); err != nil {
 				fmt.Fprintf(os.Stderr, "导出失败: %v\n", err)
 			} else {
-				fmt.Printf("✓ 已导出全部角色模板与基线至 %s (零明文)\n", outPath)
+				fmt.Printf("✓ 已导出 %d 套基线至 %s\n", len(list), outPath)
 			}
 			pauseBeforeMenu()
 
-		case sel.ID == "action:import":
-			inPath, cancelled, ierr := askInput("输入导入 YAML 文件路径", "导入前自动执行零明文安全校验", "例如: obx_templates_bundle.yaml", "obx_templates_bundle.yaml", validateNonEmpty("导入文件路径"))
-			if ierr != nil || cancelled {
+		case sel.ID == "action:gen_template":
+			outPath, cancelled, oerr := askInput("输入空模板保存路径 (.xlsx / .csv)", "生成 9 列多基线标准空模板（含示例与填写说明）", "例如: obx_baseline_template.xlsx", "obx_baseline_template.xlsx", validateNonEmpty("模板文件路径"))
+			if oerr != nil || cancelled {
 				continue
 			}
-			resp, err := importBundleFromFile(ctx, cli, inPath)
-			if err != nil {
-				fmt.Fprintf(os.Stderr, "导入失败: %v\n", err)
+			if err := provision.WriteBaselineTemplate(outPath, "multi", ""); err != nil {
+				fmt.Fprintf(os.Stderr, "生成模板失败: %v\n", err)
 			} else {
-				fmt.Printf("✓ 已导入角色模板 %d 条、基线模板 %d 套\n", resp.RolesImported, resp.BaselinesImported)
+				fmt.Printf("✓ 已生成多基线空模板: %s\n", outPath)
 			}
 			pauseBeforeMenu()
 
@@ -1225,42 +1217,49 @@ func runBaselineManagerMenu(ctx context.Context, cli *client.Client) error {
 
 func interactiveCreateBaselinePanel(ctx context.Context, cli *client.Client) (bool, error) {
 	scopeSel, err := tui.SelectOne("新建基线模板 — 选择作用域", "选择是租户级还是集群级参数基线（Esc 返回）", []tui.Option{
-		{ID: "tenant", Label: "租户参数与全局变量基线 (tenant)", Detail: "按 OB版本 × 模式(mysql/oracle) × 场景(TP/AP)"},
+		{ID: "tenant", Label: "租户参数与全局变量基线 (tenant)", Detail: "OB < 4.4 按 版本×模式；OB >= 4.4 按 版本×模式×(OLTP/HTAP/OLAP)"},
 		{ID: "cluster", Label: "集群参数基线 (cluster)", Detail: "按 OB版本 维护集群级参数，用于集群漂移巡检与对齐修复"},
 	}, false)
 	if err != nil || scopeSel == nil {
 		return false, err
 	}
 	bp := protocol.BaselineProfileInfo{
-		Scope:        scopeSel.ID,
-		OBVersion:    "4.3",
-		CompatMode:   "common",
-		WorkloadType: "common",
+		Scope:     scopeSel.ID,
+		OBVersion: "4.3",
 	}
 	if bp.Scope == "tenant" {
 		bp.CompatMode = "mysql"
-		bp.WorkloadType = "tp"
 		bp.OCPLoadType = "EXPRESS_OLTP"
 	}
 	suggestName := func() string {
-		if bp.Scope == "tenant" {
+		if bp.Scope == "cluster" {
+			return fmt.Sprintf("ob%s-cluster-custom", bp.OBVersion)
+		}
+		if store.IsVersionAtLeast44(bp.OBVersion) && bp.WorkloadType != "" {
 			return fmt.Sprintf("ob%s-%s-%s-custom", bp.OBVersion, bp.CompatMode, bp.WorkloadType)
 		}
-		return fmt.Sprintf("ob%s-%s", bp.OBVersion, bp.Scope)
+		return fmt.Sprintf("ob%s-%s-custom", bp.OBVersion, bp.CompatMode)
 	}
 	nameCustom := false
 	bp.Name = suggestName()
 	notice := ""
 
 	for {
+		is44 := store.IsVersionAtLeast44(bp.OBVersion)
 		var opts []tui.Option
 		opts = append(opts, tui.Option{ID: "ob_ver", Label: "适用 OB 版本: " + bp.OBVersion, Detail: "如 4.2 / 4.3 / 4.4"})
 		if bp.Scope == "tenant" {
-			opts = append(opts,
-				tui.Option{ID: "mode", Label: "兼容模式: " + bp.CompatMode, Detail: "mysql 或 oracle"},
-				tui.Option{ID: "wl", Label: "负载场景: " + strings.ToUpper(bp.WorkloadType), Detail: "TP (交易型) 或 AP (分析型)"},
-			)
-			if bp.OBVersion >= "4.3" {
+			opts = append(opts, tui.Option{ID: "mode", Label: "兼容模式: " + bp.CompatMode, Detail: "mysql 或 oracle"})
+			if is44 {
+				if bp.WorkloadType == "" {
+					bp.WorkloadType = "oltp"
+					bp.OCPLoadType = store.DefaultOCPLoadType(bp.OBVersion, bp.WorkloadType)
+				}
+				opts = append(opts, tui.Option{ID: "wl", Label: "负载场景 (OB >= 4.4): " + strings.ToUpper(bp.WorkloadType), Detail: "OLTP / HTAP / OLAP"})
+			} else {
+				bp.WorkloadType = ""
+			}
+			if provision.SupportsLoadType(bp.OBVersion) {
 				opts = append(opts, tui.Option{
 					ID:     "load_type",
 					Label:  "OCP loadType (OB >= 4.3): " + firstNonEmptyStr(bp.OCPLoadType, "(不设置)"),
@@ -1271,7 +1270,7 @@ func interactiveCreateBaselinePanel(ctx context.Context, cli *client.Client) (bo
 		opts = append(opts,
 			tui.Option{ID: "name", Label: "基线唯一名称: " + firstNonEmptyStr(bp.Name, "<必填>"), Detail: "支持自动生成或自定义"},
 			tui.Option{ID: "desc", Label: "说明: " + firstNonEmptyStr(bp.Description, "(可选)"), Detail: "补充基线适用业务或规范来源"},
-			tui.Option{ID: "save", Label: "[✓ 确认创建基线]", Detail: "创建后可在列表进入添加具体参数/变量条目", IsAction: true},
+			tui.Option{ID: "save", Label: "[✓ 确认创建基线]", Detail: "创建后可在列表进入单条维护或批量导入参数", IsAction: true},
 		)
 
 		sub := fmt.Sprintf("作用域: %s（点选字段修改，Esc 放弃返回）", bp.Scope)
@@ -1291,6 +1290,16 @@ func interactiveCreateBaselinePanel(ctx context.Context, cli *client.Client) (bo
 			}
 			if !cancelled {
 				bp.OBVersion = v
+				if bp.Scope == "tenant" {
+					if store.IsVersionAtLeast44(bp.OBVersion) {
+						if bp.WorkloadType == "" {
+							bp.WorkloadType = "oltp"
+						}
+					} else {
+						bp.WorkloadType = ""
+					}
+					bp.OCPLoadType = store.DefaultOCPLoadType(bp.OBVersion, bp.WorkloadType)
+				}
 				if !nameCustom {
 					bp.Name = suggestName()
 				}
@@ -1307,19 +1316,17 @@ func interactiveCreateBaselinePanel(ctx context.Context, cli *client.Client) (bo
 				}
 			}
 		case "wl":
-			wSel, err := tui.SelectOne("选择负载场景", "", []tui.Option{{ID: "tp", Label: "TP"}, {ID: "ap", Label: "AP"}}, false)
+			wSel, err := tui.SelectOne("选择负载场景 (OB >= 4.4)", "", []tui.Option{
+				{ID: "oltp", Label: "OLTP (交易型)"},
+				{ID: "htap", Label: "HTAP (混合型)"},
+				{ID: "olap", Label: "OLAP (分析型)"},
+			}, false)
 			if err != nil {
 				return false, err
 			}
 			if wSel != nil {
 				bp.WorkloadType = wSel.ID
-				if bp.OBVersion >= "4.3" && bp.OCPLoadType == "" {
-					if bp.WorkloadType == "ap" {
-						bp.OCPLoadType = "OLAP"
-					} else {
-						bp.OCPLoadType = "EXPRESS_OLTP"
-					}
-				}
+				bp.OCPLoadType = store.DefaultOCPLoadType(bp.OBVersion, bp.WorkloadType)
 				if !nameCustom {
 					bp.Name = suggestName()
 				}
@@ -1339,7 +1346,7 @@ func interactiveCreateBaselinePanel(ctx context.Context, cli *client.Client) (bo
 				bp.OCPLoadType = ltSel.ID
 			}
 		case "name":
-			v, cancelled, err := askInput("输入基线唯一名称", "", "例如: ob4.3-mysql-tp-custom", bp.Name, validateNonEmpty("基线名称"))
+			v, cancelled, err := askInput("输入基线唯一名称", "", "例如: ob4.3-mysql-custom", bp.Name, validateNonEmpty("基线名称"))
 			if err != nil {
 				return false, err
 			}
@@ -1360,13 +1367,13 @@ func interactiveCreateBaselinePanel(ctx context.Context, cli *client.Client) (bo
 				notice = "基线唯一名称不能为空"
 				continue
 			}
-			if bp.Scope != "tenant" || bp.OBVersion < "4.3" {
+			if bp.Scope != "tenant" || !provision.SupportsLoadType(bp.OBVersion) {
 				bp.OCPLoadType = ""
 			}
 			if _, err := cli.SaveBaseline(ctx, bp); err != nil {
 				return false, err
 			}
-			fmt.Printf("✓ 基线 %s 已创建，请在列表中进入添加参数条目。\n", bp.Name)
+			fmt.Printf("✓ 基线 %s 已创建，请在列表中进入添加或批量导入参数。\n", bp.Name)
 			return true, nil
 		}
 	}
@@ -1378,8 +1385,8 @@ func runBaselineDetailMenu(ctx context.Context, cli *client.Client, name string)
 		if err != nil || bp == nil {
 			return err
 		}
-		fmt.Printf("\n基线: %s | 作用域: %s | OB %s | %s/%s | loadType=%s\n",
-			bp.Name, bp.Scope, bp.OBVersion, bp.CompatMode, strings.ToUpper(bp.WorkloadType), firstNonEmptyStr(bp.OCPLoadType, "-"))
+		fmt.Printf("\n基线: %s | 作用域: %s | OB %s | 模式/场景: %s | loadType=%s\n",
+			bp.Name, bp.Scope, bp.OBVersion, formatBaselineModeWorkload(bp.CompatMode, bp.WorkloadType), firstNonEmptyStr(bp.OCPLoadType, "-"))
 		w := tabwriter.NewWriter(os.Stdout, 0, 2, 2, ' ', 0)
 		fmt.Fprintln(w, "  KIND\tPARAM_NAME\tVALUE\tCOMMENT")
 		for _, it := range bp.Items {
@@ -1388,7 +1395,10 @@ func runBaselineDetailMenu(ctx context.Context, cli *client.Client, name string)
 		_ = w.Flush()
 
 		act, err := tui.SelectOne("基线操作 — "+bp.Name, "", []tui.Option{
-			{ID: "add_item", Label: "新增 / 更新参数或变量条目"},
+			{ID: "add_item", Label: "新增 / 更新单条参数或变量"},
+			{ID: "import_table", Label: "批量导入：从 Excel/CSV 明细表 (.xlsx/.csv)", Detail: "4 列明细表，支持增量合并 / 整套替换与预览确认"},
+			{ID: "import_text", Label: "批量导入：从 SQL / key=value 文本（文件或直接粘贴）", Detail: "支持 ALTER SYSTEM SET / SET GLOBAL / key=value 混合解析"},
+			{ID: "gen_template", Label: "生成当前基线的 Excel/CSV 明细空模板", Detail: "生成 4 列明细表空模板及填写示例"},
 			{ID: "del_item", Label: "删除某个参数或变量条目"},
 			{ID: "set_lt", Label: "修改默认 OCP loadType 映射 (OB >= 4.3)"},
 			{ID: "delete", Label: "删除整套基线"},
@@ -1439,6 +1449,31 @@ func runBaselineDetailMenu(ctx context.Context, cli *client.Client, name string)
 			}
 			fmt.Printf("✓ 已保存 %s = %s\n", pn, pv)
 
+		case "import_table":
+			if err := runInteractiveBatchTableImport(ctx, cli, bp); err != nil {
+				fmt.Fprintf(os.Stderr, "导入失败:\n%v\n", err)
+				pauseBeforeMenu()
+			}
+
+		case "import_text":
+			if err := runInteractiveTextImport(ctx, cli, bp); err != nil {
+				fmt.Fprintf(os.Stderr, "导入失败:\n%v\n", err)
+				pauseBeforeMenu()
+			}
+
+		case "gen_template":
+			defName := fmt.Sprintf("%s_items_template.xlsx", bp.Name)
+			outPath, cancelled, oerr := askInput("输入明细模板保存路径 (.xlsx / .csv)", "生成 4 列单基线明细空模板", defName, defName, validateNonEmpty("模板路径"))
+			if oerr != nil || cancelled {
+				continue
+			}
+			if err := provision.WriteBaselineTemplate(outPath, "single", bp.Scope); err != nil {
+				fmt.Fprintf(os.Stderr, "生成模板失败: %v\n", err)
+			} else {
+				fmt.Printf("✓ 已生成单基线明细模板: %s\n", outPath)
+			}
+			pauseBeforeMenu()
+
 		case "del_item":
 			if len(bp.Items) == 0 {
 				continue
@@ -1464,6 +1499,11 @@ func runBaselineDetailMenu(ctx context.Context, cli *client.Client, name string)
 			fmt.Println("✓ 条目已删除")
 
 		case "set_lt":
+			if bp.Scope != "tenant" || !provision.SupportsLoadType(bp.OBVersion) {
+				fmt.Println("提示: 仅 OB >= 4.3 租户基线支持默认 OCP loadType 映射。")
+				pauseBeforeMenu()
+				continue
+			}
 			ltSel, lerr := tui.SelectOne("选择默认 OCP loadType 映射 (OB >= 4.3)", fmt.Sprintf("当前值: %s（Esc 返回）", firstNonEmptyStr(bp.OCPLoadType, "(未设置)")), []tui.Option{
 				{ID: "EXPRESS_OLTP", Label: "EXPRESS_OLTP", Detail: "高吞吐核心交易型"},
 				{ID: "COMPLEX_OLTP", Label: "COMPLEX_OLTP", Detail: "复杂事务 / 联表交易型"},
@@ -1492,58 +1532,164 @@ func runBaselineDetailMenu(ctx context.Context, cli *client.Client, name string)
 	}
 }
 
-func exportBundleToFile(ctx context.Context, cli *client.Client, path string) error {
-	bundle, err := cli.ExportTemplateBundle(ctx)
+func runInteractiveBatchTableImport(ctx context.Context, cli *client.Client, target *protocol.BaselineProfileInfo) error {
+	title := "输入 Excel/CSV 多基线总表路径 (.xlsx / .csv)"
+	sub := "需包含 9 列总表表头；解析时将执行全量原子校验"
+	defPath := "obx_baselines.xlsx"
+	if target != nil {
+		title = fmt.Sprintf("输入导入至 %s 的明细表路径 (.xlsx / .csv)", target.Name)
+		sub = "需包含 4 列明细表头 (item_kind, param_name, param_value, comment)"
+		defPath = fmt.Sprintf("%s_items.xlsx", target.Name)
+	}
+	inPath, cancelled, err := askInput(title, sub, defPath, "", validateNonEmpty("导入文件路径"))
+	if err != nil || cancelled {
+		return err
+	}
+	modeSel, err := tui.SelectOne("选择条目合并策略", "", []tui.Option{
+		{ID: "merge", Label: "增量合并 (merge，推荐)", Detail: "新增并覆盖同名项，保留原有未提及项"},
+		{ID: "replace", Label: "整套替换 (replace)", Detail: "以导入文件为准，清空目标基线原有其余条目"},
+	}, false)
+	if err != nil || modeSel == nil {
+		return err
+	}
+
+	profiles, _, err := provision.ParseBaselineTableFile(inPath, target)
 	if err != nil {
 		return err
 	}
-	data, err := yaml.Marshal(bundle)
+	return confirmAndApplyBaselineImport(ctx, cli, profiles, modeSel.ID)
+}
+
+func runInteractiveTextImport(ctx context.Context, cli *client.Client, target *protocol.BaselineProfileInfo) error {
+	srcSel, err := tui.SelectOne("选择 SQL / key=value 文本来源 — "+target.Name, "支持 ALTER SYSTEM SET / SET GLOBAL / key=value 混合语法及 [tenant_param]/[global_var] 分段", []tui.Option{
+		{ID: "paste", Label: "在终端直接粘贴多行文本", Detail: "支持多行粘贴与行内编辑，Ctrl+D 提交"},
+		{ID: "file", Label: "从本地文件读取 (.sql / .txt / .conf)", Detail: "指定跳板机本地文本文件路径"},
+	}, false)
+	if err != nil || srcSel == nil {
+		return err
+	}
+
+	defaultKind := "cluster_param"
+	if target.Scope == "tenant" {
+		kSel, kerr := tui.SelectOne("选择裸 key=value 行的默认条目类型", "SQL 语句 (ALTER SYSTEM SET / SET GLOBAL) 与 [分段头] 将自动识别不受此项影响", []tui.Option{
+			{ID: "tenant_param", Label: "租户参数 (tenant_param)"},
+			{ID: "global_var", Label: "全局变量 (global_var)"},
+		}, false)
+		if kerr != nil || kSel == nil {
+			return kerr
+		}
+		defaultKind = kSel.ID
+	}
+
+	modeSel, err := tui.SelectOne("选择条目合并策略", "", []tui.Option{
+		{ID: "merge", Label: "增量合并 (merge，推荐)", Detail: "新增并覆盖同名项，保留原有未提及项"},
+		{ID: "replace", Label: "整套替换 (replace)", Detail: "以本次文本为准，清空原有其余条目"},
+	}, false)
+	if err != nil || modeSel == nil {
+		return err
+	}
+
+	var content string
+	switch srcSel.ID {
+	case "file":
+		inPath, cancelled, ierr := askInput("输入文本文件路径", "支持 .sql / .txt / .conf", "例如: baseline_items.sql", "", validateNonEmpty("文件路径"))
+		if ierr != nil || cancelled {
+			return ierr
+		}
+		raw, rerr := os.ReadFile(inPath)
+		if rerr != nil {
+			return rerr
+		}
+		content = string(raw)
+	case "paste":
+		pasted, cancelled, perr := tui.PromptMultilineInput(
+			"粘贴 SQL / key=value 参数文本 — "+target.Name,
+			"支持 ALTER SYSTEM SET / SET GLOBAL / k=v / [tenant_param] / [global_var]；空行与 --/# 注释自动忽略",
+			"示例:\nALTER SYSTEM SET undo_retention = '1800';\nSET GLOBAL ob_query_timeout = 10000000;",
+			validateNonEmpty("粘贴内容"),
+		)
+		if perr != nil || cancelled {
+			return perr
+		}
+		content = pasted
+	}
+
+	parsed, err := provision.ParseBaselineText(content, *target, defaultKind)
 	if err != nil {
 		return err
 	}
-	return os.WriteFile(path, data, 0o600)
+	return confirmAndApplyBaselineImport(ctx, cli, []protocol.BaselineProfileInfo{*parsed}, modeSel.ID)
 }
 
-func importBundleFromFile(ctx context.Context, cli *client.Client, path string) (*protocol.TemplateBundleImportResp, error) {
-	data, err := os.ReadFile(path)
+func confirmAndApplyBaselineImport(ctx context.Context, cli *client.Client, profiles []protocol.BaselineProfileInfo, mode string) error {
+	preview, err := cli.ImportBaselines(ctx, protocol.BaselineImportReq{
+		Mode:     mode,
+		DryRun:   true,
+		Profiles: profiles,
+	})
 	if err != nil {
-		return nil, err
+		return err
 	}
-	// Enforce zero-plaintext key check on imported YAML bundle
-	var raw any
-	if err := yaml.Unmarshal(data, &raw); err != nil {
-		return nil, fmt.Errorf("YAML 解析失败: %w", err)
-	}
-	if err := checkBundleNoPlaintext(raw); err != nil {
-		return nil, err
-	}
-	var bundle protocol.TemplateBundle
-	if err := yaml.Unmarshal(data, &bundle); err != nil {
-		return nil, err
-	}
-	return cli.ImportTemplateBundle(ctx, bundle)
-}
+	printBaselineImportSummary(preview)
 
-func checkBundleNoPlaintext(node any) error {
-	forbidden := map[string]bool{"password": true, "pwd": true, "secret": true, "plain_pwd": true, "root_password": true}
-	switch v := node.(type) {
-	case map[string]any:
-		for k, val := range v {
-			if forbidden[strings.ToLower(k)] {
-				return fmt.Errorf("安全拦截: 导入文件包含违禁明文字段 %q", k)
-			}
-			if err := checkBundleNoPlaintext(val); err != nil {
-				return err
-			}
-		}
-	case []any:
-		for _, item := range v {
-			if err := checkBundleNoPlaintext(item); err != nil {
-				return err
-			}
-		}
+	ok, cancelled, err := tui.PromptConfirm(
+		fmt.Sprintf("确认按 %s 模式写入以上基线变更?", mode),
+		fmt.Sprintf("新建 %d 套 / 更新 %d 套 | 新增 %d 项 / 更新 %d 项 / 保留 %d 项 / 删除 %d 项",
+			preview.ProfilesCreated, preview.ProfilesUpdated, preview.ItemsAdded, preview.ItemsUpdated, preview.ItemsKept, preview.ItemsRemoved),
+		true,
+	)
+	if err != nil || cancelled || !ok {
+		fmt.Println("已取消导入，元库未发生变更。")
+		pauseBeforeMenu()
+		return err
 	}
+
+	res, err := cli.ImportBaselines(ctx, protocol.BaselineImportReq{
+		Mode:     mode,
+		DryRun:   false,
+		Profiles: profiles,
+	})
+	if err != nil {
+		return err
+	}
+	fmt.Printf("✓ 导入成功 (%s): 新建 %d 套 / 更新 %d 套 | 新增 %d 项 / 更新 %d 项 / 保留 %d 项 / 删除 %d 项\n",
+		res.Mode, res.ProfilesCreated, res.ProfilesUpdated, res.ItemsAdded, res.ItemsUpdated, res.ItemsKept, res.ItemsRemoved)
+	pauseBeforeMenu()
 	return nil
+}
+
+func printBaselineImportSummary(res *protocol.BaselineImportResp) {
+	label := "导入结果"
+	if res.DryRun {
+		label = "导入变更预览 (Dry-Run)"
+	}
+	fmt.Printf("\n── %s [模式: %s] ─────────────────────────\n", label, res.Mode)
+	fmt.Printf("  基线汇总: 新建 %d 套 | 更新 %d 套\n", res.ProfilesCreated, res.ProfilesUpdated)
+	fmt.Printf("  条目汇总: 新增 %d 项 | 更新 %d 项 | 保留 %d 项 | 删除 %d 项\n\n",
+		res.ItemsAdded, res.ItemsUpdated, res.ItemsKept, res.ItemsRemoved)
+	w := tabwriter.NewWriter(os.Stdout, 0, 2, 2, ' ', 0)
+	fmt.Fprintln(w, "  ACTION\tBASELINE\tSCOPE\tOB_VER\tMODE/WL\t+ADD\t~UPD\t=KEEP\t-DEL")
+	for _, p := range res.Previews {
+		fmt.Fprintf(w, "  %s\t%s\t%s\t%s\t%s\t%d\t%d\t%d\t%d\n",
+			strings.ToUpper(p.Action), p.Name, p.Scope, p.OBVersion, formatBaselineModeWorkload(p.CompatMode, p.WorkloadType),
+			p.ItemsAdded, p.ItemsUpdated, p.ItemsKept, p.ItemsRemoved)
+	}
+	_ = w.Flush()
+}
+
+func formatBaselineModeWorkload(compatMode, workloadType string) string {
+	cm := strings.TrimSpace(compatMode)
+	wl := strings.ToUpper(strings.TrimSpace(workloadType))
+	if cm == "" && wl == "" {
+		return "-"
+	}
+	if wl == "" {
+		return cm
+	}
+	if cm == "" {
+		return wl
+	}
+	return cm + "/" + wl
 }
 
 func firstNonEmptyStr(vals ...string) string {

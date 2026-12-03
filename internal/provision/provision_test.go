@@ -165,10 +165,22 @@ func TestExecuteFailResumeAndDualHandoff(t *testing.T) {
 
 	// Reject RANDOM or comma in PrimaryZone
 	if _, err := BuildPlan(st, *cl, []string{"zone1", "zone2", "zone3"}, protocol.ProvisionReq{
-		ClusterName: "apv4", TenantName: "t_bad", CompatMode: "mysql", WorkloadType: "tp",
+		ClusterName: "apv4", TenantName: "t_bad", CompatMode: "mysql",
 		UnitSpecName: "4C16G", PrimaryZone: "zone1,zone2",
 	}); err == nil {
 		t.Fatalf("expected error on comma in PrimaryZone")
+	}
+
+	// OB >= 4.4 MUST require workload_type in (oltp, htap, olap)
+	if _, err := BuildPlan(st, store.ClusterRecord{ClusterName: "ob44", OBVersion: "4.4.0.0"}, []string{"zone1"}, protocol.ProvisionReq{
+		ClusterName: "ob44", TenantName: "t_44", CompatMode: "mysql", UnitSpecName: "4C16G", PrimaryZone: "zone1",
+	}); err == nil {
+		t.Fatalf("expected error on OB 4.4 BuildPlan without workload_type")
+	}
+	if plan44, err := BuildPlan(st, store.ClusterRecord{ClusterName: "ob44", OBVersion: "4.4.0.0"}, []string{"zone1"}, protocol.ProvisionReq{
+		ClusterName: "ob44", TenantName: "t_44", CompatMode: "oracle", WorkloadType: "htap", UnitSpecName: "4C16G", PrimaryZone: "zone1",
+	}); err != nil || plan44.BaselineName != "ob4.4-oracle-htap" || plan44.OCPLoadType != "HTAP" {
+		t.Fatalf("expected OB 4.4 oracle htap plan match, got %+v err=%v", plan44, err)
 	}
 
 	// Fail fast before calling OCP if requested vault_preset does not exist
@@ -178,7 +190,7 @@ func TestExecuteFailResumeAndDualHandoff(t *testing.T) {
 		Store: st, Vault: v, OCPClient: fOCP, SQLOpener: &fakeSQLOpener{conn: fConn},
 		Cluster: *cl, Zones: []string{"zone1", "zone2", "zone3"},
 		Request: protocol.ProvisionReq{
-			ClusterName: "apv4", TenantName: "t_missing_preset", CompatMode: "mysql", WorkloadType: "tp",
+			ClusterName: "apv4", TenantName: "t_missing_preset", CompatMode: "mysql",
 			UnitSpecName: "4C16G", PrimaryZone: "zone2;zone1",
 			AdminPwdStrategy: "vault_preset", AdminPwdPreset: "not_exists_preset",
 		},
@@ -194,7 +206,6 @@ func TestExecuteFailResumeAndDualHandoff(t *testing.T) {
 		TenantName:       "t_pay",
 		SystemAlias:      "核心支付系统",
 		CompatMode:       "mysql",
-		WorkloadType:     "tp",
 		UnitSpecName:     "4C16G",
 		PrimaryZone:      "zone2;zone1",
 		BizDatabases:     []string{"db_order", "db_pay"},
@@ -305,7 +316,7 @@ func TestResumeFourGuardrails(t *testing.T) {
 	// 护栏 1：阶段 1 ocp:create 失败的任务禁止续跑
 	if err := st.CreateProvisionJob(store.ProvisionJobRecord{
 		ID: "prov-phase1-fail", OSUID: 0, OSUser: "root", ClusterName: "apv4", TenantName: "t_fail1",
-		CompatMode: "mysql", WorkloadType: "tp", OCPTaskID: 99, Stage: "failed",
+		CompatMode: "mysql", WorkloadType: "", OCPTaskID: 99, Stage: "failed",
 		PlanJSON:  `{"cluster_name":"apv4","tenant_name":"t_fail1","compat_mode":"mysql"}`,
 		StepsJSON: `[{"step_key":"ocp:create","category":"ocp","status":"failed"}]`,
 	}); err != nil {
@@ -325,7 +336,6 @@ func TestResumeFourGuardrails(t *testing.T) {
 		TenantName:       "t_guard",
 		SystemAlias:      "护栏测试系统",
 		CompatMode:       "mysql",
-		WorkloadType:     "tp",
 		UnitSpecName:     "4C16G",
 		PrimaryZone:      "zone1;zone2",
 		BizDatabases:     []string{"orderdb"},

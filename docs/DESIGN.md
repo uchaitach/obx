@@ -110,7 +110,7 @@ flowchart TD
 | **标识符与日期处理** | 反引号 `` ` `` 转义；`DATE` / `DATETIME` / `TIMESTAMP` | 双引号 `"` 转义（默认大写）；导数按需自动透传 `--nls-date-format` / `--nls-timestamp-format`；轻量快导预检发现 `BLOB`/`CLOB`/`RAW` 等大字段列时输出告警并建议切换 `obdumper` |
 
 **OB-Oracle `obclient` 透明路由安全机制（`internal/ob/session.go`、`obclient.go`）**：
-- **统一会话接口 (`ob.Session`)**：`onboard` 探测与扫描、`obx exec`、`provision` 租户初始化、基线抓取与漂移巡检、`transfer` 对象/SQL 预检（含 Oracle `EXPLAIN PLAN FOR`）与轻量快导流式读取（`QueryStream` + `--batch` TSV 解码保留 SQL `NULL` 语义）统一通过 `ob.OpenSession` 按租户 `compat_mode` 分流。
+- **统一会话接口 (`ob.Session`)**：`onboard` 探测与扫描、`obx exec`、`provision` 租户初始化、基线漂移巡检、`transfer` 对象/SQL 预检（含 Oracle `EXPLAIN PLAN FOR`）与轻量快导流式读取（`QueryStream` + `--batch` TSV 解码保留 SQL `NULL` 语义）统一通过 `ob.OpenSession` 按租户 `compat_mode` 分流。
 - **零明文泄漏执行**：密码以双引号 INI 转义格式写入 `/tmp/obx-obcli-*` (`0700`) 下一次性 `0600` `my.cnf` 并通过 `--defaults-extra-file` 传递（防止 `#`/`;` 截断）；SQL 文本（含 `CREATE USER ... IDENTIFIED BY ...` 等建号语句）全部经由 `stdin` 管道传入，严禁通过 `-e`/`--execute` 命令行参数传递；当守护进程以 `root` 运行时，子进程统一降权为 `_obxrunner`（`SysProcAttr.Credential`）。
 - **工具路径发现优先级**：优先解析工具中心（`obx tool`）已启用的默认 `obclient` 版本目录，其次依次回退至 `PATH` 与 `/u01/obclient/bin/obclient`、`/usr/bin/obclient`、`/usr/local/bin/obclient`。
 
@@ -131,7 +131,7 @@ obtool/
 │   ├── daemon/                 # obxd 服务端路由、权限校验、任务托管与审计拦截
 │   ├── ocp/                    # OCP OpenAPI 客户端（HMACSHA1 AK/SK、Basic、429 退避、任务轮询）
 │   ├── ob/                     # OB 版本适配器（2.x/3.x vs 4.x）与方言适配器（MySQL vs Oracle）
-│   ├── provision/              # 新租户标准化部署、Dry-Run SQL 生成器、基线抓取与漂移巡检修复
+│   ├── provision/              # 新租户标准化部署、Dry-Run SQL 生成器、Excel/CSV/SQL 基线导入与漂移巡检修复
 │   ├── onboard/                # 老租户批量发现、非标准账号扫描预分类、候选密码池并发探测
 │   ├── transfer/               # 双引擎导数（quickexport 纯 Go 快导 + 多版本 obdumper/obloader 路由/预检/调度）
 │   ├── ptyrunner/              # _obxrunner 低权子进程、PTY 桥接、obclient 防逃逸配置
@@ -249,10 +249,10 @@ obtool/
    - **Primary Zone 智能均衡推荐**：**严禁默认 `RANDOM`**（避免分布式执行计划），且均衡仅针对前两个主承载 Zone（如 `zone1` 与 `zone2`，不包含第 3 个备选/仲裁 Zone 如 `zone3`）；向导自动从 OCP 拉取该集群现有业务租户的 `primaryZone` 分布，仅按**业务租户数量**（与 CPU 核数无关）统计以 `zone1` 开头与以 `zone2` 开头的数量，数量更少者自动作为首选推荐（如 `zone2;zone1` 或 `zone1;zone2`，理想状态下集群内各占一半），下拉同时展示当前统计数量并保留 `zone1;zone2;zone3` 等自定义分号顺序备选（绝不出现逗号 `,`）；
    - **白名单**：固定默认 `%`，不增加多余交互；
    - **兼容模式与字符集**：下拉选择 `MySQL` / `Oracle` 及对应字符集/Collation；
-   - **负载场景（`TP` / `AP`）与 `loadType` 自动联动**：
-     - 业务入口统一只区分 **`TP`（OLTP）** 与 **`AP`（OLAP）** 两个场景；
-     - `OB < 4.3`：调 OCP API 不传 `loadType`，仅依靠 `obx` 基线参数控制；
-     - `OB >= 4.3`：从对应版本基线配置中自动带出默认 `ocp_load_type` 映射（如 `TP -> EXPRESS_OLTP` 可改 `COMPLEX_OLTP`、`AP -> OLAP` 可改 `HTAP`），允许 DBA 在确认前下拉微调，OCP 建完后再由 `obx` 基线参数覆写团队最终规范；
+   - **版本化场景与 `loadType` 联动**：
+     - `OB < 4.3`：租户不拆分负载场景，调 OCP API 不传 `loadType`，仅依靠对应版本×模式的 `obx` 基线参数控制；
+     - `OB 4.3`：租户不拆分负载场景（统一匹配 `ob4.3-<mode>` 基线），允许在确认前选择或微调 OCP `loadType`（默认 `EXPRESS_OLTP`），OCP 建完后再由 `obx` 基线参数覆写团队最终规范；
+     - `OB >= 4.4`：向导必选业务负载场景（`oltp` / `htap` / `olap`），自动匹配对应场景基线并默认联动 `ocp_load_type`（`EXPRESS_OLTP` / `HTAP` / `OLAP`），同时持久化至 `tenants.workload_type`；
    - **业务标识、业务库与业务用户（顺手快捷交互）**：
      - 输入租户名、**业务系统名**（存入 `tenants.alias`，兼作模糊搜租户别名与安全交付单系统名）；
      - **MySQL 模式**：支持建 1 个或多个业务库、1 个或多个业务用户，并指定各业务用户拥有读写权限的目标业务库（高频单库/单用户场景回车即自动绑定、跳过映射步骤；多库多用户场景提供勾选映射界面，支持一键全选所建业务库）。业务用户除拥有绑定业务库的读写与 DDL 权限外，**默认额外授予全租户只读权限（`GRANT SELECT ON *.*`）**；
@@ -265,7 +265,7 @@ obtool/
 5. **阶段二：租户内幂等初始化与断点续跑**：
    - 自动探测 OBProxy 路由连通性（带重试等待路由刷新）；
    - 按方言适配器幂等创建**业务库 / Schema**、**业务主账号**，以及勾选启用的标准化运维账号（`readonly`、`sync`、`monitor`、`archive`，自动补齐 MySQL `SELECT ON oceanbase.*` / Oracle `SELECT ON "SYS".*` 导数权限）；
-   - 按 **`OB 版本 × 兼容模式 × 场景（TP / AP）`** 加载数据库中的租户基线，逐项执行 `ALTER SYSTEM SET` 与 `SET GLOBAL`；
+   - 按 **`OB 版本 × 兼容模式`**（`OB < 4.4`）或 **`OB 版本 × 兼容模式 × 场景（oltp / htap / olap）`**（`OB >= 4.4`）加载数据库中的租户基线，逐项执行 `ALTER SYSTEM SET` 与 `SET GLOBAL`；
    - 将全部新建账号加密写入 Vault，新租户即刻按 RBAC 角色生效可用；
    - **安全风控边界与防误续跑四道硬护栏**：仅允许对 `obx` 自身发起且未完成的 `provision_jobs` 执行**幂等断点续跑初始化**；**不做「接管外部手工建的空租户全量初始化」**，杜绝误伤已投产生产租户（外部手工建的租户统一走「老租户纳管」流程按需纳管）。为避免任务中断后被外部手工处理完毕再误触续跑，强制执行四重防护：
      1. **阶段 1 失败硬隔离**：阶段 1（`ocp:create`）未成功建出租户的任务禁止 `resume`，修正后需重新发起新建或查 OCP 后走老租户纳管；
@@ -281,8 +281,8 @@ obtool/
 
 ##### 1. 存储定位与维护方式（本地 SQLite 元库优先）
 - **全数据库管理**：角色模板（`role_templates`）、集群参数基线与租户参数/变量基线（`baseline_profiles` / `baseline_items`）全部存入 `obxd` 元数据库，初始化时自动写入开箱即用的默认数据。
-- **工具内交互定制为主**：DBA 直接在 `obx` 交互菜单中完成增、删、改、启停、绑定预存密码与从现网标杆租户抓取基线，**日常无需用 `vi` 手改本地 YAML 文件**。
-- **可选 YAML 导入/导出**：保留 `obx template export` / `import`（零明文校验），用于将测试跳板机调优好的模板一键备份或迁移到生产跳板机。
+- **工具内交互定制与批量导入为主**：DBA 直接在 `obx` 交互菜单中完成增、删、改、启停、绑定预存密码，以及通过 **Excel (`.xlsx`) / CSV 规范表** 或 **SQL / `key=value` 文本** 批量维护基线。
+- **跨跳板机模板迁移（Excel / CSV）**：支持通过 `obx baseline export` / `import` 将全部基线导出为标准 9 列 `.xlsx` 或 `.csv` 规范表（零明文），并在其他跳板机批量导入（支持 `merge` 增量合并与 `replace` 整套替换及 `--dry-run` 预览）。
 - **本地 SQLite WAL 高可靠持久化**：单跳板机独占本地 SQLite（WAL 模式 + `MasterKey` 分离存放），彻底消除“救火工具反向依赖外部数据库集群”的可用性风险；配合一致性快照备份与 `/etc/obx/master.key` 异机分离保管即可满足跳板机灾备恢复需求。
 
 ##### 2. 账号命名与按类预存密码策略（零明文红线）
@@ -293,12 +293,18 @@ obtool/
 
 ##### 3. 参数与变量基线维度（不区分 `prod` / `test`）
 测试环境统一遵循生产规范，基线不再按 `prod`/`test` 拆分，分为两大作用域：
-- **集群参数基线（`scope = cluster`）**：按 **`OB 版本`** 维护（如 `4.2` / `4.3` / `4.4`），支持工具内录入、编辑、导入导出以及集群级漂移巡检与受控对齐修复。
-- **租户参数与全局变量基线（`scope = tenant`）**：按 **`OB 版本 × 兼容模式（mysql / oracle）× 负载场景（TP / AP）`** 维护，包含：
-  - `ocp_load_type`（仅 `OB >= 4.3` 生效，如 `TP -> EXPRESS_OLTP`、`AP -> OLAP`）；
-  - 租户参数项（`tenant_param`，执行 `ALTER SYSTEM SET ...`）；
-  - 租户全局变量项（`global_var`，执行 `SET GLOBAL ...`）。
-  - 支持内置默认基线、工具内可视化增删改，以及从现网标杆租户一键抓取非默认参数/变量直接保存为模板。
+- **集群参数基线（`scope = cluster`）**：按 **`OB 版本`** 维护（如 `4.2` / `4.3` / `4.4`，每版本 1 套，`compat_mode` 与 `workload_type` 留空），用于集群级漂移巡检与受控对齐修复。
+- **租户参数与全局变量基线（`scope = tenant`）**：
+  - `OB < 4.4`（如 `4.2` / `4.3`）：按 **`OB 版本 × 兼容模式（mysql / oracle）`** 各维护 1 套（`workload_type` 留空，不拆负载场景）；
+  - `OB >= 4.4`：按 **`OB 版本 × 兼容模式（mysql / oracle）× 负载场景（oltp / htap / olap）`** 各维护 1 套；
+  - 租户基线统一包含：
+    - `ocp_load_type`（仅 `OB >= 4.3` 生效，如 `oltp -> EXPRESS_OLTP`、`htap -> HTAP`、`olap -> OLAP`）；
+    - 租户参数项（`tenant_param`，执行 `ALTER SYSTEM SET ...`）；
+    - 租户全局变量项（`global_var`，执行 `SET GLOBAL ...`）。
+  - **批量导入与规范表体系（纯 Go 零 CGO）**：
+    - **Excel (`.xlsx`) / CSV 自适应双模式**：基线总菜单支持 9 列「多基线总表」（`baseline_name, scope, ob_version, compat_mode, workload_type, item_kind, param_name, param_value, comment`）批量导入/导出及空模板生成；单基线详情支持 4 列「单基线明细表」（`item_kind, param_name, param_value, comment`）导入及空模板生成；
+    - **SQL / `key=value` 文本批量导入**：支持本地文件、TUI 多行粘贴及 CLI 标准输入，智能混合解析 `ALTER SYSTEM SET ...`、`SET GLOBAL ...`、`SET @@global....`、裸 `k=v` 与 `[tenant_param]`/`[global_var]`/`[cluster_param]` 分段头，自动剥离引号与提取注释备注；
+    - **原子校验与合并策略**：所有批量导入均执行全量原子校验（汇总全部错误行号与原因，存在错误整批拒绝不落库）与零明文安全拦截；支持 `Dry-Run` 变更预览后确认落库，默认 `merge`（增量合并）并支持切换 `replace`（整套替换）。
 
 ---
 
@@ -439,8 +445,8 @@ obtool/
   - OB 4.x：`oceanbase.GV$OB_PARAMETERS`（同步读取 `EDIT_LEVEL`）+ `SHOW GLOBAL VARIABLES`
   - OB 2.x/3.x：`SHOW PARAMETERS` + `SHOW GLOBAL VARIABLES`
 - **版本演进与匹配规则**：
-  - **OB `< 4.4`（2.x / 3.x / 4.2 / 4.3）**：参数与基线不区分 TP/AP，统一按 `OB 版本 × 兼容模式 (mysql/oracle)`（`workload_type = common`）匹配，存量老租户零打标成本；集群级基线按 `OB 版本` 匹配。
-  - **OB `>= 4.4`（融合版）**：以租户自身独立的 `tenants.workload_type`（`tp` / `ap`）为唯一准绳匹配基线（绝不盲目从集群继承掩盖错放）；未标定的 4.4 租户巡检时主动提示选择一次并入库；单次巡检均支持 `--baseline <name>` 临时覆盖。
+  - **OB `< 4.4`（2.x / 3.x / 4.2 / 4.3）**：参数与基线不区分负载场景，统一按 `OB 版本 × 兼容模式 (mysql/oracle)` 匹配（`workload_type` 为空），存量老租户零打标成本；集群级基线按 `OB 版本` 匹配。
+  - **OB `>= 4.4`（融合版）**：以租户自身独立的 `tenants.workload_type`（`oltp` / `htap` / `olap`）为唯一准绳匹配基线（绝不盲目从集群继承掩盖错放）；未标定的 4.4 租户巡检时主动提示选择一次并入库；单次巡检均支持 `--baseline <name>` 临时覆盖。
 - **语义等价比对与透明呈现**：
   - 内置 OceanBase 语义等价归一（字节单位 `1G == 1024M`、布尔 `ON == 1 == true`、时间单位与大小写不敏感），杜绝格式差异导致假漂移；
   - 逐项输出 `MATCH` / `DRIFT`（当前值 vs 期望值）/ `MISSING`，原样透明展示全部差异（不做隐藏豁免白名单，由 DBA 自行识别跳过合法例外）。
@@ -450,7 +456,7 @@ obtool/
   - 执行前展示「逐项变更前后值对比 + 修复 SQL + 回滚 SQL」，生产环境强制手工输入目标名（`<cluster/tenant>` 或 `<cluster>`）二次确认；执行后自动回查验证生效并完整写入 `audit_logs`（`baseline.fix`）。
 
 #### 4.6.2 操作审计（`obx audit`）
-- 覆盖全部关键事件：`auth.denied`（越权拦截）、`conn.open` / `conn.close`、`exec.sql`、`transfer.dump` / `transfer.load` / `transfer.cancel` / `transfer.retry`、`tenant.create` / `tenant.workload`、`baseline.capture` / `baseline.diff` / `baseline.fix`、`onboard.scan` / `onboard.apply`、`secret.reveal`、`key.rotate`、`config.change`。
+- 覆盖全部关键事件：`auth.denied`（越权拦截）、`conn.open` / `conn.close`、`exec.sql`、`transfer.dump` / `transfer.load` / `transfer.cancel` / `transfer.retry`、`tenant.create` / `tenant.workload`、`baseline.save` / `baseline.import` / `baseline.delete` / `baseline.diff` / `baseline.fix`、`onboard.scan` / `onboard.apply`、`secret.reveal`、`key.rotate`、`config.change`。
 - 每条日志不可篡改追加写入 SQLite，记录操作时间、调用方 Linux UID/Username、映射角色、目标 `集群/租户/账号`、脱敏后的动作参数、可选用途/单号、执行状态与耗时摘要，支持按时间/用户/租户/事件类型过滤查询并导出 CSV/JSON 审计报表。
 
 ---
@@ -643,14 +649,14 @@ CREATE TABLE IF NOT EXISTS role_templates (
     updated_at        DATETIME NOT NULL DEFAULT CURRENT_TIMESTAMP
 );
 
--- 14. 参数与变量基线主表（不区分 prod/test；按 OB版本 + 作用域(cluster|tenant) + 模式 + TP/AP 场景管理）
+-- 14. 参数与变量基线主表（不区分 prod/test；集群按 OB版本，租户 <4.4 按模式、>=4.4 按模式+oltp/htap/olap 管理）
 CREATE TABLE IF NOT EXISTS baseline_profiles (
     id                INTEGER PRIMARY KEY AUTOINCREMENT,
-    name              TEXT NOT NULL UNIQUE,           -- 唯一标识，如 ob4.3-mysql-tp / ob4.3-cluster
+    name              TEXT NOT NULL UNIQUE,           -- 唯一标识，如 ob4.3-mysql / ob4.4-mysql-oltp / ob4.3-cluster
     scope             TEXT NOT NULL CHECK (scope IN ('cluster', 'tenant')),
     ob_version        TEXT NOT NULL,                  -- 如 4.2 / 4.3 / 4.4 / 3.2
-    compat_mode       TEXT NOT NULL DEFAULT 'common' CHECK (compat_mode IN ('common', 'mysql', 'oracle')),
-    workload_type     TEXT NOT NULL DEFAULT 'common' CHECK (workload_type IN ('common', 'tp', 'ap')),
+    compat_mode       TEXT NOT NULL DEFAULT '' CHECK (compat_mode IN ('', 'mysql', 'oracle')),
+    workload_type     TEXT NOT NULL DEFAULT '' CHECK (workload_type IN ('', 'oltp', 'htap', 'olap')),
     ocp_load_type     TEXT NOT NULL DEFAULT '',       -- OB >= 4.3 建租户默认 loadType (EXPRESS_OLTP|COMPLEX_OLTP|OLAP|HTAP)
     is_default        INTEGER NOT NULL DEFAULT 0,
     description       TEXT NOT NULL DEFAULT '',
@@ -677,7 +683,7 @@ CREATE TABLE IF NOT EXISTS provision_jobs (
     tenant_name     TEXT NOT NULL,
     system_alias    TEXT NOT NULL DEFAULT '',         -- 业务系统名（同步写入 tenants.alias 与安全交付单）
     compat_mode     TEXT NOT NULL CHECK (compat_mode IN ('mysql', 'oracle')),
-    workload_type   TEXT NOT NULL CHECK (workload_type IN ('tp', 'ap')),
+    workload_type   TEXT NOT NULL DEFAULT '' CHECK (workload_type IN ('', 'oltp', 'htap', 'olap')),
     ocp_task_id     INTEGER NOT NULL DEFAULT 0,
     stage           TEXT NOT NULL CHECK (stage IN ('ocp_creating', 'ocp_ready', 'initializing', 'completed', 'failed', 'abandoned')),
     plan_json       TEXT NOT NULL,                    -- 脱敏部署计划快照（严禁存明文密码）
@@ -755,11 +761,11 @@ CREATE TABLE IF NOT EXISTS account_role_rules (
 | `obx task [list \| logs \| cancel]` | 任务中心：查看进度与日志、强杀中止运行中任务（非 admin 仅看本人任务；失败后重新走 `dump`/`load` 完整校验流程） | 全角色 |
 | `obx tenant [list \| delete <cluster/tenant>]` | 无参进入租户资源列表交互菜单；`list` 查清单；`delete` 本地安全下线（仅 `admin`，绝不动远端 OB） | 列表/直连全角色；`delete` 仅 `admin` |
 | `obx tenant create [--dry-run]` / `resume <job_id>` / `close-job <job_id>` | 通过 OCP API 标准化新建租户 + 租户内初始化 + 受护栏约束的断点续跑 + 关单作废 + 双交付单 | `admin` |
-| `obx tenant set-workload <cluster/tenant> <tp\|ap\|common>` | 设置租户独立的业务负载场景（用于 OB 4.4+ 基线巡检精确匹配） | `admin` |
+| `obx tenant set-workload <cluster/tenant> <oltp\|htap\|olap>` | 设置租户独立的业务负载场景（用于 OB 4.4+ 基线巡检精确匹配） | `admin` |
 | `obx onboard [scan \| apply \| add-account]` | 无参进入纳管交互菜单；`scan`/`apply`/`add-account` 批量渐进纳管老租户 | `admin` |
 | `obx filter [list \| add \| enable \| disable \| delete \| reset \| role \| reconcile]` | 无参进入治理菜单；在线管理全局过滤与角色匹配规则，支持存量台账预览清理与重算 | `admin` |
-| `obx baseline [list \| diff \| capture]` | 工具内管理集群/租户（`OB版本 × 模式 × TP/AP`）参数变量基线、现网标杆抓取与漂移巡检 Diff | `admin` |
-| `obx template [roles \| export \| import \| validate]` | 工具内定制数据库化角色模板（含按类预存密码绑定），及可选 YAML 导入导出与零明文校验 | `admin` |
+| `obx baseline [list \| diff \| import \| export \| template \| delete]` | 工具内管理集群/租户基线、Excel/CSV 与 SQL/k=v 批量导入导出、空模板生成与漂移巡检修复 | `admin` |
+| `obx template [roles \| validate]` | 工具内定制数据库化角色模板（含按类预存密码绑定），与初始化配置文件零明文校验 | `admin` |
 | `obx secret [reveal \| preset \| policy \| reset-passphrase]` | 无参进入凭据交互菜单；`reveal` 单账号阅后即焚查密；`preset` 管理 `vault_preset`；`policy` 在线配置 Vault 门禁分组与改密；`reset-passphrase` 停服离线应急重置 | `admin` |
 | `obx key [rotate]` | 主密钥在线重加密轮换 | `admin` |
 | `obx ocp [add \| sync \| list \| delete]` | 无参进入 OCP 数据源列表交互菜单；管理 OCP 4.x 接入与集群勾选同步 | `admin` |
@@ -855,5 +861,5 @@ templates:
 | 阶段 | 核心交付范围 | 关键验收标准 |
 | :--- | :--- | :--- |
 | **Phase 1：MVP（安全基座 + 一站式引导 + OCP 同步 + 老租户纳管 + 免密连库）** | 1. `obxd` + `obx` 双进程通信、`SO_PEERCRED`、三级 RBAC 动态菜单裁剪<br>2. 一站式交互引导初始化 `obx init`（二进制安装、`_obxrunner`、配置/密钥、`systemd` 启动与 OCP 引导）<br>3. OCP 4.x（AK/SK HMACSHA1 & Basic）集群发现、OBProxy 匹配、勾选同步与免 `sys` 密码 `onboard scan`<br>4. AES-256-GCM Vault、`master.key` 分离存放与 `obx secret reveal` 阅后即焚<br>5. `_obxrunner` + PTY 免密连库、`fzf` 模糊搜索与 Frecency、操作审计 | • `view`/`obuser`/`root` 登录看到严格不同的菜单且密码零明文暴露<br>• 拷贝 `obx`/`obxd` 到跳板机后单条 `obx init` 交互完成部署并同步 OCP 集群<br>• 同名租户 `cluster/tenant` 不误连，100+ 租户模糊检索毫秒级响应<br>• 重启 `obxd` 后免密服务自动恢复，单账号解密全程可审计 |
-| **Phase 2：运维闭环（标准化建租户 + 基线巡检 + 安全导数）** | 1. **租户标准化创建闭环（优先）**：OCP 4.x 拓扑/Unit 规格拉取与建租户、Primary Zone 分号排序、`TP/AP` 与 OB 4.3+ `loadType` 联动、数据库化角色模板（按类预存固定密码）与集群/租户基线管理、两阶段落库与 `provision_jobs` 断点续跑、安全/研发双对象交付单<br>2. **基线管理与漂移巡检修复**：集群与租户（OB `< 4.4` 通用 / `>= 4.4` 独立场景）漂移巡检、多 Sheet `.xlsx`/`.csv` 报告与修复/回滚 SQL 导出、多选动态项受控对齐修复、标杆租户一键抓取<br>3. **安全通用导数**：双引擎导出（纯 Go 所见即所得轻量快导 + 多版本 `obdumper`/`obloader` 三级路由）、两道前置预检、可回退向导、导入安全子集、配额控制与任务中心 | • 通过 OCP API 全程“以选代填”建租户，建完即完成库/账号/参数初始化与自动纳管<br>• 失败后可对自建任务幂等续跑，绝不误伤外部已投产租户；输出安全/研发两份可复制交付单<br>• 基线巡检支持静态/只读参数拦截与在线动态项验证；导数命令行零明文，高危参数不可触发 |
+| **Phase 2：运维闭环（标准化建租户 + 基线巡检 + 安全导数）** | 1. **租户标准化创建闭环（优先）**：OCP 4.x 拓扑/Unit 规格拉取与建租户、Primary Zone 分号排序、`oltp/htap/olap`（4.4+）与 OB 4.3+ `loadType` 联动、数据库化角色模板（按类预存固定密码）与集群/租户基线管理、两阶段落库与 `provision_jobs` 断点续跑、安全/研发双对象交付单<br>2. **基线管理与漂移巡检修复**：集群与租户（OB `< 4.4` 按模式 / `>= 4.4` 按 `oltp/htap/olap`）漂移巡检、多 Sheet `.xlsx`/`.csv` 报告与修复/回滚 SQL 导出、多选动态项受控对齐修复、Excel/CSV 规范表与 SQL/`key=value` 批量导入导出<br>3. **安全通用导数**：双引擎导出（纯 Go 所见即所得轻量快导 + 多版本 `obdumper`/`obloader` 三级路由）、两道前置预检、可回退向导、导入安全子集、配额控制与任务中心 | • 通过 OCP API 全程“以选代填”建租户，建完即完成库/账号/参数初始化与自动纳管<br>• 失败后可对自建任务幂等续跑，绝不误伤外部已投产租户；输出安全/研发两份可复制交付单<br>• 基线巡检支持静态/只读参数拦截与在线动态项验证；导数命令行零明文，高危参数不可触发 |
 | **Phase 3：运维治理与容灾备份增强（后续按需迭代）** | 1. **SQLite 在线一致性热备（`obx db backup`）**：基于 `VACUUM INTO` 原子生成单文件元库快照供 `crontab` 异机同步（与 `/etc/obx/master.key` 分离保管）<br>2. **新建集群参数基线一键标准化下发**：启用已录入的集群级参数基线批量初始化新集群<br>3. **审计多维筛选导出与老租户运维号辅助创建**：支持 `obx audit` 按时间/租户筛选与 CSV/JSON 导出，以及针对未纳管老租户一键在远端创建独立运维读写账号（含 Oracle `CURRENT_SCHEMA` 绑定） | • 定时任务在不停止 `obxd` 的前提下生成 100% 一致的离线快照，恢复演练通过<br>• 新建集群与存量审计报表形成完整合规与初始化闭环 |

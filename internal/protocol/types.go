@@ -495,8 +495,8 @@ type BaselineProfileInfo struct {
 	Name         string             `json:"name" yaml:"name"`
 	Scope        string             `json:"scope" yaml:"scope"`                 // cluster | tenant
 	OBVersion    string             `json:"ob_version" yaml:"ob_version"`       // e.g. 4.2, 4.3, 4.4
-	CompatMode   string             `json:"compat_mode" yaml:"compat_mode"`     // common | mysql | oracle
-	WorkloadType string             `json:"workload_type" yaml:"workload_type"` // common | tp | ap
+	CompatMode   string             `json:"compat_mode" yaml:"compat_mode"`     // "" (cluster) | mysql | oracle
+	WorkloadType string             `json:"workload_type" yaml:"workload_type"` // "" (<4.4 or cluster) | oltp | htap | olap
 	OCPLoadType  string             `json:"ocp_load_type,omitempty" yaml:"ocp_load_type,omitempty"`
 	IsDefault    bool               `json:"is_default" yaml:"is_default"`
 	Description  string             `json:"description,omitempty" yaml:"description,omitempty"`
@@ -504,24 +504,35 @@ type BaselineProfileInfo struct {
 	UpdatedAt    time.Time          `json:"updated_at,omitempty" yaml:"-"`
 }
 
-type BaselineCaptureReq struct {
-	ClusterName  string `json:"cluster_name"`
-	TenantName   string `json:"tenant_name"`
-	ProfileName  string `json:"profile_name"`
-	OBVersion    string `json:"ob_version,omitempty"`
-	WorkloadType string `json:"workload_type"` // tp | ap
-	OCPLoadType  string `json:"ocp_load_type,omitempty"`
-	Description  string `json:"description,omitempty"`
+type BaselineImportReq struct {
+	Mode     string                `json:"mode"` // merge | replace
+	DryRun   bool                  `json:"dry_run,omitempty"`
+	Profiles []BaselineProfileInfo `json:"profiles"`
 }
 
-type TemplateBundle struct {
-	RoleTemplates []RoleTemplateInfo    `json:"role_templates" yaml:"role_templates"`
-	Baselines     []BaselineProfileInfo `json:"baselines" yaml:"baselines"`
+type BaselineImportProfilePreview struct {
+	Name         string `json:"name"`
+	Scope        string `json:"scope"`
+	OBVersion    string `json:"ob_version"`
+	CompatMode   string `json:"compat_mode"`
+	WorkloadType string `json:"workload_type"`
+	Action       string `json:"action"` // create | update
+	ItemsAdded   int    `json:"items_added"`
+	ItemsUpdated int    `json:"items_updated"`
+	ItemsKept    int    `json:"items_kept"`
+	ItemsRemoved int    `json:"items_removed"`
 }
 
-type TemplateBundleImportResp struct {
-	RolesImported     int `json:"roles_imported"`
-	BaselinesImported int `json:"baselines_imported"`
+type BaselineImportResp struct {
+	Mode            string                         `json:"mode"`
+	DryRun          bool                           `json:"dry_run"`
+	ProfilesCreated int                            `json:"profiles_created"`
+	ProfilesUpdated int                            `json:"profiles_updated"`
+	ItemsAdded      int                            `json:"items_added"`
+	ItemsUpdated    int                            `json:"items_updated"`
+	ItemsKept       int                            `json:"items_kept"`
+	ItemsRemoved    int                            `json:"items_removed"`
+	Previews        []BaselineImportProfilePreview `json:"previews,omitempty"`
 }
 
 // --- Standardized Tenant Provisioning (OCP API + Idempotent Init + Handoff) ---

@@ -282,7 +282,7 @@ func diffTenantBaseline(ctx context.Context, st *store.Store, v *vault.Vault, re
 		}
 		if needsWL {
 			resp.NeedsWorkloadPrompt = true
-			resp.ErrorMessage = fmt.Sprintf("租户 %s/%s 为 OB %s (>= 4.4) 融合版本，尚未标定独立的业务场景 (tp/ap)，请先为该租户标定 workload_type 或显式指定 --baseline", c.ClusterName, t.TenantName, c.OBVersion)
+			resp.ErrorMessage = fmt.Sprintf("租户 %s/%s 为 OB %s (>= 4.4) 融合版本，尚未标定独立的业务场景 (oltp/htap/olap)，请先为该租户标定 workload_type 或显式指定 --baseline", c.ClusterName, t.TenantName, c.OBVersion)
 			return resp, nil
 		}
 	}

@@ -671,28 +671,69 @@ roles_out="$(docker exec obx-lab-prod obx --non-interactive template roles)"
 assert_contains "$roles_out" "readonly_default" "角色模板应持久化绑定按类预存密码 readonly_default"
 base_list="$(docker exec obx-lab-prod obx --non-interactive baseline list)"
 assert_contains "$base_list" "ob4.3-cluster" "元库应内置集群参数基线"
-assert_contains "$base_list" "ob4.3-mysql-tp" "元库应内置租户 TP 基线"
-assert_contains "$base_list" "EXPRESS_OLTP" "OB 4.3 TP 基线应映射 EXPRESS_OLTP"
+assert_contains "$base_list" "ob4.3-mysql" "元库应内置 OB 4.3 MySQL 基线"
+assert_contains "$base_list" "ob4.4-mysql-htap" "元库应内置 OB 4.4 MySQL HTAP 基线"
+assert_contains "$base_list" "EXPRESS_OLTP" "OB 4.3 基线应映射 EXPRESS_OLTP"
 
-cap_out="$(docker exec obx-lab-prod obx --non-interactive baseline capture aptv4/t_pay_01 --name cap-e2e-tp --workload tp)"
-assert_contains "$cap_out" "cap-e2e-tp" "应可从现网标杆租户一键抓取参数/变量并入库"
+# 生成多基线 & 单基线 Excel/CSV 模板并验证 Dry-Run + 批量导入导出 + 原子错误拒绝
+docker exec obx-lab-prod obx --non-interactive baseline template -o /tmp/base_multi_tpl.xlsx --kind multi >/dev/null
+docker exec obx-lab-prod obx --non-interactive baseline template -o /tmp/base_single_tpl.csv --kind single --scope tenant >/dev/null
 
-docker exec obx-lab-prod obx --non-interactive template export -o /tmp/tpl_bundle.yaml >/dev/null
-bundle_txt="$(docker exec obx-lab-prod cat /tmp/tpl_bundle.yaml)"
-assert_contains "$bundle_txt" "cap-e2e-tp" "导出 bundle 应包含新抓取基线"
-assert_not_contains "$bundle_txt" "FixedAdm#2026" "导出模板 YAML 绝不能包含任何明文密码"
-assert_not_contains "$bundle_txt" "FixedRO#2026" "导出模板 YAML 绝不能包含只读明文密码"
-imp_out="$(docker exec obx-lab-prod obx --non-interactive template import -f /tmp/tpl_bundle.yaml)"
-assert_contains "$imp_out" "已导入角色模板" "无明文 YAML bundle 应可正常导入元库"
-pass "9.1 数据库化角色模板(按类预存密)、基线抓取与无明文 YAML 导入导出通过"
+dry_imp="$(docker exec obx-lab-prod obx --non-interactive baseline import -f /tmp/base_multi_tpl.xlsx --dry-run)"
+assert_contains "$dry_imp" "Dry-Run" "baseline import --dry-run 应输出变更预览"
+assert_contains "$dry_imp" "custom-4.4-oracle-htap" "多基线模板预览应包含 custom-4.4-oracle-htap"
 
-# 9.2 Primary Zone 双主 Zone 均衡推荐 + OB 4.2 MySQL TP (不传 loadType) 完整建租户 + 双交付单安全边界
+real_imp="$(docker exec obx-lab-prod obx --non-interactive baseline import -f /tmp/base_multi_tpl.xlsx --mode merge)"
+assert_contains "$real_imp" "新建 3 套" "Excel 多基线规范表应可成功导入元库"
+
+# SQL / key=value 文本通过 stdin 增量合并 + 整套替换验证
+sql_merge_out="$(docker exec -i obx-lab-prod obx --non-interactive baseline import --baseline custom-4.3-mysql --format text --default-kind global_var --mode merge -f - <<'EOF'
+ALTER SYSTEM SET enable_sql_audit = true; -- 开启审计
+SET GLOBAL ob_query_timeout = 10000000; # 10s
+max_connections = 1500
+EOF
+)"
+assert_contains "$sql_merge_out" "新增 3 项" "SQL/k=v 文本应正确解析并增量合并到 custom-4.3-mysql"
+
+sql_rep_out="$(docker exec -i obx-lab-prod obx --non-interactive baseline import --baseline custom-4.3-mysql --format text --mode replace -f - <<'EOF'
+[tenant_param]
+undo_retention = 2400
+EOF
+)"
+assert_contains "$sql_rep_out" "删除 4 项" "replace 模式应替换原有未提及条目"
+
+# 构造异常 CSV 校验严格原子拒绝（存在任何错误整批不落库）
+docker exec obx-lab-prod sh -c 'cat > /tmp/bad_base.csv << "EOF"
+baseline_name,scope,ob_version,compat_mode,workload_type,item_kind,param_name,param_value,comment
+bad-44,tenant,4.4,mysql,,tenant_param,undo_retention,1800,missing workload
+bad-cl,cluster,4.3,mysql,,global_var,syslog_level,WDIAG,bad cluster
+EOF'
+if bad_imp_out="$(docker exec obx-lab-prod obx --non-interactive baseline import -f /tmp/bad_base.csv 2>&1)"; then
+  fail "存在格式与维度错误的规范表必须整批拒绝导入"
+fi
+assert_contains "$bad_imp_out" "已整批拒绝" "异常表格应汇总报错并整批拒绝"
+
+docker exec obx-lab-prod obx --non-interactive baseline export -o /tmp/base_export.xlsx >/dev/null
+docker exec obx-lab-prod obx --non-interactive baseline export -o /tmp/base_export.csv >/dev/null
+exp_csv_txt="$(docker exec obx-lab-prod cat /tmp/base_export.csv)"
+assert_contains "$exp_csv_txt" "custom-4.4-oracle-htap" "导出 CSV 总表应包含新导入基线"
+assert_not_contains "$exp_csv_txt" "FixedAdm#2026" "导出基线表绝不能包含任何明文密码"
+assert_not_contains "$exp_csv_txt" "FixedRO#2026" "导出基线表绝不能包含只读明文密码"
+
+imp_audit="$(docker exec obx-lab-prod obx --non-interactive audit list --action baseline.import --limit 5)"
+assert_contains "$imp_audit" "success" "audit list 应记录 baseline.import 操作"
+docker exec obx-lab-prod obx --non-interactive baseline delete custom-4.3-cluster >/dev/null
+docker exec obx-lab-prod obx --non-interactive baseline delete custom-4.3-mysql >/dev/null
+docker exec obx-lab-prod obx --non-interactive baseline delete custom-4.4-oracle-htap >/dev/null
+pass "9.1 数据库化角色模板(按类预存密)、Excel/CSV 与 SQL/k=v 批量导入导出及原子校验通过"
+
+# 9.2 Primary Zone 双主 Zone 均衡推荐 + OB 4.2 MySQL (不传 workload 与 loadType) 完整建租户 + 双交付单安全边界
 meta_42="$(docker exec obx-lab-prod obuds GET '/v1/provision/meta?cluster=aptv4')"
 assert_contains "$meta_42" '"supports_load_type":false' "OB 4.2 集群不应启用 loadType"
 assert_contains "$meta_42" '"primary_zone":"zone2;zone1","recommended":true' "Primary Zone 应按 zone1/zone2 业务租户数均衡置顶推荐 zone2;zone1"
 
 dry_42="$(docker exec obx-lab-prod obx --non-interactive tenant create \
-  --cluster aptv4 --name t_std_42 --system 核心清算系统 --mode mysql --workload tp \
+  --cluster aptv4 --name t_std_42 --system 核心清算系统 --mode mysql \
   --unit-spec 4C16G --biz-dbs db_clear,db_settle --biz-users clear_rw,settle_rw \
   --admin-pwd-strategy vault_preset --admin-pwd-preset admin_default --dry-run)"
 assert_contains "$dry_42" "Dry-Run 部署确认卡片" "Dry-Run 应输出部署确认卡片"
@@ -701,7 +742,7 @@ assert_contains "$dry_42" "SELECT ON *.*" "MySQL 业务用户应默认包含全�
 assert_not_contains "$dry_42" "FixedAdm#2026" "Dry-Run 卡片绝不能输出明文密码"
 
 cr_42="$(docker exec obx-lab-prod obx --non-interactive tenant create \
-  --cluster aptv4 --name t_std_42 --system 核心清算系统 --mode mysql --workload tp \
+  --cluster aptv4 --name t_std_42 --system 核心清算系统 --mode mysql \
   --unit-spec 4C16G --biz-dbs db_clear,db_settle --biz-users clear_rw,settle_rw \
   --admin-pwd-strategy vault_preset --admin-pwd-preset admin_default)"
 assert_contains "$cr_42" "[阶段 1/2] OCP 创建租户本体" "应输出简洁分区进度流阶段 1"
@@ -735,10 +776,10 @@ std_ro_exec="$(docker exec obx-lab-prod obx --non-interactive exec aptv4/t_std_4
 assert_contains "$std_ro_exec" "4.2.5.3" "按类预存密码创建的只读账号应可直接免密执行 SQL"
 pass "9.2 OB 4.2 MySQL TP 标准化创建(PrimaryZone均衡/无loadType/双交付单安全边界)验证通过"
 
-# 9.3 OB 4.3 Oracle AP (带 loadType=OLAP) + 阶段二故障注入 + obx tenant resume 断点续跑闭环
+# 9.3 OB 4.3 Oracle (带显式 loadType=OLAP) + 阶段二故障注入 + obx tenant resume 断点续跑闭环
 curl -sf -X POST http://127.0.0.1:18080/_sim/inject-param-fail -d '{"match":"undo_retention"}' >/dev/null
 if docker exec obx-lab-prod obx --non-interactive tenant create \
-     --cluster apv4 --name t_ora_ap --system 报表分析系统 --mode oracle --workload ap \
+     --cluster apv4 --name t_ora_ap --system 报表分析系统 --mode oracle --load-type OLAP \
      --unit-spec 8C32G --biz-users RPT_APP \
      --admin-pwd-strategy vault_preset --admin-pwd-preset admin_default >/dev/null 2>&1; then
   fail "注入阶段二参数失败时，建租户应返回错误并保留失败任务供续跑"
@@ -1126,7 +1167,7 @@ pass "11.7 防磁盘导满保护 (路径隔离锁定 / 16B熔断清半成品 / �
 # ==============================================================================
 step "12. 基线漂移巡检 (单租户/集群级/批量汇总)、报告与SQL导出及受控对齐修复"
 # ==============================================================================
-# 12.1 模拟现网参数漂移，执行单租户只读巡检 (OB 4.2 自动按 common 基线 ob4.2-mysql 匹配 + 语义归一 + 导出修复/回滚 SQL 与 .xlsx 报告)
+# 12.1 模拟现网参数漂移，执行单租户只读巡检 (OB 4.2 自动按版本×模式基线 ob4.2-mysql 匹配 + 语义归一 + 导出修复/回滚 SQL 与 .xlsx 报告)
 docker exec obx-lab-prod obx --non-interactive exec aptv4/t_pay_01 -u root -e "ALTER SYSTEM SET undo_retention = '900'" >/dev/null
 docker exec obx-lab-prod obx --non-interactive exec aptv4/t_pay_01 -u root -e "SET GLOBAL ob_query_timeout = 30000000" >/dev/null
 diff_t="$(docker exec obx-lab-prod obx --non-interactive baseline diff aptv4/t_pay_01 \
@@ -1187,7 +1228,13 @@ if err44="$(docker exec obx-lab-prod obx --non-interactive baseline diff ob44_si
   fail "OB 4.4 租户未标定 workload_type 时必须提示标定而非盲猜"
 fi
 assert_contains "$err44" "尚未标定独立的业务场景" "OB 4.4 未标定租户应明确提示标定 workload_type"
-docker exec obx-lab-prod obx --non-interactive tenant set-workload ob44_sim/t_pay_01 ap >/dev/null
+docker exec obx-lab-prod obx --non-interactive tenant set-workload ob44_sim/t_pay_01 htap >/dev/null
+if err44_after="$(docker exec obx-lab-prod obx --non-interactive baseline diff ob44_sim/t_pay_01 2>&1)"; then
+  :
+fi
+assert_not_contains "$err44_after" "尚未标定独立的业务场景" "OB 4.4 标定 htap 后不再触发未标定拦截"
+ten44_json="$(docker exec obx-lab-prod obuds GET '/v1/tenants')"
+assert_contains "$ten44_json" '"workload_type":"htap"' "ob44_sim/t_pay_01 应持久化 workload_type=htap"
 docker exec obx-lab-prod obx --non-interactive cluster delete ob44_sim --force --yes >/dev/null
 pass "12.3 OB 4.4+ 租户独立 workload_type 匹配护栏与 set-workload 持久化验证通过"
 

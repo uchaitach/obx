@@ -5,6 +5,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"io"
 	"os"
 	"path/filepath"
 	"strings"
@@ -18,6 +19,7 @@ import (
 	"obtool/internal/client"
 	"obtool/internal/config"
 	"obtool/internal/protocol"
+	"obtool/internal/provision"
 	"obtool/internal/search"
 	"obtool/internal/transfer/quickexport"
 	"obtool/internal/tui"
@@ -923,7 +925,7 @@ func buildTenantCmd() *cobra.Command {
 				TenantName:       crName,
 				SystemAlias:      firstNonEmptyStr(crAlias, crName),
 				CompatMode:       firstNonEmptyStr(crMode, "mysql"),
-				WorkloadType:     firstNonEmptyStr(crWorkload, "tp"),
+				WorkloadType:     crWorkload,
 				UnitSpecName:     crUnitSpec,
 				PrimaryZone:      crPrimaryZone,
 				Charset:          firstNonEmptyStr(crCharset, "utf8mb4"),
@@ -957,7 +959,7 @@ func buildTenantCmd() *cobra.Command {
 	createCmd.Flags().StringVar(&crName, "name", "", "新租户名称")
 	createCmd.Flags().StringVar(&crAlias, "system", "", "业务系统名称（存入别名并用于安全交付单）")
 	createCmd.Flags().StringVar(&crMode, "mode", "mysql", "兼容模式 (mysql | oracle)")
-	createCmd.Flags().StringVar(&crWorkload, "workload", "tp", "业务负载场景 (tp | ap)")
+	createCmd.Flags().StringVar(&crWorkload, "workload", "", "OB >= 4.4 业务负载场景 (oltp | htap | olap；OB < 4.4 无需指定)")
 	createCmd.Flags().StringVar(&crUnitSpec, "unit-spec", "", "OCP Unit 规格名 (如 4C16G)")
 	createCmd.Flags().StringVar(&crPrimaryZone, "primary-zone", "", "Primary Zone 分号序列（留空自动按双主 Zone 租户数均衡推荐）")
 	createCmd.Flags().StringVar(&crCharset, "charset", "utf8mb4", "租户字符集")
@@ -1034,7 +1036,7 @@ func buildTenantCmd() *cobra.Command {
 	closeJobCmd.Flags().StringVar(&closeReason, "reason", "", "关闭/作废原因（可选，记入审计日志）")
 
 	setWLCmd := &cobra.Command{
-		Use:   "set-workload <cluster/tenant> <tp|ap|common>",
+		Use:   "set-workload <cluster/tenant> <oltp|htap|olap>",
 		Short: "设置租户独立的业务负载场景（用于 OB 4.4+ 基线巡检精确匹配，仅 admin）",
 		Args:  cobra.ExactArgs(2),
 		RunE: func(cmd *cobra.Command, args []string) error {
@@ -1987,8 +1989,8 @@ func buildBaselineCmd() *cobra.Command {
 			w := tabwriter.NewWriter(os.Stdout, 0, 2, 2, ' ', 0)
 			fmt.Fprintln(w, "NAME\tSCOPE\tOB_VER\tMODE/WL\tLOAD_TYPE\tITEMS")
 			for _, b := range list {
-				fmt.Fprintf(w, "%s\t%s\t%s\t%s/%s\t%s\t%d\n",
-					b.Name, b.Scope, b.OBVersion, b.CompatMode, strings.ToUpper(b.WorkloadType), firstNonEmptyStr(b.OCPLoadType, "-"), len(b.Items))
+				fmt.Fprintf(w, "%s\t%s\t%s\t%s\t%s\t%d\n",
+					b.Name, b.Scope, b.OBVersion, formatBaselineModeWorkload(b.CompatMode, b.WorkloadType), firstNonEmptyStr(b.OCPLoadType, "-"), len(b.Items))
 			}
 			return w.Flush()
 		},
@@ -1996,34 +1998,157 @@ func buildBaselineCmd() *cobra.Command {
 	listCmd.Flags().StringVar(&scope, "scope", "", "过滤作用域 (cluster | tenant)")
 	listCmd.Flags().StringVar(&obVer, "ob-version", "", "过滤 OB 版本 (如 4.3)")
 	listCmd.Flags().StringVar(&mode, "mode", "", "过滤兼容模式 (mysql | oracle)")
-	listCmd.Flags().StringVar(&wl, "workload", "", "过滤场景 (tp | ap)")
+	listCmd.Flags().StringVar(&wl, "workload", "", "过滤场景 (oltp | htap | olap)")
 
-	var capName, capWL, capLT string
-	capCmd := &cobra.Command{
-		Use:   "capture <cluster/tenant>",
-		Short: "从现网标杆租户一键抓取参数与全局变量并保存为基线",
-		Args:  cobra.ExactArgs(1),
+	var impFile, impBaseline, impFormat, impDefaultKind, impMode string
+	var impDryRun bool
+	importCmd := &cobra.Command{
+		Use:   "import",
+		Short: "从 Excel (.xlsx) / CSV 规范表或 SQL/key=value 文本批量导入基线（支持 stdin 与预览校验）",
 		RunE: func(cmd *cobra.Command, args []string) error {
-			parts := strings.SplitN(args[0], "/", 2)
-			if len(parts) != 2 {
-				return fmt.Errorf("目标格式必须为 <cluster/tenant>")
+			ctx := context.Background()
+			cli := newClient()
+			if strings.TrimSpace(impFile) == "" {
+				return fmt.Errorf("必须通过 -f/--file 指定导入文件路径（或使用 - 从标准输入读取）")
 			}
-			if capName == "" {
-				capName = fmt.Sprintf("cap-%s-%s", parts[1], capWL)
+
+			var target *protocol.BaselineProfileInfo
+			if strings.TrimSpace(impBaseline) != "" {
+				bp, err := cli.GetBaseline(ctx, strings.TrimSpace(impBaseline))
+				if err != nil {
+					return err
+				}
+				target = bp
 			}
-			saved, err := newClient().CaptureBaseline(context.Background(), protocol.BaselineCaptureReq{
-				ClusterName: parts[0], TenantName: parts[1], ProfileName: capName, WorkloadType: capWL, OCPLoadType: capLT,
+
+			fmtKind := strings.ToLower(strings.TrimSpace(impFormat))
+			if fmtKind == "" {
+				fmtKind = "auto"
+			}
+
+			var profiles []protocol.BaselineProfileInfo
+			if impFile == "-" {
+				raw, err := io.ReadAll(os.Stdin)
+				if err != nil {
+					return err
+				}
+				if fmtKind == "auto" {
+					if target != nil {
+						fmtKind = "text"
+					} else {
+						fmtKind = "csv"
+					}
+				}
+				switch fmtKind {
+				case "csv":
+					profiles, _, err = provision.ParseBaselineCSVBytes(raw, target)
+					if err != nil {
+						return err
+					}
+				case "text":
+					if target == nil {
+						return fmt.Errorf("SQL / key=value 文本导入必须通过 --baseline 指定目标基线")
+					}
+					parsed, perr := provision.ParseBaselineText(string(raw), *target, impDefaultKind)
+					if perr != nil {
+						return perr
+					}
+					profiles = []protocol.BaselineProfileInfo{*parsed}
+				default:
+					return fmt.Errorf("标准输入 (-) 不支持格式 %q（支持 csv 或 text）", fmtKind)
+				}
+			} else {
+				if fmtKind == "auto" {
+					switch strings.ToLower(filepath.Ext(impFile)) {
+					case ".xlsx":
+						fmtKind = "xlsx"
+					case ".csv":
+						fmtKind = "csv"
+					default:
+						fmtKind = "text"
+					}
+				}
+				switch fmtKind {
+				case "xlsx", "csv":
+					var err error
+					profiles, _, err = provision.ParseBaselineTableFile(impFile, target)
+					if err != nil {
+						return err
+					}
+				case "text":
+					if target == nil {
+						return fmt.Errorf("SQL / key=value 文本导入必须通过 --baseline 指定目标基线")
+					}
+					raw, err := os.ReadFile(impFile)
+					if err != nil {
+						return err
+					}
+					parsed, err := provision.ParseBaselineText(string(raw), *target, impDefaultKind)
+					if err != nil {
+						return err
+					}
+					profiles = []protocol.BaselineProfileInfo{*parsed}
+				default:
+					return fmt.Errorf("不支持的导入格式 %q（支持 auto | xlsx | csv | text）", fmtKind)
+				}
+			}
+
+			res, err := cli.ImportBaselines(ctx, protocol.BaselineImportReq{
+				Mode:     impMode,
+				DryRun:   impDryRun,
+				Profiles: profiles,
 			})
 			if err != nil {
 				return err
 			}
-			fmt.Printf("✓ 已从 %s 抓取 %d 项参数/变量并保存为基线 %s\n", args[0], len(saved.Items), saved.Name)
+			printBaselineImportSummary(res)
 			return nil
 		},
 	}
-	capCmd.Flags().StringVar(&capName, "name", "", "保存的基线名称")
-	capCmd.Flags().StringVar(&capWL, "workload", "tp", "归属场景 (tp | ap)")
-	capCmd.Flags().StringVar(&capLT, "load-type", "", "OB >= 4.3 默认 loadType")
+	importCmd.Flags().StringVarP(&impFile, "file", "f", "", "待导入文件路径（.xlsx / .csv / .sql / .txt，或 - 从标准输入读取）")
+	importCmd.Flags().StringVar(&impBaseline, "baseline", "", "目标基线名称（导入 4 列明细表或 SQL/k=v 文本时必填）")
+	importCmd.Flags().StringVar(&impFormat, "format", "auto", "输入格式 (auto | xlsx | csv | text)")
+	importCmd.Flags().StringVar(&impDefaultKind, "default-kind", "", "SQL/k=v 文本裸 key=value 行的默认类型 (tenant_param | global_var | cluster_param)")
+	importCmd.Flags().StringVar(&impMode, "mode", "merge", "条目合并策略 (merge 增量合并 | replace 整套替换)")
+	importCmd.Flags().BoolVar(&impDryRun, "dry-run", false, "仅校验并输出变更预览，不写入元库")
+
+	var expScope, expVer, expMode, expWL, expOut string
+	exportCmd := &cobra.Command{
+		Use:   "export",
+		Short: "导出元库基线为 9 列 Excel (.xlsx) 或 CSV 规范表（零明文，支持评审与跨跳板机迁移）",
+		RunE: func(cmd *cobra.Command, args []string) error {
+			list, err := newClient().ListBaselines(context.Background(), expScope, expVer, expMode, expWL)
+			if err != nil {
+				return err
+			}
+			if err := provision.ExportBaselinesTable(expOut, list); err != nil {
+				return err
+			}
+			fmt.Printf("✓ 已导出 %d 套基线至 %s\n", len(list), expOut)
+			return nil
+		},
+	}
+	exportCmd.Flags().StringVarP(&expOut, "output", "o", "obx_baselines.xlsx", "导出文件路径 (.xlsx | .csv)")
+	exportCmd.Flags().StringVar(&expScope, "scope", "", "过滤作用域 (cluster | tenant)")
+	exportCmd.Flags().StringVar(&expVer, "ob-version", "", "过滤 OB 版本 (如 4.3)")
+	exportCmd.Flags().StringVar(&expMode, "mode", "", "过滤兼容模式 (mysql | oracle)")
+	exportCmd.Flags().StringVar(&expWL, "workload", "", "过滤场景 (oltp | htap | olap)")
+
+	var tplOut, tplKind, tplScope string
+	tplOutCmd := &cobra.Command{
+		Use:   "template",
+		Short: "生成标准 Excel (.xlsx) 或 CSV 空模板文件及填写示例",
+		RunE: func(cmd *cobra.Command, args []string) error {
+			if err := provision.WriteBaselineTemplate(tplOut, tplKind, tplScope); err != nil {
+				return err
+			}
+			fmt.Printf("✓ 已生成基线空模板: %s (kind=%s)\n", tplOut, tplKind)
+			return nil
+		},
+	}
+	tplOutCmd.Flags().StringVarP(&tplOut, "output", "o", "obx_baseline_template.xlsx", "输出模板路径 (.xlsx | .csv)")
+	tplOutCmd.Flags().StringVar(&tplKind, "kind", "multi", "模板粒度 (multi 多基线总表 | single 单基线明细表)")
+	tplOutCmd.Flags().StringVar(&tplScope, "scope", "tenant", "single 模板示例作用域 (tenant | cluster)")
 
 	delCmd := &cobra.Command{
 		Use:   "delete <name>",
@@ -2209,21 +2334,21 @@ func buildBaselineCmd() *cobra.Command {
 	diffCmd.Flags().StringVar(&diffCluster, "cluster", "", "批量巡检指定集群下全部租户")
 	diffCmd.Flags().BoolVar(&diffIncludeCluster, "include-cluster", false, "批量巡检时同时包含集群级参数")
 	diffCmd.Flags().StringVar(&diffBaseline, "baseline", "", "显式指定对比基线名称")
-	diffCmd.Flags().StringVar(&diffWorkload, "workload", "", "临时覆盖 OB 4.4+ 租户场景 (tp | ap)")
+	diffCmd.Flags().StringVar(&diffWorkload, "workload", "", "临时覆盖 OB 4.4+ 租户场景 (oltp | htap | olap)")
 	diffCmd.Flags().BoolVar(&diffJSON, "json", false, "以 JSON 格式输出结果")
 	diffCmd.Flags().StringVarP(&diffOut, "out", "o", "", "导出巡检报告文件 (.xlsx | .csv)")
 	diffCmd.Flags().StringVar(&diffExportSQL, "export-sql", "", "导出「修复 SQL + 回滚 SQL」变更脚本")
 	diffCmd.Flags().StringVar(&diffFixParams, "fix-params", "", "非交互指定要对齐修复的参数名列表（逗号分隔，自动受静态/只读护栏约束）")
 	diffCmd.Flags().StringVar(&diffConfirm, "confirm-target", "", "生产环境在线修复必填目标确认 (<cluster/tenant> 或 <cluster>)")
 
-	baseCmd.AddCommand(listCmd, diffCmd, capCmd, delCmd)
+	baseCmd.AddCommand(listCmd, diffCmd, importCmd, exportCmd, tplOutCmd, delCmd)
 	return baseCmd
 }
 
 func buildTemplateCmd() *cobra.Command {
 	tplCmd := &cobra.Command{
 		Use:   "template",
-		Short: "数据库化角色模板与基线导入导出管理（仅 admin，无参进入交互菜单）",
+		Short: "数据库化角色模板管理与初始化配置文件校验（仅 admin，无参进入交互菜单）",
 		RunE: func(cmd *cobra.Command, args []string) error {
 			if !isInteractiveTTY() {
 				return cmd.Help()
@@ -2282,36 +2407,7 @@ func buildTemplateCmd() *cobra.Command {
 		},
 	}
 
-	var expOut string
-	expCmd := &cobra.Command{
-		Use:   "export",
-		Short: "导出元库全部角色模板与基线为无明文 YAML（跨跳板机迁移用）",
-		RunE: func(cmd *cobra.Command, args []string) error {
-			if err := exportBundleToFile(context.Background(), newClient(), expOut); err != nil {
-				return err
-			}
-			fmt.Printf("✓ 已导出全部角色模板与基线至 %s\n", expOut)
-			return nil
-		},
-	}
-	expCmd.Flags().StringVarP(&expOut, "output", "o", "obx_templates_bundle.yaml", "输出 YAML 文件路径")
-
-	var impIn string
-	impCmd := &cobra.Command{
-		Use:   "import",
-		Short: "从无明文 YAML 文件导入角色模板与基线至元库",
-		RunE: func(cmd *cobra.Command, args []string) error {
-			resp, err := importBundleFromFile(context.Background(), newClient(), impIn)
-			if err != nil {
-				return err
-			}
-			fmt.Printf("✓ 已导入角色模板 %d 条、基线模板 %d 套\n", resp.RolesImported, resp.BaselinesImported)
-			return nil
-		},
-	}
-	impCmd.Flags().StringVarP(&impIn, "file", "f", "obx_templates_bundle.yaml", "待导入 YAML 文件路径")
-
-	tplCmd.AddCommand(rolesCmd, expCmd, impCmd, valCmd)
+	tplCmd.AddCommand(rolesCmd, valCmd)
 	return tplCmd
 }
 

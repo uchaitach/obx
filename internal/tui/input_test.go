@@ -157,3 +157,46 @@ func TestShellInputAndConfirmFallbacks(t *testing.T) {
 		t.Fatalf("expected typed confirm match, got ok=%v err=%v", ok, err)
 	}
 }
+
+func TestMultilineModelPasteCtrlDAndEsc(t *testing.T) {
+	m := newMultilineModel("粘贴 SQL", "支持多行", "中文占位提示不越界", func(v string) error {
+		if v == "" {
+			return errors.New("不能为空")
+		}
+		return nil
+	})
+	if !strings.Contains(m.View(), "粘贴 SQL") {
+		t.Fatalf("expected title in multiline view")
+	}
+
+	// 空内容按 Ctrl+D -> 触发校验报错不退出
+	var tm tea.Model = m
+	tm, _ = tm.Update(tea.KeyMsg{Type: tea.KeyCtrlD})
+	mm := tm.(multilineModel)
+	if mm.confirmed || mm.quitting || mm.errMsg != "不能为空" {
+		t.Fatalf("expected validation error on empty Ctrl+D, got %+v", mm)
+	}
+
+	// 输入多行并按 Ctrl+D 提交
+	tm = typeRunes(tm, "undo_retention = 1800")
+	tm, _ = tm.Update(tea.KeyMsg{Type: tea.KeyCtrlD})
+	mm = tm.(multilineModel)
+	if !mm.confirmed || mm.cancelled || mm.View() != "" || mm.area.Value() != "undo_retention = 1800" {
+		t.Fatalf("expected multiline confirm and clean view, got %+v", mm)
+	}
+
+	// Esc 取消
+	mEsc := newMultilineModel("粘贴", "", "", nil)
+	tmEsc, _ := mEsc.Update(tea.KeyMsg{Type: tea.KeyEsc})
+	mmEsc := tmEsc.(multilineModel)
+	if !mmEsc.cancelled || mmEsc.confirmed || mmEsc.View() != "" {
+		t.Fatalf("expected multiline cancel on Esc")
+	}
+
+	// Shell 模式多行降级读取
+	var out bytes.Buffer
+	val, cancelled, err := promptMultilineShell(strings.NewReader("a = 1\nb = 2\nEND\n"), &out, "输入", "", nil)
+	if err != nil || cancelled || val != "a = 1\nb = 2" {
+		t.Fatalf("unexpected shell multiline result: val=%q cancelled=%v err=%v", val, cancelled, err)
+	}
+}

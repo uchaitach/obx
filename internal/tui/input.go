@@ -8,6 +8,7 @@ import (
 	"os"
 	"strings"
 
+	"github.com/charmbracelet/bubbles/textarea"
 	"github.com/charmbracelet/bubbles/textinput"
 	tea "github.com/charmbracelet/bubbletea"
 	"github.com/charmbracelet/lipgloss"
@@ -426,4 +427,174 @@ func promptTypedConfirmShell(r io.Reader, w io.Writer, title, warning, expected 
 		return false, nil
 	}
 	return true, nil
+}
+
+type multilineModel struct {
+	title     string
+	subtitle  string
+	area      textarea.Model
+	validate  func(string) error
+	errMsg    string
+	width     int
+	confirmed bool
+	cancelled bool
+	quitting  bool
+}
+
+func newMultilineModel(title, subtitle, placeholder string, validate func(string) error) multilineModel {
+	ta := textarea.New()
+	if placeholder != "" {
+		ta.Placeholder = placeholder
+	} else {
+		ta.Placeholder = "请粘贴或输入 SQL / key=value 文本，完成后按 Ctrl+D 提交..."
+	}
+	w := TerminalWidth() - 4
+	if w < 50 {
+		w = 50
+	}
+	if w > 100 {
+		w = 100
+	}
+	ta.SetWidth(w)
+	ta.SetHeight(10)
+	ta.CharLimit = 0
+	ta.ShowLineNumbers = true
+	ta.Focus()
+
+	return multilineModel{
+		title:    title,
+		subtitle: subtitle,
+		area:     ta,
+		validate: validate,
+		width:    TerminalWidth(),
+	}
+}
+
+func (m multilineModel) Init() tea.Cmd {
+	return textarea.Blink
+}
+
+func (m multilineModel) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
+	switch msg := msg.(type) {
+	case tea.WindowSizeMsg:
+		if msg.Width > 0 {
+			m.width = msg.Width
+			w := msg.Width - 4
+			if w < 40 {
+				w = 40
+			}
+			if w > 110 {
+				w = 110
+			}
+			m.area.SetWidth(w)
+		}
+		return m, nil
+	case tea.KeyMsg:
+		switch msg.String() {
+		case "ctrl+c", "esc":
+			m.cancelled = true
+			m.quitting = true
+			return m, tea.Quit
+		case "ctrl+u":
+			m.area.Reset()
+			m.errMsg = ""
+			return m, nil
+		case "ctrl+d", "ctrl+s":
+			val := strings.TrimSpace(m.area.Value())
+			if m.validate != nil {
+				if err := m.validate(val); err != nil {
+					m.errMsg = err.Error()
+					return m, nil
+				}
+			}
+			m.confirmed = true
+			m.quitting = true
+			return m, tea.Quit
+		}
+	}
+
+	prev := m.area.Value()
+	var cmd tea.Cmd
+	m.area, cmd = m.area.Update(msg)
+	if m.area.Value() != prev {
+		m.errMsg = ""
+	}
+	return m, cmd
+}
+
+func (m multilineModel) View() string {
+	if m.quitting {
+		return ""
+	}
+	termW := m.width
+	if termW <= 0 {
+		termW = 100
+	}
+	titleStyle := lipgloss.NewStyle().Bold(true).Foreground(lipgloss.Color("39"))
+	subStyle := lipgloss.NewStyle().Foreground(lipgloss.Color("244"))
+	errStyle := lipgloss.NewStyle().Foreground(lipgloss.Color("196"))
+	dimStyle := lipgloss.NewStyle().Foreground(lipgloss.Color("244"))
+
+	var sb strings.Builder
+	sb.WriteString("\n" + titleStyle.Render(TruncateWidth(m.title, termW-2)) + "\n")
+	if m.subtitle != "" {
+		for _, line := range strings.Split(m.subtitle, "\n") {
+			sb.WriteString(subStyle.Render(TruncateWidth(line, termW-2)) + "\n")
+		}
+	}
+	sb.WriteString(dimStyle.Render(FormatDivider(termW)) + "\n")
+	sb.WriteString(m.area.View() + "\n")
+	if m.errMsg != "" {
+		sb.WriteString(errStyle.Render("✗ "+TruncateWidth(m.errMsg, termW-4)) + "\n")
+	}
+	sb.WriteString("\n" + dimStyle.Render("Enter 换行 | Ctrl+D / Ctrl+S 提交 | Ctrl+U 清空 | Esc 取消返回") + "\n")
+	return sb.String()
+}
+
+// PromptMultilineInput 展示支持直接粘贴的多行文本输入框（Ctrl+D/Ctrl+S 提交，Esc 取消）。
+func PromptMultilineInput(title, subtitle, placeholder string, validate func(string) error) (string, bool, error) {
+	if IsShellMode() || !term.IsTerminal(int(os.Stdin.Fd())) {
+		return promptMultilineShell(os.Stdin, os.Stderr, title, subtitle, validate)
+	}
+	m := newMultilineModel(title, subtitle, placeholder, validate)
+	fm, err := tea.NewProgram(m).Run()
+	if err != nil {
+		return "", false, err
+	}
+	res := fm.(multilineModel)
+	if res.cancelled || !res.confirmed {
+		return "", true, nil
+	}
+	return strings.TrimSpace(res.area.Value()), false, nil
+}
+
+func promptMultilineShell(r io.Reader, w io.Writer, title, subtitle string, validate func(string) error) (string, bool, error) {
+	fmt.Fprintf(w, "\n%s\n", title)
+	if subtitle != "" {
+		fmt.Fprintf(w, "%s\n", subtitle)
+	}
+	fmt.Fprintln(w, "请逐行输入或粘贴内容，单独输入 END 或 . 并回车提交（输入 < 取消）:")
+	scanner := bufio.NewScanner(r)
+	var lines []string
+	for scanner.Scan() {
+		line := scanner.Text()
+		trimmed := strings.TrimSpace(line)
+		if trimmed == "<" && len(lines) == 0 {
+			return "", true, nil
+		}
+		if trimmed == "END" || trimmed == "." {
+			break
+		}
+		lines = append(lines, line)
+	}
+	if err := scanner.Err(); err != nil {
+		return "", false, err
+	}
+	val := strings.TrimSpace(strings.Join(lines, "\n"))
+	if validate != nil {
+		if err := validate(val); err != nil {
+			return "", false, err
+		}
+	}
+	return val, false, nil
 }

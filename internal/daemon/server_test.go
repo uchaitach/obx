@@ -645,8 +645,17 @@ func TestTransferProdLoadGuardAndTaskIsolation(t *testing.T) {
 	if _, err := opCli.FixBaseline(ctx, protocol.BaselineFixReq{ClusterName: "c_iso", TenantName: "t_iso"}); err == nil || !strings.Contains(err.Error(), "403") {
 		t.Fatalf("expected 403 for operator FixBaseline, got: %v", err)
 	}
-	if err := opCli.UpdateTenantWorkload(ctx, protocol.UpdateTenantWorkloadReq{ClusterName: "c_iso", TenantName: "t_iso", WorkloadType: "tp"}); err == nil || !strings.Contains(err.Error(), "403") {
+	if err := opCli.UpdateTenantWorkload(ctx, protocol.UpdateTenantWorkloadReq{ClusterName: "c_iso", TenantName: "t_iso", WorkloadType: "oltp"}); err == nil || !strings.Contains(err.Error(), "403") {
 		t.Fatalf("expected 403 for operator UpdateTenantWorkload, got: %v", err)
+	}
+	if _, err := opCli.ImportBaselines(ctx, protocol.BaselineImportReq{
+		Mode: "merge",
+		Profiles: []protocol.BaselineProfileInfo{{
+			Name: "ob4.3-mysql", Scope: "tenant", OBVersion: "4.3", CompatMode: "mysql",
+			Items: []protocol.BaselineItemInfo{{ItemKind: "tenant_param", ParamName: "undo_retention", ParamValue: "1800"}},
+		}},
+	}); err == nil || !strings.Contains(err.Error(), "403") {
+		t.Fatalf("expected 403 for operator ImportBaselines, got: %v", err)
 	}
 }
 
@@ -654,6 +663,17 @@ func TestGovernanceAPIsAndInventoryReconcile(t *testing.T) {
 	srv, admCli, st, _ := startTestServer(t, "admin", false)
 	_, opCli, _, _ := startTestServer(t, "operator", false)
 	ctx := context.Background()
+
+	impResp, err := admCli.ImportBaselines(ctx, protocol.BaselineImportReq{
+		Mode: "merge",
+		Profiles: []protocol.BaselineProfileInfo{{
+			Name: "ob4.3-mysql", Scope: "tenant", OBVersion: "4.3", CompatMode: "mysql",
+			Items: []protocol.BaselineItemInfo{{ItemKind: "tenant_param", ParamName: "undo_retention", ParamValue: "2400"}},
+		}},
+	})
+	if err != nil || impResp.ProfilesUpdated != 1 || impResp.ItemsUpdated != 1 {
+		t.Fatalf("admin ImportBaselines failed: %+v err=%v", impResp, err)
+	}
 
 	// Non-admin must be rejected
 	if _, err := opCli.ListGlobalFilterRules(ctx, ""); err == nil || !strings.Contains(err.Error(), "403") {

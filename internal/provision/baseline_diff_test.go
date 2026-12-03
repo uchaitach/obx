@@ -97,9 +97,13 @@ func TestVersionBasedBaselineMatchingRules(t *testing.T) {
 		t.Fatalf("OB 4.4 without workload_type should require prompt: bp=%+v needs=%v err=%v", bp44Unset, needs44, err)
 	}
 
-	// OB 4.4 with explicit tenant workload_type='ap' matches ob4.4-mysql-ap
-	bp44AP, needs44AP, err := st.MatchTenantBaselineForDiff("4.4.0.0", "mysql", "ap")
-	if err != nil || needs44AP || bp44AP == nil || bp44AP.Name != "ob4.4-mysql-ap" {
-		t.Fatalf("OB 4.4 with workload=ap should match ob4.4-mysql-ap: bp=%+v needs=%v err=%v", bp44AP, needs44AP, err)
+	// OB 4.4 with explicit tenant workload_type='olap' / 'htap' matches ob4.4-mysql-olap / ob4.4-mysql-htap
+	bp44AP, needs44AP, err := st.MatchTenantBaselineForDiff("4.4.0.0", "mysql", "olap")
+	if err != nil || needs44AP || bp44AP == nil || bp44AP.Name != "ob4.4-mysql-olap" {
+		t.Fatalf("OB 4.4 with workload=olap should match ob4.4-mysql-olap: bp=%+v needs=%v err=%v", bp44AP, needs44AP, err)
+	}
+	bp44HTAP, needs44HTAP, err := st.MatchTenantBaselineForDiff("4.4.0.0", "mysql", "htap")
+	if err != nil || needs44HTAP || bp44HTAP == nil || bp44HTAP.Name != "ob4.4-mysql-htap" {
+		t.Fatalf("OB 4.4 with workload=htap should match ob4.4-mysql-htap: bp=%+v needs=%v err=%v", bp44HTAP, needs44HTAP, err)
 	}
 }
