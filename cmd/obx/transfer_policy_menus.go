@@ -195,7 +195,7 @@ func printTransferPolicy(pol *protocol.TransferPolicyInfo) {
 	if pol.HasOverrides {
 		src = "在线热配置 (SQLite 覆写)"
 		if pol.UpdatedAt != "" {
-			src += " · 更新于 " + pol.UpdatedAt
+			src += " · 更新于 " + formatLocalTimestampStr(pol.UpdatedAt, "2006-01-02 15:04:05")
 		}
 	}
 	fmt.Printf("  配置来源         : %s\n", src)
@@ -265,7 +265,7 @@ func runTransferPolicyMenu(ctx context.Context, cli *client.Client) error {
 		if pol.HasOverrides {
 			srcState = "当前存在在线覆写配置"
 			if pol.UpdatedAt != "" {
-				srcState += " (" + pol.UpdatedAt + ")"
+				srcState += " (" + formatLocalTimestampStr(pol.UpdatedAt, "2006-01-02 15:04:05") + ")"
 			}
 		}
 

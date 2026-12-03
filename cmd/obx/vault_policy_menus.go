@@ -283,7 +283,7 @@ func printVaultPolicy(pol *protocol.VaultPolicyInfo) {
 	if pol.HasOverrides {
 		src = "在线热配置 (SQLite 覆写)"
 		if pol.UpdatedAt != "" {
-			src += " · 更新于 " + pol.UpdatedAt
+			src += " · 更新于 " + formatLocalTimestampStr(pol.UpdatedAt, "2006-01-02 15:04:05")
 		}
 	}
 	fmt.Printf("  门禁总开关       : %s\n", state)

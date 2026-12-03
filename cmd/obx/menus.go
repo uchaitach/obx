@@ -806,7 +806,7 @@ func runTenantDetailMenu(ctx context.Context, cli *client.Client, prof *protocol
 			for _, a := range t.Accounts {
 				lv := "-"
 				if a.LastVerifiedAt != nil {
-					lv = a.LastVerifiedAt.Format("2006-01-02 15:04:05")
+					lv = formatLocalTime(*a.LastVerifiedAt, "2006-01-02 15:04:05")
 				}
 				fmt.Fprintf(w, "%s\t%s\t%s\t%v\t%s\n", a.Username, a.RoleType, a.CredentialStatus, a.IsDefault, lv)
 			}
@@ -951,7 +951,7 @@ func runOCPInteractiveMenu(ctx context.Context, cli *client.Client) error {
 		for _, s := range sources {
 			ls := "尚未同步"
 			if s.LastSyncAt != nil {
-				ls = s.LastSyncAt.Format("2006-01-02 15:04")
+				ls = formatLocalTime(*s.LastSyncAt, "2006-01-02 15:04")
 			}
 			opts = append(opts, tui.Option{
 				ID:      "ocp:" + s.Name,
@@ -1704,7 +1704,7 @@ func runPresetInteractiveMenu(ctx context.Context, cli *client.Client) error {
 			opts = append(opts, tui.Option{
 				ID:         "preset:" + p.Name,
 				Label:      p.Name,
-				Columns:    []string{p.Name, formatPresetRoleDisplay(p.RoleKey), firstNonEmptyStr(p.Description, "-"), p.UpdatedAt.Format("2006-01-02 15:04")},
+				Columns:    []string{p.Name, formatPresetRoleDisplay(p.RoleKey), firstNonEmptyStr(p.Description, "-"), formatLocalTime(p.UpdatedAt, "2006-01-02 15:04")},
 				SearchText: p.Name + " " + p.RoleKey + " " + p.Description,
 			})
 		}

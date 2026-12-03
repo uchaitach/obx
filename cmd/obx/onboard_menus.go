@@ -314,7 +314,7 @@ func runIgnoredClustersSubMenu(ctx context.Context, cli *client.Client) error {
 			opts = append(opts, tui.Option{
 				ID:      ig.ClusterName,
 				Label:   ig.ClusterName,
-				Columns: []string{ig.ClusterName, r, ig.CreatedAt.Format("2006-01-02 15:04")},
+				Columns: []string{ig.ClusterName, r, formatLocalTime(ig.CreatedAt, "2006-01-02 15:04")},
 			})
 		}
 		sel, err := tui.SelectTable("已忽略的 OCP 集群（选中可恢复显示）", "按 Esc 返回", []string{"集群名", "忽略原因", "标记时间"}, opts, false)
@@ -559,7 +559,7 @@ func runIgnoredTenantsSubMenu(ctx context.Context, cli *client.Client, clusterNa
 			opts = append(opts, tui.Option{
 				ID:      ig.TenantName,
 				Label:   ig.TenantName,
-				Columns: []string{ig.TenantName, r, ig.CreatedAt.Format("2006-01-02 15:04")},
+				Columns: []string{ig.TenantName, r, formatLocalTime(ig.CreatedAt, "2006-01-02 15:04")},
 			})
 		}
 		if len(opts) == 0 {
@@ -1418,7 +1418,7 @@ func runProbePoolManagerMenu(ctx context.Context, cli *client.Client) error {
 		}
 		for _, p := range pools {
 			countMap[p.PoolType] = p.ItemCount
-			info[p.PoolType] = fmt.Sprintf("已加密保存 %d 条 (更新于 %s)", p.ItemCount, p.UpdatedAt.Format("2006-01-02 15:04"))
+			info[p.PoolType] = fmt.Sprintf("已加密保存 %d 条 (更新于 %s)", p.ItemCount, formatLocalTime(p.UpdatedAt, "2006-01-02 15:04"))
 		}
 
 		opts := []tui.Option{

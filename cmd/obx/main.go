@@ -1023,7 +1023,7 @@ func buildTenantCmd() *cobra.Command {
 					resState = "yes"
 				}
 				fmt.Fprintf(w, "%s\t%s/%s\t%s\t%s/%s\t%s\t%s\t%d\t%s\n",
-					j.ID, j.ClusterName, j.TenantName, j.SystemAlias, j.CompatMode, strings.ToUpper(j.WorkloadType), j.Stage, resState, j.OCPTaskID, j.UpdatedAt.Format("2006-01-02 15:04:05"))
+					j.ID, j.ClusterName, j.TenantName, j.SystemAlias, j.CompatMode, strings.ToUpper(j.WorkloadType), j.Stage, resState, j.OCPTaskID, formatLocalTime(j.UpdatedAt, "2006-01-02 15:04:05"))
 			}
 			return w.Flush()
 		},
@@ -1403,7 +1403,7 @@ func buildOCPCmd() *cobra.Command {
 			for _, o := range list {
 				ls := "-"
 				if o.LastSyncAt != nil {
-					ls = o.LastSyncAt.Format("2006-01-02 15:04:05")
+					ls = formatLocalTime(*o.LastSyncAt, "2006-01-02 15:04:05")
 				}
 				adm := "-"
 				if o.AdminConfigured {
@@ -1839,7 +1839,7 @@ func buildOnboardCmd() *cobra.Command {
 			fmt.Fprintln(w, "POOL_TYPE\tITEM_COUNT\tUPDATED_AT")
 			for _, role := range store.AllProbePoolTypes {
 				if p, ok := byType[role]; ok {
-					fmt.Fprintf(w, "%s\t%d\t%s\n", role, p.ItemCount, p.UpdatedAt.Format("2006-01-02 15:04:05"))
+					fmt.Fprintf(w, "%s\t%d\t%s\n", role, p.ItemCount, formatLocalTime(p.UpdatedAt, "2006-01-02 15:04:05"))
 				} else {
 					fmt.Fprintf(w, "%s\t0\t-\n", role)
 				}
@@ -2103,7 +2103,7 @@ func buildSecretCmd() *cobra.Command {
 			fmt.Fprintln(w, "NAME\tROLE\tDESCRIPTION\tUPDATED_AT")
 			for _, p := range list {
 				rk := firstNonEmptyStr(p.RoleKey, "all")
-				fmt.Fprintf(w, "%s\t%s\t%s\t%s\n", p.Name, rk, p.Description, p.UpdatedAt.Format("2006-01-02 15:04:05"))
+				fmt.Fprintf(w, "%s\t%s\t%s\t%s\n", p.Name, rk, p.Description, formatLocalTime(p.UpdatedAt, "2006-01-02 15:04:05"))
 			}
 			return w.Flush()
 		},
@@ -2223,7 +2223,7 @@ func printAuditLogs(logs []protocol.AuditLogEntry) {
 		target := strings.Trim(fmt.Sprintf("%s/%s:%s", l.TargetCluster, l.TargetTenant, l.TargetUser), "/:")
 		rt := strings.Trim(l.Reason+" "+l.Ticket, " ")
 		fmt.Fprintf(w, "%d\t%s\t%s(%s)\t%s\t%s\t%s\t%s\n",
-			l.ID, l.CreatedAt.Format("2006-01-02 15:04:05"), l.OSUser, l.Role, l.Action, target, l.Result, rt)
+			l.ID, formatLocalTime(l.CreatedAt, "2006-01-02 15:04:05"), l.OSUser, l.Role, l.Action, target, l.Result, rt)
 	}
 	_ = w.Flush()
 }

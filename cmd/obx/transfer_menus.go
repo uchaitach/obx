@@ -1204,7 +1204,7 @@ func runTaskCenterMenu(ctx context.Context, cli *client.Client, prof *protocol.S
 				ownerTag = t.OSUser + " · "
 			}
 			label := fmt.Sprintf("[%s] %s (%s/%s)", strings.ToUpper(t.Status), t.ID, t.ClusterName, t.TenantName)
-			detail := fmt.Sprintf("%s%s · %s · %s", ownerTag, t.Engine, t.StartedAt.Format("01-02 15:04"), t.OutputOrInput)
+			detail := fmt.Sprintf("%s%s · %s · %s", ownerTag, t.Engine, formatLocalTime(t.StartedAt, "01-02 15:04"), t.OutputOrInput)
 			opts = append(opts, tui.Option{ID: t.ID, Label: label, Detail: detail})
 		}
 
@@ -1285,7 +1285,7 @@ func printTransferTasksTable(tasks []protocol.TransferTaskInfo, showOwner bool) 
 		fmt.Fprintln(w, "TASK_ID\tTYPE\tENGINE\tTARGET\tSTATUS\tSTARTED_AT\tPATH")
 	}
 	for _, t := range tasks {
-		ts := t.StartedAt.Format("2006-01-02 15:04:05")
+		ts := formatLocalTime(t.StartedAt, "2006-01-02 15:04:05")
 		if showOwner {
 			fmt.Fprintf(w, "%s\t%s\t%s\t%s\t%s/%s\t%s\t%s\t%s\n",
 				t.ID, t.TaskType, t.Engine, t.OSUser, t.ClusterName, t.TenantName, t.Status, ts, t.OutputOrInput)

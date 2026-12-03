@@ -32,8 +32,15 @@ type CooldownError struct {
 }
 
 func (e *CooldownError) Error() string {
+	until := e.CooldownUntil
+	for _, layout := range []string{time.RFC3339Nano, time.RFC3339} {
+		if t, err := time.Parse(layout, strings.TrimSpace(until)); err == nil {
+			until = t.Local().Format("2006-01-02 15:04:05")
+			break
+		}
+	}
 	return fmt.Sprintf("账号 %s@%s#%s 连续认证失败已达上限（累计 %d 次），处于防冲击冷却期至 %s（可通过 obx guard unlock 手动解除或更新正确密码后自动清除）",
-		e.Username, e.TenantName, e.ClusterName, e.FailCount, e.CooldownUntil)
+		e.Username, e.TenantName, e.ClusterName, e.FailCount, until)
 }
 
 // IsCooldownError reports whether err (or any wrapped cause) is a CooldownError.

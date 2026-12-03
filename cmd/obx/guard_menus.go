@@ -196,7 +196,7 @@ func printGuardPolicy(pol *protocol.GuardPolicyInfo) {
 	if pol.HasOverrides {
 		src = "在线热配置 (SQLite 覆写)"
 		if pol.UpdatedAt != "" {
-			src += " · 更新于 " + pol.UpdatedAt
+			src += " · 更新于 " + formatLocalTimestampStr(pol.UpdatedAt, "2006-01-02 15:04:05")
 		}
 	}
 	idleText := "不限制"
@@ -227,7 +227,7 @@ func printGuardStatus(st *protocol.GuardStatusResp) {
 	} else {
 		for _, it := range st.ActiveItems {
 			fmt.Printf("  - [%s] %s | %s/%s (%s) | os=%s op=%s | 开始=%s\n",
-				it.Kind, it.ID, it.ClusterName, it.TenantName, it.Username, it.OSUser, it.Op, it.StartedAt)
+				it.Kind, it.ID, it.ClusterName, it.TenantName, it.Username, it.OSUser, it.Op, formatLocalTimestampStr(it.StartedAt, "2006-01-02 15:04:05"))
 		}
 	}
 	fmt.Printf("\n=== 认证失败熔断记录 (%d 条) ===\n", len(st.Breakers))
@@ -237,7 +237,7 @@ func printGuardStatus(st *protocol.GuardStatusResp) {
 		for _, b := range st.Breakers {
 			state := "计数中"
 			if b.IsActive {
-				state = "冷却拦截至 " + b.CooldownUntil
+				state = "冷却拦截至 " + formatLocalTimestampStr(b.CooldownUntil, "2006-01-02 15:04:05")
 			} else if b.CooldownUntil != "" {
 				state = "冷却已过期"
 			}
@@ -441,7 +441,7 @@ func unlockGuardBreakerInteractive(ctx context.Context, cli *client.Client, brea
 	for i, b := range breakers {
 		state := fmt.Sprintf("失败 %d/%d", b.FailCount, b.Threshold)
 		if b.IsActive {
-			state += " · 冷却至 " + b.CooldownUntil
+			state += " · 冷却至 " + formatLocalTimestampStr(b.CooldownUntil, "2006-01-02 15:04:05")
 		}
 		opts = append(opts, tui.Option{
 			ID:     strconv.Itoa(i),

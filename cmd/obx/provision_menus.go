@@ -801,7 +801,7 @@ func runProvisionCloneMenu(ctx context.Context, cli *client.Client, prof *protoc
 				j.Plan.UnitSpecName,
 				j.Plan.Charset,
 				firstNonEmptyStr(j.Plan.BaselineName, "(无基线)"),
-				j.CreatedAt.Format("01-02 15:04"),
+				formatLocalTime(j.CreatedAt, "01-02 15:04"),
 			},
 			SearchText: j.ClusterName + " " + j.TenantName + " " + j.SystemAlias + " " + j.Plan.UnitSpecName,
 		})
@@ -2066,7 +2066,7 @@ func runProvisionResumeMenu(ctx context.Context, cli *client.Client) error {
 		opts = append(opts, tui.Option{
 			ID:     j.ID,
 			Label:  fmt.Sprintf("%s/%s (%s) [%s]", j.ClusterName, j.TenantName, j.CompatMode, j.Stage),
-			Detail: fmt.Sprintf("Job=%s | 创建于 %s | %s", j.ID, j.CreatedAt.Format("01-02 15:04"), j.ErrorMessage),
+			Detail: fmt.Sprintf("Job=%s | 创建于 %s | %s", j.ID, formatLocalTime(j.CreatedAt, "01-02 15:04"), j.ErrorMessage),
 		})
 	}
 	if len(opts) == 0 {
@@ -2111,7 +2111,7 @@ func runProvisionJobsHistoryMenu(ctx context.Context, cli *client.Client, prof *
 				j.SystemAlias,
 				j.CompatMode + "/" + firstNonEmptyStr(strings.ToUpper(j.WorkloadType), "-"),
 				j.Stage,
-				j.CreatedAt.Format("01-02 15:04"),
+				formatLocalTime(j.CreatedAt, "01-02 15:04"),
 			},
 			SearchText: j.ID + " " + j.ClusterName + " " + j.TenantName + " " + j.SystemAlias + " " + j.Stage,
 		})
