@@ -1119,3 +1119,81 @@ func TestProbePools5RolesPresetImportAndBatchRescan(t *testing.T) {
 		t.Fatalf("unexpected rescanBatch result: %+v", rescanBatch)
 	}
 }
+
+func TestOCPRoleWarningAndPresetRoleIsolationMeta(t *testing.T) {
+	srv, cli, _, _ := startTestServer(t, "admin", false)
+	ctx := context.Background()
+
+	mockOCP := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch r.URL.Path {
+		case "/api/v2/ob/clusters":
+			_ = json.NewEncoder(w).Encode(map[string]any{
+				"successful": true,
+				"data":       map[string]any{"contents": []any{}},
+			})
+		case "/api/v2/obproxy/clusters":
+			_ = json.NewEncoder(w).Encode(map[string]any{
+				"successful": true,
+				"data":       map[string]any{"contents": []any{}},
+			})
+		case "/api/v2/profiles/me":
+			u, _, _ := r.BasicAuth()
+			if u == "tenant_mgr_only" {
+				_ = json.NewEncoder(w).Encode(map[string]any{
+					"successful": true,
+					"data": map[string]any{
+						"username": u,
+						"roles":    []map[string]any{{"name": "TENANT_MANAGER"}, {"name": "OB_CLUSTER_VIEWER"}},
+					},
+				})
+				return
+			}
+			_ = json.NewEncoder(w).Encode(map[string]any{
+				"successful": true,
+				"data": map[string]any{
+					"username": u,
+					"roles":    []map[string]any{{"name": "CLUSTER_MANAGER"}, {"name": "TENANT_MANAGER"}},
+				},
+			})
+		default:
+			w.WriteHeader(http.StatusNotFound)
+		}
+	}))
+	defer mockOCP.Close()
+	_ = srv
+
+	if err := cli.UpsertOCPSource(ctx, protocol.OCPSourceUpsertReq{
+		Name: "ocp_warn", Endpoint: mockOCP.URL,
+		AuthType: "basic", AKOrUser: "ro", SKOrPass: "ro",
+		AdminAuthType: "basic", AdminAKOrUser: "tenant_mgr_only", AdminSKOrPass: "tm",
+	}); err != nil {
+		t.Fatalf("UpsertOCPSource failed: %v", err)
+	}
+
+	testResp, err := cli.TestOCPSource(ctx, "ocp_warn")
+	if err != nil {
+		t.Fatalf("TestOCPSource failed: %v", err)
+	}
+	if !testResp.AdminOK || len(testResp.AdminRoles) != 2 || !strings.Contains(testResp.AdminRoleWarning, "CLUSTER_MANAGER") {
+		t.Fatalf("expected AdminRoleWarning for TENANT_MANAGER-only user, got %+v", testResp)
+	}
+
+	// 验证 Preset role_key 与 KeepPassword=true 修改归属不丢失密码
+	if err := cli.SetPreset(ctx, protocol.SecretPresetReq{
+		Name: "adm_fixed", RoleKey: "admin", RoleKeySet: true, Description: "管理员", Password: "AdmFixed#2026",
+	}); err != nil {
+		t.Fatalf("SetPreset failed: %v", err)
+	}
+	if err := cli.SetPreset(ctx, protocol.SecretPresetReq{
+		Name: "adm_fixed", RoleKey: "readonly", RoleKeySet: true, Description: "改归属", KeepPassword: true,
+	}); err != nil {
+		t.Fatalf("SetPreset KeepPassword failed: %v", err)
+	}
+	presets, err := cli.ListPresets(ctx)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(presets) != 1 || presets[0].RoleKey != "readonly" || presets[0].Description != "改归属" {
+		t.Fatalf("unexpected preset metadata after KeepPassword update: %+v", presets)
+	}
+}

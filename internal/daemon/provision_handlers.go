@@ -447,6 +447,7 @@ func (s *Server) handleProvisionMeta(w http.ResponseWriter, r *http.Request) {
 	roleTpls, _ := s.st.ListRoleTemplates()
 	baselines, _ := s.st.ListBaselineProfiles("tenant", "", "", "")
 	presets, _ := s.st.ListSecretPresets()
+	aliases, _ := s.st.ListKnownSystemAliases()
 
 	writeJSON(w, http.StatusOK, protocol.ProvisionMetaResp{
 		ClusterName:        cluster.ClusterName,
@@ -457,6 +458,7 @@ func (s *Server) handleProvisionMeta(w http.ResponseWriter, r *http.Request) {
 		OCPAdminConfigured: src.HasAdminCredential(),
 		Zones:              zones,
 		ExistingTenants:    existingNames,
+		KnownSystemAliases: aliases,
 		PrimaryZoneOptions: pzOpts,
 		ZoneTenantCounts:   zoneCounts,
 		UnitSpecs:          specs,

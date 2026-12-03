@@ -23,8 +23,9 @@ const (
 	metaKeyMigrationBaselineModelV2      = "schema_migration_baseline_model_v2"
 	metaKeyMigrationOCPAdminCredsV1      = "schema_migration_ocp_admin_creds_v1"
 	metaKeyMigrationProbePoolsV2         = "schema_migration_probe_pools_v2"
-	metaKeySeedRoleTemplatesV1           = "seed_role_templates_v1"
-	metaKeySeedBaselinesV1               = "seed_baseline_profiles_v1"
+	metaKeyMigrationSecretPresetsRoleKeyV1 = "schema_migration_secret_presets_role_key_v1"
+	metaKeySeedRoleTemplatesV1             = "seed_role_templates_v1"
+	metaKeySeedBaselinesV1                 = "seed_baseline_profiles_v1"
 )
 
 type Store struct {
@@ -114,7 +115,109 @@ func migrateSchema(db *sql.DB) error {
 	if err := migrateProbePoolsV2(db); err != nil {
 		return err
 	}
+	if err := migrateSecretPresetsRoleKeyV1(db); err != nil {
+		return err
+	}
 	return nil
+}
+
+// migrateSecretPresetsRoleKeyV1 为存量 secret_presets 一次性补齐 role_key 列，并仅在首次迁移时做智能回填。
+func migrateSecretPresetsRoleKeyV1(db *sql.DB) error {
+	var done string
+	err := db.QueryRow(`SELECT v FROM meta_kv WHERE k = ?`, metaKeyMigrationSecretPresetsRoleKeyV1).Scan(&done)
+	if err == nil && done != "" {
+		return nil
+	}
+	if err != nil && !errors.Is(err, sql.ErrNoRows) {
+		return fmt.Errorf("check migration %s: %w", metaKeyMigrationSecretPresetsRoleKeyV1, err)
+	}
+
+	cols, err := tableColumns(db, "secret_presets")
+	if err != nil {
+		return err
+	}
+	if !cols["role_key"] {
+		if _, err := db.Exec(`ALTER TABLE secret_presets ADD COLUMN role_key TEXT NOT NULL DEFAULT ''`); err != nil {
+			return fmt.Errorf("add column secret_presets.role_key: %w", err)
+		}
+	}
+
+	// 先根据 role_templates 唯一绑定关系回填
+	tplBindings := make(map[string]map[string]bool)
+	rows, err := db.Query(`SELECT role_key, password_preset FROM role_templates WHERE password_preset != ''`)
+	if err == nil {
+		for rows.Next() {
+			var rk, pname string
+			if scanErr := rows.Scan(&rk, &pname); scanErr == nil {
+				normRK, normErr := NormalizePresetRoleKey(rk)
+				if normErr == nil && normRK != "" {
+					if tplBindings[pname] == nil {
+						tplBindings[pname] = make(map[string]bool)
+					}
+					tplBindings[pname][normRK] = true
+				}
+			}
+		}
+		_ = rows.Close()
+	}
+
+	pRows, err := db.Query(`SELECT name, role_key FROM secret_presets`)
+	if err != nil {
+		return err
+	}
+	type presetToBackfill struct {
+		name    string
+		roleKey string
+	}
+	var updates []presetToBackfill
+	for pRows.Next() {
+		var name, rk string
+		if scanErr := pRows.Scan(&name, &rk); scanErr == nil && strings.TrimSpace(rk) == "" {
+			inferred := ""
+			if boundRoles := tplBindings[name]; len(boundRoles) == 1 {
+				for onlyRole := range boundRoles {
+					inferred = onlyRole
+				}
+			}
+			if inferred == "" {
+				inferred = inferPresetRoleKeyFromName(name)
+			}
+			if inferred != "" {
+				updates = append(updates, presetToBackfill{name: name, roleKey: inferred})
+			}
+		}
+	}
+	_ = pRows.Close()
+
+	for _, u := range updates {
+		if _, err := db.Exec(`UPDATE secret_presets SET role_key = ? WHERE name = ? AND role_key = ''`, u.roleKey, u.name); err != nil {
+			return fmt.Errorf("backfill secret_presets.role_key for %s: %w", u.name, err)
+		}
+	}
+
+	_, err = db.Exec(`
+		INSERT INTO meta_kv (k, v, updated_at) VALUES (?, 'done', CURRENT_TIMESTAMP)
+		ON CONFLICT(k) DO UPDATE SET v = excluded.v, updated_at = CURRENT_TIMESTAMP
+	`, metaKeyMigrationSecretPresetsRoleKeyV1)
+	return err
+}
+
+func inferPresetRoleKeyFromName(name string) string {
+	low := strings.ToLower(strings.TrimSpace(name))
+	switch {
+	case strings.HasPrefix(low, "admin"):
+		return "admin"
+	case strings.HasPrefix(low, "readonly") || strings.HasPrefix(low, "ro_"):
+		return "readonly"
+	case strings.HasPrefix(low, "sync"):
+		return "sync"
+	case strings.HasPrefix(low, "monitor"):
+		return "monitor"
+	case strings.HasPrefix(low, "archive"):
+		return "archive"
+	default:
+		return ""
+	}
 }
 
 // migrateProbePoolsV2 为存量数据库一次性升级 probe_pools 约束，支持全部 5 类运维角色池。
@@ -1371,17 +1474,60 @@ func (s *Store) RecordUsage(osUID uint32, tenantID int64) error {
 	return err
 }
 
+// NormalizePresetRoleKey 校验并规范化预存密码归属角色（空字符串代表通用，适用于全部角色）。
+func NormalizePresetRoleKey(roleKey string) (string, error) {
+	rk := strings.ToLower(strings.TrimSpace(roleKey))
+	switch rk {
+	case "", "all":
+		return "", nil
+	case "admin", "readonly", "sync", "monitor", "archive":
+		return rk, nil
+	default:
+		return "", fmt.Errorf("不支持的预存密码归属角色 %q（仅支持 admin / readonly / sync / monitor / archive 或留空表示通用）", roleKey)
+	}
+}
+
 func (s *Store) UpsertSecretPreset(name, description string, ciphertext, nonce []byte) error {
-	_, err := s.db.Exec(`
-		INSERT INTO secret_presets (name, description, pwd_ciphertext, pwd_nonce, updated_at)
-		VALUES (?, ?, ?, ?, CURRENT_TIMESTAMP)
+	return s.UpsertSecretPresetWithRole(name, "", description, ciphertext, nonce)
+}
+
+func (s *Store) UpsertSecretPresetWithRole(name, roleKey, description string, ciphertext, nonce []byte) error {
+	normRole, err := NormalizePresetRoleKey(roleKey)
+	if err != nil {
+		return err
+	}
+	_, err = s.db.Exec(`
+		INSERT INTO secret_presets (name, role_key, description, pwd_ciphertext, pwd_nonce, updated_at)
+		VALUES (?, ?, ?, ?, ?, CURRENT_TIMESTAMP)
 		ON CONFLICT(name) DO UPDATE SET
+			role_key = excluded.role_key,
 			description = excluded.description,
 			pwd_ciphertext = excluded.pwd_ciphertext,
 			pwd_nonce = excluded.pwd_nonce,
 			updated_at = CURRENT_TIMESTAMP
-	`, name, description, ciphertext, nonce)
+	`, name, normRole, description, ciphertext, nonce)
 	return err
+}
+
+// UpdateSecretPresetMeta 仅修改已有预设密码的归属角色与说明，不改动密文密码。
+func (s *Store) UpdateSecretPresetMeta(name, roleKey, description string) error {
+	normRole, err := NormalizePresetRoleKey(roleKey)
+	if err != nil {
+		return err
+	}
+	res, err := s.db.Exec(`
+		UPDATE secret_presets
+		SET role_key = ?, description = ?, updated_at = CURRENT_TIMESTAMP
+		WHERE name = ?
+	`, normRole, description, name)
+	if err != nil {
+		return err
+	}
+	n, _ := res.RowsAffected()
+	if n == 0 {
+		return fmt.Errorf("preset %q not found", name)
+	}
+	return nil
 }
 
 func (s *Store) GetSecretPreset(name string) (ciphertext, nonce []byte, found bool, err error) {
@@ -1395,8 +1541,21 @@ func (s *Store) GetSecretPreset(name string) (ciphertext, nonce []byte, found bo
 	return ciphertext, nonce, true, nil
 }
 
+func (s *Store) GetSecretPresetInfo(name string) (*protocol.SecretPresetInfo, error) {
+	var p protocol.SecretPresetInfo
+	err := s.db.QueryRow(`SELECT name, role_key, description, updated_at FROM secret_presets WHERE name = ?`, name).
+		Scan(&p.Name, &p.RoleKey, &p.Description, &p.UpdatedAt)
+	if errors.Is(err, sql.ErrNoRows) {
+		return nil, nil
+	}
+	if err != nil {
+		return nil, err
+	}
+	return &p, nil
+}
+
 func (s *Store) ListSecretPresets() ([]protocol.SecretPresetInfo, error) {
-	rows, err := s.db.Query(`SELECT name, description, updated_at FROM secret_presets ORDER BY name`)
+	rows, err := s.db.Query(`SELECT name, role_key, description, updated_at FROM secret_presets ORDER BY role_key, name`)
 	if err != nil {
 		return nil, err
 	}
@@ -1404,7 +1563,7 @@ func (s *Store) ListSecretPresets() ([]protocol.SecretPresetInfo, error) {
 	var out []protocol.SecretPresetInfo
 	for rows.Next() {
 		var p protocol.SecretPresetInfo
-		if err := rows.Scan(&p.Name, &p.Description, &p.UpdatedAt); err != nil {
+		if err := rows.Scan(&p.Name, &p.RoleKey, &p.Description, &p.UpdatedAt); err != nil {
 			return nil, err
 		}
 		out = append(out, p)

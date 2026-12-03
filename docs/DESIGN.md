@@ -227,13 +227,14 @@ obtool/
 1. **OCP OpenAPI 对接规范（基于 OCP V4.1+ / V4.5）**：
    - **认证与读写双凭证隔离**：支持 **AK/SK 签名认证**（`Authorization: OCP-ACCESS-KEY-HMACSHA1 {AK}:{Signature}` + RFC1123 `Date`，严格按请求方法、Content-MD5、Content-Type、Date、Host、`x-ocp-headers`、URI+排序 Query 构造 `message` 计算 `HMAC-SHA1`）与 HTTP Basic 认证。每个 `ocp_sources` 数据源采用**双槽位凭证模型**，并允许两套凭证独立选择鉴权方式：
      - **查询（只读）凭证（必填）**：使用独立 AAD `ocp:<name>` 加密存储于 Vault；用于集群与 OBProxy 发现同步、租户列表扫描，以及建租户前拓扑/租户分布/Unit 规格只读拉取。
-     - **管理（建租户）凭证（可选）**：使用独立 AAD `ocp_admin:<name>` 加密存储于 Vault；专用于发起建租户（`POST /api/v2/ob/clusters/{id}/tenants`）及轮询该建租户异步任务（`GET /api/v2/tasks/instances/{taskId}`）。执行**严格隔离拦截**——未配置管理凭证的数据源禁止发起建租户并引导通过 `obx ocp edit` 补配；保存管理凭证默认调 `GET /api/v2/ob/clusters` 验通，同时支持 `--skip-verify` 以兼容无集群列表只读权限的专用账号。
+     - **管理（建租户）凭证（可选）**：使用独立 AAD `ocp_admin:<name>` 加密存储于 Vault；专用于发起建租户（`POST /api/v2/ob/clusters/{id}/tenants`）及轮询该建租户异步任务（`GET /api/v2/tasks/instances/{taskId}`）。执行**严格隔离拦截**——未配置管理凭证的数据源禁止发起建租户并引导通过 `obx ocp edit` 补配；保存管理凭证默认调 `GET /api/v2/ob/clusters` 验通，同时支持 `--skip-verify` 以兼容无集群列表只读权限的专用账号。建租户在 OCP 侧属于集群级变更操作，管理账号需具备目标集群 `CLUSTER_MANAGER`（或含新建租户权限的自定义角色，仅 `TENANT_MANAGER` + `VIEWER` 通常会触发 HTTP 403）；`obx ocp test` 会在管理凭证连通后尽力调用 `GET /api/v2/profiles/me` 展示当前 OCP 角色并在缺少集群管理角色时预警。
    - **流控与容错**：识别 `HTTP 429` 与 `RateLimit-Reset` 响应头做指数退避重试，常规元数据同步缓存至本地元库，避免高频请求打满 OCP 限流窗口。
    - **核心使用接口**：
      - 集群与版本/Zone 拓扑发现：`GET /api/v2/ob/clusters`、`GET /api/v2/ob/clusters/{id}`
      - 租户列表与详情：`GET /api/v2/ob/clusters/{id}/tenants`、`GET /api/v2/ob/tenants`
      - Unit 规格套餐查询：`GET /api/v2/ob/unitSpecs`（按集群实时拉取规格选项，支持模糊筛选与勾选）
      - OBProxy 接入地址发现：`GET /api/v2/obproxy/clusters` 及关联集群关系
+     - 当前账号角色自检：`GET /api/v2/profiles/me`（用于 `obx ocp test` 校验管理凭证角色）
      - 标准化建租户：`POST /api/v2/ob/clusters/{id}/tenants` 并轮询异步任务实例状态 `GET /api/v2/tasks/instances/{taskId}`（注意：OCP 创建租户后不会明文返回或同步工具所需的业务/运维账号，由 `obx` 紧接着直连新租户接管初始化）。
 2. **直连兜底模式**：
    - 针对未纳入 OCP 的集群，DBA 录入集群 OBProxy 地址与 `sys` 租户凭证后，`obxd` 支持直连 `sys` 租户做资产盘点、老租户纳管与运维查询；**新建租户本体当前统一通过 OCP API 完成**（暂不做直连 `sys` 执行 `CREATE TENANT`）。
@@ -247,22 +248,23 @@ obtool/
 2. **选择资源与基础规范（尽量免手输）**：
    - **Zone 副本形态**：跟随目标集群的 Zone 分布自动确定，无需逐 Zone 手工配置；
    - **Unit 数量**：默认固定 `1`（当前不展开 `unit_num > 1`）；
-   - **Unit 规格**：从 OCP 实时拉取的规格列表中**模糊搜索/勾选**；
+   - **Unit 规格**：从 OCP 实时拉取的规格列表中**模糊搜索/勾选**，当 OCP 返回 Zone 统计时同步展示各 Zone 剩余 CPU/内存并标注超出单 Zone 余量的规格（选中超限规格时提示确认）；
    - **Primary Zone 智能均衡推荐**：**严禁默认 `RANDOM`**（避免分布式执行计划），且均衡仅针对前两个主承载 Zone（如 `zone1` 与 `zone2`，不包含第 3 个备选/仲裁 Zone 如 `zone3`）；向导自动从 OCP 拉取该集群现有业务租户的 `primaryZone` 分布，仅按**业务租户数量**（与 CPU 核数无关）统计以 `zone1` 开头与以 `zone2` 开头的数量，数量更少者自动作为首选推荐（如 `zone2;zone1` 或 `zone1;zone2`，理想状态下集群内各占一半），下拉同时展示当前统计数量并保留 `zone1;zone2;zone3` 等自定义分号顺序备选（绝不出现逗号 `,`）；
    - **白名单**：固定默认 `%`，不增加多余交互；
    - **兼容模式、字符集与字符序**：下拉选择 `MySQL` / `Oracle` 及字符集（`utf8mb4` / `gbk` / `gb18030`）。`MySQL` 模式下联动选择预设字符序（`utf8mb4_general_ci` 默认 / `utf8mb4_bin` / `utf8mb4_unicode_ci` / `utf8mb4_0900_ai_ci`、`gbk_chinese_ci` / `gbk_bin`、`gb18030_chinese_ci` / `gb18030_bin`）或手输自定义合规字符序，建业务库同步显式携带 `DEFAULT CHARACTER SET <charset> COLLATE <collation>`；`Oracle` 模式仅选字符集，不传字符序（由 OCP 默认处理）；
-   - **细粒度逐级回退与前置校验**：向导全流程支持逐屏 `Esc` 精确退回上一屏并保留全部已填状态（回显上次光标位置）与顶部面包屑；租户名/业务库名/用户名在输入阶段即时校验标识符规则与集群已有租户重名拦截；手输密码强制非空并要求二次确认；
+   - **细粒度逐级回退与前置校验**：向导全流程支持逐屏 `Esc` 精确退回上一屏并保留全部已填状态（回显上次光标位置）与顶部面包屑；租户名/业务库名/用户名在输入阶段即时校验标识符规则与集群已有租户重名拦截；手输密码强制非空并要求二次确认；支持从历史部署任务一键**克隆配置**快速发起新租户创建；
    - **版本化场景与 `loadType` 联动**：
      - `OB < 4.3`：租户不拆分负载场景，调 OCP API 不传 `loadType`，仅依靠对应版本×模式的 `obx` 基线参数控制；
      - `OB 4.3`：租户不拆分负载场景（统一匹配 `ob4.3-<mode>` 基线），允许在确认前选择、微调或显式跳过 OCP `loadType`（默认 `EXPRESS_OLTP`），OCP 建完后再由 `obx` 基线参数覆写团队最终规范；
      - `OB >= 4.4`：向导必选业务负载场景（`oltp` / `htap` / `olap`），自动匹配对应场景基线并默认联动 `ocp_load_type`（`EXPRESS_OLTP` / `HTAP` / `OLAP`），同时持久化至 `tenants.workload_type`；
-   - **业务标识、业务库与业务用户（顺手快捷交互）**：
-     - 输入租户名、**业务系统名**（存入 `tenants.alias`，兼作模糊搜租户别名与安全交付单系统名）；
+   - **业务标识、业务库与业务用户（单选联想 + 1:1 快捷通道）**：
+     - 输入租户名，**业务系统名**支持置顶 1 键沿用租户名、搜索台账历史已登记系统名或手动输入新系统名（存入 `tenants.alias`，兼作模糊搜租户别名与安全交付单系统名）；
+     - 提供常规 **1:1 业务快捷通道**（同名库 + 同名用户 + 18 位强随机密码，在 `test` 环境同步提供与用户名同名密码快捷项）直接跳过多步录入，需多库/多用户/手输密码时再展开自定义；
      - **MySQL 模式**：支持建 1 个或多个业务库、1 个或多个业务用户，并指定各业务用户拥有读写权限的目标业务库（高频单库/单用户场景回车即自动绑定、跳过映射步骤；多库多用户场景提供至少勾选 1 个库的映射界面，支持一键全选所建业务库）。业务用户除拥有绑定业务库的读写与 DDL 权限外，**默认额外授予全租户只读权限（`GRANT SELECT ON *.*`）**；
      - **Oracle 模式**：用户即 Schema（无独立建库映射步骤），支持便捷录入 1 个或多个业务用户（默认大写），授予 `CONNECT, RESOURCE` 及常用开发对象权限（模板可配），并**默认额外授予全租户只读权限（`GRANT SELECT ANY TABLE, SELECT ANY DICTIONARY`）**。
 3. **强制 Dry-Run 预览与二次确认**：
    - 执行前输出完整脱敏确认卡片：OCP 建租户请求参数（集群/规格/Primary Zone/`loadType`/字符集与字符序）、拟建业务库与全部账号清单（含命名与密码策略，密码脱敏）、拟下发的租户参数与全局变量清单；
-   - 确认菜单支持「预览完整脱敏 SQL 清单」与「修改指定配置项」单项微调（含切换目标集群与兼容模式时的不兼容项自动清理补全），校验未通过时严禁触发执行，按 `Esc` 退回基线选择，显式点击取消才退出向导。
+   - 确认菜单支持「预览完整脱敏 SQL 清单」与「修改指定配置项」单项微调（含切换目标集群与兼容模式时的不兼容项自动清理补全），校验未通过时严禁触发执行，按 `Esc` 退回基线选择，显式点击取消才退出向导；交互执行期间在终端实时展示已耗时 Spinner（遇 OCP 403 返回精准权限排查指引）。
 4. **阶段一：OCP 建租户与立即加密落库**：
    - 调用 `POST /api/v2/ob/clusters/{id}/tenants` 创建租户并轮询 `GET /api/v2/tasks/instances/{taskId}` 至成功；
    - 一旦租户就绪，**立即**将租户元数据与管理员（`root`/`SYS`）密码加密写入本地 Vault，并在 `provision_jobs` 表推进任务状态，确保后续初始化阶段任何异常都不会丢失管理员密码。
@@ -292,7 +294,7 @@ obtool/
 ##### 2. 账号命名与按类预存密码策略（零明文红线）
 - **命名规则可配**：每类运维账号在角色模板中支持配置固定用户名（如全集群统一叫 `ro_user` / `view`）或带租户占位符（如 `ro_{tenant}`）。
 - **按类预存固定密码（免手输）**：
-  - 除业务账号外，**管理员（`admin`）、只读（`readonly`）、同步（`sync`）、监控（`monitor`）、归档（`archive`）均支持按角色类别绑定 Vault 预存固定密码（`vault_preset`，存于 `secret_presets` 表）**，同时支持按需切换为强随机密码（`random`，18 位自动剔除 `@ # ' " $ \` \\` 高危字符）或单次手输（`prompt`）；
+  - 除业务账号外，**管理员（`admin`）、只读（`readonly`）、同步（`sync`）、监控（`monitor`）、归档（`archive`）均支持按角色类别绑定 Vault 预存固定密码（`vault_preset`，存于 `secret_presets` 表，支持 `role_key` 按角色归属隔离展示与修改）**，同时支持按需切换为强随机密码（`random`，18 位自动剔除 `@ # ' " $ \` \\` 高危字符）或单次手输（`prompt`）；
   - 业务主账号在生产默认使用强随机密码（或手输），测试环境额外支持与用户名同名/随机/手输。
 
 ##### 3. 参数与变量基线维度（不区分 `prod` / `test`）
@@ -618,6 +620,7 @@ CREATE INDEX IF NOT EXISTS idx_accounts_tenant_role ON tenant_accounts(tenant_id
 -- 10. 运维账号统一预设密码库（供 YAML password_strategy=vault_preset 引用，AAD=preset:<name>）
 CREATE TABLE IF NOT EXISTS secret_presets (
     name            TEXT PRIMARY KEY,
+    role_key        TEXT NOT NULL DEFAULT '',
     description     TEXT NOT NULL DEFAULT '',
     pwd_ciphertext  BLOB NOT NULL,
     pwd_nonce       BLOB NOT NULL,
@@ -774,7 +777,7 @@ CREATE TABLE IF NOT EXISTS account_role_rules (
 | `obx filter [list \| add \| enable \| disable \| delete \| reset \| role \| reconcile]` | 无参进入治理菜单；在线管理全局过滤与角色匹配规则，支持存量台账预览清理与重算 | `admin` |
 | `obx baseline [list \| diff \| import \| export \| template \| delete]` | 工具内管理集群/租户基线、Excel/CSV 与 SQL/k=v 批量导入导出、空模板生成与漂移巡检修复 | `admin` |
 | `obx template [roles \| validate]` | 工具内定制数据库化角色模板（含按类预存密码绑定），与初始化配置文件零明文校验 | `admin` |
-| `obx secret [reveal \| preset \| policy \| reset-passphrase]` | 无参进入凭据交互菜单；`reveal` 单账号阅后即焚查密；`preset` 管理 `vault_preset`；`policy` 在线配置 Vault 门禁分组与改密；`reset-passphrase` 停服离线应急重置 | `admin` |
+| `obx secret [reveal \| preset set --role ... \| policy \| reset-passphrase]` | 无参进入凭据交互菜单；`reveal` 单账号阅后即焚查密；`preset` 管理按角色隔离的 `vault_preset`；`policy` 在线配置 Vault 门禁分组与改密；`reset-passphrase` 停服离线应急重置 | `admin` |
 | `obx key [rotate]` | 主密钥在线重加密轮换 | `admin` |
 | `obx ocp [add \| edit \| test \| sync \| list \| delete]` | 无参进入 OCP 数据源列表交互菜单；支持增量编辑地址/TLS与读写双凭证、双凭证连通性测试及集群勾选同步 | `admin` |
 | `obx cluster [add \| list \| set-endpoint \| set-sys \| probe-sys \| delete]` | 无参进入集群资源列表交互菜单；支持 `sys` 凭证纳管、接入点覆盖与本地安全下线（`--force` 级联清理本地记录，绝不动远端 OB） | `admin` |

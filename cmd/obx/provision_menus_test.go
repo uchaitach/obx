@@ -172,3 +172,87 @@ func TestPrintProvisionDryRunCardShowsCollationAndSkipLabels(t *testing.T) {
 		t.Fatalf("expected (暂不套用) baseline label, got:\n%s", out)
 	}
 }
+
+func TestFilterPresetsForRoleAndClusterFreeResources(t *testing.T) {
+	all := []protocol.SecretPresetInfo{
+		{Name: "ro_default", RoleKey: "readonly"},
+		{Name: "common_pwd", RoleKey: ""},
+		{Name: "admin_default", RoleKey: "admin"},
+		{Name: "sync_default", RoleKey: "sync"},
+	}
+	admFiltered := filterPresetsForRole(all, "admin", "")
+	if len(admFiltered) != 2 || admFiltered[0].Name != "admin_default" || admFiltered[1].Name != "common_pwd" {
+		t.Fatalf("unexpected admin filtered presets: %+v", admFiltered)
+	}
+
+	roFiltered := filterPresetsForRole(all, "readonly", "sync_default")
+	if len(roFiltered) != 3 || roFiltered[0].Name != "ro_default" || roFiltered[1].Name != "common_pwd" || roFiltered[2].Name != "sync_default" {
+		t.Fatalf("unexpected readonly filtered presets with legacy bound: %+v", roFiltered)
+	}
+
+	hasStats, minCPU, minMem, summary := computeClusterMinFreeResources([]protocol.OCPZoneInfo{
+		{Name: "zone1", FreeCPU: 12, FreeMemGB: 48},
+		{Name: "zone2", FreeCPU: 6, FreeMemGB: 24},
+	})
+	if !hasStats || minCPU != 6 || minMem != 24 || !strings.Contains(summary, "zone2:余6C/24G") {
+		t.Fatalf("unexpected zone free resource summary: has=%v cpu=%v mem=%v sum=%q", hasStats, minCPU, minMem, summary)
+	}
+}
+
+func TestBizQuickModeAndClonePlanState(t *testing.T) {
+	profTest := &protocol.SessionProfile{Env: "test", Role: "admin"}
+	st := newProvisionWizardState(profTest, "")
+	st.applyClusterMeta(&protocol.ProvisionMetaResp{
+		ClusterName:      "apv4",
+		OBVersion:        "4.3.5.3",
+		SupportsLoadType: true,
+		UnitSpecs:        []protocol.OCPUnitSpecInfo{{Name: "4C16G"}},
+		PrimaryZoneOptions: []protocol.PrimaryZoneOption{
+			{PrimaryZone: "zone2;zone1", Recommended: true},
+		},
+		RoleTemplates: []protocol.RoleTemplateInfo{
+			{RoleKey: "admin"},
+			{RoleKey: "readonly", PasswordStrategy: "vault_preset", PasswordPreset: "ro_default"},
+			{RoleKey: "sync", PasswordStrategy: "random"},
+		},
+	})
+
+	// 1. 快捷通道在非 custom 下跳过 5 个业务明细步骤，直接到 pwStepAdminPwdStrategy
+	st.req.TenantName = "t_quick"
+	st.applyBizQuickMode("quick_same")
+	if len(st.req.BizDatabases) != 1 || st.req.BizDatabases[0] != "t_quick" || len(st.req.BizUsers) != 1 || st.req.BizUsers[0].PasswordStrategy != "same_as_username" {
+		t.Fatalf("unexpected quick_same biz specs: dbs=%v users=%+v", st.req.BizDatabases, st.req.BizUsers)
+	}
+	if next := st.nextStep(pwStepBizQuickMode); next != pwStepAdminPwdStrategy {
+		t.Fatalf("expected quick mode to jump from pwStepBizQuickMode to pwStepAdminPwdStrategy, got %v", next)
+	}
+	if prev, ok := st.prevStep(pwStepAdminPwdStrategy); !ok || prev != pwStepBizQuickMode {
+		t.Fatalf("expected prevStep from pwStepAdminPwdStrategy to return pwStepBizQuickMode, got (%v, %v)", prev, ok)
+	}
+
+	// 2. 克隆历史 Plan 应保留模式/规格/字符序/运维角色勾选，清空租户名并采用新集群均衡推荐 PrimaryZone
+	applyClonedPlanToWizardState(st, &protocol.ProvisionPlanResp{
+		ClusterName:  "apv4",
+		OBVersion:    "4.3.5.3",
+		TenantName:   "t_old",
+		SystemAlias:  "老系统",
+		CompatMode:   "mysql",
+		UnitSpecName: "4C16G",
+		PrimaryZone:  "zone1;zone2",
+		Charset:      "utf8mb4",
+		Collation:    "utf8mb4_bin",
+		OCPLoadType:  "EXPRESS_OLTP",
+		BaselineName: "ob4.3-mysql",
+		Accounts: []protocol.ProvisionPlannedAccount{
+			{RoleType: "admin", PasswordStrategy: "vault_preset", PasswordPreset: "admin_default"},
+			{RoleType: "biz", PasswordStrategy: "random"},
+			{RoleType: "readonly"},
+		},
+	})
+	if st.req.TenantName != "" || st.req.SystemAlias != "" || st.req.Collation != "utf8mb4_bin" || st.req.PrimaryZone != "zone2;zone1" {
+		t.Fatalf("unexpected cloned state req: %+v", st.req)
+	}
+	if !st.hasRoleSelection || len(st.req.RoleOverrides) != 2 || !st.req.RoleOverrides[0].Enabled || st.req.RoleOverrides[1].Enabled {
+		t.Fatalf("unexpected cloned role overrides: %+v", st.req.RoleOverrides)
+	}
+}

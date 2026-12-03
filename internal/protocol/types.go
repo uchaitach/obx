@@ -177,12 +177,14 @@ type OCPSourceTestResp struct {
 	QueryAKOrUser   string                 `json:"query_ak_or_user"`
 	QueryError      string                 `json:"query_error,omitempty"`
 	ClusterCount    int                    `json:"cluster_count"`
-	AdminConfigured bool                   `json:"admin_configured"`
-	AdminOK         bool                   `json:"admin_ok"`
-	AdminAuthType   string                 `json:"admin_auth_type,omitempty"`
-	AdminAKOrUser   string                 `json:"admin_ak_or_user,omitempty"`
-	AdminError      string                 `json:"admin_error,omitempty"`
-	Clusters        []OCPDiscoveredCluster `json:"clusters,omitempty"`
+	AdminConfigured  bool                   `json:"admin_configured"`
+	AdminOK          bool                   `json:"admin_ok"`
+	AdminAuthType    string                 `json:"admin_auth_type,omitempty"`
+	AdminAKOrUser    string                 `json:"admin_ak_or_user,omitempty"`
+	AdminError       string                 `json:"admin_error,omitempty"`
+	AdminRoles       []string               `json:"admin_roles,omitempty"`
+	AdminRoleWarning string                 `json:"admin_role_warning,omitempty"`
+	Clusters         []OCPDiscoveredCluster `json:"clusters,omitempty"`
 }
 
 type OCPDiscoveredCluster struct {
@@ -341,13 +343,17 @@ type SecretRevealResp struct {
 }
 
 type SecretPresetReq struct {
-	Name        string `json:"name"`
-	Description string `json:"description"`
-	Password    string `json:"password"`
+	Name         string `json:"name"`
+	RoleKey      string `json:"role_key,omitempty"`
+	RoleKeySet   bool   `json:"role_key_set,omitempty"`
+	Description  string `json:"description"`
+	Password     string `json:"password,omitempty"`
+	KeepPassword bool   `json:"keep_password,omitempty"`
 }
 
 type SecretPresetInfo struct {
 	Name        string    `json:"name"`
+	RoleKey     string    `json:"role_key,omitempty"`
 	Description string    `json:"description"`
 	UpdatedAt   time.Time `json:"updated_at"`
 }
@@ -670,6 +676,7 @@ type ProvisionMetaResp struct {
 	OCPAdminConfigured bool                  `json:"ocp_admin_configured"`
 	Zones              []OCPZoneInfo         `json:"zones"`
 	ExistingTenants    []string              `json:"existing_tenants,omitempty"`
+	KnownSystemAliases []string              `json:"known_system_aliases,omitempty"`
 	PrimaryZoneOptions []PrimaryZoneOption   `json:"primary_zone_options"`
 	ZoneTenantCounts   map[string]int        `json:"zone_tenant_counts"`
 	UnitSpecs          []OCPUnitSpecInfo     `json:"unit_specs"`

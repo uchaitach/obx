@@ -1215,7 +1215,11 @@ func promptOCPCredentialFields(roleLabel, defaultAuth, defaultAK string, allowKe
 	if defaultAuth == "basic" {
 		opts = []tui.Option{opts[1], opts[0]}
 	}
-	authSel, err := tui.SelectOne("选择"+roleLabel+"鉴权方式", "", opts, false)
+	sub := ""
+	if strings.Contains(roleLabel, "管理") {
+		sub = "建租户需目标集群 CLUSTER_MANAGER（或新建租户）权限；仅 TENANT_MANAGER + VIEWER 通常会报 403（Esc 取消）"
+	}
+	authSel, err := tui.SelectOne("选择"+roleLabel+"鉴权方式", sub, opts, false)
 	if err != nil {
 		return "", "", "", false, err
 	}
@@ -1284,6 +1288,14 @@ func printOCPTestReport(resp *protocol.OCPSourceTestResp) {
 		fmt.Printf("  - 管理凭证: 未配置（禁止发起建租户，可通过 obx ocp edit %s 补配）\n", resp.Name)
 	} else if resp.AdminOK {
 		fmt.Printf("  ✓ 管理凭证 [%s:%s]: 连通正常\n", resp.AdminAuthType, resp.AdminAKOrUser)
+		if len(resp.AdminRoles) > 0 {
+			fmt.Printf("    当前 OCP 角色: %s\n", strings.Join(resp.AdminRoles, ", "))
+		} else {
+			fmt.Println("    权限提示: 建租户需确保该账号具备目标集群 CLUSTER_MANAGER（或新建租户）权限")
+		}
+		if resp.AdminRoleWarning != "" {
+			fmt.Printf("    ⚠ 权限预警: %s\n", resp.AdminRoleWarning)
+		}
 	} else {
 		fmt.Printf("  ✗ 管理凭证 [%s:%s]: 校验失败 — %s\n", resp.AdminAuthType, resp.AdminAKOrUser, resp.AdminError)
 	}
@@ -1633,28 +1645,65 @@ func runSecretInteractiveMenu(ctx context.Context, cli *client.Client, prof *pro
 	}
 }
 
+func formatPresetRoleDisplay(roleKey string) string {
+	switch strings.ToLower(strings.TrimSpace(roleKey)) {
+	case "admin":
+		return "admin (租户管理员)"
+	case "readonly":
+		return "readonly (只读)"
+	case "sync":
+		return "sync (同步)"
+	case "monitor":
+		return "monitor (监控)"
+	case "archive":
+		return "archive (归档)"
+	default:
+		return "通用(全部角色)"
+	}
+}
+
+func promptPresetRoleChoice(defaultRole string) (string, bool, error) {
+	opts := []tui.Option{
+		{ID: "admin", Label: "admin (租户管理员 root / SYS)", Detail: "仅在新建租户选择管理员密码与 admin 模板时展示"},
+		{ID: "readonly", Label: "readonly (标准只读账号)", Detail: "仅在 readonly 角色模板绑定时展示"},
+		{ID: "sync", Label: "sync (数据同步账号)", Detail: "仅在 sync 角色模板绑定时展示"},
+		{ID: "monitor", Label: "monitor (监控采集账号)", Detail: "仅在 monitor 角色模板绑定时展示"},
+		{ID: "archive", Label: "archive (归档清理账号)", Detail: "仅在 archive 角色模板绑定时展示"},
+		{ID: "", Label: "通用 (不限角色)", Detail: "供所有角色模板与管理员共用"},
+	}
+	sel, err := tui.SelectOneDefault("选择该预存密码的归属角色", "按角色隔离可避免新建租户或绑定模板时误选其他运维账号密码（Esc 取消）", opts, false, defaultRole)
+	if err != nil || sel == nil {
+		return "", true, err
+	}
+	return sel.ID, false, nil
+}
+
 func runPresetInteractiveMenu(ctx context.Context, cli *client.Client) error {
 	for {
 		list, err := cli.ListPresets(ctx)
 		if err != nil {
 			return err
 		}
+		presetMap := make(map[string]protocol.SecretPresetInfo, len(list))
 		opts := []tui.Option{
 			{
 				ID:       "action:set",
 				Label:    "[+ 新增 / 更新预设密码]",
-				Detail:   "加密写入 Vault，供模板 vault_preset 策略引用",
+				Detail:   "按归属角色加密写入 Vault，供管理员及各运维角色模板隔离引用",
 				IsAction: true,
 			},
 		}
 		for _, p := range list {
+			presetMap[p.Name] = p
 			opts = append(opts, tui.Option{
-				ID:     "preset:" + p.Name,
-				Label:  p.Name,
-				Detail: fmt.Sprintf("%s (更新于 %s)", p.Description, p.UpdatedAt.Format("2006-01-02 15:04")),
+				ID:         "preset:" + p.Name,
+				Label:      p.Name,
+				Columns:    []string{p.Name, formatPresetRoleDisplay(p.RoleKey), firstNonEmptyStr(p.Description, "-"), p.UpdatedAt.Format("2006-01-02 15:04")},
+				SearchText: p.Name + " " + p.RoleKey + " " + p.Description,
 			})
 		}
-		sel, err := tui.SelectOne("Vault 预设密码列表 (obx secret preset)", fmt.Sprintf("当前 %d 个预设（Esc 返回）", len(list)), opts, false)
+		sel, err := tui.SelectTable("Vault 预设密码列表 (obx secret preset)", fmt.Sprintf("当前 %d 个预设 · 按角色隔离展示（Esc 返回）", len(list)),
+			[]string{"预设名", "归属角色", "说明", "更新时间"}, opts, len(list) > 5)
 		if err != nil {
 			return err
 		}
@@ -1662,7 +1711,14 @@ func runPresetInteractiveMenu(ctx context.Context, cli *client.Client) error {
 			return nil
 		}
 		if sel.ID == "action:set" {
-			name, cancelled, err := askInput("输入预设名称", "供 YAML vault_preset 策略引用", "例如: monitor_default", "", validateNonEmpty("预设名称"))
+			name, cancelled, err := askInput("输入预设名称", "供角色模板 vault_preset 策略引用", "例如: monitor_default", "", validateNonEmpty("预设名称"))
+			if err != nil {
+				return err
+			}
+			if cancelled {
+				continue
+			}
+			roleKey, cancelled, err := promptPresetRoleChoice("")
 			if err != nil {
 				return err
 			}
@@ -1676,59 +1732,90 @@ func runPresetInteractiveMenu(ctx context.Context, cli *client.Client) error {
 			if cancelled {
 				continue
 			}
-			pwd, cancelled, err := askPassword(fmt.Sprintf("输入预设 %s 的密码", name), "必填；按 Esc 取消返回")
+			pwd, cancelled, err := askPasswordValidated(fmt.Sprintf("输入预设 %s 的密码", name), "必填；按 Esc 取消返回", validateNonEmpty("预设密码"))
 			if err != nil {
 				return err
 			}
 			if cancelled {
 				continue
 			}
-			if pwd != "" {
-				if err := execWithVaultGuard(ctx, "保存预设密码 "+name, func(gctx context.Context) error {
-					return cli.SetPreset(gctx, protocol.SecretPresetReq{Name: name, Description: desc, Password: pwd})
-				}); err != nil {
-					fmt.Fprintf(os.Stderr, "保存失败: %v\n", err)
-				} else {
-					fmt.Printf("✓ 预设 %s 已加密存入 Vault\n", name)
-					printCLITip("obx secret preset set " + name)
+			if err := execWithVaultGuard(ctx, "保存预设密码 "+name, func(gctx context.Context) error {
+				return cli.SetPreset(gctx, protocol.SecretPresetReq{
+					Name: name, RoleKey: roleKey, RoleKeySet: true, Description: desc, Password: pwd,
+				})
+			}); err != nil {
+				fmt.Fprintf(os.Stderr, "保存失败: %v\n", err)
+			} else {
+				fmt.Printf("✓ 预设 %s (%s) 已加密存入 Vault\n", name, formatPresetRoleDisplay(roleKey))
+				tip := "obx secret preset set " + name
+				if roleKey != "" {
+					tip += " --role " + roleKey
 				}
+				printCLITip(tip)
 			}
 			pwd = ""
 			pauseBeforeMenu()
 			continue
 		}
 		pName := strings.TrimPrefix(sel.ID, "preset:")
-		act, err := tui.SelectOne("预设操作 — "+pName, "", []tui.Option{
-			{ID: "update", Label: "更新密码"},
-			{ID: "delete", Label: "删除该预设"},
+		cur := presetMap[pName]
+		act, err := tui.SelectOne(fmt.Sprintf("预设操作 — %s [%s]", pName, formatPresetRoleDisplay(cur.RoleKey)), cur.Description, []tui.Option{
+			{ID: "meta", Label: "修改归属角色与说明（免重输密码）", Detail: "仅调整角色隔离归属与说明"},
+			{ID: "update", Label: "更新密码（保留当前归属角色）", Detail: "重新输入并加密保存密码"},
+			{ID: "delete", Label: "删除该预设", Detail: "从 Vault 永久移除该预存密码"},
 		}, false)
 		if err != nil || act == nil {
 			continue
 		}
 		switch act.ID {
+		case "meta":
+			newRole, cancelled, err := promptPresetRoleChoice(cur.RoleKey)
+			if err != nil {
+				return err
+			}
+			if cancelled {
+				continue
+			}
+			desc, cancelled, err := askInput("输入预设说明", "可直接回车保留原说明（Esc 返回）", "预设说明", cur.Description, nil)
+			if err != nil {
+				return err
+			}
+			if cancelled {
+				continue
+			}
+			if err := execWithVaultGuard(ctx, "修改预设归属 "+pName, func(gctx context.Context) error {
+				return cli.SetPreset(gctx, protocol.SecretPresetReq{
+					Name: pName, RoleKey: newRole, RoleKeySet: true, Description: desc, KeepPassword: true,
+				})
+			}); err != nil {
+				fmt.Fprintf(os.Stderr, "修改失败: %v\n", err)
+			} else {
+				fmt.Printf("✓ 预设 %s 归属已更新为 %s\n", pName, formatPresetRoleDisplay(newRole))
+			}
+			pauseBeforeMenu()
 		case "update":
-			desc, cancelled, err := askInput("输入更新说明", "可选，直接回车跳过", "更新说明", "", nil)
+			desc, cancelled, err := askInput("输入更新说明", "可选，直接回车保留原说明", "更新说明", cur.Description, nil)
 			if err != nil {
 				return err
 			}
 			if cancelled {
 				continue
 			}
-			pwd, cancelled, err := askPassword(fmt.Sprintf("输入预设 %s 的新密码", pName), "按 Esc 取消返回")
+			pwd, cancelled, err := askPasswordValidated(fmt.Sprintf("输入预设 %s 的新密码", pName), "必填；按 Esc 取消返回", validateNonEmpty("预设密码"))
 			if err != nil {
 				return err
 			}
 			if cancelled {
 				continue
 			}
-			if pwd != "" {
-				if err := execWithVaultGuard(ctx, "更新预设密码 "+pName, func(gctx context.Context) error {
-					return cli.SetPreset(gctx, protocol.SecretPresetReq{Name: pName, Description: desc, Password: pwd})
-				}); err != nil {
-					fmt.Fprintf(os.Stderr, "更新失败: %v\n", err)
-				} else {
-					fmt.Printf("✓ 预设 %s 已更新\n", pName)
-				}
+			if err := execWithVaultGuard(ctx, "更新预设密码 "+pName, func(gctx context.Context) error {
+				return cli.SetPreset(gctx, protocol.SecretPresetReq{
+					Name: pName, RoleKey: cur.RoleKey, RoleKeySet: true, Description: desc, Password: pwd,
+				})
+			}); err != nil {
+				fmt.Fprintf(os.Stderr, "更新失败: %v\n", err)
+			} else {
+				fmt.Printf("✓ 预设 %s 已更新\n", pName)
 			}
 			pwd = ""
 			pauseBeforeMenu()

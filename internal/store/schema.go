@@ -136,6 +136,7 @@ CREATE INDEX IF NOT EXISTS idx_accounts_tenant_role ON tenant_accounts(tenant_id
 
 CREATE TABLE IF NOT EXISTS secret_presets (
     name            TEXT PRIMARY KEY,
+    role_key        TEXT NOT NULL DEFAULT '',
     description     TEXT NOT NULL DEFAULT '',
     pwd_ciphertext  BLOB NOT NULL,
     pwd_nonce       BLOB NOT NULL,

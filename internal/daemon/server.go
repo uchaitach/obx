@@ -1116,27 +1116,51 @@ func (s *Server) handleSecretPresets(w http.ResponseWriter, r *http.Request) {
 			writeError(w, http.StatusBadRequest, err.Error())
 			return
 		}
-		if req.Name == "" || req.Password == "" {
+		req.Name = strings.TrimSpace(req.Name)
+		if req.Name == "" {
+			writeError(w, http.StatusBadRequest, "preset name is required")
+			return
+		}
+		if !req.KeepPassword && req.Password == "" {
 			writeError(w, http.StatusBadRequest, "preset name and password are required")
 			return
+		}
+		normRole, err := store.NormalizePresetRoleKey(req.RoleKey)
+		if err != nil {
+			writeError(w, http.StatusBadRequest, err.Error())
+			return
+		}
+		if !req.RoleKeySet && normRole == "" {
+			if existing, gerr := s.st.GetSecretPresetInfo(req.Name); gerr == nil && existing != nil {
+				normRole = existing.RoleKey
+			}
 		}
 		if _, ok := s.requireVaultPassphrase(w, r, pc, vaultGuardSecretMutate, "", "secret.preset.set", "", "", req.Name); !ok {
 			return
 		}
-		ct, nonce, err := s.currentVault().Encrypt([]byte(req.Password), vault.PresetAAD(req.Name))
-		if err != nil {
-			writeError(w, http.StatusInternalServerError, err.Error())
-			return
-		}
-		if err := s.st.UpsertSecretPreset(req.Name, req.Description, ct, nonce); err != nil {
-			writeError(w, http.StatusInternalServerError, err.Error())
-			return
+		if req.KeepPassword {
+			if err := s.st.UpdateSecretPresetMeta(req.Name, normRole, req.Description); err != nil {
+				writeError(w, http.StatusNotFound, err.Error())
+				return
+			}
+		} else {
+			ct, nonce, err := s.currentVault().Encrypt([]byte(req.Password), vault.PresetAAD(req.Name))
+			if err != nil {
+				writeError(w, http.StatusInternalServerError, err.Error())
+				return
+			}
+			if err := s.st.UpsertSecretPresetWithRole(req.Name, normRole, req.Description, ct, nonce); err != nil {
+				writeError(w, http.StatusInternalServerError, err.Error())
+				return
+			}
 		}
 		_ = s.st.InsertAuditLog(protocol.AuditLogEntry{
 			OSUID: pc.Identity.UID, OSUser: pc.Identity.Username, Role: string(pc.Role),
-			Action: "secret.preset.set", TargetUser: req.Name, Result: "success",
+			Action: "secret.preset.set", TargetUser: req.Name,
+			DetailJSON: fmt.Sprintf(`{"role_key":%q,"keep_password":%t}`, normRole, req.KeepPassword),
+			Result:     "success",
 		})
-		writeJSON(w, http.StatusOK, map[string]string{"name": req.Name, "status": "saved"})
+		writeJSON(w, http.StatusOK, map[string]string{"name": req.Name, "role_key": normRole, "status": "saved"})
 	default:
 		writeError(w, http.StatusMethodNotAllowed, "method not allowed")
 	}
@@ -2135,6 +2159,15 @@ func (s *Server) handleTestOCPSource(w http.ResponseWriter, r *http.Request, nam
 				resp.AdminError = aerr.Error()
 			} else {
 				resp.AdminOK = true
+				if prof, perr := aCli.GetMyProfile(r.Context()); perr == nil && prof != nil {
+					roles := prof.RoleNames()
+					if len(roles) > 0 {
+						resp.AdminRoles = roles
+						if !ocp.HasClusterCreateRole(roles) {
+							resp.AdminRoleWarning = fmt.Sprintf("管理凭证当前 OCP 角色 [%s] 中未检测到 CLUSTER_MANAGER / ADMIN；创建租户可能返回 HTTP 403，请在 OCP 为该账号补充 CLUSTER_MANAGER 角色并授权目标集群", strings.Join(roles, ", "))
+						}
+					}
+				}
 			}
 		}
 	}

@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"sort"
 	"strings"
 	"time"
 
@@ -1158,4 +1159,45 @@ func (s *Store) CloseProvisionJob(id, reason string) error {
 		WHERE id = ?
 	`, msg, id)
 	return err
+}
+
+// ListKnownSystemAliases 汇总台账与历史部署任务中已登记的业务系统名称（去重排序），用于新建租户向导模糊联想。
+func (s *Store) ListKnownSystemAliases() ([]string, error) {
+	seen := make(map[string]bool)
+	var out []string
+	addAlias := func(raw string) {
+		v := strings.TrimSpace(raw)
+		if v == "" || strings.HasPrefix(v, "[SYS") || seen[v] {
+			return
+		}
+		seen[v] = true
+		out = append(out, v)
+	}
+
+	if rows, err := s.db.Query(`SELECT DISTINCT alias FROM tenants WHERE alias != ''`); err == nil {
+		for rows.Next() {
+			var a string
+			if rows.Scan(&a) == nil {
+				addAlias(a)
+			}
+		}
+		_ = rows.Close()
+	} else {
+		return nil, err
+	}
+
+	if rows, err := s.db.Query(`SELECT DISTINCT system_alias FROM provision_jobs WHERE system_alias != ''`); err == nil {
+		for rows.Next() {
+			var a string
+			if rows.Scan(&a) == nil {
+				addAlias(a)
+			}
+		}
+		_ = rows.Close()
+	} else {
+		return nil, err
+	}
+
+	sort.Strings(out)
+	return out, nil
 }

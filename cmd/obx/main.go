@@ -2058,7 +2058,7 @@ func buildSecretCmd() *cobra.Command {
 		Use:   "preset",
 		Short: "管理供 YAML vault_preset 策略引用的预设密码",
 	}
-	var presetDesc string
+	var presetDesc, presetRole string
 	presetSetCmd := &cobra.Command{
 		Use:   "set <name>",
 		Short: "设置或更新加密预设密码",
@@ -2069,9 +2069,14 @@ func buildSecretCmd() *cobra.Command {
 				return err
 			}
 			defer func() { pwd = "" }()
+			roleSet := cmd.Flags().Changed("role")
 			if err := execWithVaultGuard(context.Background(), "设置预设密码 "+args[0], func(gctx context.Context) error {
 				return newClient().SetPreset(gctx, protocol.SecretPresetReq{
-					Name: args[0], Description: presetDesc, Password: pwd,
+					Name:        args[0],
+					RoleKey:     presetRole,
+					RoleKeySet:  roleSet,
+					Description: presetDesc,
+					Password:    pwd,
 				})
 			}); err != nil {
 				return err
@@ -2081,6 +2086,7 @@ func buildSecretCmd() *cobra.Command {
 		},
 	}
 	presetSetCmd.Flags().StringVar(&presetDesc, "desc", "", "预设说明")
+	presetSetCmd.Flags().StringVar(&presetRole, "role", "", "归属角色 (admin | readonly | sync | monitor | archive；留空为通用)")
 
 	presetListCmd := &cobra.Command{
 		Use:   "list",
@@ -2091,9 +2097,10 @@ func buildSecretCmd() *cobra.Command {
 				return err
 			}
 			w := tabwriter.NewWriter(os.Stdout, 0, 2, 2, ' ', 0)
-			fmt.Fprintln(w, "NAME\tDESCRIPTION\tUPDATED_AT")
+			fmt.Fprintln(w, "NAME\tROLE\tDESCRIPTION\tUPDATED_AT")
 			for _, p := range list {
-				fmt.Fprintf(w, "%s\t%s\t%s\n", p.Name, p.Description, p.UpdatedAt.Format("2006-01-02 15:04:05"))
+				rk := firstNonEmptyStr(p.RoleKey, "all")
+				fmt.Fprintf(w, "%s\t%s\t%s\t%s\n", p.Name, rk, p.Description, p.UpdatedAt.Format("2006-01-02 15:04:05"))
 			}
 			return w.Flush()
 		},

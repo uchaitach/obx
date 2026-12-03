@@ -34,7 +34,32 @@ func (s *SimState) NewHTTPHandler() http.Handler {
 	mux.HandleFunc("/api/v2/ob/unitSpecs", s.withOCPAuth(s.handleOCPUnitSpecs))
 	mux.HandleFunc("/api/v2/tasks/instances/", s.withOCPAuth(s.handleOCPTaskInstance))
 	mux.HandleFunc("/api/v2/obproxy/clusters", s.withOCPAuth(s.handleOCPOBProxyClusters))
+	mux.HandleFunc("/api/v2/profiles/me", s.withOCPAuth(s.handleOCPProfileMe))
 	return mux
+}
+
+func (s *SimState) handleOCPProfileMe(w http.ResponseWriter, r *http.Request) {
+	role, _ := r.Context().Value(ocpRoleCtxKey{}).(string)
+	roles := []map[string]any{
+		{"name": "OB_CLUSTER_VIEWER"},
+		{"name": "TENANT_VIEWER"},
+	}
+	username := s.AK
+	if role == "admin" {
+		username = s.AdminAK
+		roles = []map[string]any{
+			{"name": "CLUSTER_MANAGER"},
+			{"name": "TENANT_MANAGER"},
+		}
+	}
+	writeJSONResp(w, http.StatusOK, map[string]any{
+		"successful": true,
+		"status":     200,
+		"data": map[string]any{
+			"username": username,
+			"roles":    roles,
+		},
+	})
 }
 
 type ocpRoleCtxKey struct{}

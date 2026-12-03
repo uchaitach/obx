@@ -166,6 +166,11 @@ if ro_create="$(docker exec obx-lab-prod obx --non-interactive tenant create \
   fail "只读凭证作为管理凭证发起建租户时 OCP 必须拒绝 (403)"
 fi
 assert_contains "$ro_create" "403" "只读管理凭证建租户应返回 OCP 403"
+assert_contains "$ro_create" "CLUSTER_MANAGER" "403 报错应包含 CLUSTER_MANAGER 中文排查提示"
+
+test_warn="$(docker exec obx-lab-prod obx --non-interactive ocp test lab-ocp)"
+assert_contains "$test_warn" "TENANT_VIEWER" "ocp test 应展示管理凭证当前角色"
+assert_contains "$test_warn" "CLUSTER_MANAGER" "管理凭证缺少集群管理角色时 ocp test 应输出预警"
 
 # 测试 --clear-admin 清空管理凭证，再配回独立高权管理凭证（查询 ak_sk + 管理 basic 跨方式隔离）
 docker exec obx-lab-prod obx --non-interactive ocp edit lab-ocp --clear-admin >/dev/null
@@ -176,6 +181,8 @@ done
 test_dual="$(docker exec obx-lab-prod obx --non-interactive ocp test lab-ocp)"
 assert_contains "$test_dual" "查询凭证 [ak_sk:lab-ak]: 连通正常" "双凭证配置后查询凭证应连通"
 assert_contains "$test_dual" "管理凭证 [basic:admin]: 连通正常" "双凭证配置后管理凭证应连通"
+assert_contains "$test_dual" "CLUSTER_MANAGER" "高权管理凭证 ocp test 应识别并展示 CLUSTER_MANAGER 角色"
+assert_not_contains "$test_dual" "权限预警" "高权管理凭证不应输出权限预警"
 ocp_list_dual="$(docker exec obx-lab-prod obx --non-interactive ocp list)"
 assert_contains "$ocp_list_dual" "basic:admin" "ocp list 应展示独立管理凭证"
 pass "2.4 OCP 增量编辑、双凭证 test 与只读/管理严格隔离验证通过"
@@ -654,13 +661,13 @@ docker exec obx-lab-prod sh -c '
 docker exec obx-lab-prod rm -rf /tmp/vp_test
 pass "8.2 Vault 密码门禁 (错误拒绝 / prod 密钥轮换拦截 / --passphrase-stdin 解密) 验证通过"
 
-# 8.3 secret preset CRUD
+# 8.3 secret preset CRUD（含归属角色隔离）
 docker exec obx-lab-prod obpty --timeout 12s \
   --step "wait:输入预设" \
   --step "sendln:PresetPwd#777" \
   --step "wait:已加密存入" \
   --step "wait-exit:0" \
-  -- obx secret preset set monitor_default --desc "E2E预设测试"
+  -- obx secret preset set monitor_default --role monitor --desc "E2E预设测试"
 docker exec obx-lab-prod obpty --timeout 12s \
   --step "wait:输入预设" \
   --step "sendln:TempPwd#111" \
@@ -669,6 +676,7 @@ docker exec obx-lab-prod obpty --timeout 12s \
   -- obx secret preset set temp_preset --desc "将被删除"
 p_list1="$(docker exec obx-lab-prod obx --non-interactive secret preset list)"
 assert_contains "$p_list1" "monitor_default" "preset list 应包含新增的 monitor_default"
+assert_contains "$p_list1" "monitor" "preset list 应展示归属角色 monitor"
 assert_contains "$p_list1" "temp_preset" "preset list 应包含 temp_preset"
 docker exec obx-lab-prod obx --non-interactive secret preset delete temp_preset >/dev/null
 p_list2="$(docker exec obx-lab-prod obx --non-interactive secret preset list)"

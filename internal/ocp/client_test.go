@@ -255,3 +255,47 @@ func TestOCPProvisionAPIsAndPostSignature(t *testing.T) {
 		t.Fatalf("WaitTask failed: %+v err=%v", done, err)
 	}
 }
+
+func TestOCPProfileRolesAndCreateTenant403Hint(t *testing.T) {
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch {
+		case r.Method == http.MethodGet && r.URL.Path == "/api/v2/profiles/me":
+			_ = json.NewEncoder(w).Encode(map[string]any{
+				"successful": true,
+				"data": map[string]any{
+					"username": "op_user",
+					"roles": []map[string]any{
+						{"name": "TENANT_MANAGER"},
+						{"roleName": "OB_CLUSTER_VIEWER"},
+					},
+				},
+			})
+		case r.Method == http.MethodPost && r.URL.Path == "/api/v2/ob/clusters/10/tenants":
+			w.WriteHeader(http.StatusForbidden)
+			_, _ = w.Write([]byte(`{"successful":false,"status":403,"error":{"message":"Access Denied"}}`))
+		default:
+			w.WriteHeader(http.StatusNotFound)
+		}
+	}))
+	defer srv.Close()
+
+	cli := NewClient(srv.URL, AuthBasic, "op_user", "pwd", true)
+	ctx := context.Background()
+
+	prof, err := cli.GetMyProfile(ctx)
+	if err != nil {
+		t.Fatalf("GetMyProfile failed: %v", err)
+	}
+	roles := prof.RoleNames()
+	if len(roles) != 2 || HasClusterCreateRole(roles) {
+		t.Fatalf("expected TENANT_MANAGER+VIEWER without cluster create privilege, got %+v", roles)
+	}
+	if !HasClusterCreateRole([]string{"TENANT_MANAGER", "CLUSTER_MANAGER"}) || !HasClusterCreateRole([]string{"ROLE_ADMIN"}) {
+		t.Fatalf("expected CLUSTER_MANAGER and ROLE_ADMIN recognized as cluster create role")
+	}
+
+	_, err = cli.CreateTenant(ctx, 10, CreateTenantReq{Name: "t_403", Mode: "MYSQL", Charset: "utf8mb4", PrimaryZone: "zone1"})
+	if err == nil || !strings.Contains(err.Error(), "403") || !strings.Contains(err.Error(), "CLUSTER_MANAGER") {
+		t.Fatalf("expected 403 error with CLUSTER_MANAGER hint, got %v", err)
+	}
+}

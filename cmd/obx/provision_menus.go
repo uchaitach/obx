@@ -7,6 +7,7 @@ import (
 	"os"
 	"strings"
 	"text/tabwriter"
+	"time"
 
 	"obtool/internal/auth"
 	"obtool/internal/client"
@@ -41,6 +42,7 @@ func runProvisionHubMenu(ctx context.Context, cli *client.Client) error {
 
 		opts := []tui.Option{
 			{ID: "create", Label: "新建标准化租户 (OCP API 向导)", Detail: "拉取 OCP 规格/拓扑、双主 Zone 均衡推荐、自动建库建号刷基线与双交付单"},
+			{ID: "clone", Label: "克隆历史部署配置快速新建", Detail: "复用已有部署任务的模式/规格/字符集/运维角色/基线，改名即可发起"},
 			{ID: "resume", Label: "断点续跑未完成部署任务", Detail: resumeDetail},
 			{ID: "jobs", Label: "历史部署记录与重打交付单", Detail: fmt.Sprintf("共 %d 条部署记录，可重新打印安全/研发交付单", len(jobs))},
 			{ID: "roles", Label: "角色模板管理 (含按类预存密码绑定)", Detail: "工具内定制 admin/readonly/sync/monitor/archive 命名、权限与预存密码"},
@@ -58,6 +60,11 @@ func runProvisionHubMenu(ctx context.Context, cli *client.Client) error {
 		case "create":
 			if err := runProvisionWizard(ctx, cli, prof, ""); err != nil {
 				fmt.Fprintf(os.Stderr, "部署提示: %v\n", err)
+				pauseBeforeMenu()
+			}
+		case "clone":
+			if err := runProvisionCloneMenu(ctx, cli, prof); err != nil {
+				fmt.Fprintf(os.Stderr, "克隆提示: %v\n", err)
 				pauseBeforeMenu()
 			}
 		case "resume":
@@ -97,6 +104,7 @@ const (
 	pwStepLoadType
 	pwStepTenantName
 	pwStepSystemAlias
+	pwStepBizQuickMode
 	pwStepBizDBs
 	pwStepBizUsers
 	pwStepBizPwdStrategy
@@ -121,6 +129,7 @@ var provWizardOrder = []provWizardStep{
 	pwStepLoadType,
 	pwStepTenantName,
 	pwStepSystemAlias,
+	pwStepBizQuickMode,
 	pwStepBizDBs,
 	pwStepBizUsers,
 	pwStepBizPwdStrategy,
@@ -145,6 +154,7 @@ type provisionWizardState struct {
 	meta             *protocol.ProvisionMetaResp
 	existingTenants  map[string]string // lower(name) -> original name
 	req              protocol.ProvisionReq
+	bizConfigMode    string // quick_random | quick_same | custom
 	bizDBNames       []string
 	bizUsernames     []string
 	bizPwdStrategy   string
@@ -163,6 +173,7 @@ func newProvisionWizardState(prof *protocol.SessionProfile, preCluster string) *
 			Charset:     "utf8mb4",
 			Collation:   provision.DefaultCollation("mysql", "utf8mb4"),
 		},
+		bizConfigMode:  "quick_random",
 		bizPwdStrategy: "random",
 	}
 }
@@ -317,6 +328,29 @@ func (s *provisionWizardState) syncBizUsers() {
 	s.req.BizUsers = specs
 }
 
+func (s *provisionWizardState) applyBizQuickMode(mode string) {
+	s.bizConfigMode = mode
+	switch mode {
+	case "quick_same":
+		s.bizPwdStrategy = "same_as_username"
+	default:
+		s.bizConfigMode = "quick_random"
+		s.bizPwdStrategy = "random"
+	}
+	tname := strings.TrimSpace(s.req.TenantName)
+	if tname == "" {
+		return
+	}
+	if s.req.CompatMode == "mysql" {
+		s.bizDBNames = []string{tname}
+		s.bizUsernames = []string{tname}
+	} else {
+		s.bizDBNames = nil
+		s.bizUsernames = []string{strings.ToUpper(tname)}
+	}
+	s.syncBizUsers()
+}
+
 func (s *provisionWizardState) hasPromptOpsRoles() bool {
 	for _, ov := range s.req.RoleOverrides {
 		if ov.Enabled && ov.PasswordStrategy == "prompt" {
@@ -337,11 +371,13 @@ func (s *provisionWizardState) isStepApplicable(step provWizardStep) bool {
 	case pwStepLoadType:
 		return s.meta != nil && s.meta.SupportsLoadType
 	case pwStepBizDBs:
-		return s.req.CompatMode == "mysql"
+		return s.bizConfigMode == "custom" && s.req.CompatMode == "mysql"
+	case pwStepBizUsers, pwStepBizPwdStrategy:
+		return s.bizConfigMode == "custom"
 	case pwStepBizDBMapping:
-		return s.req.CompatMode == "mysql" && len(s.bizDBNames) > 1 && len(s.bizUsernames) > 1
+		return s.bizConfigMode == "custom" && s.req.CompatMode == "mysql" && len(s.bizDBNames) > 1 && len(s.bizUsernames) > 1
 	case pwStepBizPwdInput:
-		return s.bizPwdStrategy == "prompt" && len(s.req.BizUsers) > 0
+		return s.bizConfigMode == "custom" && s.bizPwdStrategy == "prompt" && len(s.req.BizUsers) > 0
 	case pwStepAdminPwdInput:
 		return s.adminChoiceID == "prompt"
 	case pwStepOpsPwdInput:
@@ -495,6 +531,215 @@ func formatSub(ctxInfo, tip string) string {
 	return ctxInfo + "\n" + tip
 }
 
+// filterPresetsForRole 仅返回属于指定角色或通用的预存密码，角色专属预设排在通用预设之前。
+func filterPresetsForRole(presets []protocol.SecretPresetInfo, roleKey, currentBound string) []protocol.SecretPresetInfo {
+	targetRole := strings.ToLower(strings.TrimSpace(roleKey))
+	var roleSpecific, generic, legacyBound []protocol.SecretPresetInfo
+	for _, p := range presets {
+		pr := strings.ToLower(strings.TrimSpace(p.RoleKey))
+		switch {
+		case targetRole != "" && pr == targetRole:
+			roleSpecific = append(roleSpecific, p)
+		case pr == "":
+			generic = append(generic, p)
+		case currentBound != "" && p.Name == currentBound:
+			legacyBound = append(legacyBound, p)
+		}
+	}
+	out := make([]protocol.SecretPresetInfo, 0, len(roleSpecific)+len(generic)+len(legacyBound))
+	out = append(out, roleSpecific...)
+	out = append(out, generic...)
+	out = append(out, legacyBound...)
+	return out
+}
+
+// computeClusterMinFreeResources 汇总各 Zone 剩余资源，返回单 Zone 最低可用 CPU/内存上限与摘要文本。
+func computeClusterMinFreeResources(zones []protocol.OCPZoneInfo) (hasStats bool, minCPU, minMemGB float64, summary string) {
+	var parts []string
+	for _, z := range zones {
+		if z.FreeCPU <= 0 && z.FreeMemGB <= 0 {
+			continue
+		}
+		if !hasStats {
+			hasStats = true
+			minCPU = z.FreeCPU
+			minMemGB = z.FreeMemGB
+		} else {
+			if z.FreeCPU < minCPU {
+				minCPU = z.FreeCPU
+			}
+			if z.FreeMemGB < minMemGB {
+				minMemGB = z.FreeMemGB
+			}
+		}
+		parts = append(parts, fmt.Sprintf("%s:余%.0fC/%.0fG", z.Name, z.FreeCPU, z.FreeMemGB))
+	}
+	return hasStats, minCPU, minMemGB, strings.Join(parts, " | ")
+}
+
+func applyClonedPlanToWizardState(st *provisionWizardState, plan *protocol.ProvisionPlanResp) {
+	if st == nil || plan == nil {
+		return
+	}
+	st.req.CompatMode = strings.ToLower(strings.TrimSpace(plan.CompatMode))
+	if st.req.CompatMode != "oracle" {
+		st.req.CompatMode = "mysql"
+	}
+	st.req.WorkloadType = strings.ToLower(strings.TrimSpace(plan.WorkloadType))
+	st.req.UnitSpecName = plan.UnitSpecName
+	st.req.Charset = firstNonEmptyStr(plan.Charset, "utf8mb4")
+	if st.req.CompatMode == "mysql" {
+		st.req.Collation = firstNonEmptyStr(plan.Collation, provision.DefaultCollation("mysql", st.req.Charset))
+	} else {
+		st.req.Collation = ""
+	}
+	if provision.SupportsLoadType(plan.OBVersion) {
+		if plan.OCPLoadType != "" {
+			st.req.OCPLoadType = plan.OCPLoadType
+			st.req.SkipLoadType = false
+		} else {
+			st.req.OCPLoadType = ""
+			st.req.SkipLoadType = true
+		}
+	}
+	if plan.BaselineName != "" {
+		st.req.BaselineName = plan.BaselineName
+		st.req.SkipBaseline = false
+	} else {
+		st.req.BaselineName = ""
+		st.req.SkipBaseline = true
+	}
+
+	// 若目标集群元数据已加载，验证规格与负载类型兼容性，PrimaryZone 采用推荐均衡值
+	if st.meta != nil {
+		unitValid := false
+		for _, u := range st.meta.UnitSpecs {
+			if u.Name == st.req.UnitSpecName {
+				unitValid = true
+				break
+			}
+		}
+		if !unitValid {
+			st.req.UnitSpecName = ""
+		}
+		if !st.meta.SupportsLoadType {
+			st.req.OCPLoadType = ""
+			st.req.SkipLoadType = false
+		}
+		if !store.IsVersionAtLeast44(st.meta.OBVersion) {
+			st.req.WorkloadType = ""
+		}
+		for _, pz := range st.meta.PrimaryZoneOptions {
+			if pz.Recommended {
+				st.req.PrimaryZone = pz.PrimaryZone
+				break
+			}
+		}
+		if st.req.PrimaryZone == "" && len(st.meta.PrimaryZoneOptions) > 0 {
+			st.req.PrimaryZone = st.meta.PrimaryZoneOptions[0].PrimaryZone
+		}
+	}
+
+	// 清空租户强绑定标识，强制为新租户命名与设定系统名
+	st.req.TenantName = ""
+	st.req.SystemAlias = ""
+	st.bizDBNames = nil
+	st.bizUsernames = nil
+	st.req.BizDatabases = nil
+	st.req.BizUsers = nil
+
+	// 反推业务密码策略、管理员策略与运维角色勾选（绝不继承明文密码）
+	bizStrat := "random"
+	enabledOps := make(map[string]protocol.ProvisionPlannedAccount)
+	for _, acc := range plan.Accounts {
+		switch acc.RoleType {
+		case "admin":
+			st.req.AdminPwdStrategy = firstNonEmptyStr(acc.PasswordStrategy, "random")
+			st.req.AdminPwdPreset = acc.PasswordPreset
+			st.req.AdminManualPwd = ""
+			switch st.req.AdminPwdStrategy {
+			case "vault_preset":
+				if acc.PasswordPreset != "" {
+					st.adminChoiceID = "preset:" + acc.PasswordPreset
+				}
+			case "prompt":
+				st.adminChoiceID = "prompt"
+			default:
+				st.adminChoiceID = "random"
+			}
+		case "biz":
+			if acc.PasswordStrategy != "" {
+				bizStrat = acc.PasswordStrategy
+			}
+		default:
+			enabledOps[acc.RoleType] = acc
+		}
+	}
+	if bizStrat == "same_as_username" && (st.prof == nil || st.prof.Env != "test") {
+		bizStrat = "random"
+	}
+	st.bizPwdStrategy = bizStrat
+	switch bizStrat {
+	case "same_as_username":
+		st.bizConfigMode = "quick_same"
+	case "prompt":
+		st.bizConfigMode = "custom"
+	default:
+		st.bizConfigMode = "quick_random"
+	}
+
+	if st.meta != nil {
+		var overrides []protocol.ProvisionRoleOverride
+		for _, rt := range st.meta.RoleTemplates {
+			if rt.RoleKey == "admin" {
+				continue
+			}
+			_, on := enabledOps[rt.RoleKey]
+			ov := protocol.ProvisionRoleOverride{
+				RoleKey:          rt.RoleKey,
+				Enabled:          on,
+				PasswordStrategy: rt.PasswordStrategy,
+				PasswordPreset:   rt.PasswordPreset,
+			}
+			overrides = append(overrides, ov)
+		}
+		st.req.RoleOverrides = overrides
+		st.hasRoleSelection = true
+	}
+}
+
+func runWithElapsedSpinner(label string, fn func() error) error {
+	if !isInteractiveTTY() || tui.IsShellMode() {
+		fmt.Fprintln(os.Stderr, label)
+		return fn()
+	}
+	done := make(chan struct{})
+	stopped := make(chan struct{})
+	start := time.Now()
+	frames := []string{"⠋", "⠙", "⠹", "⠸", "⠼", "⠴", "⠦", "⠧", "⠇", "⠏"}
+	go func() {
+		defer close(stopped)
+		ticker := time.NewTicker(120 * time.Millisecond)
+		defer ticker.Stop()
+		idx := 0
+		for {
+			elapsed := int(time.Since(start).Seconds())
+			fmt.Fprintf(os.Stderr, "\r\033[K%s %s (已耗时 %ds)", frames[idx%len(frames)], label, elapsed)
+			idx++
+			select {
+			case <-done:
+				fmt.Fprint(os.Stderr, "\r\033[K")
+				return
+			case <-ticker.C:
+			}
+		}
+	}()
+	err := fn()
+	close(done)
+	<-stopped
+	return err
+}
+
 // runProvisionWizard implements the fine-grained back-navigable 6-step wizard with Dry-Run field edits.
 func runProvisionWizard(ctx context.Context, cli *client.Client, prof *protocol.SessionProfile, preCluster string) error {
 	st := newProvisionWizardState(prof, preCluster)
@@ -509,8 +754,72 @@ func runProvisionWizard(ctx context.Context, cli *client.Client, prof *protocol.
 		}
 		st.applyClusterMeta(meta)
 	}
+	return runProvisionWizardLoop(ctx, cli, st, st.firstStep())
+}
 
-	step := st.firstStep()
+func runProvisionWizardWithClone(ctx context.Context, cli *client.Client, prof *protocol.SessionProfile, clonePlan *protocol.ProvisionPlanResp) error {
+	if clonePlan == nil {
+		return fmt.Errorf("所选历史任务缺少计划快照，无法克隆")
+	}
+	fmt.Fprintf(os.Stderr, "正在从 OCP 实时拉取集群 %s 的最新拓扑与 Unit 规格...\n", clonePlan.ClusterName)
+	meta, err := cli.GetProvisionMeta(ctx, clonePlan.ClusterName)
+	if err != nil {
+		return err
+	}
+	if !meta.OCPAdminConfigured {
+		return fmt.Errorf("OCP 数据源 %q 尚未配置独立的管理/建租户凭证，无法发起建租户（请先执行 obx ocp edit %s 或在 obx ocp 编辑菜单配置管理凭证）", meta.OCPSourceName, meta.OCPSourceName)
+	}
+	st := newProvisionWizardState(prof, "")
+	st.applyClusterMeta(meta)
+	applyClonedPlanToWizardState(st, clonePlan)
+	fmt.Fprintf(os.Stderr, "✓ 已克隆模板配置 [%s | %s | 规格:%s | 字符集:%s]，请输入新租户名（按 Esc 可逐级回退微调前置配置）\n",
+		clonePlan.ClusterName, strings.ToUpper(st.req.CompatMode), firstNonEmptyStr(st.req.UnitSpecName, "待重选"), st.req.Charset)
+	startStep := pwStepTenantName
+	if st.req.UnitSpecName == "" {
+		startStep = pwStepUnitSpec
+	}
+	return runProvisionWizardLoop(ctx, cli, st, startStep)
+}
+
+func runProvisionCloneMenu(ctx context.Context, cli *client.Client, prof *protocol.SessionProfile) error {
+	jobs, err := cli.ListProvisionJobs(ctx, 30)
+	if err != nil {
+		return err
+	}
+	var opts []tui.Option
+	jobMap := make(map[string]protocol.ProvisionJobInfo, len(jobs))
+	for _, j := range jobs {
+		if j.Plan == nil {
+			continue
+		}
+		jobMap[j.ID] = j
+		opts = append(opts, tui.Option{
+			ID: j.ID,
+			Columns: []string{
+				j.ClusterName + "/" + j.TenantName,
+				j.CompatMode + "/" + firstNonEmptyStr(strings.ToUpper(j.WorkloadType), "-"),
+				j.Plan.UnitSpecName,
+				j.Plan.Charset,
+				firstNonEmptyStr(j.Plan.BaselineName, "(无基线)"),
+				j.CreatedAt.Format("01-02 15:04"),
+			},
+			SearchText: j.ClusterName + " " + j.TenantName + " " + j.SystemAlias + " " + j.Plan.UnitSpecName,
+		})
+	}
+	if len(opts) == 0 {
+		fmt.Println("暂无可用于克隆的历史标准化部署记录。")
+		pauseBeforeMenu()
+		return nil
+	}
+	sel, err := tui.SelectTable("克隆历史部署配置 — 选择参考任务", "复用模式、规格、字符集、运维角色与基线，按 Esc 返回", []string{"集群/租户", "模式/场景", "规格", "字符集", "基线", "时间"}, opts, len(opts) > 5)
+	if err != nil || sel == nil {
+		return err
+	}
+	return runProvisionWizardWithClone(ctx, cli, prof, jobMap[sel.ID].Plan)
+}
+
+func runProvisionWizardLoop(ctx context.Context, cli *client.Client, st *provisionWizardState, startStep provWizardStep) error {
+	step := startStep
 	for {
 		if step == pwStepDryRun {
 			backStep, done, err := runProvisionDryRunLoop(ctx, cli, st)
@@ -615,28 +924,63 @@ func runProvisionWizardStep(ctx context.Context, cli *client.Client, st *provisi
 		return true, nil
 
 	case pwStepUnitSpec:
+		hasStats, minCPU, minMemGB, zoneSummary := computeClusterMinFreeResources(st.meta.Zones)
+		headers := []string{"规格名", "CPU", "内存"}
+		subTip := "直接输入关键字模糊过滤（如 4C16G），Esc 返回上一步"
+		if hasStats {
+			headers = []string{"规格名", "CPU", "内存", "余量评估"}
+			subTip = fmt.Sprintf("各Zone剩余: %s（Esc 返回上一步）", zoneSummary)
+		}
+		specMap := make(map[string]protocol.OCPUnitSpecInfo, len(st.meta.UnitSpecs))
 		var specOpts []tui.Option
 		for _, sp := range st.meta.UnitSpecs {
+			specMap[sp.Name] = sp
+			cols := []string{
+				sp.Name,
+				fmt.Sprintf("%.0f~%.0f C", sp.MinCPU, sp.MaxCPU),
+				fmt.Sprintf("%.0f~%.0f GB", sp.MinMemGB, sp.MaxMemGB),
+			}
+			searchTxt := fmt.Sprintf("%s %.0fC %.0fG", sp.Name, sp.MaxCPU, sp.MaxMemGB)
+			if hasStats {
+				fitStatus := "✓ 充足"
+				if sp.MaxCPU > minCPU || sp.MaxMemGB > minMemGB {
+					fitStatus = "⚠ 超出单Zone余量"
+				}
+				cols = append(cols, fitStatus)
+				searchTxt += " " + fitStatus
+			}
 			specOpts = append(specOpts, tui.Option{
-				ID:    sp.Name,
-				Label: sp.Name,
-				Columns: []string{
-					sp.Name,
-					fmt.Sprintf("%.0f~%.0f C", sp.MinCPU, sp.MaxCPU),
-					fmt.Sprintf("%.0f~%.0f GB", sp.MinMemGB, sp.MaxMemGB),
-				},
-				SearchText: fmt.Sprintf("%s %.0fC %.0fG", sp.Name, sp.MaxCPU, sp.MaxMemGB),
+				ID:         sp.Name,
+				Label:      sp.Name,
+				Columns:    cols,
+				SearchText: searchTxt,
 			})
 		}
 		if len(specOpts) == 0 {
 			return false, fmt.Errorf("OCP 未返回可用 Unit 规格")
 		}
-		specSel, err := tui.SelectTableDefault("[3/6] 选择 OCP Unit 规格 (Unit 数量默认=1)", formatSub(st.breadcrumb(), "直接输入关键字模糊过滤（如 4C16G），Esc 返回上一步"), []string{"规格名", "CPU", "内存"}, specOpts, true, st.req.UnitSpecName)
-		if err != nil || specSel == nil {
-			return false, err
+		for {
+			specSel, err := tui.SelectTableDefault("[3/6] 选择 OCP Unit 规格 (Unit 数量默认=1)", formatSub(st.breadcrumb(), subTip), headers, specOpts, true, st.req.UnitSpecName)
+			if err != nil || specSel == nil {
+				return false, err
+			}
+			picked := specMap[specSel.ID]
+			if hasStats && (picked.MaxCPU > minCPU || picked.MaxMemGB > minMemGB) {
+				yes, confCancelled, cerr := askConfirm(
+					fmt.Sprintf("规格 %s (%.0fC/%.0fG) 超出当前单 Zone 最低余量 (%.0fC/%.0fG)", picked.Name, picked.MaxCPU, picked.MaxMemGB, minCPU, minMemGB),
+					"OCP 建租户可能因资源不足失败；是否仍坚持使用该规格?",
+					false,
+				)
+				if cerr != nil {
+					return false, cerr
+				}
+				if confCancelled || !yes {
+					continue
+				}
+			}
+			st.req.UnitSpecName = specSel.ID
+			return true, nil
 		}
-		st.req.UnitSpecName = specSel.ID
-		return true, nil
 
 	case pwStepPrimaryZone:
 		var pzOpts []tui.Option
@@ -805,21 +1149,139 @@ func runProvisionWizardStep(ctx context.Context, cli *client.Client, st *provisi
 				st.req.SystemAlias = tname
 			}
 		}
+		if st.bizConfigMode == "quick_random" || st.bizConfigMode == "quick_same" {
+			st.applyBizQuickMode(st.bizConfigMode)
+		}
 		return true, nil
 
 	case pwStepSystemAlias:
-		defAlias := st.req.SystemAlias
-		if defAlias == "" {
-			defAlias = st.req.TenantName
+		const (
+			aliasSameID   = "__same_as_tenant__"
+			aliasCustomID = "__custom__"
+		)
+		for {
+			opts := []tui.Option{
+				{
+					ID:     aliasSameID,
+					Label:  fmt.Sprintf("沿用租户名 (%s) [推荐快捷]", st.req.TenantName),
+					Detail: "免手输，直接作为别名及安全交付单系统名",
+				},
+			}
+			customDetail := "手动输入新的中文或英文业务系统名"
+			inKnown := false
+			for _, a := range st.meta.KnownSystemAliases {
+				if a == st.req.SystemAlias {
+					inKnown = true
+				}
+			}
+			if st.req.SystemAlias != "" && st.req.SystemAlias != st.req.TenantName && !inKnown {
+				customDetail = fmt.Sprintf("当前自定义值: %s", st.req.SystemAlias)
+			}
+			opts = append(opts, tui.Option{
+				ID:     aliasCustomID,
+				Label:  "✎ 手动输入新业务系统名",
+				Detail: customDetail,
+			})
+			for _, a := range st.meta.KnownSystemAliases {
+				if a == "" || a == st.req.TenantName {
+					continue
+				}
+				opts = append(opts, tui.Option{
+					ID:         a,
+					Label:      a,
+					Detail:     "历史已登记业务系统名（可直接输入关键字筛选）",
+					SearchText: a,
+				})
+			}
+
+			defAliasID := aliasSameID
+			if st.req.SystemAlias != "" && st.req.SystemAlias != st.req.TenantName {
+				if inKnown {
+					defAliasID = st.req.SystemAlias
+				} else {
+					defAliasID = aliasCustomID
+				}
+			}
+			sel, err := tui.SelectOneDefault("[4/6] 选择或输入业务系统名称", formatSub(st.breadcrumb(), "存入别名并用于安全交付单，支持关键字筛选历史系统（Esc 返回上一步）"), opts, len(opts) > 2, defAliasID)
+			if err != nil || sel == nil {
+				return false, err
+			}
+			switch sel.ID {
+			case aliasSameID:
+				st.req.SystemAlias = st.req.TenantName
+				return true, nil
+			case aliasCustomID:
+				initAlias := st.req.SystemAlias
+				if initAlias == st.req.TenantName {
+					initAlias = ""
+				}
+				alias, cancelled, ierr := askInput("[4/6] 输入业务系统名称", formatSub(st.breadcrumb(), "存入别名并用于给安全部门的交付单（Esc 返回选择列表）"), "例如: 支付核心系统", initAlias, validateNonEmpty("业务系统名称"))
+				if ierr != nil {
+					return false, ierr
+				}
+				if cancelled {
+					continue
+				}
+				st.req.SystemAlias = alias
+				return true, nil
+			default:
+				st.req.SystemAlias = sel.ID
+				return true, nil
+			}
 		}
-		alias, cancelled, err := askInput("[4/6] 输入业务系统名称", formatSub(st.breadcrumb(), "存入别名并用于给安全部门的交付单（Esc 返回上一步）"), "例如: 支付核心系统", defAlias, nil)
-		if err != nil || cancelled {
+
+	case pwStepBizQuickMode:
+		tUser := st.req.TenantName
+		if st.req.CompatMode == "oracle" {
+			tUser = strings.ToUpper(st.req.TenantName)
+		}
+		var quickOpts []tui.Option
+		if st.req.CompatMode == "mysql" {
+			quickOpts = append(quickOpts, tui.Option{
+				ID:     "quick_random",
+				Label:  fmt.Sprintf("标准 1:1 快捷配置: 同名库(%s) + 同名用户(%s) + 18位强随机密码", st.req.TenantName, tUser),
+				Detail: "免去逐项输入，自动赋读写权限 + 全租户只读 SELECT ON *.*",
+			})
+		} else {
+			quickOpts = append(quickOpts, tui.Option{
+				ID:     "quick_random",
+				Label:  fmt.Sprintf("标准 1:1 快捷配置: 同名用户/Schema(%s) + 18位强随机密码", tUser),
+				Detail: "免去逐项输入，自动授予常用开发权限 + 全租户只读",
+			})
+		}
+		if st.prof != nil && st.prof.Env == "test" {
+			if st.req.CompatMode == "mysql" {
+				quickOpts = append(quickOpts, tui.Option{
+					ID:     "quick_same",
+					Label:  fmt.Sprintf("测试 1:1 快捷配置: 同名库(%s) + 同名用户(%s) + 与用户名同名密码 (仅测试)", st.req.TenantName, tUser),
+					Detail: "仅 test 环境可用，账号密码均等于 " + tUser,
+				})
+			} else {
+				quickOpts = append(quickOpts, tui.Option{
+					ID:     "quick_same",
+					Label:  fmt.Sprintf("测试 1:1 快捷配置: 同名用户(%s) + 与用户名同名密码 (仅测试)", tUser),
+					Detail: "仅 test 环境可用，账号密码均等于 " + tUser,
+				})
+			}
+		}
+		quickOpts = append(quickOpts, tui.Option{
+			ID:     "custom",
+			Label:  "✎ 自定义业务库 / 业务用户 / 密码策略",
+			Detail: "支持多库、多用户、库级权限勾选及手动输入业务密码",
+		})
+		defMode := firstNonEmptyStr(st.bizConfigMode, "quick_random")
+		if defMode == "quick_same" && (st.prof == nil || st.prof.Env != "test") {
+			defMode = "quick_random"
+		}
+		qSel, err := tui.SelectOneDefault("[4/6] 选择业务库与业务账号配置方式", formatSub(st.breadcrumb(), "常规 1:1 业务可直接回车跳过多步输入（Esc 返回上一步）"), quickOpts, false, defMode)
+		if err != nil || qSel == nil {
 			return false, err
 		}
-		if strings.TrimSpace(alias) == "" {
-			alias = st.req.TenantName
+		if qSel.ID == "custom" {
+			st.bizConfigMode = "custom"
+			return true, nil
 		}
-		st.req.SystemAlias = alias
+		st.applyBizQuickMode(qSel.ID)
 		return true, nil
 
 	case pwStepBizDBs:
@@ -949,10 +1411,6 @@ func runProvisionWizardStep(ctx context.Context, cli *client.Client, st *provisi
 		return true, nil
 
 	case pwStepAdminPwdStrategy:
-		presetSet := make(map[string]bool, len(st.meta.Presets))
-		for _, p := range st.meta.Presets {
-			presetSet[p.Name] = true
-		}
 		var adminTpl protocol.RoleTemplateInfo
 		for _, rt := range st.meta.RoleTemplates {
 			if rt.RoleKey == "admin" {
@@ -960,22 +1418,31 @@ func runProvisionWizardStep(ctx context.Context, cli *client.Client, st *provisi
 				break
 			}
 		}
+		adminPresets := filterPresetsForRole(st.meta.Presets, "admin", adminTpl.PasswordPreset)
+		adminPresetSet := make(map[string]bool, len(adminPresets))
+		for _, p := range adminPresets {
+			adminPresetSet[p.Name] = true
+		}
 		var adminOpts []tui.Option
-		if adminTpl.PasswordPreset != "" && presetSet[adminTpl.PasswordPreset] {
+		if adminTpl.PasswordPreset != "" && adminPresetSet[adminTpl.PasswordPreset] {
 			adminOpts = append(adminOpts, tui.Option{
 				ID:     "preset:" + adminTpl.PasswordPreset,
 				Label:  fmt.Sprintf("使用预存固定管理员密码 (%s) [免手输]", adminTpl.PasswordPreset),
-				Detail: "从 Vault 自动读取统一管理员密码",
+				Detail: "从 Vault 自动读取统一管理员密码（已按 admin 角色隔离过滤）",
 			})
 		}
-		for _, p := range st.meta.Presets {
+		for _, p := range adminPresets {
 			if p.Name == adminTpl.PasswordPreset {
 				continue
+			}
+			roleTag := "通用"
+			if p.RoleKey != "" {
+				roleTag = p.RoleKey
 			}
 			adminOpts = append(adminOpts, tui.Option{
 				ID:     "preset:" + p.Name,
 				Label:  fmt.Sprintf("使用预存密码: %s", p.Name),
-				Detail: p.Description,
+				Detail: firstNonEmptyStr(p.Description, roleTag+" 预设密码"),
 			})
 		}
 		adminOpts = append(adminOpts,
@@ -1263,9 +1730,17 @@ func runProvisionDryRunLoop(ctx context.Context, cli *client.Client, st *provisi
 				continue
 			}
 			st.req.Verbose = act.ID == "exec_verbose"
-			fmt.Fprintf(os.Stderr, "\n⏳ [阶段 1/2] 正在通过 OCP 创建租户 %s/%s（并等待任务就绪与路由探活）...\n", st.req.ClusterName, st.req.TenantName)
 			resp, execErr := callWithVaultGuard(ctx, "标准化创建租户 "+st.req.ClusterName+"/"+st.req.TenantName, func(gctx context.Context) (*protocol.ProvisionExecResp, error) {
-				return cli.ExecuteProvision(gctx, st.req)
+				var out *protocol.ProvisionExecResp
+				sErr := runWithElapsedSpinner(
+					fmt.Sprintf("正在通过 OCP 创建租户 %s/%s 并执行初始化", st.req.ClusterName, st.req.TenantName),
+					func() error {
+						var callErr error
+						out, callErr = cli.ExecuteProvision(gctx, st.req)
+						return callErr
+					},
+				)
+				return out, sErr
 			})
 			if execErr != nil {
 				fmt.Fprintf(os.Stderr, "\n✗ 部署未完全成功: %v\n", execErr)
@@ -1368,10 +1843,7 @@ func runProvisionSingleFieldEdit(ctx context.Context, cli *client.Client, st *pr
 		case "tenant_identity":
 			seq = []provWizardStep{pwStepTenantName, pwStepSystemAlias}
 		case "biz_accounts":
-			if st.req.CompatMode == "mysql" {
-				seq = append(seq, pwStepBizDBs)
-			}
-			seq = append(seq, pwStepBizUsers, pwStepBizPwdStrategy)
+			seq = []provWizardStep{pwStepBizQuickMode}
 		case "admin_pwd":
 			seq = []provWizardStep{pwStepAdminPwdStrategy}
 		case "ops_roles":
@@ -1389,13 +1861,19 @@ func runProvisionSingleFieldEdit(ctx context.Context, cli *client.Client, st *pr
 		}
 		// 若切模式或改业务用户/角色后触发条件子步，顺带补齐
 		var follow []provWizardStep
-		if st.req.CompatMode == "mysql" && len(st.bizDBNames) == 0 {
+		if sel.ID == "biz_accounts" && st.bizConfigMode == "custom" {
+			if st.req.CompatMode == "mysql" {
+				follow = append(follow, pwStepBizDBs)
+			}
+			follow = append(follow, pwStepBizUsers, pwStepBizPwdStrategy)
+		}
+		if st.req.CompatMode == "mysql" && st.bizConfigMode == "custom" && len(st.bizDBNames) == 0 {
 			follow = append(follow, pwStepBizDBs)
 		}
-		if st.req.CompatMode == "mysql" && len(st.bizDBNames) > 1 && len(st.bizUsernames) > 1 && sel.ID == "biz_accounts" {
+		if st.req.CompatMode == "mysql" && st.bizConfigMode == "custom" && len(st.bizDBNames) > 1 && len(st.bizUsernames) > 1 && sel.ID == "biz_accounts" {
 			follow = append(follow, pwStepBizDBMapping)
 		}
-		if sel.ID == "biz_accounts" && st.bizPwdStrategy == "prompt" {
+		if sel.ID == "biz_accounts" && st.bizConfigMode == "custom" && st.bizPwdStrategy == "prompt" {
 			follow = append(follow, pwStepBizPwdInput)
 		}
 		if sel.ID == "admin_pwd" && st.adminChoiceID == "prompt" {
@@ -1670,6 +2148,13 @@ func runProvisionJobsHistoryMenu(ctx context.Context, cli *client.Client, prof *
 			Detail: "纯文本可复制（安全单仅含业务用户；研发单不含业务密码）",
 		})
 	}
+	if selectedJob.Plan != nil {
+		actOpts = append(actOpts, tui.Option{
+			ID:     "clone",
+			Label:  "以此任务配置为模板克隆新建租户",
+			Detail: "复用模式、规格、字符集、运维角色与基线（仅重填租户名，不复用业务密码）",
+		})
+	}
 	if selectedJob.CanResume {
 		actOpts = append(actOpts, tui.Option{
 			ID:     "resume",
@@ -1703,6 +2188,8 @@ func runProvisionJobsHistoryMenu(ctx context.Context, cli *client.Client, prof *
 		return err
 	}
 	switch act.ID {
+	case "clone":
+		return runProvisionWizardWithClone(ctx, cli, prof, selectedJob.Plan)
 	case "handoff":
 		ho, err := callWithVaultGuard(ctx, "重打任务 "+sel.ID+" 双交付单", func(gctx context.Context) (*protocol.ProvisionHandoffResp, error) {
 			pass, _ := client.VaultPassphraseFromContext(gctx)
@@ -1824,16 +2311,27 @@ func runRoleTemplateManagerMenu(ctx context.Context, cli *client.Client) error {
 			}
 			cur.UsernamePattern = pat
 		case "password":
+			rolePresets := filterPresetsForRole(presets, cur.RoleKey, cur.PasswordPreset)
 			var pOpts []tui.Option
-			for _, p := range presets {
-				pOpts = append(pOpts, tui.Option{ID: "preset:" + p.Name, Label: "绑定预存固定密码: " + p.Name, Detail: p.Description})
+			for _, p := range rolePresets {
+				roleTag := "通用"
+				if p.RoleKey != "" {
+					roleTag = p.RoleKey
+				}
+				detail := p.Description
+				if detail == "" {
+					detail = roleTag + " 预存密码"
+				} else {
+					detail = fmt.Sprintf("[%s] %s", roleTag, detail)
+				}
+				pOpts = append(pOpts, tui.Option{ID: "preset:" + p.Name, Label: "绑定预存固定密码: " + p.Name, Detail: detail})
 			}
 			pOpts = append(pOpts,
-				tui.Option{ID: "new_preset", Label: "[+ 新建并绑定预存固定密码]", Detail: "立即加密存入 Vault 并绑定到该角色"},
+				tui.Option{ID: "new_preset", Label: "[+ 新建并绑定预存固定密码]", Detail: fmt.Sprintf("立即加密存入 Vault 并自动归属为 %s 角色", cur.RoleKey)},
 				tui.Option{ID: "random", Label: "自动生成强随机密码 (random)", Detail: "一户一密"},
 				tui.Option{ID: "prompt", Label: "建租户时手动输入 (prompt)", Detail: "每次掩码输入"},
 			)
-			ps, err := tui.SelectOne("选择角色 "+cur.RoleKey+" 的密码策略", "", pOpts, false)
+			ps, err := tui.SelectOne("选择角色 "+cur.RoleKey+" 的密码策略", "已按当前角色过滤预存密码（Esc 返回）", pOpts, false)
 			if err != nil || ps == nil {
 				continue
 			}
@@ -1847,12 +2345,14 @@ func runRoleTemplateManagerMenu(ctx context.Context, cli *client.Client) error {
 				if derr != nil || cancelled {
 					continue
 				}
-				pwd, cancelled, werr := askPassword("输入预存密码", "必填；按 Esc 取消")
+				pwd, cancelled, werr := askPasswordValidated("输入预存密码", "必填；按 Esc 取消", validateNonEmpty("预存密码"))
 				if werr != nil || cancelled || pwd == "" {
 					continue
 				}
 				if err := execWithVaultGuard(ctx, "保存预设密码 "+pname, func(gctx context.Context) error {
-					return cli.SetPreset(gctx, protocol.SecretPresetReq{Name: pname, Description: pdesc, Password: pwd})
+					return cli.SetPreset(gctx, protocol.SecretPresetReq{
+						Name: pname, RoleKey: cur.RoleKey, RoleKeySet: true, Description: pdesc, Password: pwd,
+					})
 				}); err != nil {
 					fmt.Fprintf(os.Stderr, "保存预存密码失败: %v\n", err)
 					pauseBeforeMenu()

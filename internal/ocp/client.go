@@ -10,6 +10,7 @@ import (
 	"encoding/base64"
 	"encoding/hex"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"io"
 	"net/http"
@@ -171,8 +172,52 @@ type TaskInstance struct {
 	Description string `json:"description,omitempty"`
 }
 
+type UserRole struct {
+	Name     string `json:"name"`
+	RoleName string `json:"roleName"`
+}
+
+type UserProfile struct {
+	Username string     `json:"username"`
+	Name     string     `json:"name"`
+	Roles    []UserRole `json:"roles"`
+}
+
+func (p *UserProfile) RoleNames() []string {
+	if p == nil {
+		return nil
+	}
+	seen := make(map[string]bool, len(p.Roles))
+	var out []string
+	for _, r := range p.Roles {
+		name := strings.TrimSpace(r.Name)
+		if name == "" {
+			name = strings.TrimSpace(r.RoleName)
+		}
+		if name != "" && !seen[name] {
+			seen[name] = true
+			out = append(out, name)
+		}
+	}
+	return out
+}
+
+// HasClusterCreateRole reports whether the OCP role list includes cluster-level tenant creation privileges.
+func HasClusterCreateRole(roles []string) bool {
+	for _, r := range roles {
+		norm := strings.ToUpper(strings.TrimSpace(r))
+		norm = strings.TrimPrefix(norm, "ROLE_")
+		switch norm {
+		case "ADMIN", "SUPER_ADMIN", "SYSADMIN", "CLUSTER_MANAGER", "OB_MANAGER", "OB_CLUSTER_MANAGER":
+			return true
+		}
+	}
+	return false
+}
+
 type apiEnvelope[T any] struct {
 	Successful bool   `json:"successful"`
+	Success    bool   `json:"success"`
 	Status     int    `json:"status"`
 	Data       T      `json:"data"`
 	Error      *struct {
@@ -292,7 +337,10 @@ func (c *Client) doRequest(ctx context.Context, method, pathWithQuery string, bo
 		}
 
 		if resp.StatusCode >= 400 {
-			return fmt.Errorf("OCP HTTP %d: %s", resp.StatusCode, strings.TrimSpace(string(raw)))
+			return &HTTPError{
+				StatusCode: resp.StatusCode,
+				Body:       strings.TrimSpace(string(raw)),
+			}
 		}
 		if out != nil {
 			if err := json.Unmarshal(raw, out); err != nil {
@@ -302,6 +350,16 @@ func (c *Client) doRequest(ctx context.Context, method, pathWithQuery string, bo
 		return nil
 	}
 	return lastErr
+}
+
+// HTTPError captures an HTTP >= 400 response returned by OCP.
+type HTTPError struct {
+	StatusCode int
+	Body       string
+}
+
+func (e *HTTPError) Error() string {
+	return fmt.Sprintf("OCP HTTP %d: %s", e.StatusCode, e.Body)
 }
 
 func (c *Client) ListClusters(ctx context.Context) ([]ClusterItem, error) {
@@ -470,6 +528,17 @@ func (c *Client) ListUnitSpecs(ctx context.Context) ([]protocol.OCPUnitSpecInfo,
 	return out, nil
 }
 
+func (c *Client) GetMyProfile(ctx context.Context) (*UserProfile, error) {
+	var env apiEnvelope[UserProfile]
+	if err := c.doRequest(ctx, http.MethodGet, "/api/v2/profiles/me", nil, &env); err != nil {
+		return nil, err
+	}
+	if !env.Successful && !env.Success && env.Error != nil {
+		return nil, fmt.Errorf("OCP error %d: %s", env.Error.Code, env.Error.Message)
+	}
+	return &env.Data, nil
+}
+
 func (c *Client) CreateTenant(ctx context.Context, ocpClusterID int64, req CreateTenantReq) (*TaskInstance, error) {
 	body, err := json.Marshal(req)
 	if err != nil {
@@ -478,6 +547,10 @@ func (c *Client) CreateTenant(ctx context.Context, ocpClusterID int64, req Creat
 	path := fmt.Sprintf("/api/v2/ob/clusters/%d/tenants", ocpClusterID)
 	var env apiEnvelope[TaskInstance]
 	if err := c.doRequest(ctx, http.MethodPost, path, body, &env); err != nil {
+		var httpErr *HTTPError
+		if errors.As(err, &httpErr) && httpErr.StatusCode == http.StatusForbidden {
+			return nil, fmt.Errorf("%w — 权限提示: OCP 创建租户属于集群级变更操作，仅具备 TENANT_MANAGER + VIEWER 角色通常权限不足；请在 OCP 为当前管理凭证补充 CLUSTER_MANAGER 角色（或含目标集群新建租户权限的自定义角色），并确认已授权该目标集群资源范围", err)
+		}
 		return nil, err
 	}
 	if !env.Successful && env.Error != nil {

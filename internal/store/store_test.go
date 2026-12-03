@@ -757,3 +757,87 @@ func TestProbePoolsMigration5RolesAndRotate(t *testing.T) {
 		}
 	}
 }
+
+func TestMigrateSecretPresetsRoleKeyAndKnownAliases(t *testing.T) {
+	dir := t.TempDir()
+	dbPath := filepath.Join(dir, "legacy_presets.db")
+
+	// 1. 模拟旧版无 role_key 列的 secret_presets 与 role_templates
+	rawDB, err := sql.Open("sqlite", dbPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	legacySQL := `
+	CREATE TABLE meta_kv (k TEXT PRIMARY KEY, v TEXT NOT NULL, updated_at DATETIME NOT NULL DEFAULT CURRENT_TIMESTAMP);
+	CREATE TABLE secret_presets (
+		name TEXT PRIMARY KEY, description TEXT NOT NULL DEFAULT '',
+		pwd_ciphertext BLOB NOT NULL, pwd_nonce BLOB NOT NULL,
+		updated_at DATETIME NOT NULL DEFAULT CURRENT_TIMESTAMP
+	);
+	CREATE TABLE role_templates (
+		role_key TEXT PRIMARY KEY, display_name TEXT NOT NULL, enabled_default INTEGER NOT NULL DEFAULT 1,
+		username_pattern TEXT NOT NULL, password_strategy TEXT NOT NULL, password_preset TEXT NOT NULL DEFAULT '',
+		mysql_spec_json TEXT NOT NULL DEFAULT '{}', oracle_spec_json TEXT NOT NULL DEFAULT '{}',
+		description TEXT NOT NULL DEFAULT '', updated_at DATETIME NOT NULL DEFAULT CURRENT_TIMESTAMP
+	);
+	INSERT INTO role_templates (role_key, display_name, username_pattern, password_strategy, password_preset)
+	VALUES ('sync', '同步', 'sync_{tenant}', 'vault_preset', 'custom_oms_pwd');
+	INSERT INTO secret_presets (name, description, pwd_ciphertext, pwd_nonce) VALUES
+		('custom_oms_pwd', 'OMS绑定', X'01', X'02'),
+		('admin_default', '管理员', X'01', X'02'),
+		('ro_shared', '只读', X'01', X'02'),
+		('shared_common', '通用', X'01', X'02');
+	`
+	if _, err := rawDB.Exec(legacySQL); err != nil {
+		t.Fatal(err)
+	}
+	_ = rawDB.Close()
+
+	// 2. Open 触发一次迁移并智能回填 role_key
+	st, err := Open(dbPath)
+	if err != nil {
+		t.Fatalf("Open legacy presets db failed: %v", err)
+	}
+	list, err := st.ListSecretPresets()
+	if err != nil {
+		t.Fatal(err)
+	}
+	roleByName := make(map[string]string, len(list))
+	for _, p := range list {
+		roleByName[p.Name] = p.RoleKey
+	}
+	if roleByName["custom_oms_pwd"] != "sync" || roleByName["admin_default"] != "admin" || roleByName["ro_shared"] != "readonly" || roleByName["shared_common"] != "" {
+		t.Fatalf("unexpected backfilled roles: %+v", roleByName)
+	}
+
+	// 手工把 admin_default 改为通用("")，再次打开不应被迁移脚本覆盖复活
+	if err := st.UpdateSecretPresetMeta("admin_default", "", "改为通用"); err != nil {
+		t.Fatalf("UpdateSecretPresetMeta failed: %v", err)
+	}
+	_ = st.Close()
+
+	st2, err := Open(dbPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer st2.Close()
+	info, err := st2.GetSecretPresetInfo("admin_default")
+	if err != nil || info == nil || info.RoleKey != "" || info.Description != "改为通用" {
+		t.Fatalf("expected user-modified role_key preserved across reopen, got %+v err=%v", info, err)
+	}
+
+	// 3. ListKnownSystemAliases 应合并 tenants.alias 与 provision_jobs.system_alias 并去重过滤 [SYS
+	cid, _ := st2.UpsertCluster(ClusterRecord{ClusterName: "cl1", SourceType: "direct", OBVersion: "4.3.5.0"})
+	_, _ = st2.UpsertTenant(TenantRecord{ClusterID: cid, TenantName: "sys", CompatMode: "mysql", Alias: "[SYS 系统租户]"})
+	_, _ = st2.UpsertTenant(TenantRecord{ClusterID: cid, TenantName: "t_pay", CompatMode: "mysql", Alias: "支付核心系统"})
+	_ = st2.CreateProvisionJob(ProvisionJobRecord{ID: "j1", ClusterName: "cl1", TenantName: "t_ord", SystemAlias: "订单中心", CompatMode: "mysql", Stage: "completed", PlanJSON: "{}"})
+	_ = st2.CreateProvisionJob(ProvisionJobRecord{ID: "j2", ClusterName: "cl1", TenantName: "t_pay2", SystemAlias: "支付核心系统", CompatMode: "mysql", Stage: "completed", PlanJSON: "{}"})
+
+	aliases, err := st2.ListKnownSystemAliases()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(aliases) != 2 || aliases[0] != "支付核心系统" || aliases[1] != "订单中心" {
+		t.Fatalf("unexpected known aliases: %+v", aliases)
+	}
+}
