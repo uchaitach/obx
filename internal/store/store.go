@@ -25,6 +25,7 @@ const (
 	metaKeyMigrationOCPAdminCredsV1      = "schema_migration_ocp_admin_creds_v1"
 	metaKeyMigrationProbePoolsV2         = "schema_migration_probe_pools_v2"
 	metaKeyMigrationSecretPresetsRoleKeyV1 = "schema_migration_secret_presets_role_key_v1"
+	metaKeyMigrationOracleSQLAuditV1       = "schema_migration_oracle_sql_audit_v1"
 	metaKeySeedRoleTemplatesV1             = "seed_role_templates_v1"
 	metaKeySeedBaselinesV1                 = "seed_baseline_profiles_v1"
 )

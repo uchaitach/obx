@@ -51,7 +51,147 @@ func (s *Store) seedProvisionDefaults() error {
 			return err
 		}
 	}
+
+	if _, ok, err := s.GetMeta(metaKeyMigrationOracleSQLAuditV1); err != nil {
+		return err
+	} else if !ok {
+		if err := s.migrateOracleAndSQLAuditV1(); err != nil {
+			return fmt.Errorf("migrate oracle & sql_audit v1: %w", err)
+		}
+		if err := s.SetMeta(metaKeyMigrationOracleSQLAuditV1, "done"); err != nil {
+			return err
+		}
+	}
 	return nil
+}
+
+// migrateOracleAndSQLAuditV1 一次性修正存量租户基线误配的 tenant_param/enable_sql_audit 与旧 Oracle 角色模板中的非法 "SYS".* 授权。
+func (s *Store) migrateOracleAndSQLAuditV1() error {
+	tx, err := s.db.Begin()
+	if err != nil {
+		return err
+	}
+	defer func() { _ = tx.Rollback() }()
+
+	type badAuditRow struct {
+		id        int64
+		profileID int64
+	}
+	var badRows []badAuditRow
+	r1, err := tx.Query(`
+		SELECT bi.id, bi.profile_id
+		FROM baseline_items bi
+		JOIN baseline_profiles bp ON bp.id = bi.profile_id
+		WHERE bp.scope = 'tenant'
+		  AND bi.item_kind = 'tenant_param'
+		  AND lower(bi.param_name) = 'enable_sql_audit'`)
+	if err != nil {
+		return err
+	}
+	for r1.Next() {
+		var item badAuditRow
+		if err := r1.Scan(&item.id, &item.profileID); err != nil {
+			_ = r1.Close()
+			return err
+		}
+		badRows = append(badRows, item)
+	}
+	_ = r1.Close()
+	if err := r1.Err(); err != nil {
+		return err
+	}
+
+	for _, br := range badRows {
+		var exists int
+		if err := tx.QueryRow(`
+			SELECT COUNT(*) FROM baseline_items
+			WHERE profile_id = ? AND item_kind = 'global_var' AND lower(param_name) = 'ob_enable_sql_audit'`,
+			br.profileID).Scan(&exists); err != nil {
+			return err
+		}
+		if exists > 0 {
+			if _, err := tx.Exec(`DELETE FROM baseline_items WHERE id = ?`, br.id); err != nil {
+				return err
+			}
+		} else {
+			if _, err := tx.Exec(`
+				UPDATE baseline_items
+				SET item_kind = 'global_var',
+				    param_name = 'ob_enable_sql_audit',
+				    comment = CASE WHEN comment = '开启 SQL 审计' THEN '开启租户 SQL 审计' ELSE comment END
+				WHERE id = ?`, br.id); err != nil {
+				return err
+			}
+		}
+	}
+
+	type roleRow struct {
+		roleKey    string
+		oracleJSON string
+	}
+	var roleRows []roleRow
+	r2, err := tx.Query(`SELECT role_key, oracle_spec_json FROM role_templates`)
+	if err != nil {
+		return err
+	}
+	for r2.Next() {
+		var rr roleRow
+		if err := r2.Scan(&rr.roleKey, &rr.oracleJSON); err != nil {
+			_ = r2.Close()
+			return err
+		}
+		roleRows = append(roleRows, rr)
+	}
+	_ = r2.Close()
+	if err := r2.Err(); err != nil {
+		return err
+	}
+
+	for _, rr := range roleRows {
+		var spec protocol.RoleDialectSpec
+		if err := json.Unmarshal([]byte(rr.oracleJSON), &spec); err != nil {
+			continue
+		}
+		changed := false
+		if len(spec.ExtraGrants) > 0 {
+			kept := make([]string, 0, len(spec.ExtraGrants))
+			for _, eg := range spec.ExtraGrants {
+				upper := strings.ToUpper(eg)
+				if strings.Contains(upper, `"SYS".*`) || strings.Contains(upper, `SYS.*`) {
+					changed = true
+					continue
+				}
+				kept = append(kept, eg)
+			}
+			if changed {
+				spec.ExtraGrants = kept
+			}
+		}
+		if (rr.roleKey == "sync" || rr.roleKey == "archive") && len(spec.SystemPrivileges) > 0 {
+			hasDict := false
+			for _, p := range spec.SystemPrivileges {
+				if strings.EqualFold(strings.TrimSpace(p), "SELECT ANY DICTIONARY") {
+					hasDict = true
+					break
+				}
+			}
+			if !hasDict {
+				spec.SystemPrivileges = append(spec.SystemPrivileges, "SELECT ANY DICTIONARY")
+				changed = true
+			}
+		}
+		if changed {
+			updatedJSON, err := json.Marshal(spec)
+			if err != nil {
+				return err
+			}
+			if _, err := tx.Exec(`UPDATE role_templates SET oracle_spec_json = ?, updated_at = CURRENT_TIMESTAMP WHERE role_key = ?`, string(updatedJSON), rr.roleKey); err != nil {
+				return err
+			}
+		}
+	}
+
+	return tx.Commit()
 }
 
 func defaultRoleTemplates() []protocol.RoleTemplateInfo {
@@ -77,8 +217,7 @@ func defaultRoleTemplates() []protocol.RoleTemplateInfo {
 				ExtraGrants:      []string{"GRANT SELECT ON oceanbase.* TO '{user}'@'%'"},
 			},
 			OracleSpec: protocol.RoleDialectSpec{
-				SystemPrivileges: []string{"CREATE SESSION", "SELECT ANY TABLE", "SELECT ANY DICTIONARY"},
-				ExtraGrants:      []string{`GRANT SELECT ON "SYS".* TO "{user}"`},
+				SystemPrivileges: []string{"CONNECT", "SELECT ANY TABLE", "SELECT ANY DICTIONARY"},
 			},
 			Description: "日常查询与数据导出只读账号（支持固定名或占位符，支持绑定预存密码）",
 		},
@@ -95,8 +234,7 @@ func defaultRoleTemplates() []protocol.RoleTemplateInfo {
 				ExtraGrants:      []string{"GRANT SELECT ON oceanbase.* TO '{user}'@'%'"},
 			},
 			OracleSpec: protocol.RoleDialectSpec{
-				SystemPrivileges: []string{"CREATE SESSION", "SELECT ANY TABLE", "INSERT ANY TABLE", "UPDATE ANY TABLE", "DELETE ANY TABLE"},
-				ExtraGrants:      []string{`GRANT SELECT ON "SYS".* TO "{user}"`},
+				SystemPrivileges: []string{"CONNECT", "SELECT ANY TABLE", "INSERT ANY TABLE", "UPDATE ANY TABLE", "DELETE ANY TABLE", "SELECT ANY DICTIONARY"},
 			},
 			Description: "OMS / 数据同步链路专用账号",
 		},
@@ -112,8 +250,7 @@ func defaultRoleTemplates() []protocol.RoleTemplateInfo {
 				ExtraGrants:      []string{"GRANT SELECT ON oceanbase.* TO '{user}'@'%'"},
 			},
 			OracleSpec: protocol.RoleDialectSpec{
-				SystemPrivileges: []string{"CREATE SESSION", "SELECT ANY DICTIONARY"},
-				ExtraGrants:      []string{`GRANT SELECT ON "SYS".* TO "{user}"`},
+				SystemPrivileges: []string{"CONNECT", "SELECT ANY DICTIONARY"},
 			},
 			Description: "监控采集与日常巡检专用账号",
 		},
@@ -129,8 +266,7 @@ func defaultRoleTemplates() []protocol.RoleTemplateInfo {
 				ExtraGrants:  []string{"GRANT SELECT ON oceanbase.* TO '{user}'@'%'"},
 			},
 			OracleSpec: protocol.RoleDialectSpec{
-				SystemPrivileges: []string{"CREATE SESSION", "SELECT ANY TABLE", "DELETE ANY TABLE"},
-				ExtraGrants:      []string{`GRANT SELECT ON "SYS".* TO "{user}"`},
+				SystemPrivileges: []string{"CONNECT", "SELECT ANY TABLE", "DELETE ANY TABLE", "SELECT ANY DICTIONARY"},
 			},
 			Description: "历史数据归档与清理专用账号（默认不勾选，按需启用）",
 		},
@@ -139,7 +275,7 @@ func defaultRoleTemplates() []protocol.RoleTemplateInfo {
 
 func defaultBaselineProfiles() []protocol.BaselineProfileInfo {
 	oltpMySQLParams := []protocol.BaselineItemInfo{
-		{ItemKind: "tenant_param", ParamName: "enable_sql_audit", ParamValue: "true", Comment: "开启 SQL 审计"},
+		{ItemKind: "global_var", ParamName: "ob_enable_sql_audit", ParamValue: "true", Comment: "开启租户 SQL 审计"},
 		{ItemKind: "tenant_param", ParamName: "undo_retention", ParamValue: "1800", Comment: "多版本保留 30 分钟"},
 		{ItemKind: "tenant_param", ParamName: "default_progressive_merge_num", ParamValue: "0", Comment: "关闭渐进合并"},
 		{ItemKind: "global_var", ParamName: "time_zone", ParamValue: "+08:00", Comment: "东八区时区"},
@@ -149,7 +285,7 @@ func defaultBaselineProfiles() []protocol.BaselineProfileInfo {
 		{ItemKind: "global_var", ParamName: "wait_timeout", ParamValue: "28800", Comment: "连接空闲超时 8h"},
 	}
 	htapMySQLParams := []protocol.BaselineItemInfo{
-		{ItemKind: "tenant_param", ParamName: "enable_sql_audit", ParamValue: "true", Comment: "开启 SQL 审计"},
+		{ItemKind: "global_var", ParamName: "ob_enable_sql_audit", ParamValue: "true", Comment: "开启租户 SQL 审计"},
 		{ItemKind: "tenant_param", ParamName: "undo_retention", ParamValue: "1800", Comment: "多版本保留 30 分钟"},
 		{ItemKind: "global_var", ParamName: "time_zone", ParamValue: "+08:00", Comment: "东八区时区"},
 		{ItemKind: "global_var", ParamName: "ob_query_timeout", ParamValue: "300000000", Comment: "HTAP 混合查询超时 5m"},
@@ -157,7 +293,7 @@ func defaultBaselineProfiles() []protocol.BaselineProfileInfo {
 		{ItemKind: "global_var", ParamName: "parallel_servers_target", ParamValue: "32", Comment: "HTAP 并行执行线程目标"},
 	}
 	olapMySQLParams := []protocol.BaselineItemInfo{
-		{ItemKind: "tenant_param", ParamName: "enable_sql_audit", ParamValue: "true", Comment: "开启 SQL 审计"},
+		{ItemKind: "global_var", ParamName: "ob_enable_sql_audit", ParamValue: "true", Comment: "开启租户 SQL 审计"},
 		{ItemKind: "tenant_param", ParamName: "undo_retention", ParamValue: "1800", Comment: "多版本保留 30 分钟"},
 		{ItemKind: "global_var", ParamName: "time_zone", ParamValue: "+08:00", Comment: "东八区时区"},
 		{ItemKind: "global_var", ParamName: "ob_query_timeout", ParamValue: "3600000000", Comment: "OLAP 复杂查询超时 1h"},
@@ -165,7 +301,7 @@ func defaultBaselineProfiles() []protocol.BaselineProfileInfo {
 		{ItemKind: "global_var", ParamName: "parallel_servers_target", ParamValue: "64", Comment: "OLAP 并行执行线程目标"},
 	}
 	oltpOracleParams := []protocol.BaselineItemInfo{
-		{ItemKind: "tenant_param", ParamName: "enable_sql_audit", ParamValue: "true", Comment: "开启 SQL 审计"},
+		{ItemKind: "global_var", ParamName: "ob_enable_sql_audit", ParamValue: "true", Comment: "开启租户 SQL 审计"},
 		{ItemKind: "tenant_param", ParamName: "undo_retention", ParamValue: "1800", Comment: "多版本保留 30 分钟"},
 		{ItemKind: "global_var", ParamName: "time_zone", ParamValue: "+08:00", Comment: "东八区时区"},
 		{ItemKind: "global_var", ParamName: "ob_query_timeout", ParamValue: "10000000", Comment: "OLTP 查询超时 10s"},
@@ -173,7 +309,7 @@ func defaultBaselineProfiles() []protocol.BaselineProfileInfo {
 		{ItemKind: "global_var", ParamName: "nls_timestamp_format", ParamValue: "YYYY-MM-DD HH24:MI:SS.FF6", Comment: "Oracle 默认时间戳格式"},
 	}
 	htapOracleParams := []protocol.BaselineItemInfo{
-		{ItemKind: "tenant_param", ParamName: "enable_sql_audit", ParamValue: "true", Comment: "开启 SQL 审计"},
+		{ItemKind: "global_var", ParamName: "ob_enable_sql_audit", ParamValue: "true", Comment: "开启租户 SQL 审计"},
 		{ItemKind: "tenant_param", ParamName: "undo_retention", ParamValue: "1800", Comment: "多版本保留 30 分钟"},
 		{ItemKind: "global_var", ParamName: "time_zone", ParamValue: "+08:00", Comment: "东八区时区"},
 		{ItemKind: "global_var", ParamName: "ob_query_timeout", ParamValue: "300000000", Comment: "HTAP 混合查询超时 5m"},
@@ -181,7 +317,7 @@ func defaultBaselineProfiles() []protocol.BaselineProfileInfo {
 		{ItemKind: "global_var", ParamName: "parallel_servers_target", ParamValue: "32", Comment: "HTAP 并行执行线程目标"},
 	}
 	olapOracleParams := []protocol.BaselineItemInfo{
-		{ItemKind: "tenant_param", ParamName: "enable_sql_audit", ParamValue: "true", Comment: "开启 SQL 审计"},
+		{ItemKind: "global_var", ParamName: "ob_enable_sql_audit", ParamValue: "true", Comment: "开启租户 SQL 审计"},
 		{ItemKind: "tenant_param", ParamName: "undo_retention", ParamValue: "1800", Comment: "多版本保留 30 分钟"},
 		{ItemKind: "global_var", ParamName: "time_zone", ParamValue: "+08:00", Comment: "东八区时区"},
 		{ItemKind: "global_var", ParamName: "ob_query_timeout", ParamValue: "3600000000", Comment: "OLAP 复杂查询超时 1h"},
@@ -189,6 +325,7 @@ func defaultBaselineProfiles() []protocol.BaselineProfileInfo {
 		{ItemKind: "global_var", ParamName: "parallel_servers_target", ParamValue: "64", Comment: "OLAP 并行执行线程目标"},
 	}
 	clusterCommon := []protocol.BaselineItemInfo{
+		{ItemKind: "cluster_param", ParamName: "enable_sql_audit", ParamValue: "true", Comment: "开启集群 SQL 审计"},
 		{ItemKind: "cluster_param", ParamName: "enable_syslog_recycle", ParamValue: "true", Comment: "开启日志自动回收"},
 		{ItemKind: "cluster_param", ParamName: "max_syslog_file_count", ParamValue: "100", Comment: "单类日志保留上限"},
 		{ItemKind: "cluster_param", ParamName: "syslog_level", ParamValue: "WDIAG", Comment: "生产推荐日志级别"},

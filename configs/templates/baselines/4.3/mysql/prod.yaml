@@ -6,13 +6,13 @@ meta:
   env: prod
 
 tenant_parameters:
-  enable_sql_audit: "true"
-  ob_query_timeout: "10000000"
   undo_retention: "1800"
   default_progressive_merge_num: "0"
 
 global_variables:
+  ob_enable_sql_audit: "true"
   time_zone: "+08:00"
+  ob_query_timeout: "10000000"
   ob_trx_idle_timeout: "86400000000"
   ob_trx_timeout: "86400000000"
   max_connections: "4000"

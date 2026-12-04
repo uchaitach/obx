@@ -189,8 +189,11 @@ func (s *SimState) handleQuery(conn net.Conn, seq byte, cluster *SimCluster, ten
 		return
 	}
 	if strings.HasPrefix(upper, "SET GLOBAL ") {
-		s.handleSetGlobalVar(tenant, sqlText)
-		_ = writeMySQLPacket(conn, seq, buildOKPacket(0, 0))
+		if errMsg := s.handleSetGlobalVar(tenant, sqlText); errMsg != "" {
+			_ = writeMySQLPacket(conn, seq, buildERRPacket(1232, "42000", errMsg))
+		} else {
+			_ = writeMySQLPacket(conn, seq, buildOKPacket(0, 0))
+		}
 		return
 	}
 	if strings.HasPrefix(upper, "SET ") || strings.HasPrefix(upper, "USE ") || strings.HasPrefix(upper, "ALTER SESSION ") {
@@ -215,6 +218,7 @@ func (s *SimState) handleQuery(conn net.Conn, seq byte, cluster *SimCluster, ten
 		}
 	case upper == "SHOW GLOBAL VARIABLES":
 		defaults := []struct{ k, v string }{
+			{"ob_enable_sql_audit", "ON"},
 			{"time_zone", "+08:00"},
 			{"ob_query_timeout", "30000000"},
 			{"ob_trx_timeout", "86400000000"},
@@ -247,6 +251,8 @@ func (s *SimState) handleQuery(conn net.Conn, seq byte, cluster *SimCluster, ten
 		s.mu.RUnlock()
 		if val == "" {
 			switch strings.ToLower(vn) {
+			case "ob_enable_sql_audit":
+				val = "ON"
 			case "time_zone":
 				val = "+08:00"
 			case "ob_query_timeout":
@@ -469,8 +475,11 @@ func (s *SimState) handleQuery(conn net.Conn, seq byte, cluster *SimCluster, ten
 	case strings.HasPrefix(upper, "SELECT "):
 		_ = writeResultSet(conn, seq, []string{"result"}, [][]string{{"ok"}})
 	case strings.HasPrefix(upper, "GRANT "):
-		s.handleGrantSQL(tenant, sqlText)
-		_ = writeMySQLPacket(conn, seq, buildOKPacket(0, 0))
+		if errMsg := s.handleGrantSQL(tenant, sqlText); errMsg != "" {
+			_ = writeMySQLPacket(conn, seq, buildERRPacket(900, "42000", errMsg))
+		} else {
+			_ = writeMySQLPacket(conn, seq, buildOKPacket(0, 0))
+		}
 	case isWriteSQL(upper):
 		_ = writeMySQLPacket(conn, seq, buildOKPacket(1, 0))
 	default:
@@ -523,11 +532,21 @@ func (s *SimState) handleCreateUserSQL(tenant *SimTenant, sqlText string) {
 	}
 }
 
-func (s *SimState) handleGrantSQL(tenant *SimTenant, sqlText string) {
+func (s *SimState) handleGrantSQL(tenant *SimTenant, sqlText string) string {
 	upper := strings.ToUpper(sqlText)
+	if tenant.CompatMode == "oracle" {
+		if strings.Contains(upper, "UNLIMITED TABLESPACE") || strings.Contains(upper, `ON "SYS".*`) || strings.Contains(upper, `ON SYS.*`) {
+			return "OBE-00900: You have an error in your SQL syntax; check the manual that corresponds to your OceanBase version for the right syntax to use near '" + strings.TrimSpace(sqlText) + "' at line 1"
+		}
+		hasRole := strings.Contains(upper, "CONNECT") || strings.Contains(upper, "RESOURCE") || strings.Contains(upper, "DBA")
+		hasPriv := strings.Contains(upper, "SELECT ") || strings.Contains(upper, "INSERT ") || strings.Contains(upper, "UPDATE ") || strings.Contains(upper, "DELETE ") || strings.Contains(upper, "CREATE ")
+		if hasRole && hasPriv {
+			return "OBE-00991: cannot grant role together with system privileges"
+		}
+	}
 	idx := strings.LastIndex(upper, " TO ")
 	if idx < 0 {
-		return
+		return ""
 	}
 	targetPart := strings.TrimSpace(sqlText[idx+4:])
 	uname := extractFirstSingleQuoted(targetPart)
@@ -535,7 +554,7 @@ func (s *SimState) handleGrantSQL(tenant *SimTenant, sqlText string) {
 		uname = extractFirstDoubleQuoted(targetPart)
 	}
 	if uname == "" {
-		return
+		return ""
 	}
 	s.mu.Lock()
 	defer s.mu.Unlock()
@@ -547,6 +566,7 @@ func (s *SimState) handleGrantSQL(tenant *SimTenant, sqlText string) {
 			u.PrivilegeSummary += "; " + stmt
 		}
 	}
+	return ""
 }
 
 func (s *SimState) handleAlterSystemSet(tenant *SimTenant, sqlText string) string {
@@ -562,6 +582,10 @@ func (s *SimState) handleAlterSystemSet(tenant *SimTenant, sqlText string) strin
 	parts := strings.SplitN(rest, "=", 2)
 	if len(parts) == 2 {
 		k := strings.TrimSpace(parts[0])
+		cleanK := strings.Trim(k, "\"`")
+		if !strings.EqualFold(tenant.TenantName, "sys") && strings.EqualFold(cleanK, "enable_sql_audit") {
+			return "OBE-00600: internal error code, arguments: -5044, Unknown system variable 'enable_sql_audit'"
+		}
 		v := strings.Trim(strings.TrimSpace(parts[1]), "'\"")
 		if tenant.Params == nil {
 			tenant.Params = make(map[string]string)
@@ -571,21 +595,31 @@ func (s *SimState) handleAlterSystemSet(tenant *SimTenant, sqlText string) strin
 	return ""
 }
 
-func (s *SimState) handleSetGlobalVar(tenant *SimTenant, sqlText string) {
+func (s *SimState) handleSetGlobalVar(tenant *SimTenant, sqlText string) string {
 	rest := strings.TrimSpace(sqlText[len("SET GLOBAL "):])
 	rest = strings.TrimRight(rest, "; \t\r\n")
 	parts := strings.SplitN(rest, "=", 2)
 	if len(parts) != 2 {
-		return
+		return ""
 	}
 	k := strings.TrimSpace(parts[0])
-	v := strings.Trim(strings.TrimSpace(parts[1]), "'\"")
+	rawV := strings.TrimSpace(parts[1])
+	if tenant.CompatMode == "oracle" {
+		switch strings.ToLower(k) {
+		case "ob_query_timeout", "ob_trx_timeout", "ob_trx_idle_timeout", "wait_timeout", "parallel_servers_target", "ob_enable_sql_audit":
+			if strings.HasPrefix(rawV, "'") || strings.HasPrefix(rawV, `"`) {
+				return fmt.Sprintf("OBE-00600: internal error code, arguments: -5180, Incorrect argument type to variable '%s'", k)
+			}
+		}
+	}
+	v := strings.Trim(rawV, "'\"")
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	if tenant.GlobalVars == nil {
 		tenant.GlobalVars = make(map[string]string)
 	}
 	tenant.GlobalVars[k] = v
+	return ""
 }
 
 func (s *SimState) lookupSimParam(tenant *SimTenant, pn string) (string, string) {

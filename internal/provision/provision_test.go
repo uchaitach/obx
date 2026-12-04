@@ -548,3 +548,112 @@ func (o *countingFailOpener) OpenAdmin(context.Context, store.ClusterRecord, str
 	return nil, o.err
 }
 
+func TestOracleProvisionSQLSyntaxAndGlobalVarFormatting(t *testing.T) {
+	dir := t.TempDir()
+	st, err := store.Open(filepath.Join(dir, "obx.db"))
+	if err != nil {
+		t.Fatalf("open store: %v", err)
+	}
+	defer st.Close()
+
+	key, err := vault.GenerateMasterKey(filepath.Join(dir, "master.key"))
+	if err != nil {
+		t.Fatalf("gen key: %v", err)
+	}
+	v, err := vault.New(key)
+	if err != nil {
+		t.Fatalf("new vault: %v", err)
+	}
+	defer v.Close()
+
+	if _, err := st.UpsertCluster(store.ClusterRecord{
+		ClusterName: "ob44c", SourceType: "ocp", OCPClusterID: 301, OBVersion: "4.4.2.3",
+		OBProxyHost: "127.0.0.1", OBProxyPort: 2883, SysUser: "root",
+	}); err != nil {
+		t.Fatalf("upsert cluster: %v", err)
+	}
+	cl, _ := st.GetClusterByName("ob44c")
+
+	req := protocol.ProvisionReq{
+		ClusterName:  "ob44c",
+		TenantName:   "t_ifrs",
+		CompatMode:   "oracle",
+		WorkloadType: "htap",
+		UnitSpecName: "4C16G",
+		PrimaryZone:  "zone1",
+		BizUsers:     []protocol.ProvisionBizUserSpec{{Username: "IFRS_DEV", PasswordStrategy: "random"}},
+	}
+	plan, err := BuildPlan(st, *cl, []string{"zone1"}, req)
+	if err != nil {
+		t.Fatalf("BuildPlan oracle 4.4 failed: %v", err)
+	}
+	preview := strings.Join(plan.DryRunSQLPreview, "\n")
+	for _, forbidden := range []string{
+		"UNLIMITED TABLESPACE",
+		`ON "SYS".*`,
+		"ALTER SYSTEM SET enable_sql_audit",
+		"SET GLOBAL ob_query_timeout = '",
+		"SET GLOBAL parallel_servers_target = '",
+		"SET GLOBAL ob_enable_sql_audit = '",
+	} {
+		if strings.Contains(preview, forbidden) {
+			t.Fatalf("DryRunSQLPreview contains forbidden SQL fragment %q:\n%s", forbidden, preview)
+		}
+	}
+	for _, want := range []string{
+		`GRANT CONNECT, RESOURCE TO "IFRS_DEV";`,
+		`GRANT CREATE VIEW TO "IFRS_DEV";`,
+		`GRANT SELECT ANY TABLE, SELECT ANY DICTIONARY TO "IFRS_DEV";`,
+		`GRANT CONNECT TO "RO_T_IFRS";`,
+		`GRANT SELECT ANY TABLE, SELECT ANY DICTIONARY TO "RO_T_IFRS";`,
+		`SET GLOBAL ob_enable_sql_audit = true;`,
+		`SET GLOBAL ob_query_timeout = 300000000;`,
+		`SET GLOBAL parallel_servers_target = 32;`,
+		`SET GLOBAL time_zone = '+08:00';`,
+		`SET GLOBAL nls_date_format = 'YYYY-MM-DD HH24:MI:SS';`,
+	} {
+		if !strings.Contains(preview, want) {
+			t.Fatalf("DryRunSQLPreview missing expected SQL %q:\n%s", want, preview)
+		}
+	}
+
+	fOCP := &fakeOCP{}
+	fConn := &fakeSQLConn{}
+	resp, err := Execute(context.Background(), ExecuteInput{
+		Store: st, Vault: v, OCPClient: fOCP, SQLOpener: &fakeSQLOpener{conn: fConn},
+		Cluster: *cl, Zones: []string{"zone1"}, Request: req, OSUser: "root", Env: "prod",
+		PollInterval: time.Millisecond, RouteWaitStep: time.Millisecond,
+	})
+	if err != nil || resp == nil || resp.Job.Stage != "completed" {
+		t.Fatalf("Execute oracle 4.4 failed: resp=%+v err=%v", resp, err)
+	}
+	live := strings.Join(fConn.execed, "\n")
+	for _, forbidden := range []string{
+		"UNLIMITED TABLESPACE",
+		`ON "SYS".*`,
+		"ALTER SYSTEM SET enable_sql_audit",
+		"SET GLOBAL ob_query_timeout = '",
+		"SET GLOBAL parallel_servers_target = '",
+		"SET GLOBAL ob_enable_sql_audit = '",
+	} {
+		if strings.Contains(live, forbidden) {
+			t.Fatalf("live executed SQL contains forbidden fragment %q:\n%s", forbidden, live)
+		}
+	}
+	for _, want := range []string{
+		`GRANT CONNECT, RESOURCE TO "IFRS_DEV"`,
+		`GRANT CREATE VIEW TO "IFRS_DEV"`,
+		`GRANT SELECT ANY TABLE, SELECT ANY DICTIONARY TO "IFRS_DEV"`,
+		`GRANT CONNECT TO "RO_T_IFRS"`,
+		`GRANT SELECT ANY TABLE, SELECT ANY DICTIONARY TO "RO_T_IFRS"`,
+		`SET GLOBAL ob_enable_sql_audit = true`,
+		`SET GLOBAL ob_query_timeout = 300000000`,
+		`SET GLOBAL parallel_servers_target = 32`,
+		`SET GLOBAL time_zone = '+08:00'`,
+	} {
+		if !strings.Contains(live, want) {
+			t.Fatalf("live executed SQL missing expected %q:\n%s", want, live)
+		}
+	}
+}
+

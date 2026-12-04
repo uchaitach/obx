@@ -13,9 +13,7 @@ roles:
       extra_grants:
         - "GRANT SELECT ON oceanbase.* TO '{user}'@'%'"
     oracle:
-      system_privileges: ["CREATE SESSION", "SELECT ANY TABLE", "SELECT ANY DICTIONARY"]
-      extra_grants:
-        - "GRANT SELECT ON \"SYS\".* TO \"{user}\""
+      system_privileges: ["CONNECT", "SELECT ANY TABLE", "SELECT ANY DICTIONARY"]
 
   sync:
     username_pattern: "sync_{tenant}"
@@ -27,7 +25,7 @@ roles:
       extra_grants:
         - "GRANT SELECT ON oceanbase.* TO '{user}'@'%'"
     oracle:
-      system_privileges: ["CREATE SESSION", "SELECT ANY TABLE", "INSERT ANY TABLE", "UPDATE ANY TABLE", "DELETE ANY TABLE"]
+      system_privileges: ["CONNECT", "SELECT ANY TABLE", "INSERT ANY TABLE", "UPDATE ANY TABLE", "DELETE ANY TABLE", "SELECT ANY DICTIONARY"]
 
   monitor:
     username_pattern: "mon_{tenant}"
@@ -39,7 +37,7 @@ roles:
       extra_grants:
         - "GRANT SELECT ON oceanbase.* TO '{user}'@'%'"
     oracle:
-      system_privileges: ["CREATE SESSION", "SELECT ANY DICTIONARY"]
+      system_privileges: ["CONNECT", "SELECT ANY DICTIONARY"]
 
   archive:
     username_pattern: "arch_{tenant}"
@@ -50,4 +48,4 @@ roles:
       extra_grants:
         - "GRANT SELECT ON oceanbase.* TO '{user}'@'%'"
     oracle:
-      system_privileges: ["CREATE SESSION", "SELECT ANY TABLE", "DELETE ANY TABLE"]
+      system_privileges: ["CONNECT", "SELECT ANY TABLE", "DELETE ANY TABLE", "SELECT ANY DICTIONARY"]

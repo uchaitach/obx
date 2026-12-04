@@ -3,8 +3,6 @@ meta:
   compat_mode: common
   env: common
 
-tenant_parameters:
-  enable_sql_audit: "true"
-
 global_variables:
+  ob_enable_sql_audit: "true"
   time_zone: "+08:00"

@@ -257,3 +257,105 @@ func TestBaselineModelMigrationV2AndSeedAntiResurrection(t *testing.T) {
 		t.Fatalf("deleted baselines resurrected after reopen! got=%d err=%v", len(afterReopen), err)
 	}
 }
+
+func TestMigrationOracleAndSQLAuditV1AntiResurrection(t *testing.T) {
+	dbPath := filepath.Join(t.TempDir(), "existing_v1.db")
+	st, err := Open(dbPath)
+	if err != nil {
+		t.Fatalf("open initial store: %v", err)
+	}
+	// 构造存量库状态：将两条关键记录改回旧形态，删除 monitor/archive，并清除迁移标记以模拟旧库升级
+	if _, err := st.db.Exec(`DELETE FROM meta_kv WHERE k = ?`, metaKeyMigrationOracleSQLAuditV1); err != nil {
+		t.Fatalf("clear migration key: %v", err)
+	}
+	if _, err := st.db.Exec(`
+		DELETE FROM baseline_items
+		WHERE item_kind = 'global_var' AND lower(param_name) = 'ob_enable_sql_audit'
+		  AND profile_id IN (SELECT id FROM baseline_profiles WHERE name = 'ob4.4-oracle-htap')`); err != nil {
+		t.Fatalf("delete new audit var: %v", err)
+	}
+	if _, err := st.db.Exec(`
+		INSERT INTO baseline_items (profile_id, item_kind, param_name, param_value, comment)
+		SELECT id, 'tenant_param', 'enable_sql_audit', 'true', '开启 SQL 审计'
+		FROM baseline_profiles WHERE name = 'ob4.4-oracle-htap'`); err != nil {
+		t.Fatalf("insert legacy audit param: %v", err)
+	}
+	if _, err := st.db.Exec(`DELETE FROM role_templates WHERE role_key IN ('monitor', 'archive')`); err != nil {
+		t.Fatalf("delete monitor/archive roles: %v", err)
+	}
+	if _, err := st.db.Exec(`
+		UPDATE role_templates
+		SET oracle_spec_json = '{"system_privileges":["CREATE SESSION","SELECT ANY TABLE","SELECT ANY DICTIONARY"],"extra_grants":["GRANT SELECT ON \"SYS\".* TO \"{user}\""]}'
+		WHERE role_key = 'readonly'`); err != nil {
+		t.Fatalf("inject legacy readonly SYS.* grant: %v", err)
+	}
+	if _, err := st.db.Exec(`
+		UPDATE role_templates
+		SET oracle_spec_json = '{"system_privileges":["CREATE SESSION","SELECT ANY TABLE"]}'
+		WHERE role_key = 'sync'`); err != nil {
+		t.Fatalf("inject legacy sync privs: %v", err)
+	}
+	_ = st.Close()
+
+	// 重新打开触发一次性迁移
+	st2, err := Open(dbPath)
+	if err != nil {
+		t.Fatalf("reopen store for migration: %v", err)
+	}
+	defer st2.Close()
+
+	// 1. 租户基线 enable_sql_audit 已转为 global_var/ob_enable_sql_audit，集群基线保留 cluster_param/enable_sql_audit
+	bpOra, err := st2.GetBaselineProfileByName("ob4.4-oracle-htap")
+	if err != nil || bpOra == nil {
+		t.Fatalf("get ob4.4-oracle-htap: %v", err)
+	}
+	foundGlobalAudit := false
+	for _, it := range bpOra.Items {
+		if it.ParamName == "enable_sql_audit" {
+			t.Fatalf("legacy tenant_param/enable_sql_audit was not migrated: %+v", it)
+		}
+		if it.ItemKind == "global_var" && it.ParamName == "ob_enable_sql_audit" && it.ParamValue == "true" {
+			foundGlobalAudit = true
+		}
+	}
+	if !foundGlobalAudit {
+		t.Fatalf("expected global_var/ob_enable_sql_audit in migrated baseline, got %+v", bpOra.Items)
+	}
+
+	bpClu, err := st2.GetBaselineProfileByName("ob4.4-cluster")
+	if err != nil || bpClu == nil {
+		t.Fatalf("get ob4.4-cluster: %v", err)
+	}
+	foundClusterAudit := false
+	for _, it := range bpClu.Items {
+		if it.ItemKind == "cluster_param" && it.ParamName == "enable_sql_audit" {
+			foundClusterAudit = true
+		}
+	}
+	if !foundClusterAudit {
+		t.Fatalf("expected cluster_param/enable_sql_audit preserved in ob4.4-cluster")
+	}
+
+	// 2. readonly 已清理 "SYS".*，sync 已补全 SELECT ANY DICTIONARY，且已删除的角色绝不复活
+	roles, err := st2.ListRoleTemplates()
+	if err != nil || len(roles) != 3 { // admin, readonly, sync
+		t.Fatalf("expected 3 role templates (no resurrection of deleted monitor/archive), got %d err=%v", len(roles), err)
+	}
+	ro, _ := st2.GetRoleTemplate("readonly")
+	if ro == nil || len(ro.OracleSpec.ExtraGrants) != 0 {
+		t.Fatalf("expected readonly ExtraGrants cleared, got %+v", ro)
+	}
+	sy, _ := st2.GetRoleTemplate("sync")
+	if sy == nil {
+		t.Fatalf("missing sync role")
+	}
+	hasDict := false
+	for _, p := range sy.OracleSpec.SystemPrivileges {
+		if p == "SELECT ANY DICTIONARY" {
+			hasDict = true
+		}
+	}
+	if !hasDict {
+		t.Fatalf("expected sync OracleSpec to gain SELECT ANY DICTIONARY, got %+v", sy.OracleSpec)
+	}
+}

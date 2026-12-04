@@ -228,9 +228,7 @@ roles:
       extra_grants:
         - "GRANT SELECT ON oceanbase.* TO '{user}'@'%'"
     oracle:
-      system_privileges: ["CREATE SESSION", "SELECT ANY TABLE", "SELECT ANY DICTIONARY"]
-      extra_grants:
-        - "GRANT SELECT ON \"SYS\".* TO \"{user}\""
+      system_privileges: ["CONNECT", "SELECT ANY TABLE", "SELECT ANY DICTIONARY"]
 
   sync:
     username_pattern: "sync_{tenant}"
@@ -242,7 +240,7 @@ roles:
       extra_grants:
         - "GRANT SELECT ON oceanbase.* TO '{user}'@'%'"
     oracle:
-      system_privileges: ["CREATE SESSION", "SELECT ANY TABLE", "INSERT ANY TABLE", "UPDATE ANY TABLE", "DELETE ANY TABLE"]
+      system_privileges: ["CONNECT", "SELECT ANY TABLE", "INSERT ANY TABLE", "UPDATE ANY TABLE", "DELETE ANY TABLE", "SELECT ANY DICTIONARY"]
 
   monitor:
     username_pattern: "mon_{tenant}"
@@ -254,7 +252,7 @@ roles:
       extra_grants:
         - "GRANT SELECT ON oceanbase.* TO '{user}'@'%'"
     oracle:
-      system_privileges: ["CREATE SESSION", "SELECT ANY DICTIONARY"]
+      system_privileges: ["CONNECT", "SELECT ANY DICTIONARY"]
 
   archive:
     username_pattern: "arch_{tenant}"
@@ -265,7 +263,7 @@ roles:
       extra_grants:
         - "GRANT SELECT ON oceanbase.* TO '{user}'@'%'"
     oracle:
-      system_privileges: ["CREATE SESSION", "SELECT ANY TABLE", "DELETE ANY TABLE"]
+      system_privileges: ["CONNECT", "SELECT ANY TABLE", "DELETE ANY TABLE", "SELECT ANY DICTIONARY"]
 `
 
 const defaultBaseBaselineYAML = `meta:
@@ -273,10 +271,8 @@ const defaultBaseBaselineYAML = `meta:
   compat_mode: common
   env: common
 
-tenant_parameters:
-  enable_sql_audit: "true"
-
 global_variables:
+  ob_enable_sql_audit: "true"
   time_zone: "+08:00"
 `
 
@@ -288,13 +284,13 @@ const default43MySQLProdYAML = `meta:
   env: prod
 
 tenant_parameters:
-  enable_sql_audit: "true"
-  ob_query_timeout: "10000000"
   undo_retention: "1800"
   default_progressive_merge_num: "0"
 
 global_variables:
+  ob_enable_sql_audit: "true"
   time_zone: "+08:00"
+  ob_query_timeout: "10000000"
   ob_trx_idle_timeout: "86400000000"
   ob_trx_timeout: "86400000000"
   max_connections: "4000"
@@ -309,12 +305,12 @@ const default43MySQLTestYAML = `meta:
   env: test
 
 tenant_parameters:
-  enable_sql_audit: "true"
-  ob_query_timeout: "30000000"
   undo_retention: "900"
 
 global_variables:
+  ob_enable_sql_audit: "true"
   time_zone: "+08:00"
+  ob_query_timeout: "30000000"
   ob_trx_idle_timeout: "86400000000"
   ob_trx_timeout: "86400000000"
   max_connections: "2000"
@@ -329,12 +325,12 @@ const default43OracleProdYAML = `meta:
   env: prod
 
 tenant_parameters:
-  enable_sql_audit: "true"
-  ob_query_timeout: "10000000"
   undo_retention: "1800"
 
 global_variables:
+  ob_enable_sql_audit: "true"
   time_zone: "+08:00"
+  ob_query_timeout: "10000000"
   ob_trx_idle_timeout: "86400000000"
   ob_trx_timeout: "86400000000"
   nls_date_format: "YYYY-MM-DD HH24:MI:SS"

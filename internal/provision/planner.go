@@ -323,10 +323,9 @@ func BuildPlan(st *store.Store, cluster store.ClusterRecord, zones []string, req
 			}
 			sqlPreview = append(sqlPreview, fmt.Sprintf("GRANT SELECT ON *.* TO '%s'@'%%';", bu.Username))
 		} else {
-			grantDesc = "CONNECT, RESOURCE, 常用开发对象权限 + 全租户 SELECT ANY TABLE, SELECT ANY DICTIONARY"
+			grantDesc = "CONNECT, RESOURCE, CREATE VIEW + 全租户 SELECT ANY TABLE, SELECT ANY DICTIONARY"
 			sqlPreview = append(sqlPreview, fmt.Sprintf(`CREATE USER "%s" IDENTIFIED BY "******";`, bu.Username))
-			sqlPreview = append(sqlPreview, fmt.Sprintf(`GRANT CONNECT, RESOURCE, CREATE VIEW, CREATE SEQUENCE, CREATE PROCEDURE, CREATE TRIGGER, CREATE SYNONYM, UNLIMITED TABLESPACE TO "%s";`, bu.Username))
-			sqlPreview = append(sqlPreview, fmt.Sprintf(`GRANT SELECT ANY TABLE, SELECT ANY DICTIONARY TO "%s";`, bu.Username))
+			sqlPreview = append(sqlPreview, buildOracleBizGrantStatements(bu.Username, true)...)
 		}
 		accounts = append(accounts, protocol.ProvisionPlannedAccount{
 			RoleType:         "biz",
@@ -392,10 +391,10 @@ func BuildPlan(st *store.Store, cluster store.ClusterRecord, zones []string, req
 			switch it.ItemKind {
 			case "tenant_param":
 				tenantParams = append(tenantParams, it)
-				sqlPreview = append(sqlPreview, fmt.Sprintf("ALTER SYSTEM SET %s = '%s';", formatOBParamIdent(it.ParamName), escapeSQLQuote(it.ParamValue)))
+				sqlPreview = append(sqlPreview, buildParamFixSQL(it.ItemKind, it.ParamName, it.ParamValue))
 			case "global_var":
 				globalVars = append(globalVars, it)
-				sqlPreview = append(sqlPreview, fmt.Sprintf("SET GLOBAL %s = '%s';", it.ParamName, escapeSQLQuote(it.ParamValue)))
+				sqlPreview = append(sqlPreview, buildParamFixSQL(it.ItemKind, it.ParamName, it.ParamValue))
 			}
 		}
 	}
@@ -452,17 +451,13 @@ func buildRoleAccountSQL(compatMode, username string, bizDBs []string, rt protoc
 		}
 	} else {
 		stmts = append(stmts, fmt.Sprintf(`CREATE USER "%s" IDENTIFIED BY "%s";`, username, pwdDisplay))
-		if len(rt.OracleSpec.SystemPrivileges) > 0 {
-			privs := strings.Join(rt.OracleSpec.SystemPrivileges, ", ")
-			stmts = append(stmts, fmt.Sprintf(`GRANT %s TO "%s";`, privs, username))
-			parts = append(parts, privs)
+		stmts = append(stmts, buildOracleRoleGrantStatements(username, rt.OracleSpec, true)...)
+		roles, privs := splitOracleRolesAndPrivileges(rt.OracleSpec.SystemPrivileges)
+		if len(roles) > 0 {
+			parts = append(parts, strings.Join(roles, ", "))
 		}
-		for _, eg := range rt.OracleSpec.ExtraGrants {
-			g := strings.ReplaceAll(eg, "{user}", username)
-			if !strings.HasSuffix(strings.TrimSpace(g), ";") {
-				g += ";"
-			}
-			stmts = append(stmts, g)
+		if len(privs) > 0 {
+			parts = append(parts, strings.Join(privs, ", "))
 		}
 	}
 
@@ -492,4 +487,56 @@ func buildCreateDatabaseSQL(dbName, charset, collation string) string {
 		return fmt.Sprintf("CREATE DATABASE IF NOT EXISTS `%s` DEFAULT CHARACTER SET %s COLLATE %s", dbName, charset, collation)
 	}
 	return fmt.Sprintf("CREATE DATABASE IF NOT EXISTS `%s` DEFAULT CHARACTER SET %s", dbName, charset)
+}
+
+func buildOracleBizGrantStatements(username string, withSemicolon bool) []string {
+	suffix := ""
+	if withSemicolon {
+		suffix = ";"
+	}
+	return []string{
+		fmt.Sprintf(`GRANT CONNECT, RESOURCE TO "%s"%s`, username, suffix),
+		fmt.Sprintf(`GRANT CREATE VIEW TO "%s"%s`, username, suffix),
+		fmt.Sprintf(`GRANT SELECT ANY TABLE, SELECT ANY DICTIONARY TO "%s"%s`, username, suffix),
+	}
+}
+
+// splitOracleRolesAndPrivileges separates Oracle built-in roles (CONNECT/RESOURCE/DBA) from system privileges.
+func splitOracleRolesAndPrivileges(items []string) (roles, privs []string) {
+	for _, raw := range items {
+		item := strings.TrimSpace(raw)
+		if item == "" {
+			continue
+		}
+		switch strings.ToUpper(item) {
+		case "CONNECT", "RESOURCE", "DBA":
+			roles = append(roles, strings.ToUpper(item))
+		default:
+			privs = append(privs, item)
+		}
+	}
+	return roles, privs
+}
+
+func buildOracleRoleGrantStatements(username string, spec protocol.RoleDialectSpec, withSemicolon bool) []string {
+	roles, privs := splitOracleRolesAndPrivileges(spec.SystemPrivileges)
+	suffix := ""
+	if withSemicolon {
+		suffix = ";"
+	}
+	var stmts []string
+	if len(roles) > 0 {
+		stmts = append(stmts, fmt.Sprintf(`GRANT %s TO "%s"%s`, strings.Join(roles, ", "), username, suffix))
+	}
+	if len(privs) > 0 {
+		stmts = append(stmts, fmt.Sprintf(`GRANT %s TO "%s"%s`, strings.Join(privs, ", "), username, suffix))
+	}
+	for _, eg := range spec.ExtraGrants {
+		g := strings.TrimSuffix(strings.TrimSpace(strings.ReplaceAll(eg, "{user}", username)), ";")
+		if g == "" {
+			continue
+		}
+		stmts = append(stmts, g+suffix)
+	}
+	return stmts
 }

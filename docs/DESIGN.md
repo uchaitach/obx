@@ -140,7 +140,7 @@ flowchart LR
 | **库与用户结构** | 先 `CREATE DATABASE`，再 `CREATE USER 'u'@'%'` 并逐库 `GRANT` | **用户即 Schema**（无独立 `CREATE DATABASE`），`CREATE USER "U" IDENTIFIED BY "..."` + `GRANT CONNECT, RESOURCE` 等 |
 | **独立运维读写账号** | 直接授予目标业务库 `SELECT, INSERT, UPDATE, DELETE` 等 | 新建独立运维读写账号后，连接时通过初始化 SQL 自动执行 `ALTER SESSION SET CURRENT_SCHEMA = <业务Schema>` |
 | **只读会话保护** | 执行 `SET SESSION transaction_read_only = 1` | 执行 `SET TRANSACTION READ ONLY` |
-| **导数所需系统视图权限** | 自动补齐 `GRANT SELECT ON oceanbase.* TO ...` | 自动补齐 `GRANT SELECT ON "SYS".* TO ...`（导出表定义/对象定义时使用管理或具备对应权限账号） |
+| **导数所需系统视图权限** | 自动补齐 `GRANT SELECT ON oceanbase.* TO ...` | 通过 `SELECT ANY DICTIONARY` 授予系统数据字典查询权限（导出表定义/对象定义时使用管理或具备对应权限账号） |
 | **标识符与日期处理** | 反引号 `` ` `` 转义；`DATE` / `DATETIME` / `TIMESTAMP` | 双引号 `"` 转义（默认大写）；导数按需自动透传 `--nls-date-format` / `--nls-timestamp-format`；轻量快导预检发现 `BLOB`/`CLOB`/`RAW` 等大字段列时输出告警并建议切换 `obdumper` |
 
 **OB-Oracle `obclient` 透明路由安全机制（`internal/ob/session.go`、`obclient.go`）**：
@@ -329,7 +329,7 @@ obtool/
      - 输入租户名，**业务系统名**支持置顶 1 键沿用租户名、搜索台账历史已登记系统名或手动输入新系统名（存入 `tenants.alias`，兼作模糊搜租户别名与安全交付单系统名）；
      - 提供常规 **1:1 业务快捷通道**（同名库 + 同名用户 + 18 位强随机密码，在 `test` 环境同步提供与用户名同名密码快捷项）直接跳过多步录入，需多库/多用户/手输密码时再展开自定义；
      - **MySQL 模式**：支持建 1 个或多个业务库、1 个或多个业务用户，并指定各业务用户拥有读写权限的目标业务库（高频单库/单用户场景回车即自动绑定、跳过映射步骤；多库多用户场景提供至少勾选 1 个库的映射界面，支持一键全选所建业务库）。业务用户除拥有绑定业务库的读写与 DDL 权限外，**默认额外授予全租户只读权限（`GRANT SELECT ON *.*`）**；
-     - **Oracle 模式**：用户即 Schema（无独立建库映射步骤），支持便捷录入 1 个或多个业务用户（默认大写），授予 `CONNECT, RESOURCE` 及常用开发对象权限（模板可配），并**默认额外授予全租户只读权限（`GRANT SELECT ANY TABLE, SELECT ANY DICTIONARY`）**。
+     - **Oracle 模式**：用户即 Schema（无独立建库映射步骤），支持便捷录入 1 个或多个业务用户（默认大写），依次授予 `CONNECT, RESOURCE`、`CREATE VIEW`，以及全租户只读权限 `SELECT ANY TABLE, SELECT ANY DICTIONARY`（模板可配）。
 3. **强制 Dry-Run 预览与二次确认**：
    - 执行前输出完整脱敏确认卡片：OCP 建租户请求参数（集群/规格/Primary Zone/`loadType`/字符集与字符序）、拟建业务库与全部账号清单（含命名与密码策略，密码脱敏）、拟下发的租户参数与全局变量清单；
    - 确认菜单支持「预览完整脱敏 SQL 清单」与「修改指定配置项」单项微调（含切换目标集群与兼容模式时的不兼容项自动清理补全），校验未通过时严禁触发执行，按 `Esc` 退回基线选择，显式点击取消才退出向导；交互执行期间在终端实时展示已耗时 Spinner（遇 OCP 403 返回精准权限排查指引）。
@@ -338,7 +338,7 @@ obtool/
    - 一旦租户就绪，**立即**将租户元数据与管理员（`root`/`SYS`）密码加密写入本地 Vault，并在 `provision_jobs` 表推进任务状态，确保后续初始化阶段任何异常都不会丢失管理员密码。
 5. **阶段二：租户内幂等初始化与断点续跑**：
    - 自动探测 OBProxy 路由连通性（带重试等待路由刷新）；
-   - 按方言适配器幂等创建**业务库 / Schema**、**业务主账号**，以及勾选启用的标准化运维账号（`readonly`、`sync`、`monitor`、`archive`，自动补齐 MySQL `SELECT ON oceanbase.*` / Oracle `SELECT ON "SYS".*` 导数权限）；
+   - 按方言适配器幂等创建**业务库 / Schema**、**业务主账号**，以及勾选启用的标准化运维账号（`readonly`、`sync`、`monitor`、`archive`，自动补齐 MySQL `SELECT ON oceanbase.*` / Oracle `SELECT ANY DICTIONARY` 导数与字典权限，角色与系统权限拆分授权）；
    - 按 **`OB 版本 × 兼容模式`**（`OB < 4.4`）或 **`OB 版本 × 兼容模式 × 场景（oltp / htap / olap）`**（`OB >= 4.4`）加载数据库中的租户基线，逐项执行 `ALTER SYSTEM SET` 与 `SET GLOBAL`；
    - 将全部新建账号加密写入 Vault，新租户即刻按 RBAC 角色生效可用；
    - **安全风控边界与防误续跑四道硬护栏**：仅允许对 `obx` 自身发起且未完成的 `provision_jobs` 执行**幂等断点续跑初始化**；**不做「接管外部手工建的空租户全量初始化」**，杜绝误伤已投产生产租户（外部手工建的租户统一走「老租户纳管」流程按需纳管）。为避免任务中断后被外部手工处理完毕再误触续跑，强制执行四重防护：

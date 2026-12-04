@@ -702,13 +702,13 @@ func accumulateDiffCounters(resp *protocol.BaselineDiffResp, item protocol.Basel
 
 func buildParamFixSQL(itemKind, name, val string) string {
 	safeName := strings.ReplaceAll(store.StripParamNameQuotes(name), ";", "")
-	safeVal := strings.ReplaceAll(strings.TrimSpace(val), "'", "''")
+	trimmedVal := strings.TrimSpace(val)
+	safeVal := strings.ReplaceAll(trimmedVal, "'", "''")
 	if itemKind == "global_var" {
-		// Numeric values (non-empty, parseable as int/float without leading +) can be unquoted, otherwise single-quoted
-		if isPlainNumericVar(val) {
-			return fmt.Sprintf("SET GLOBAL %s = %s;", safeName, strings.TrimSpace(val))
+		if isUnquotedGlobalVarLiteral(trimmedVal) {
+			return fmt.Sprintf("SET GLOBAL %s = %s;", formatOBParamIdent(safeName), trimmedVal)
 		}
-		return fmt.Sprintf("SET GLOBAL %s = '%s';", safeName, safeVal)
+		return fmt.Sprintf("SET GLOBAL %s = '%s';", formatOBParamIdent(safeName), safeVal)
 	}
 	return fmt.Sprintf("ALTER SYSTEM SET %s = '%s';", formatOBParamIdent(safeName), safeVal)
 }
@@ -722,12 +722,20 @@ func formatOBParamIdent(name string) string {
 	return clean
 }
 
-func isPlainNumericVar(s string) bool {
+// isUnquotedGlobalVarLiteral reports whether val should be emitted without quotes in SET GLOBAL.
+func isUnquotedGlobalVarLiteral(s string) bool {
 	t := strings.TrimSpace(s)
 	if t == "" || strings.HasPrefix(t, "+") || strings.Contains(t, ":") {
 		return false
 	}
-	_, err := strconv.ParseInt(t, 10, 64)
+	switch strings.ToLower(t) {
+	case "true", "false", "on", "off":
+		return true
+	}
+	if _, err := strconv.ParseInt(t, 10, 64); err == nil {
+		return true
+	}
+	_, err := strconv.ParseFloat(t, 64)
 	return err == nil
 }
 

@@ -761,7 +761,7 @@ docker exec obx-lab-prod obuds POST /v1/templates/roles '{
   "password_strategy":"vault_preset",
   "password_preset":"readonly_default",
   "mysql_spec":{"global_privileges":["SELECT","SHOW VIEW","PROCESS"],"extra_grants":["GRANT SELECT ON oceanbase.* TO '\''{user}'\''@'\''%'\''"]},
-  "oracle_spec":{"system_privileges":["CREATE SESSION","SELECT ANY TABLE","SELECT ANY DICTIONARY"],"extra_grants":["GRANT SELECT ON \"SYS\".* TO \"{user}\""]}
+  "oracle_spec":{"system_privileges":["CONNECT","SELECT ANY TABLE","SELECT ANY DICTIONARY"],"extra_grants":[]}
 }' >/dev/null
 
 roles_out="$(docker exec obx-lab-prod obx --non-interactive template roles)"
@@ -1328,7 +1328,7 @@ docker exec obx-lab-prod obx --non-interactive exec aptv4/t_pay_01 -u root -e "S
 diff_t="$(docker exec obx-lab-prod obx --non-interactive baseline diff aptv4/t_pay_01 \
   --export-sql /tmp/t_pay_01_fix.sql -o /tmp/t_pay_01_diff.xlsx)"
 assert_contains "$diff_t" "对比基线: ob4.2-mysql" "OB 4.2 老租户应自动匹配不区分 TP/AP 的通用基线 ob4.2-mysql"
-assert_contains "$diff_t" "enable_sql_audit" "应包含 enable_sql_audit 语义等价 MATCH 项"
+assert_contains "$diff_t" "ob_enable_sql_audit" "应包含 ob_enable_sql_audit 语义等价 MATCH 项"
 assert_contains "$diff_t" "DRIFT" "应检出 undo_retention / ob_query_timeout / default_progressive_merge_num 漂移"
 assert_contains "$diff_t" "STATIC_EFFECTIVE" "应正确标出静态需重启参数 EDIT_LEVEL"
 

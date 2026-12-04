@@ -488,7 +488,7 @@ func runInitSteps(
 		if isStepDone(steps, key) {
 			continue
 		}
-		q := fmt.Sprintf("ALTER SYSTEM SET %s = '%s'", formatOBParamIdent(p.ParamName), escapeSQLQuote(p.ParamValue))
+		q := strings.TrimSuffix(buildParamFixSQL("tenant_param", p.ParamName, p.ParamValue), ";")
 		if _, err := conn.ExecContext(ctx, q); err != nil {
 			recordFail(key, err)
 			continue
@@ -502,7 +502,7 @@ func runInitSteps(
 		if isStepDone(steps, key) {
 			continue
 		}
-		q := fmt.Sprintf("SET GLOBAL %s = '%s'", gv.ParamName, escapeSQLQuote(gv.ParamValue))
+		q := strings.TrimSuffix(buildParamFixSQL("global_var", gv.ParamName, gv.ParamValue), ";")
 		if _, err := conn.ExecContext(ctx, q); err != nil {
 			recordFail(key, err)
 			continue
@@ -638,8 +638,7 @@ func buildLiveBizAccountSQL(compatMode, username, password string, boundDBs []st
 		stmts = append(stmts, fmt.Sprintf("GRANT SELECT ON *.* TO '%s'@'%%'", username))
 	} else {
 		stmts = append(stmts, fmt.Sprintf(`CREATE USER "%s" IDENTIFIED BY "%s"`, username, strings.ReplaceAll(password, `"`, `""`)))
-		stmts = append(stmts, fmt.Sprintf(`GRANT CONNECT, RESOURCE, CREATE VIEW, CREATE SEQUENCE, CREATE PROCEDURE, CREATE TRIGGER, CREATE SYNONYM, UNLIMITED TABLESPACE TO "%s"`, username))
-		stmts = append(stmts, fmt.Sprintf(`GRANT SELECT ANY TABLE, SELECT ANY DICTIONARY TO "%s"`, username))
+		stmts = append(stmts, buildOracleBizGrantStatements(username, false)...)
 	}
 	return stmts
 }
@@ -662,12 +661,7 @@ func buildLiveRoleAccountSQL(compatMode, username, password string, bizDBs []str
 		}
 	} else {
 		stmts = append(stmts, fmt.Sprintf(`CREATE USER "%s" IDENTIFIED BY "%s"`, username, strings.ReplaceAll(password, `"`, `""`)))
-		if len(rt.OracleSpec.SystemPrivileges) > 0 {
-			stmts = append(stmts, fmt.Sprintf(`GRANT %s TO "%s"`, strings.Join(rt.OracleSpec.SystemPrivileges, ", "), username))
-		}
-		for _, eg := range rt.OracleSpec.ExtraGrants {
-			stmts = append(stmts, strings.TrimSuffix(strings.TrimSpace(strings.ReplaceAll(eg, "{user}", username)), ";"))
-		}
+		stmts = append(stmts, buildOracleRoleGrantStatements(username, rt.OracleSpec, false)...)
 	}
 	return stmts
 }
