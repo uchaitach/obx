@@ -1,0 +1,51 @@
+name: Release
+
+on:
+  push:
+    tags:
+      - "v*"
+
+permissions:
+  contents: write
+
+jobs:
+  release:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+
+      - name: Setup Go
+        uses: actions/setup-go@v5
+        with:
+          go-version-file: go.mod
+          cache: true
+
+      - name: Go Vet & Unit Tests
+        run: |
+          CGO_ENABLED=0 go vet ./...
+          CGO_ENABLED=0 go test -count=1 ./...
+
+      - name: Build Linux Offline Package
+        run: |
+          make package-linux
+          (cd bin/linux-amd64 && sha256sum -c *.sha256)
+          ls -lh bin/linux-amd64/
+
+      - name: Create GitHub Release
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          TAG="${GITHUB_REF_NAME}"
+          TARBALL="bin/linux-amd64/obx-${TAG}-linux-amd64.tar.gz"
+          CHECKSUM="${TARBALL}.sha256"
+          VERSION_FILE="bin/linux-amd64/VERSION"
+          test -f "${TARBALL}" && test -f "${CHECKSUM}" && test -f "${VERSION_FILE}"
+          gh release create "${TAG}" \
+            "${TARBALL}" \
+            "${CHECKSUM}" \
+            "${VERSION_FILE}" \
+            --title "${TAG}" \
+            --generate-notes

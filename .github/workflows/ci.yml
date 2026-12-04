@@ -1,0 +1,39 @@
+name: CI
+
+on:
+  push:
+    branches:
+      - main
+  pull_request:
+    branches:
+      - main
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  test-and-build:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+
+      - name: Setup Go
+        uses: actions/setup-go@v5
+        with:
+          go-version-file: go.mod
+          cache: true
+
+      - name: Go Vet
+        run: CGO_ENABLED=0 go vet ./...
+
+      - name: Run Tests (Zero CGO)
+        run: CGO_ENABLED=0 go test -count=1 ./...
+
+      - name: Build & Verify Linux Offline Package
+        run: |
+          make package-linux
+          (cd bin/linux-amd64 && sha256sum -c *.sha256)

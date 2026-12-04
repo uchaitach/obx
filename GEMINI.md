@@ -9,6 +9,7 @@
 - 轻量验证（日常修改）：调试阶段对改动包运行 `go test -count=1 ./<目标包>`；每次提交前运行 `go test ./...`（不加 `-count=1`，利用 Go 原生依赖缓存自动重跑改动包及下游依赖）；发版打包前或排查偶发抖动时再执行 `go test -count=1 ./...` 全量冷跑。
 - 重量级验收（容器 E2E）：涉及跨模块核心重构、UDS 协议/RBAC/Vault 鉴权核心变更、Linux/PTY 连库、导数底层链路、`devlab/` 改动或发版打包前，提交前必跑 `make lab-e2e` 执行 `devlab/e2e.sh` 全量回归（普通 CLI 参数与局部小修靠 `go test ./...` 覆盖；新增核心 CLI/协议能力须同步补充回归用例；清理环境用 `make lab-down`）。
 - 构建与打包时序：`make build` 构建本地二进制；`make build package-linux` 产出 Linux 离线包与 `.sha256`。离线打包须在本地 `git commit` 之后执行，确保产物与 `VERSION` 携带最新 commit 短哈希。
+- GitHub 远端同步与发版：远端仓库为 `origin`（`git@github.com:uchaitach/obx.git`）。本仓库已授权在完成独立交付单元验收并执行本地 `git commit` 后，同步执行 `git push origin main` 推送到 GitHub（仅推送分支触发 CI，不自动打 tag）。仅在正式发包或里程碑节点按语义化版本打 tag（必要时同步更新 `Makefile` 中的 `BASE_VERSION`），执行 `git tag -a vX.Y.Z -m "..." && git push origin vX.Y.Z`，由 `.github/workflows/release.yml` 自动完成零 CGO 全量单测、静态打包与 GitHub Release 发布。
 
 ## 3. 强隔离边界
 - `cmd/obx/`：严禁直接访问 `/etc/obx/master.key` 或 `/var/lib/obx/obx.db`（停服离线特例仅限 `obx init` 与 `obx secret reset-passphrase`）。
