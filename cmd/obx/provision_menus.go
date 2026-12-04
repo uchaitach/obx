@@ -148,33 +148,47 @@ const (
 )
 
 type provisionWizardState struct {
-	prof             *protocol.SessionProfile
-	preCluster       string
-	clusters         []protocol.ClusterInfo
-	meta             *protocol.ProvisionMetaResp
-	existingTenants  map[string]string // lower(name) -> original name
-	req              protocol.ProvisionReq
-	bizConfigMode    string // quick_random | quick_same | custom
-	bizDBNames       []string
-	bizUsernames     []string
-	bizPwdStrategy   string
-	adminChoiceID    string
-	hasRoleSelection bool
+	prof              *protocol.SessionProfile
+	preCluster        string
+	clusters          []protocol.ClusterInfo
+	meta              *protocol.ProvisionMetaResp
+	existingTenants   map[string]string // lower(name) -> original name
+	req               protocol.ProvisionReq
+	batchMode         string   // single | batch_env | batch_list
+	batchTenantNames  []string // ordered list of 1 or more tenant names
+	batchPrefix       string
+	batchSuffixes     []string
+	aliasFollowTenant bool
+	bizConfigMode     string // quick_random | quick_same | custom
+	bizDBNames        []string
+	bizUsernames      []string
+	bizPwdStrategy    string
+	adminChoiceID     string
+	hasRoleSelection  bool
 }
 
 func newProvisionWizardState(prof *protocol.SessionProfile, preCluster string) *provisionWizardState {
+	bizMode := "quick_random"
+	bizPwd := "random"
+	if prof != nil && prof.Env == "test" {
+		bizMode = "quick_same"
+		bizPwd = "same_as_username"
+	}
 	return &provisionWizardState{
-		prof:            prof,
-		preCluster:      strings.TrimSpace(preCluster),
-		existingTenants: make(map[string]string),
+		prof:              prof,
+		preCluster:        strings.TrimSpace(preCluster),
+		existingTenants:   make(map[string]string),
+		batchMode:         "single",
+		batchSuffixes:     []string{"dev", "sit", "uat"},
+		aliasFollowTenant: true,
 		req: protocol.ProvisionReq{
 			ClusterName: strings.TrimSpace(preCluster),
 			CompatMode:  "mysql",
 			Charset:     "utf8mb4",
 			Collation:   provision.DefaultCollation("mysql", "utf8mb4"),
 		},
-		bizConfigMode:  "quick_random",
-		bizPwdStrategy: "random",
+		bizConfigMode:  bizMode,
+		bizPwdStrategy: bizPwd,
 	}
 }
 
@@ -460,10 +474,21 @@ func (s *provisionWizardState) breadcrumb() string {
 			parts = append(parts, "字符集:"+s.req.Charset)
 		}
 	}
-	if s.req.TenantName != "" {
+	if len(s.batchTenantNames) > 1 {
+		parts = append(parts, fmt.Sprintf("批量租户:%s等%d个", s.batchTenantNames[0], len(s.batchTenantNames)))
+	} else if s.req.TenantName != "" {
 		parts = append(parts, "租户:"+s.req.TenantName)
 	}
 	return strings.Join(parts, " · ")
+}
+
+func (s *provisionWizardState) validateBatchTenantList(names []string) error {
+	for _, n := range names {
+		if orig, exists := s.existingTenants[strings.ToLower(n)]; exists {
+			return fmt.Errorf("集群 %s 中已存在同名租户 %q，请调整命名避免冲突", s.req.ClusterName, orig)
+		}
+	}
+	return nil
 }
 
 func (s *provisionWizardState) validateTenantNameInput(raw string) error {
@@ -488,9 +513,14 @@ func (s *provisionWizardState) validateBizDBsInput(raw string) error {
 	if len(items) == 0 {
 		return fmt.Errorf("业务数据库名不能为空")
 	}
+	sampleTenant := firstNonEmptyStr(s.req.TenantName, "demo")
 	seen := make(map[string]bool, len(items))
 	for _, db := range items {
-		if err := provision.ValidateIdentifier("业务库名", db); err != nil {
+		expanded := db
+		if len(s.batchTenantNames) > 1 {
+			expanded = strings.ReplaceAll(db, "{tenant}", sampleTenant)
+		}
+		if err := provision.ValidateIdentifier("业务库名", expanded); err != nil {
 			return err
 		}
 		low := strings.ToLower(db)
@@ -507,12 +537,17 @@ func (s *provisionWizardState) validateBizUsersInput(raw string) error {
 	if len(items) == 0 {
 		return fmt.Errorf("业务用户名不能为空")
 	}
+	sampleTenant := firstNonEmptyStr(s.req.TenantName, "demo")
 	seen := make(map[string]bool, len(items))
 	for _, u := range items {
-		if s.req.CompatMode == "oracle" {
-			u = strings.ToUpper(u)
+		expanded := u
+		if len(s.batchTenantNames) > 1 {
+			expanded = strings.ReplaceAll(u, "{tenant}", sampleTenant)
 		}
-		if err := provision.ValidateIdentifier("业务用户名", u); err != nil {
+		if s.req.CompatMode == "oracle" {
+			expanded = strings.ToUpper(expanded)
+		}
+		if err := provision.ValidateIdentifier("业务用户名", expanded); err != nil {
 			return err
 		}
 		low := strings.ToLower(u)
@@ -643,6 +678,9 @@ func applyClonedPlanToWizardState(st *provisionWizardState, plan *protocol.Provi
 	// 清空租户强绑定标识，强制为新租户命名与设定系统名
 	st.req.TenantName = ""
 	st.req.SystemAlias = ""
+	st.batchMode = "single"
+	st.batchTenantNames = nil
+	st.aliasFollowTenant = true
 	st.bizDBNames = nil
 	st.bizUsernames = nil
 	st.req.BizDatabases = nil
@@ -1140,14 +1178,130 @@ func runProvisionWizardStep(ctx context.Context, cli *client.Client, st *provisi
 
 	case pwStepTenantName:
 		prevName := st.req.TenantName
-		tname, cancelled, err := askInput("[4/6] 输入租户名称", formatSub(st.breadcrumb(), "须以字母开头，仅含字母/数字/下划线且不与集群已有租户重名（Esc 返回上一步）"), "例如: t_pay", st.req.TenantName, st.validateTenantNameInput)
-		if err != nil || cancelled {
-			return false, err
+		isTestEnv := st.prof != nil && st.prof.Env == "test"
+		if !isTestEnv {
+			tname, cancelled, err := askInput("[4/6] 输入租户名称", formatSub(st.breadcrumb(), "须以字母开头，仅含字母/数字/下划线且不与集群已有租户重名（Esc 返回上一步）"), "例如: t_pay", st.req.TenantName, st.validateTenantNameInput)
+			if err != nil || cancelled {
+				return false, err
+			}
+			st.batchMode = "single"
+			st.batchTenantNames = []string{tname}
+			st.req.TenantName = tname
+		} else {
+			modePicked := false
+			for !modePicked {
+				modeOpts := []tui.Option{
+					{ID: "single", Label: "创建单个租户", Detail: "常规单租户标准化部署"},
+					{ID: "batch_env", Label: "批量创建 · 多环境模板 (dev / sit / uat) [测试快捷]", Detail: "输入系统前缀并勾选环境后缀，一次确认顺序建完多套环境租户"},
+					{ID: "batch_list", Label: "批量创建 · 逗号输入多个租户名", Detail: "直接录入逗号分隔的多个租户名，一次确认顺序建完"},
+				}
+				mSel, merr := tui.SelectOneDefault("[4/6] 选择测试环境租户创建方式", formatSub(st.breadcrumb(), "支持单个或批量创建多套测试环境租户（Esc 返回上一步）"), modeOpts, false, firstNonEmptyStr(st.batchMode, "single"))
+				if merr != nil || mSel == nil {
+					return false, merr
+				}
+				switch mSel.ID {
+				case "single":
+					tname, cancelled, err := askInput("[4/6] 输入租户名称", formatSub(st.breadcrumb(), "须以字母开头，仅含字母/数字/下划线且不与集群已有租户重名（Esc 返回方式选择）"), "例如: t_pay", st.req.TenantName, st.validateTenantNameInput)
+					if err != nil {
+						return false, err
+					}
+					if cancelled {
+						continue
+					}
+					st.batchMode = "single"
+					st.batchTenantNames = []string{tname}
+					st.req.TenantName = tname
+					modePicked = true
+				case "batch_env":
+					initPrefix := st.batchPrefix
+					if initPrefix == "" && st.req.TenantName != "" {
+						initPrefix = st.req.TenantName
+					}
+					prefix, cancelled, err := askInput("[4/6] 输入批量租户前缀名称", formatSub(st.breadcrumb(), "将与所选环境后缀拼接为 <前缀>_<后缀>，如 ifrs -> ifrs_dev（Esc 返回方式选择）"), "例如: ifrs", initPrefix, func(raw string) error {
+						p := strings.TrimRight(strings.TrimSpace(raw), "_")
+						if p == "" {
+							return fmt.Errorf("前缀不能为空")
+						}
+						return provision.ValidateIdentifier("租户前缀", p)
+					})
+					if err != nil {
+						return false, err
+					}
+					if cancelled {
+						continue
+					}
+					sfxOpts := []tui.Option{
+						{ID: "dev", Label: "dev (开发)", Detail: strings.TrimRight(prefix, "_") + "_dev"},
+						{ID: "sit", Label: "sit (集成测试)", Detail: strings.TrimRight(prefix, "_") + "_sit"},
+						{ID: "uat", Label: "uat (验收测试)", Detail: strings.TrimRight(prefix, "_") + "_uat"},
+						{ID: "perf", Label: "perf (压测)", Detail: strings.TrimRight(prefix, "_") + "_perf"},
+						{ID: "pre", Label: "pre (预发)", Detail: strings.TrimRight(prefix, "_") + "_pre"},
+					}
+					initSel := make(map[string]bool)
+					if len(st.batchSuffixes) > 0 {
+						for _, sx := range st.batchSuffixes {
+							initSel[sx] = true
+						}
+					} else {
+						initSel["dev"], initSel["sit"], initSel["uat"] = true, true, true
+					}
+					picked, sCancelled, serr := tui.SelectMultiRequired("[4/6] 勾选需要创建的环境后缀", formatSub(st.breadcrumb(), "默认勾选 dev/sit/uat，按空格增删后回车确认（Esc 返回方式选择）"), sfxOpts, initSel)
+					if serr != nil {
+						return false, serr
+					}
+					if sCancelled {
+						continue
+					}
+					var sfxs []string
+					for _, p := range picked {
+						sfxs = append(sfxs, p.ID)
+					}
+					names, nerr := provision.ExpandBatchTenantNames(nil, prefix, sfxs)
+					if nerr == nil {
+						nerr = st.validateBatchTenantList(names)
+					}
+					if nerr != nil {
+						fmt.Fprintf(os.Stderr, "\n[!] 批量租户校验未通过: %v\n", nerr)
+						pauseBeforeMenu()
+						continue
+					}
+					st.batchMode = "batch_env"
+					st.batchPrefix = strings.TrimRight(strings.TrimSpace(prefix), "_")
+					st.batchSuffixes = sfxs
+					st.batchTenantNames = names
+					st.req.TenantName = names[0]
+					modePicked = true
+				case "batch_list":
+					initCSV := ""
+					if len(st.batchTenantNames) > 1 {
+						initCSV = strings.Join(st.batchTenantNames, ",")
+					} else if st.req.TenantName != "" {
+						initCSV = st.req.TenantName
+					}
+					rawList, cancelled, err := askInput("[4/6] 输入多个租户名 (逗号分隔)", formatSub(st.breadcrumb(), "例如: ifrs_dev,ifrs_sit,ifrs_uat（Esc 返回方式选择）"), "ifrs_dev,ifrs_sit,ifrs_uat", initCSV, func(raw string) error {
+						names, nerr := provision.ExpandBatchTenantNames(splitCSVNonEmpty(raw), "", nil)
+						if nerr != nil {
+							return nerr
+						}
+						return st.validateBatchTenantList(names)
+					})
+					if err != nil {
+						return false, err
+					}
+					if cancelled {
+						continue
+					}
+					names, _ := provision.ExpandBatchTenantNames(splitCSVNonEmpty(rawList), "", nil)
+					st.batchMode = "batch_list"
+					st.batchTenantNames = names
+					st.req.TenantName = names[0]
+					modePicked = true
+				}
+			}
 		}
-		st.req.TenantName = tname
-		if prevName != "" && prevName != tname {
+		if prevName != "" && prevName != st.req.TenantName {
 			if st.req.SystemAlias == prevName {
-				st.req.SystemAlias = tname
+				st.req.SystemAlias = st.req.TenantName
 			}
 		}
 		if st.bizConfigMode == "quick_random" || st.bizConfigMode == "quick_same" {
@@ -1161,11 +1315,17 @@ func runProvisionWizardStep(ctx context.Context, cli *client.Client, st *provisi
 			aliasCustomID = "__custom__"
 		)
 		for {
+			sameLabel := fmt.Sprintf("沿用租户名 (%s) [推荐快捷]", st.req.TenantName)
+			sameDetail := "免手输，直接作为别名及安全交付单系统名"
+			if len(st.batchTenantNames) > 1 {
+				sameLabel = fmt.Sprintf("各自沿用对应租户名 (%s / %s ...) [推荐快捷]", st.batchTenantNames[0], st.batchTenantNames[1])
+				sameDetail = "每个租户的系统别名各自等于其租户名"
+			}
 			opts := []tui.Option{
 				{
 					ID:     aliasSameID,
-					Label:  fmt.Sprintf("沿用租户名 (%s) [推荐快捷]", st.req.TenantName),
-					Detail: "免手输，直接作为别名及安全交付单系统名",
+					Label:  sameLabel,
+					Detail: sameDetail,
 				},
 			}
 			customDetail := "手动输入新的中文或英文业务系统名"
@@ -1175,7 +1335,7 @@ func runProvisionWizardStep(ctx context.Context, cli *client.Client, st *provisi
 					inKnown = true
 				}
 			}
-			if st.req.SystemAlias != "" && st.req.SystemAlias != st.req.TenantName && !inKnown {
+			if !st.aliasFollowTenant && st.req.SystemAlias != "" && st.req.SystemAlias != st.req.TenantName && !inKnown {
 				customDetail = fmt.Sprintf("当前自定义值: %s", st.req.SystemAlias)
 			}
 			opts = append(opts, tui.Option{
@@ -1196,7 +1356,7 @@ func runProvisionWizardStep(ctx context.Context, cli *client.Client, st *provisi
 			}
 
 			defAliasID := aliasSameID
-			if st.req.SystemAlias != "" && st.req.SystemAlias != st.req.TenantName {
+			if !st.aliasFollowTenant && st.req.SystemAlias != "" && st.req.SystemAlias != st.req.TenantName {
 				if inKnown {
 					defAliasID = st.req.SystemAlias
 				} else {
@@ -1209,6 +1369,7 @@ func runProvisionWizardStep(ctx context.Context, cli *client.Client, st *provisi
 			}
 			switch sel.ID {
 			case aliasSameID:
+				st.aliasFollowTenant = true
 				st.req.SystemAlias = st.req.TenantName
 				return true, nil
 			case aliasCustomID:
@@ -1223,9 +1384,11 @@ func runProvisionWizardStep(ctx context.Context, cli *client.Client, st *provisi
 				if cancelled {
 					continue
 				}
+				st.aliasFollowTenant = false
 				st.req.SystemAlias = alias
 				return true, nil
 			default:
+				st.aliasFollowTenant = false
 				st.req.SystemAlias = sel.ID
 				return true, nil
 			}
@@ -1236,42 +1399,70 @@ func runProvisionWizardStep(ctx context.Context, cli *client.Client, st *provisi
 		if st.req.CompatMode == "oracle" {
 			tUser = strings.ToUpper(st.req.TenantName)
 		}
+		lowerPwd := strings.ToLower(tUser)
+		isBatch := len(st.batchTenantNames) > 1
+		isTestEnv := st.prof != nil && st.prof.Env == "test"
+
 		var quickOpts []tui.Option
-		if st.req.CompatMode == "mysql" {
-			quickOpts = append(quickOpts, tui.Option{
-				ID:     "quick_random",
-				Label:  fmt.Sprintf("标准 1:1 快捷配置: 同名库(%s) + 同名用户(%s) + 18位强随机密码", st.req.TenantName, tUser),
-				Detail: "免去逐项输入，自动赋读写权限 + 全租户只读 SELECT ON *.*",
-			})
-		} else {
-			quickOpts = append(quickOpts, tui.Option{
-				ID:     "quick_random",
-				Label:  fmt.Sprintf("标准 1:1 快捷配置: 同名用户/Schema(%s) + 18位强随机密码", tUser),
-				Detail: "免去逐项输入，自动授予常用开发权限 + 全租户只读",
-			})
-		}
-		if st.prof != nil && st.prof.Env == "test" {
+		var sameOpt tui.Option
+		if isTestEnv {
 			if st.req.CompatMode == "mysql" {
-				quickOpts = append(quickOpts, tui.Option{
-					ID:     "quick_same",
-					Label:  fmt.Sprintf("测试 1:1 快捷配置: 同名库(%s) + 同名用户(%s) + 与用户名同名密码 (仅测试)", st.req.TenantName, tUser),
-					Detail: "仅 test 环境可用，账号密码均等于 " + tUser,
-				})
+				lbl := fmt.Sprintf("测试 1:1 快捷配置: 同名库(%s) + 同名用户(%s) + 小写同名密码(%s) [测试推荐默认]", st.req.TenantName, tUser, lowerPwd)
+				det := "仅 test 环境可用，账号密码为小写 " + lowerPwd
+				if isBatch {
+					lbl = "测试 1:1 快捷配置: 各自同名库 + 各自同名用户 + 小写同名密码 [测试推荐默认]"
+					det = fmt.Sprintf("批量模式下 %d 个租户各自使用对应租户名建库/建号与小写密码", len(st.batchTenantNames))
+				}
+				sameOpt = tui.Option{ID: "quick_same", Label: lbl, Detail: det}
 			} else {
-				quickOpts = append(quickOpts, tui.Option{
-					ID:     "quick_same",
-					Label:  fmt.Sprintf("测试 1:1 快捷配置: 同名用户(%s) + 与用户名同名密码 (仅测试)", tUser),
-					Detail: "仅 test 环境可用，账号密码均等于 " + tUser,
-				})
+				lbl := fmt.Sprintf("测试 1:1 快捷配置: 同名用户(%s) + 小写密码(%s) [测试推荐默认]", tUser, lowerPwd)
+				det := fmt.Sprintf("仅 test 环境可用，Oracle 用户大写 (%s)、密码统一小写 (%s)", tUser, lowerPwd)
+				if isBatch {
+					lbl = "测试 1:1 快捷配置: 各自同名用户(大写) + 小写密码 [测试推荐默认]"
+					det = fmt.Sprintf("批量模式下 %d 个租户各自用户大写、密码统一小写（如 %s -> 密码 %s）", len(st.batchTenantNames), tUser, lowerPwd)
+				}
+				sameOpt = tui.Option{ID: "quick_same", Label: lbl, Detail: det}
+			}
+			quickOpts = append(quickOpts, sameOpt)
+		}
+
+		var randOpt tui.Option
+		if st.req.CompatMode == "mysql" {
+			lbl := fmt.Sprintf("标准 1:1 快捷配置: 同名库(%s) + 同名用户(%s) + 18位强随机密码", st.req.TenantName, tUser)
+			if isBatch {
+				lbl = "标准 1:1 快捷配置: 各自同名库 + 各自同名用户 + 18位强随机密码"
+			}
+			randOpt = tui.Option{
+				ID:     "quick_random",
+				Label:  lbl,
+				Detail: "免去逐项输入，自动赋读写权限 + 全租户只读 SELECT ON *.*",
+			}
+		} else {
+			lbl := fmt.Sprintf("标准 1:1 快捷配置: 同名用户/Schema(%s) + 18位强随机密码", tUser)
+			if isBatch {
+				lbl = "标准 1:1 快捷配置: 各自同名用户/Schema + 18位强随机密码"
+			}
+			randOpt = tui.Option{
+				ID:     "quick_random",
+				Label:  lbl,
+				Detail: "免去逐项输入，自动授予 CONNECT, RESOURCE, CREATE VIEW + 全租户只读",
 			}
 		}
+		quickOpts = append(quickOpts, randOpt)
 		quickOpts = append(quickOpts, tui.Option{
 			ID:     "custom",
 			Label:  "✎ 自定义业务库 / 业务用户 / 密码策略",
-			Detail: "支持多库、多用户、库级权限勾选及手动输入业务密码",
+			Detail: "支持多库、多用户、{tenant} 占位符、固定共享名及手动输入密码",
 		})
-		defMode := firstNonEmptyStr(st.bizConfigMode, "quick_random")
-		if defMode == "quick_same" && (st.prof == nil || st.prof.Env != "test") {
+		defMode := st.bizConfigMode
+		if defMode == "" {
+			if isTestEnv {
+				defMode = "quick_same"
+			} else {
+				defMode = "quick_random"
+			}
+		}
+		if defMode == "quick_same" && !isTestEnv {
 			defMode = "quick_random"
 		}
 		qSel, err := tui.SelectOneDefault("[4/6] 选择业务库与业务账号配置方式", formatSub(st.breadcrumb(), "常规 1:1 业务可直接回车跳过多步输入（Esc 返回上一步）"), quickOpts, false, defMode)
@@ -1287,10 +1478,15 @@ func runProvisionWizardStep(ctx context.Context, cli *client.Client, st *provisi
 
 	case pwStepBizDBs:
 		defDB := st.req.TenantName
+		hint := "多个用逗号分隔，默认与租户同名（Esc 返回上一步）"
+		if len(st.batchTenantNames) > 1 {
+			defDB = "{tenant}"
+			hint = "批量模式下支持 {tenant} 占位符或填固定共享库名，多个用逗号分隔（Esc 返回上一步）"
+		}
 		if len(st.bizDBNames) > 0 {
 			defDB = strings.Join(st.bizDBNames, ",")
 		}
-		rawDBs, cancelled, err := askInput("[4/6] 输入业务数据库名", formatSub(st.breadcrumb(), "多个用逗号分隔，默认与租户同名（Esc 返回上一步）"), "例如: app_db1,app_db2", defDB, st.validateBizDBsInput)
+		rawDBs, cancelled, err := askInput("[4/6] 输入业务数据库名", formatSub(st.breadcrumb(), hint), "例如: app_db1,app_db2", defDB, st.validateBizDBsInput)
 		if err != nil || cancelled {
 			return false, err
 		}
@@ -1300,7 +1496,9 @@ func runProvisionWizardStep(ctx context.Context, cli *client.Client, st *provisi
 
 	case pwStepBizUsers:
 		defUsers := st.req.TenantName
-		if st.req.CompatMode == "oracle" {
+		if len(st.batchTenantNames) > 1 {
+			defUsers = "{tenant}"
+		} else if st.req.CompatMode == "oracle" {
 			defUsers = strings.ToUpper(defUsers)
 		}
 		if len(st.bizUsernames) > 0 {
@@ -1309,9 +1507,15 @@ func runProvisionWizardStep(ctx context.Context, cli *client.Client, st *provisi
 		title := "[4/6] 输入业务用户名"
 		hint := "多个用逗号分隔，均默认附带全租户只读 SELECT ON *.*（Esc 返回上一步）"
 		placeholder := "例如: app_rw"
+		if len(st.batchTenantNames) > 1 {
+			hint = "批量模式下支持 {tenant} 占位符或填固定共享用户名，多个用逗号分隔（Esc 返回上一步）"
+		}
 		if st.req.CompatMode == "oracle" {
 			title = "[4/6] 输入 Oracle 业务用户/Schema 名"
 			hint = "多个用逗号分隔，默认大写并附带全租户只读（Esc 返回上一步）"
+			if len(st.batchTenantNames) > 1 {
+				hint = "批量模式下支持 {tenant} 占位符（自动转大写）或固定用户名，多个逗号分隔（Esc 返回上一步）"
+			}
 			placeholder = "例如: APP_CORE"
 		}
 		rawUsers, cancelled, err := askInput(title, formatSub(st.breadcrumb(), hint), placeholder, defUsers, st.validateBizUsersInput)
@@ -1321,7 +1525,9 @@ func runProvisionWizardStep(ctx context.Context, cli *client.Client, st *provisi
 		users := splitCSVNonEmpty(rawUsers)
 		if st.req.CompatMode == "oracle" {
 			for i := range users {
-				users[i] = strings.ToUpper(users[i])
+				if !strings.Contains(users[i], "{tenant}") {
+					users[i] = strings.ToUpper(users[i])
+				}
 			}
 		}
 		st.bizUsernames = users
@@ -1329,18 +1535,27 @@ func runProvisionWizardStep(ctx context.Context, cli *client.Client, st *provisi
 		return true, nil
 
 	case pwStepBizPwdStrategy:
-		pwdStratOpts := []tui.Option{
-			{ID: "random", Label: "自动生成 18 位强随机密码 (推荐)", Detail: "自动避开 @#'\"$`\\ 高危字符，一户一密加密存入 Vault"},
-			{ID: "prompt", Label: "手动输入业务用户密码", Detail: "掩码输入并二次确认，加密存入 Vault"},
+		var pwdStratOpts []tui.Option
+		defStrat := firstNonEmptyStr(st.bizPwdStrategy, "random")
+		if st.prof != nil && st.prof.Env == "test" {
+			pwdStratOpts = append(pwdStratOpts, tui.Option{
+				ID:     "same_as_username",
+				Label:  "与业务用户名同名·小写 (测试推荐默认)",
+				Detail: "仅测试环境可用，统一小写密码（如 Oracle 用户 IFRS_DEV -> 密码 ifrs_dev）",
+			})
+			if st.bizPwdStrategy == "" {
+				defStrat = "same_as_username"
+			}
 		}
-		if st.prof.Env == "test" {
-			pwdStratOpts = append(pwdStratOpts, tui.Option{ID: "same_as_username", Label: "与业务用户名同名 (仅测试环境)", Detail: "测试环境快捷选项"})
-		}
+		pwdStratOpts = append(pwdStratOpts,
+			tui.Option{ID: "random", Label: "自动生成 18 位强随机密码", Detail: "自动避开 @#'\"$`\\ 高危字符，一户一密加密存入 Vault"},
+			tui.Option{ID: "prompt", Label: "手动输入业务用户密码", Detail: "掩码输入并二次确认，加密存入 Vault"},
+		)
 		title := "[4/6] 业务用户密码策略"
 		if st.req.CompatMode == "oracle" {
 			title = "[4/6] Oracle 业务用户密码策略"
 		}
-		stratSel, err := tui.SelectOneDefault(title, formatSub(st.breadcrumb(), "适用于本次创建的业务用户（Esc 返回上一步）"), pwdStratOpts, false, firstNonEmptyStr(st.bizPwdStrategy, "random"))
+		stratSel, err := tui.SelectOneDefault(title, formatSub(st.breadcrumb(), "适用于本次创建的业务用户（Esc 返回上一步）"), pwdStratOpts, false, defStrat)
 		if err != nil || stratSel == nil {
 			return false, err
 		}
@@ -1666,27 +1881,74 @@ func runProvisionWizardStep(ctx context.Context, cli *client.Client, st *provisi
 
 func runProvisionDryRunLoop(ctx context.Context, cli *client.Client, st *provisionWizardState) (provWizardStep, bool, error) {
 	for {
-		plan, planErr := cli.PlanProvision(ctx, st.req)
-		if planErr != nil {
-			fmt.Fprintf(os.Stderr, "\n[!] 计划校验未通过: %v\n", planErr)
+		isBatch := len(st.batchTenantNames) > 1
+		var (
+			plan       *protocol.ProvisionPlanResp
+			batchReqs  []protocol.ProvisionReq
+			batchPlans []*protocol.ProvisionPlanResp
+			planErr    error
+		)
+		if isBatch {
+			if err := st.validateBatchTenantList(st.batchTenantNames); err != nil {
+				planErr = err
+			} else {
+				isQuick := st.bizConfigMode == "quick_same" || st.bizConfigMode == "quick_random"
+				manualByTpl := make(map[string]string, len(st.req.BizUsers))
+				for _, bu := range st.req.BizUsers {
+					if bu.ManualPassword != "" {
+						manualByTpl[bu.Username] = bu.ManualPassword
+					}
+				}
+				batchReqs = buildBatchProvisionReqsForNames(
+					st.req, st.meta, st.batchTenantNames, st.aliasFollowTenant,
+					st.bizDBNames, st.bizUsernames, st.bizPwdStrategy, manualByTpl, isQuick,
+				)
+				batchPlans, planErr = planBatchProvisionReqs(ctx, cli, batchReqs)
+			}
+			if planErr != nil {
+				fmt.Fprintf(os.Stderr, "\n[!] 批量计划校验未通过: %v\n", planErr)
+			} else {
+				printBatchProvisionDryRunSummary(st.meta, batchPlans)
+			}
 		} else {
-			printProvisionDryRunCard(plan)
+			plan, planErr = cli.PlanProvision(ctx, st.req)
+			if planErr != nil {
+				fmt.Fprintf(os.Stderr, "\n[!] 计划校验未通过: %v\n", planErr)
+			} else {
+				printProvisionDryRunCard(plan)
+			}
 		}
 
 		var actOpts []tui.Option
 		if planErr == nil {
+			execLbl := "▶ 确认并开始执行标准化创建"
+			execDet := "阶段1: OCP建租户并立即加密落库管理员 -> 阶段2: 建库建账号刷基线"
+			sqlCount := 0
+			if isBatch {
+				execLbl = fmt.Sprintf("▶ 确认并按顺序批量创建全部 %d 个租户", len(batchReqs))
+				execDet = "逐个创建并独立落库/初始化；单个失败不影响其余租户，完成后汇总双交付单"
+				for _, bp := range batchPlans {
+					sqlCount += len(bp.DryRunSQLPreview)
+				}
+			} else if plan != nil {
+				sqlCount = len(plan.DryRunSQLPreview)
+			}
 			actOpts = append(actOpts,
-				tui.Option{ID: "exec", Label: "▶ 确认并开始执行标准化创建", Detail: "阶段1: OCP建租户并立即加密落库管理员 -> 阶段2: 建库建账号刷基线"},
+				tui.Option{ID: "exec", Label: execLbl, Detail: execDet},
 				tui.Option{ID: "exec_verbose", Label: "▶ 确认执行 (详细输出每条脱敏 SQL)", Detail: "同上，额外逐条显示执行语句"},
-				tui.Option{ID: "preview_sql", Label: "☰ 预览完整脱敏 SQL 清单", Detail: fmt.Sprintf("共 %d 条语句（密码已脱敏），执行前逐条核对", len(plan.DryRunSQLPreview))},
+				tui.Option{ID: "preview_sql", Label: "☰ 预览完整脱敏 SQL 清单", Detail: fmt.Sprintf("共 %d 条语句（密码已脱敏），执行前逐条核对", sqlCount)},
 			)
 		}
 		baseDetail := firstNonEmptyStr(st.req.BaselineName, "(自动匹配)")
 		if st.req.SkipBaseline {
 			baseDetail = "(暂不套用)"
 		}
+		tenantLabel := st.req.TenantName
+		if isBatch {
+			tenantLabel = fmt.Sprintf("批量%d个(%s...)", len(st.batchTenantNames), st.batchTenantNames[0])
+		}
 		actOpts = append(actOpts,
-			tui.Option{ID: "edit_field", Label: "✎ 修改指定配置项", Detail: fmt.Sprintf("%s | %s | %s | 基线:%s", st.req.ClusterName, st.req.TenantName, st.req.UnitSpecName, baseDetail)},
+			tui.Option{ID: "edit_field", Label: "✎ 修改指定配置项", Detail: fmt.Sprintf("%s | %s | %s | 基线:%s", st.req.ClusterName, tenantLabel, st.req.UnitSpecName, baseDetail)},
 			tui.Option{ID: "cancel", Label: "✕ 取消部署并返回", Detail: "不做任何远端变更，退出部署向导"},
 		)
 
@@ -1710,7 +1972,10 @@ func runProvisionDryRunLoop(ctx context.Context, cli *client.Client, st *provisi
 		case "cancel":
 			return pwStepDryRun, true, nil
 		case "preview_sql":
-			if plan != nil {
+			if isBatch && len(batchPlans) > 0 {
+				printBatchDryRunSQLPreview(batchPlans)
+				pauseBeforeMenu()
+			} else if plan != nil {
 				fmt.Println("\n---------------- Dry-Run 完整脱敏 SQL 预览 ----------------")
 				if len(plan.DryRunSQLPreview) == 0 {
 					fmt.Println("  (无待执行 SQL 语句)")
@@ -1730,7 +1995,13 @@ func runProvisionDryRunLoop(ctx context.Context, cli *client.Client, st *provisi
 			if planErr != nil {
 				continue
 			}
-			st.req.Verbose = act.ID == "exec_verbose"
+			verbose := act.ID == "exec_verbose"
+			if isBatch {
+				_ = executeBatchProvision(ctx, cli, batchReqs, verbose)
+				pauseBeforeMenu()
+				return pwStepDryRun, true, nil
+			}
+			st.req.Verbose = verbose
 			resp, execErr := callWithVaultGuard(ctx, "标准化创建租户 "+st.req.ClusterName+"/"+st.req.TenantName, func(gctx context.Context) (*protocol.ProvisionExecResp, error) {
 				var out *protocol.ProvisionExecResp
 				sErr := runWithElapsedSpinner(
@@ -1784,8 +2055,12 @@ func runProvisionSingleFieldEdit(ctx context.Context, cli *client.Client, st *pr
 		if st.meta != nil && st.meta.SupportsLoadType {
 			editOpts = append(editOpts, tui.Option{ID: "load_type", Label: "OCP loadType", Detail: ltDesc})
 		}
+		tenantDetail := fmt.Sprintf("%s (%s)", st.req.TenantName, st.req.SystemAlias)
+		if len(st.batchTenantNames) > 1 {
+			tenantDetail = fmt.Sprintf("批量 %d 个: %s", len(st.batchTenantNames), strings.Join(st.batchTenantNames, ", "))
+		}
 		editOpts = append(editOpts,
-			tui.Option{ID: "tenant_identity", Label: "租户名与业务系统名", Detail: fmt.Sprintf("%s (%s)", st.req.TenantName, st.req.SystemAlias)},
+			tui.Option{ID: "tenant_identity", Label: "租户名与业务系统名", Detail: tenantDetail},
 			tui.Option{ID: "biz_accounts", Label: "业务库、业务用户与业务密码策略", Detail: fmt.Sprintf("%d 个业务用户 / 策略: %s", len(st.req.BizUsers), st.bizPwdStrategy)},
 			tui.Option{ID: "admin_pwd", Label: "租户管理员密码策略", Detail: firstNonEmptyStr(st.req.AdminPwdPreset, st.req.AdminPwdStrategy, "default")},
 			tui.Option{ID: "ops_roles", Label: "运维账号勾选与密码策略", Detail: "调整运维角色启停或重输手工密码"},
@@ -2052,6 +2327,303 @@ func printProvisionExecSummary(ctx context.Context, cli *client.Client, resp *pr
 		}
 	}
 	fmt.Printf("\n任务编号: %s | 状态: %s\n", job.ID, job.Stage)
+}
+
+type batchExecResult struct {
+	TenantName  string
+	PrimaryZone string
+	Resp        *protocol.ProvisionExecResp
+	Err         error
+}
+
+func buildBatchProvisionReqsForNames(
+	baseReq protocol.ProvisionReq,
+	meta *protocol.ProvisionMetaResp,
+	tenantNames []string,
+	aliasFollowTenant bool,
+	bizDBTemplates []string,
+	bizUserTemplates []string,
+	bizPwdStrategy string,
+	bizManualPwdByTpl map[string]string,
+	isQuickMode bool,
+) []protocol.ProvisionReq {
+	var zones []string
+	var counts map[string]int
+	if meta != nil {
+		for _, z := range meta.Zones {
+			if strings.TrimSpace(z.Name) != "" {
+				zones = append(zones, z.Name)
+			}
+		}
+		counts = meta.ZoneTenantCounts
+	}
+	pzs := provision.AllocateBatchPrimaryZones(zones, counts, baseReq.PrimaryZone, len(tenantNames))
+	isOracle := strings.EqualFold(baseReq.CompatMode, "oracle")
+	strat := firstNonEmptyStr(bizPwdStrategy, "random")
+
+	reqs := make([]protocol.ProvisionReq, 0, len(tenantNames))
+	for i, tn := range tenantNames {
+		req := baseReq
+		req.TenantName = tn
+		if aliasFollowTenant || strings.TrimSpace(req.SystemAlias) == "" {
+			req.SystemAlias = tn
+		}
+		if i < len(pzs) && pzs[i] != "" {
+			req.PrimaryZone = pzs[i]
+		}
+		if isQuickMode {
+			if isOracle {
+				req.BizDatabases = nil
+				req.BizUsers = []protocol.ProvisionBizUserSpec{{
+					Username:         strings.ToUpper(tn),
+					PasswordStrategy: strat,
+				}}
+			} else {
+				req.BizDatabases = []string{tn}
+				req.BizUsers = []protocol.ProvisionBizUserSpec{{
+					Username:         tn,
+					Databases:        []string{tn},
+					PasswordStrategy: strat,
+				}}
+			}
+		} else {
+			if !isOracle {
+				if len(bizDBTemplates) > 0 {
+					req.BizDatabases = provision.ExpandTenantTemplateNames(bizDBTemplates, tn, false)
+				} else {
+					req.BizDatabases = []string{tn}
+				}
+			} else {
+				req.BizDatabases = nil
+			}
+			if len(bizUserTemplates) > 0 {
+				var specs []protocol.ProvisionBizUserSpec
+				for _, tplU := range bizUserTemplates {
+					expanded := provision.ExpandTenantTemplateNames([]string{tplU}, tn, isOracle)
+					if len(expanded) == 0 {
+						continue
+					}
+					var bound []string
+					if !isOracle {
+						// 若在 baseReq.BizUsers 中存在对应模板绑定库，则同步展开
+						for _, orig := range baseReq.BizUsers {
+							if strings.EqualFold(orig.Username, tplU) && len(orig.Databases) > 0 {
+								bound = provision.ExpandTenantTemplateNames(orig.Databases, tn, false)
+								break
+							}
+						}
+						if len(bound) == 0 {
+							bound = append([]string(nil), req.BizDatabases...)
+						}
+					}
+					manual := ""
+					if strat == "prompt" && bizManualPwdByTpl != nil {
+						manual = bizManualPwdByTpl[tplU]
+					}
+					specs = append(specs, protocol.ProvisionBizUserSpec{
+						Username:         expanded[0],
+						Databases:        bound,
+						PasswordStrategy: strat,
+						ManualPassword:   manual,
+					})
+				}
+				req.BizUsers = specs
+			} else {
+				uName := tn
+				var dbs []string
+				if isOracle {
+					uName = strings.ToUpper(tn)
+				} else {
+					dbs = append([]string(nil), req.BizDatabases...)
+				}
+				req.BizUsers = []protocol.ProvisionBizUserSpec{{
+					Username:         uName,
+					Databases:        dbs,
+					PasswordStrategy: strat,
+				}}
+			}
+		}
+		reqs = append(reqs, req)
+	}
+	return reqs
+}
+
+func planBatchProvisionReqs(ctx context.Context, cli *client.Client, reqs []protocol.ProvisionReq) ([]*protocol.ProvisionPlanResp, error) {
+	plans := make([]*protocol.ProvisionPlanResp, 0, len(reqs))
+	for _, r := range reqs {
+		p, err := cli.PlanProvision(ctx, r)
+		if err != nil {
+			return nil, fmt.Errorf("租户 %s 校验失败: %w", r.TenantName, err)
+		}
+		plans = append(plans, p)
+	}
+	return plans, nil
+}
+
+func printBatchProvisionDryRunSummary(meta *protocol.ProvisionMetaResp, plans []*protocol.ProvisionPlanResp) {
+	if len(plans) == 0 {
+		return
+	}
+	first := plans[0]
+	fmt.Printf("\n================ 批量 Dry-Run 部署汇总卡片 (共 %d 个租户) ================\n", len(plans))
+	fmt.Printf("目标集群     : %s (OB %s) | 模式: %s | 场景: %s\n",
+		first.ClusterName, first.OBVersion, strings.ToUpper(first.CompatMode), firstNonEmptyStr(strings.ToUpper(first.WorkloadType), "-"))
+	charsetCol := first.Charset
+	if first.Collation != "" {
+		charsetCol = fmt.Sprintf("%s / %s", first.Charset, first.Collation)
+	} else if strings.EqualFold(first.CompatMode, "oracle") {
+		charsetCol = fmt.Sprintf("%s (OCP默认)", first.Charset)
+	}
+	fmt.Printf("Unit / 基线  : %s (x%d / 每租户) | 字符集: %s | 基线: %s\n",
+		first.UnitSpecName, first.UnitCount, charsetCol, firstNonEmptyStr(first.BaselineName, "(暂不套用)"))
+	if first.OCPLoadType != "" {
+		fmt.Printf("OCP loadType : %s\n", first.OCPLoadType)
+	}
+	if meta != nil {
+		hasStats, minCPU, minMemGB, zSummary := computeClusterMinFreeResources(meta.Zones)
+		var pickedSpec *protocol.OCPUnitSpecInfo
+		for i := range meta.UnitSpecs {
+			if meta.UnitSpecs[i].Name == first.UnitSpecName {
+				pickedSpec = &meta.UnitSpecs[i]
+				break
+			}
+		}
+		if hasStats && pickedSpec != nil {
+			totalCPU := pickedSpec.MaxCPU * float64(len(plans))
+			totalMem := pickedSpec.MaxMemGB * float64(len(plans))
+			fitMark := "✓ 资源余量充足"
+			if totalCPU > minCPU || totalMem > minMemGB {
+				fitMark = "⚠ 批量累计规格超出当前单 Zone 最低余量，请确认余量风险"
+			}
+			fmt.Printf("批量资源评估 : %d × %.0fC/%.0fG = %.0fC/%.0fG | %s (%s)\n",
+				len(plans), pickedSpec.MaxCPU, pickedSpec.MaxMemGB, totalCPU, totalMem, zSummary, fitMark)
+		}
+	}
+
+	fmt.Println("\n租户逐一分配明细:")
+	w := tabwriter.NewWriter(os.Stdout, 0, 2, 2, ' ', 0)
+	fmt.Fprintln(w, "  #\tTENANT\tSYSTEM\tPRIMARY_ZONE\tBIZ_DB / BIZ_USERS (PWD_STRATEGY)")
+	for i, p := range plans {
+		var bizParts []string
+		for _, a := range p.Accounts {
+			if a.RoleType == "biz" {
+				bizParts = append(bizParts, fmt.Sprintf("%s(%s)", a.Username, a.PasswordStrategy))
+			}
+		}
+		dbPart := ""
+		if len(p.BizDatabases) > 0 {
+			dbPart = "DB[" + strings.Join(p.BizDatabases, ",") + "] "
+		}
+		fmt.Fprintf(w, "  %d\t%s\t%s\t%s\t%s%s\n", i+1, p.TenantName, p.SystemAlias, p.PrimaryZone, dbPart, strings.Join(bizParts, ","))
+	}
+	_ = w.Flush()
+	fmt.Println("=======================================================================")
+}
+
+func printBatchDryRunSQLPreview(plans []*protocol.ProvisionPlanResp) {
+	fmt.Println("\n---------------- 批量 Dry-Run 脱敏 SQL 预览 ----------------")
+	for i, p := range plans {
+		fmt.Printf("\n[%d/%d] 租户 %s/%s (PrimaryZone=%s):\n", i+1, len(plans), p.ClusterName, p.TenantName, p.PrimaryZone)
+		for j, line := range p.DryRunSQLPreview {
+			fmt.Printf("  %2d. %s\n", j+1, line)
+		}
+	}
+	fmt.Println("-------------------------------------------------------------")
+}
+
+func executeBatchProvision(ctx context.Context, cli *client.Client, reqs []protocol.ProvisionReq, verbose bool) error {
+	total := len(reqs)
+	results := make([]batchExecResult, 0, total)
+	failedCount := 0
+
+	for i, req := range reqs {
+		req.Verbose = verbose
+		label := fmt.Sprintf("[%d/%d] 标准化创建租户 %s/%s (PrimaryZone=%s)", i+1, total, req.ClusterName, req.TenantName, req.PrimaryZone)
+		resp, err := callWithVaultGuard(ctx, label, func(gctx context.Context) (*protocol.ProvisionExecResp, error) {
+			var out *protocol.ProvisionExecResp
+			sErr := runWithElapsedSpinner(label, func() error {
+				var callErr error
+				out, callErr = cli.ExecuteProvision(gctx, req)
+				return callErr
+			})
+			return out, sErr
+		})
+		if err != nil {
+			failedCount++
+			fmt.Fprintf(os.Stderr, "\n  ✗ [%d/%d] %s/%s 部署失败: %v\n", i+1, total, req.ClusterName, req.TenantName, err)
+		} else {
+			fmt.Fprintf(os.Stderr, "  ✓ [%d/%d] %s/%s 部署完成 (Job=%s)\n", i+1, total, req.ClusterName, req.TenantName, resp.Job.ID)
+		}
+		results = append(results, batchExecResult{
+			TenantName:  req.TenantName,
+			PrimaryZone: req.PrimaryZone,
+			Resp:        resp,
+			Err:         err,
+		})
+	}
+
+	printBatchExecSummaryAndHandoffs(ctx, cli, results, verbose)
+	if failedCount > 0 {
+		return fmt.Errorf("批量部署完成，共有 %d/%d 个租户未成功（其余成功租户均已独立生效）", failedCount, total)
+	}
+	return nil
+}
+
+func printBatchExecSummaryAndHandoffs(ctx context.Context, cli *client.Client, results []batchExecResult, verbose bool) {
+	fmt.Printf("\n==================== 批量部署结果汇总 (共 %d 个) ====================\n", len(results))
+	w := tabwriter.NewWriter(os.Stdout, 0, 2, 2, ' ', 0)
+	fmt.Fprintln(w, "  TENANT\tPRIMARY_ZONE\tSTATUS\tJOB_ID\tNOTE")
+	var secBlocks, devBlocks []string
+	for _, r := range results {
+		status := "✓ completed"
+		jobID := "-"
+		note := ""
+		if r.Err != nil {
+			status = "✗ failed"
+			note = r.Err.Error()
+		} else if r.Resp != nil {
+			jobID = r.Resp.Job.ID
+			note = fmt.Sprintf("OCP:%s Init:%s", firstNonEmptyStr(r.Resp.OCPDuration, "-"), firstNonEmptyStr(r.Resp.InitDuration, "-"))
+			if verbose && r.Resp.Job.Plan != nil && len(r.Resp.Job.Plan.DryRunSQLPreview) > 0 {
+				fmt.Printf("\n[Verbose 脱敏执行语句: %s]\n", r.TenantName)
+				for _, line := range r.Resp.Job.Plan.DryRunSQLPreview {
+					fmt.Println("  " + line)
+				}
+			}
+			if r.Resp.Handoff != nil {
+				if r.Resp.Handoff.SecurityTextRedacted {
+					promptConfirmProvisionSecurityHandoff(ctx, cli, r.Resp)
+				} else if r.Resp.Handoff.SecurityText != "" {
+					secBlocks = append(secBlocks, r.Resp.Handoff.SecurityText)
+				}
+				if r.Resp.Handoff.DevText != "" {
+					devBlocks = append(devBlocks, r.Resp.Handoff.DevText)
+				}
+			}
+		}
+		fmt.Fprintf(w, "  %s\t%s\t%s\t%s\t%s\n", r.TenantName, r.PrimaryZone, status, jobID, note)
+	}
+	_ = w.Flush()
+	fmt.Println("======================================================================")
+
+	if len(secBlocks) > 0 {
+		fmt.Println("\n==================== 【批量汇总 · 给安全部门】 ====================")
+		for i, blk := range secBlocks {
+			if i > 0 {
+				fmt.Println()
+			}
+			fmt.Println(blk)
+		}
+	}
+	if len(devBlocks) > 0 {
+		fmt.Println("\n==================== 【批量汇总 · 给研发人员】 ====================")
+		for i, blk := range devBlocks {
+			if i > 0 {
+				fmt.Println()
+			}
+			fmt.Println(blk)
+		}
+	}
 }
 
 func runProvisionResumeMenu(ctx context.Context, cli *client.Client) error {

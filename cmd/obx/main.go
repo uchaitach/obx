@@ -886,7 +886,7 @@ func buildTenantCmd() *cobra.Command {
 	}
 	delCmd.Flags().BoolVarP(&delYes, "yes", "y", false, "跳过名称二次确认（适合脚本自动化）")
 
-	var crCluster, crName, crAlias, crMode, crWorkload, crUnitSpec, crPrimaryZone, crCharset, crCollation, crLoadType, crBaseline string
+	var crCluster, crName, crNames, crEnvSuffixes, crAlias, crMode, crWorkload, crUnitSpec, crPrimaryZone, crCharset, crCollation, crLoadType, crBaseline string
 	var crBizDBs, crBizUsers, crAdminStrat, crAdminPreset, crBizPwdStrat string
 	var crDryRun, crVerbose, crNoBaseline, crNoLoadType bool
 	createCmd := &cobra.Command{
@@ -895,36 +895,47 @@ func buildTenantCmd() *cobra.Command {
 		RunE: func(cmd *cobra.Command, args []string) error {
 			ctx := context.Background()
 			cli := newClient()
-			if crName == "" && isInteractiveTTY() {
-				prof, err := cli.SessionProfile(ctx)
-				if err != nil {
-					return err
-				}
+			prof, err := cli.SessionProfile(ctx)
+			if err != nil {
+				return err
+			}
+			isBatch := strings.TrimSpace(crNames) != "" || strings.TrimSpace(crEnvSuffixes) != ""
+			if crName == "" && !isBatch && isInteractiveTTY() {
 				return runProvisionWizard(ctx, cli, prof, crCluster)
 			}
-			if crCluster == "" || crName == "" || crUnitSpec == "" {
-				return fmt.Errorf("非交互建租户时 --cluster、--name、--unit-spec 必填（或无参进入交互向导）")
+			if isBatch && prof.Env != "test" {
+				return fmt.Errorf("批量创建多租户（--names / --env-suffixes）仅支持 test 环境")
 			}
-			if crPrimaryZone == "" {
-				meta, err := cli.GetProvisionMeta(ctx, crCluster)
+			if crCluster == "" || crUnitSpec == "" || (!isBatch && crName == "") {
+				return fmt.Errorf("非交互建租户时 --cluster、--name、--unit-spec 必填（批量可传 --names 或 --name+<--env-suffixes>，无参进入交互向导）")
+			}
+
+			effectiveBizPwdStrat := strings.TrimSpace(crBizPwdStrat)
+			if effectiveBizPwdStrat == "" {
+				if prof.Env == "test" {
+					effectiveBizPwdStrat = "same_as_username"
+				} else {
+					effectiveBizPwdStrat = "random"
+				}
+			}
+
+			var meta *protocol.ProvisionMetaResp
+			if isBatch || crPrimaryZone == "" {
+				meta, err = cli.GetProvisionMeta(ctx, crCluster)
 				if err != nil {
 					return err
 				}
+			}
+			if crPrimaryZone == "" {
 				if len(meta.PrimaryZoneOptions) == 0 {
 					return fmt.Errorf("未从 OCP 获取到集群 %s 的 Primary Zone 推荐项", crCluster)
 				}
 				crPrimaryZone = meta.PrimaryZoneOptions[0].PrimaryZone
 			}
-			var bizUsers []protocol.ProvisionBizUserSpec
+
 			dbs := splitCSVNonEmpty(crBizDBs)
-			for _, u := range splitCSVNonEmpty(crBizUsers) {
-				bizUsers = append(bizUsers, protocol.ProvisionBizUserSpec{
-					Username:         u,
-					Databases:        dbs,
-					PasswordStrategy: firstNonEmptyStr(crBizPwdStrat, "random"),
-				})
-			}
-			req := protocol.ProvisionReq{
+			rawBizUsers := splitCSVNonEmpty(crBizUsers)
+			baseReq := protocol.ProvisionReq{
 				ClusterName:      crCluster,
 				TenantName:       crName,
 				SystemAlias:      firstNonEmptyStr(crAlias, crName),
@@ -939,21 +950,81 @@ func buildTenantCmd() *cobra.Command {
 				BaselineName:     crBaseline,
 				SkipBaseline:     crNoBaseline,
 				BizDatabases:     dbs,
-				BizUsers:         bizUsers,
 				AdminPwdStrategy: crAdminStrat,
 				AdminPwdPreset:   crAdminPreset,
 				Verbose:          crVerbose,
 			}
+
+			if isBatch {
+				batchNames, berr := provision.ExpandBatchTenantNames(splitCSVNonEmpty(crNames), crName, splitCSVNonEmpty(crEnvSuffixes))
+				if berr != nil {
+					return berr
+				}
+				existingSet := make(map[string]string, len(meta.ExistingTenants))
+				for _, et := range meta.ExistingTenants {
+					existingSet[strings.ToLower(strings.TrimSpace(et))] = et
+				}
+				for _, bn := range batchNames {
+					if orig, dup := existingSet[strings.ToLower(bn)]; dup {
+						return fmt.Errorf("集群 %s 中已存在同名租户 %q，无法批量创建", crCluster, orig)
+					}
+				}
+				isQuick := len(dbs) == 0 && len(rawBizUsers) == 0
+				batchReqs := buildBatchProvisionReqsForNames(
+					baseReq, meta, batchNames, strings.TrimSpace(crAlias) == "",
+					dbs, rawBizUsers, effectiveBizPwdStrat, nil, isQuick,
+				)
+				batchPlans, perr := planBatchProvisionReqs(ctx, cli, batchReqs)
+				if perr != nil {
+					return perr
+				}
+				if crDryRun {
+					printBatchProvisionDryRunSummary(meta, batchPlans)
+					if crVerbose {
+						printBatchDryRunSQLPreview(batchPlans)
+					}
+					return nil
+				}
+				printBatchProvisionDryRunSummary(meta, batchPlans)
+				return executeBatchProvision(ctx, cli, batchReqs, crVerbose)
+			}
+
+			var bizUsers []protocol.ProvisionBizUserSpec
+			if len(rawBizUsers) == 0 {
+				uName := crName
+				if strings.EqualFold(baseReq.CompatMode, "oracle") {
+					uName = strings.ToUpper(uName)
+				}
+				var boundDBs []string
+				if !strings.EqualFold(baseReq.CompatMode, "oracle") {
+					boundDBs = append([]string(nil), dbs...)
+				}
+				bizUsers = append(bizUsers, protocol.ProvisionBizUserSpec{
+					Username:         uName,
+					Databases:        boundDBs,
+					PasswordStrategy: effectiveBizPwdStrat,
+				})
+			} else {
+				for _, u := range rawBizUsers {
+					bizUsers = append(bizUsers, protocol.ProvisionBizUserSpec{
+						Username:         u,
+						Databases:        dbs,
+						PasswordStrategy: effectiveBizPwdStrat,
+					})
+				}
+			}
+			baseReq.BizUsers = bizUsers
+
 			if crDryRun {
-				plan, err := cli.PlanProvision(ctx, req)
+				plan, err := cli.PlanProvision(ctx, baseReq)
 				if err != nil {
 					return err
 				}
 				printProvisionDryRunCard(plan)
 				return nil
 			}
-			resp, err := callWithVaultGuard(ctx, "标准化创建租户 "+req.ClusterName+"/"+req.TenantName, func(gctx context.Context) (*protocol.ProvisionExecResp, error) {
-				return cli.ExecuteProvision(gctx, req)
+			resp, err := callWithVaultGuard(ctx, "标准化创建租户 "+baseReq.ClusterName+"/"+baseReq.TenantName, func(gctx context.Context) (*protocol.ProvisionExecResp, error) {
+				return cli.ExecuteProvision(gctx, baseReq)
 			})
 			if err != nil {
 				return err
@@ -963,7 +1034,9 @@ func buildTenantCmd() *cobra.Command {
 		},
 	}
 	createCmd.Flags().StringVar(&crCluster, "cluster", "", "目标 OCP 集群名称")
-	createCmd.Flags().StringVar(&crName, "name", "", "新租户名称")
+	createCmd.Flags().StringVar(&crName, "name", "", "新租户名称（搭配 --env-suffixes 时作为前缀）")
+	createCmd.Flags().StringVar(&crNames, "names", "", "仅 test 环境：批量创建多个租户名（逗号分隔）")
+	createCmd.Flags().StringVar(&crEnvSuffixes, "env-suffixes", "", "仅 test 环境：配合 --name 展开环境后缀（如 dev,sit,uat）")
 	createCmd.Flags().StringVar(&crAlias, "system", "", "业务系统名称（存入别名并用于安全交付单）")
 	createCmd.Flags().StringVar(&crMode, "mode", "mysql", "兼容模式 (mysql | oracle)")
 	createCmd.Flags().StringVar(&crWorkload, "workload", "", "OB >= 4.4 业务负载场景 (oltp | htap | olap；OB < 4.4 无需指定)")
@@ -975,9 +1048,9 @@ func buildTenantCmd() *cobra.Command {
 	createCmd.Flags().BoolVar(&crNoLoadType, "no-load-type", false, "OB >= 4.2.5 显式不传 loadType 给 OCP")
 	createCmd.Flags().StringVar(&crBaseline, "baseline", "", "指定基线模板名称（留空自动匹配）")
 	createCmd.Flags().BoolVar(&crNoBaseline, "no-baseline", false, "显式跳过套用基线参数与全局变量")
-	createCmd.Flags().StringVar(&crBizDBs, "biz-dbs", "", "MySQL 业务库名列表（逗号分隔）")
-	createCmd.Flags().StringVar(&crBizUsers, "biz-users", "", "业务用户名列表（逗号分隔）")
-	createCmd.Flags().StringVar(&crBizPwdStrat, "biz-pwd-strategy", "random", "业务用户密码策略 (random | same_as_username)")
+	createCmd.Flags().StringVar(&crBizDBs, "biz-dbs", "", "MySQL 业务库名列表（逗号分隔，批量支持 {tenant} 占位符）")
+	createCmd.Flags().StringVar(&crBizUsers, "biz-users", "", "业务用户名列表（逗号分隔，批量支持 {tenant} 占位符）")
+	createCmd.Flags().StringVar(&crBizPwdStrat, "biz-pwd-strategy", "", "业务用户密码策略 (random | same_as_username；留空时 test 默认 same_as_username(小写)，prod 默认 random)")
 	createCmd.Flags().StringVar(&crAdminStrat, "admin-pwd-strategy", "", "管理员密码策略 (vault_preset | random)")
 	createCmd.Flags().StringVar(&crAdminPreset, "admin-pwd-preset", "", "管理员绑定的预存密码名")
 	createCmd.Flags().BoolVar(&crDryRun, "dry-run", false, "仅输出 Dry-Run 确认卡片，不执行")

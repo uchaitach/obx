@@ -240,7 +240,7 @@ obtool/
 ### 3.5 DBA 用户密码解密与分级 Vault 密码门禁
 针对 DBA 临时取回明文密码以及管理员级高危操作，设立了以独立 Vault 密码为核心的分级安全门禁（仅限 `admin` 持有与触发，绝不扩散至 `operator`/`viewer`）：
 1. **权限与范围硬限制**：`obx secret reveal` 仅 `admin`（`root`）可调用；**严格单次仅允许查询 1 个租户下的 1 个账号**，接口层与 CLI 层均禁止批量解密或全库导出。
-2. **可配置的 4 组高危操作门禁（`obx secret policy`）**：在 `obx init` 或通过 `obx secret policy` 在线热配中，由 DBA 按需启用独立 Vault 密码（`Argon2id` 哈希存储）并配置以下 4 个高危功能域分组（`prod` 环境默认全部开启，`test` 环境默认仅开启分组 1）：
+2. **可配置的 4 组高危操作门禁（`obx secret policy`）**：在 `obx init` 或通过 `obx secret policy` 在线热配中，由 DBA 按需启用独立 Vault 密码（`Argon2id` 哈希存储）并配置以下 4 个高危功能域分组（`prod` 环境默认全部开启，`test` 环境默认全部关闭，可按需通过 `obx secret policy` 单独启用）：
    - **分组 1（明文密码暴露 `reveal`）**：单账号明文密码解密（`secret reveal`）、历史重打交付单，以及新建租户/断点续跑当次完成后的明文安全交付单（同一操作流前序已校验过口令时不重复输入）。
    - **分组 2（密钥与凭据变更 `secret_mutate`）**：在线轮换主密钥（`obx key rotate`）、预设密码增删改、探测密码池修改/清空/从预设导入，以及已有集群 `sys`、OCP 查询/管理凭据（含已有管理凭据覆盖/清空与修改 OCP `endpoint`）、租户账号密码的覆盖或清空（首次纳管探测、未纳管账号首次补录与首次补配 OCP 管理凭证不拦截）。
    - **分组 3（远端集群与租户变更 `remote_change`）**：标准化建租户（`provision execute`）、部署断点续跑（`provision resume`）、基线一键修复（`baseline fix`）。
@@ -327,7 +327,8 @@ obtool/
      - `OB >= 4.4`：向导必选业务负载场景（`oltp` / `htap` / `olap`），自动匹配对应场景基线并默认联动 `ocp_load_type`（`EXPRESS_OLTP` / `HTAP` / `OLAP`），同时持久化至 `tenants.workload_type`；
    - **业务标识、业务库与业务用户（单选联想 + 1:1 快捷通道）**：
      - 输入租户名，**业务系统名**支持置顶 1 键沿用租户名、搜索台账历史已登记系统名或手动输入新系统名（存入 `tenants.alias`，兼作模糊搜租户别名与安全交付单系统名）；
-     - 提供常规 **1:1 业务快捷通道**（同名库 + 同名用户 + 18 位强随机密码，在 `test` 环境同步提供与用户名同名密码快捷项）直接跳过多步录入，需多库/多用户/手输密码时再展开自定义；
+     - 提供常规 **1:1 业务快捷通道**（同名库 + 同名用户：`prod` 默认 18 位强随机密码，`test` 环境交互与 CLI 均默认「同名小写密码」——Oracle 模式用户名大写但密码统一小写，避免大小写混用）直接跳过多步录入，需多库/多用户/手输密码时再展开自定义；
+     - **批量创建多租户（仅 `test` 环境）**：向导支持「多环境后缀模板（输入前缀并勾选 `dev` / `sit` / `uat` 等后缀）」与「逗号分隔多租户名」两种批量形态，非交互 CLI 同步提供 `--names` 与 `--env-suffixes` 参数（`prod` 环境硬拦截）。单 Zone 集群直接沿用唯一 Zone，多 Zone 集群按双主 Zone 当前业务租户数依次动态交替均衡分配 Primary Zone；自定义业务库/用户支持 `{tenant}` 占位符或固定共享名；确认整批 Dry-Run 汇总卡片（含 `Unit 规格 × N` 余量评估）后顺序创建并汇总输出全部成功租户的双交付单（单个失败不中断其他租户）；
      - **MySQL 模式**：支持建 1 个或多个业务库、1 个或多个业务用户，并指定各业务用户拥有读写权限的目标业务库（高频单库/单用户场景回车即自动绑定、跳过映射步骤；多库多用户场景提供至少勾选 1 个库的映射界面，支持一键全选所建业务库）。业务用户除拥有绑定业务库的读写与 DDL 权限外，**默认额外授予全租户只读权限（`GRANT SELECT ON *.*`）**；
      - **Oracle 模式**：用户即 Schema（无独立建库映射步骤），支持便捷录入 1 个或多个业务用户（默认大写），依次授予 `CONNECT, RESOURCE`、`CREATE VIEW`，以及全租户只读权限 `SELECT ANY TABLE, SELECT ANY DICTIONARY`（模板可配）。
 3. **强制 Dry-Run 预览与二次确认**：
@@ -852,7 +853,7 @@ CREATE TABLE IF NOT EXISTS auth_circuit_breakers (
 | `obx load [cluster/tenant] [flags]` | 安全数据/结构导入（支持 `obx dump` 目录 / 第三方 CSV / SQL、`--remap-table`、手打目标强确认与防跨租户误导） | 生产默认 `admin`；测试 `admin`/`operator` |
 | `obx task [list \| logs \| cancel]` | 任务中心：查看进度与日志、强杀中止运行中任务（非 admin 仅看本人任务；失败后重新走 `dump`/`load` 完整校验流程） | 全角色 |
 | `obx tenant [list \| delete <cluster/tenant>]` | 无参进入租户资源列表交互菜单；`list` 查清单；`delete` 本地安全下线（仅 `admin`，绝不动远端 OB） | 列表/直连全角色；`delete` 仅 `admin` |
-| `obx tenant create [--charset ... --collation ... --no-baseline --no-load-type --dry-run]` / `resume <job_id>` / `close-job <job_id>` | 通过 OCP API 标准化新建租户 + 租户内初始化 + 受护栏约束的断点续跑 + 关单作废 + 双交付单 | `admin` |
+| `obx tenant create [--names ... --env-suffixes ... --charset ... --collation ... --no-baseline --no-load-type --dry-run]` / `resume <job_id>` / `close-job <job_id>` | 通过 OCP API 标准化新建租户（`test` 环境支持 `--names`/`--env-suffixes` 批量创建 `dev`/`sit`/`uat`）+ 租户内初始化 + 受护栏约束的断点续跑 + 关单作废 + 双交付单 | `admin` |
 | `obx tenant set-workload <cluster/tenant> <oltp\|htap\|olap>` | 设置租户独立的业务负载场景（用于 OB 4.4+ 基线巡检精确匹配） | `admin` |
 | `obx onboard [pool \| rescan \| coverage \| run \| add-account \| scan \| apply]` | 无参进入三层纳管交互菜单；支持 5 类运维候选池管理（含预设导入）、第 3 层批量重扫/补探与批量渐进纳管老租户 | `admin` |
 | `obx filter [list \| add \| enable \| disable \| delete \| reset \| role \| reconcile]` | 无参进入治理菜单；在线管理全局过滤与角色匹配规则，支持存量台账预览清理与重算 | `admin` |

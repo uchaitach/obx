@@ -617,7 +617,7 @@ func resolveSingleAccountPassword(st *store.Store, v *vault.Vault, pa protocol.P
 		if env == "prod" {
 			return "", fmt.Errorf("生产环境禁止业务账号 %s 使用同名密码策略", pa.Username)
 		}
-		return pa.Username, nil
+		return strings.ToLower(pa.Username), nil
 	case "prompt":
 		if manual == "" {
 			return "", fmt.Errorf("账号 %s (%s) 为手动输入密码策略，但未提供密码", pa.Username, pa.RoleType)

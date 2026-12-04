@@ -967,6 +967,45 @@ docker exec obx-lab-prod obpty --timeout 20s \
   -- obx tenant create
 pass "9.4 真实 PTY 驱动建租户向导(含字符序与逐级 Esc 回退)、基线与角色模板交互菜单零 Panic 通过"
 
+# 9.5 测试环境: 默认 Vault 四门禁全关(交付单免密直出) + 默认小写同名密码(含 Oracle) + 批量创建 dev/sit/uat (prod 禁止批量)
+test_pol="$(docker exec obx-lab-test obx --non-interactive secret policy show)"
+assert_contains "$test_pol" "分组1 明文暴露   : 已关闭" "test 环境默认应关闭明文暴露门禁"
+assert_contains "$test_pol" "分组3 远端变更   : 已关闭" "test 环境默认应关闭远端变更门禁"
+
+if docker exec obx-lab-prod obx --non-interactive tenant create \
+     --cluster apv4 --name prod_b --env-suffixes dev,sit --mode mysql --unit-spec 4C16G --dry-run >/dev/null 2>&1; then
+  fail "prod 环境必须禁止 --env-suffixes 批量创建"
+fi
+if docker exec obx-lab-prod obx --non-interactive tenant create \
+     --cluster apv4 --names prod_b1,prod_b2 --mode mysql --unit-spec 4C16G --dry-run >/dev/null 2>&1; then
+  fail "prod 环境必须禁止 --names 批量创建"
+fi
+
+batch_dry="$(docker exec obx-lab-test obx --non-interactive tenant create \
+  --cluster apv4 --name ifrs --env-suffixes dev,sit,uat --mode oracle --unit-spec 4C16G --dry-run)"
+assert_contains "$batch_dry" "批量 Dry-Run 部署汇总卡片 (共 3 个租户)" "test 环境应生成 3 租户批量 Dry-Run 汇总"
+assert_contains "$batch_dry" "ifrs_dev" "批量应展开 ifrs_dev"
+assert_contains "$batch_dry" "ifrs_sit" "批量应展开 ifrs_sit"
+assert_contains "$batch_dry" "ifrs_uat" "批量应展开 ifrs_uat"
+assert_contains "$batch_dry" "IFRS_DEV(same_as_username)" "test 默认不传 --biz-pwd-strategy 时应采用 same_as_username"
+
+batch_exec="$(docker exec obx-lab-test obx --non-interactive tenant create \
+  --cluster apv4 --name ifrs --env-suffixes dev,sit,uat --mode oracle --unit-spec 4C16G)"
+assert_contains "$batch_exec" "批量部署结果汇总 (共 3 个)" "应输出批量部署结果汇总"
+assert_contains "$batch_exec" "【批量汇总 · 给安全部门】" "test 环境免 Vault 口令直接输出批量安全交付单"
+assert_contains "$batch_exec" "【批量汇总 · 给研发人员】" "应输出批量研发交付单"
+assert_contains "$batch_exec" "IFRS_DEV@ifrs_dev#apv4" "安全交付单应含 Oracle 用户 IFRS_DEV"
+assert_contains "$batch_exec" "ifrs_dev" "Oracle 用户密码应统一为小写 ifrs_dev"
+assert_contains "$batch_exec" "IFRS_SIT@ifrs_sit#apv4" "安全交付单应含 ifrs_sit"
+assert_contains "$batch_exec" "IFRS_UAT@ifrs_uat#apv4" "安全交付单应含 ifrs_uat"
+
+# 验证批量新建的 Oracle 租户账号可直接免密连库执行 SQL（且 Vault 中实际密码为小写 ifrs_dev）
+ifrs_exec="$(docker exec obx-lab-test obx --non-interactive exec apv4/ifrs_dev -u IFRS_DEV -e 'SELECT VERSION()')"
+assert_contains "$ifrs_exec" "4.3.5.3" "批量新建的 Oracle 测试租户 IFRS_DEV 应可直接免密执行 SQL"
+ifrs_rev="$(docker exec obx-lab-test obx --non-interactive secret reveal apv4/ifrs_dev -u IFRS_DEV --plain)"
+assert_contains "$ifrs_rev" "ifrs_dev" "test 环境 secret reveal 应免密直出小写密码 ifrs_dev"
+pass "9.5 测试环境默认同名小写密码、交付单免密直出与 dev/sit/uat 批量创建(prod硬拒绝)验证通过"
+
 # ==============================================================================
 step "10. 多版本工具健康检查、YAML 模板安全校验、下线删除与无损升级"
 # ==============================================================================

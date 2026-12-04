@@ -41,7 +41,7 @@ func defaultVaultGuardsForEnv(env string) protocol.VaultGuards {
 		}
 	}
 	return protocol.VaultGuards{
-		Reveal:       true,
+		Reveal:       false,
 		SecretMutate: false,
 		RemoteChange: false,
 		LocalAdmin:   false,

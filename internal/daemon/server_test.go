@@ -65,6 +65,11 @@ func startTestServer(t *testing.T, roleForCurrentUser string, requirePassphrase 
 	if err != nil {
 		t.Fatal(err)
 	}
+	if requirePassphrase {
+		_ = st.SaveVaultPolicyOverride(store.VaultPolicyOverride{
+			Guards: &protocol.VaultGuards{Reveal: true},
+		})
+	}
 
 	srv := NewServer(cfg, st, v)
 	startErrCh := make(chan error, 1)

@@ -657,3 +657,83 @@ func TestOracleProvisionSQLSyntaxAndGlobalVarFormatting(t *testing.T) {
 	}
 }
 
+func TestSameAsUsernameLowercaseAndBatchHelpers(t *testing.T) {
+	// 1. ExpandBatchTenantNames (prefix+suffixes, raw list, error checks)
+	got, err := ExpandBatchTenantNames(nil, "ifrs_", []string{"dev", "sit", "uat"})
+	if err != nil || len(got) != 3 || got[0] != "ifrs_dev" || got[1] != "ifrs_sit" || got[2] != "ifrs_uat" {
+		t.Fatalf("ExpandBatchTenantNames failed: got=%v err=%v", got, err)
+	}
+	if _, err := ExpandBatchTenantNames([]string{"app_a", "APP_A"}, "", nil); err == nil {
+		t.Fatalf("expected case-insensitive duplicate error")
+	}
+	if _, err := ExpandBatchTenantNames(nil, "", []string{"dev"}); err == nil {
+		t.Fatalf("expected missing prefix error")
+	}
+
+	// 2. AllocateBatchPrimaryZones (single zone bypasses balancing; multi zone balances dynamically)
+	single := AllocateBatchPrimaryZones([]string{"zone1"}, map[string]int{"zone1": 5}, "zone1", 3)
+	if len(single) != 3 || single[0] != "zone1" || single[1] != "zone1" || single[2] != "zone1" {
+		t.Fatalf("single-zone allocation mismatch: %v", single)
+	}
+	multi := AllocateBatchPrimaryZones([]string{"zone1", "zone2", "zone3"}, map[string]int{"zone1": 6, "zone2": 4}, "", 3)
+	if len(multi) != 3 || multi[0] != "zone2;zone1" || multi[1] != "zone2;zone1" || multi[2] != "zone1;zone2" {
+		t.Fatalf("multi-zone balanced allocation mismatch: got=%v", multi)
+	}
+
+	// 3. ExpandTenantTemplateNames
+	tplMySQL := ExpandTenantTemplateNames([]string{"shared_db", "app_{tenant}", "APP_{tenant}"}, "t_dev", false)
+	if len(tplMySQL) != 2 || tplMySQL[0] != "shared_db" || tplMySQL[1] != "app_t_dev" {
+		t.Fatalf("ExpandTenantTemplateNames mysql mismatch: %v", tplMySQL)
+	}
+	tplOra := ExpandTenantTemplateNames([]string{"ifrs_{tenant}", "common_u"}, "dev", true)
+	if len(tplOra) != 2 || tplOra[0] != "IFRS_DEV" || tplOra[1] != "COMMON_U" {
+		t.Fatalf("ExpandTenantTemplateNames oracle mismatch: %v", tplOra)
+	}
+
+	// 4. same_as_username uses lowercase password in test env (even when Oracle username is uppercase), rejected in prod
+	dir := t.TempDir()
+	st, err := store.Open(filepath.Join(dir, "obx.db"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer st.Close()
+	key, _ := vault.GenerateMasterKey(filepath.Join(dir, "master.key"))
+	v, _ := vault.New(key)
+	defer v.Close()
+	_, _ = st.UpsertCluster(store.ClusterRecord{
+		ClusterName: "testcl", SourceType: "ocp", OCPClusterID: 401, OBVersion: "4.4.2.3",
+		OBProxyHost: "127.0.0.1", OBProxyPort: 2883, SysUser: "root",
+	})
+	cl, _ := st.GetClusterByName("testcl")
+
+	oraReq := protocol.ProvisionReq{
+		ClusterName: "testcl", TenantName: "t_ifrs_dev", CompatMode: "oracle", WorkloadType: "oltp",
+		UnitSpecName: "4C16G", PrimaryZone: "zone1",
+		BizUsers: []protocol.ProvisionBizUserSpec{{Username: "IFRS_DEV", PasswordStrategy: "same_as_username"}},
+	}
+	if _, err := Execute(context.Background(), ExecuteInput{
+		Store: st, Vault: v, OCPClient: &fakeOCP{}, SQLOpener: &fakeSQLOpener{conn: &fakeSQLConn{}},
+		Cluster: *cl, Zones: []string{"zone1"}, Request: oraReq, OSUser: "root", Env: "prod",
+		PollInterval: time.Millisecond, RouteWaitStep: time.Millisecond,
+	}); err == nil {
+		t.Fatalf("prod env MUST reject same_as_username")
+	}
+
+	fConn := &fakeSQLConn{}
+	resp, err := Execute(context.Background(), ExecuteInput{
+		Store: st, Vault: v, OCPClient: &fakeOCP{}, SQLOpener: &fakeSQLOpener{conn: fConn},
+		Cluster: *cl, Zones: []string{"zone1"}, Request: oraReq, OSUser: "root", Env: "test",
+		PollInterval: time.Millisecond, RouteWaitStep: time.Millisecond,
+	})
+	if err != nil || resp == nil || resp.Job.Stage != "completed" {
+		t.Fatalf("Execute oracle same_as_username in test failed: resp=%+v err=%v", resp, err)
+	}
+	live := strings.Join(fConn.execed, "\n")
+	if !strings.Contains(live, `CREATE USER "IFRS_DEV" IDENTIFIED BY "ifrs_dev"`) {
+		t.Fatalf("expected lowercase password ifrs_dev for Oracle user IFRS_DEV, got SQL:\n%s", live)
+	}
+	if resp.Handoff == nil || !strings.Contains(resp.Handoff.SecurityText, "ifrs_dev") {
+		t.Fatalf("expected handoff to contain lowercase password ifrs_dev, got %+v", resp.Handoff)
+	}
+}
+
