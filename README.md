@@ -17,7 +17,7 @@
 [![OceanBase](https://img.shields.io/badge/OceanBase-2.x%20%7C%203.x%20%7C%204.x-64748B?style=flat-square&labelColor=0F172A)](#核心能力)
 [![MIT License](https://img.shields.io/badge/license-MIT-22C55E?style=flat-square&labelColor=0F172A)](LICENSE)
 
-简体中文 · [快速开始](#快速开始) · [核心能力](#核心能力) · [系统架构](#系统架构) · [常用命令](#常用命令) · [详细设计](docs/DESIGN.md)
+简体中文 · [English](README.en.md) · [快速开始](#快速开始) · [核心能力](#核心能力) · [系统架构](#系统架构) · [常用命令](#常用命令) · [详细设计](docs/DESIGN.md)
 
 </div>
 
