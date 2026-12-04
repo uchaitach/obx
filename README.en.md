@@ -25,12 +25,12 @@
 
 **`obx` / `obxd`** uses a dual-process isolation architecture combining an unprivileged CLI/TUI client (`obx`) and a privileged local daemon (`obxd`), statically compiled in pure Go with zero CGO dependencies. It closes the last-mile gap on OceanBase jumpboxes—delivering **standardized tenant provisioning, role-scoped passwordless connections, baseline drift inspection, and quota-guarded data transfer**—as a single security boundary that isolates high-privilege credentials and destructive operations.
 
-| Runtime Dependencies | Credential Security | Compatibility | Terminal Experience |
+| Runtime Dependencies | Credential Security | Compatibility | Interactive-First |
 | :---: | :---: | :---: | :---: |
-| **0**<br><sub>`CGO_ENABLED=0` static build · No OCI required</sub> | **Zero-Plaintext**<br><sub>`SO_PEERCRED` · AES-256-GCM · Anonymous fd wipe</sub> | **OB 2.x ~ 4.x**<br><sub>Transparent MySQL + Oracle dual-mode routing</sub> | **TUI / Shell / CLI**<br><sub>Inline refresh · Bastion copy-friendly</sub> |
+| **0**<br><sub>`CGO_ENABLED=0` static build · No OCI required</sub> | **Zero-Plaintext**<br><sub>`SO_PEERCRED` · AES-256-GCM · Anonymous fd wipe</sub> | **OB 2.x ~ 4.x**<br><sub>Transparent MySQL + Oracle dual-mode routing</sub> | **Run `obx`**<br><sub>Role-scoped TUI · Zero flags to memorize · CLI echo</sub> |
 
 <p align="center">
-  <img src="docs/assets/terminal-preview.svg" alt="obx terminal workbench preview for passwordless connection and guarded data export" width="100%" />
+  <img src="docs/assets/terminal-preview.svg" alt="obx role-scoped interactive workbench, fuzzy passwordless connect, and 30s burn-after-reading modal preview" width="100%" />
 </p>
 
 > [!NOTE]
@@ -54,6 +54,17 @@ Run the guided installer as `root` on the target jumpbox to install binaries, cr
 # or
 ./obx init --env test   # Test / staging jumpbox
 ```
+
+### Daily Usage: Just Run `obx` (Recommended)
+
+In day-to-day operations, you do not need to memorize `obclient`/`obdumper` options or long CLI flags—run `obx` directly to open your role-scoped interactive workbench:
+
+```bash
+obx           # Launch the role-tailored interactive workbench (1-9 / arrow keys, select-instead-of-type, Esc to step back)
+obx tenant    # Any subcommand group (onboard / baseline / dump / etc.) also opens its interactive menu directly
+```
+
+After each interactive action, `obx` prints a sanitized `> 等效 CLI: ...` command hint so interactive workflows can be turned into repeatable scripts effortlessly.
 
 > [!TIP]
 > On legacy SSH clients or web bastion terminals, pass `obx --ui shell` or set `OBX_UI=shell` to fall back to a numbered paginated Shell menu. On production jumpboxes, mounting `/proc` with `hidepid=2` is recommended to hide subprocess command lines across OS users.
@@ -118,6 +129,8 @@ The system follows a six-layer horizontal architecture flanked by two cross-cutt
 | **`obx.db` + `master.key`** | `root`-only (`0750` / `0400`) | Local SQLite WAL single source of truth (18 tables) with detached master key; runtime policies hot-reloaded via `meta_kv` |
 
 ## CLI Reference
+
+Interactive mode (`obx` or bare subcommand groups like `obx tenant` / `obx dump`) is recommended for daily work; full flags and `--non-interactive` mode are available below for direct shortcuts and automation:
 
 | Frequent Command | Description | Allowed Roles |
 | :--- | :--- | :--- |
