@@ -1,0 +1,389 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 1440 1060" width="1440" height="1060" font-family="-apple-system, BlinkMacSystemFont, 'PingFang SC', 'Microsoft YaHei', 'Noto Sans CJK SC', 'Helvetica Neue', Arial, sans-serif">
+  <defs>
+    <style>
+      .title { font-size: 21px; font-weight: 700; fill: #F8FAFC; }
+      .subtitle { font-size: 12.5px; font-weight: 500; fill: #94A3B8; }
+      .legend-text { font-size: 11px; font-weight: 600; fill: #E2E8F0; }
+      .pillar-title { font-size: 13.5px; font-weight: 700; fill: #FFFFFF; }
+      .layer-title { font-size: 13.5px; font-weight: 700; }
+      .badge-text { font-size: 10.5px; font-weight: 600; }
+      .card-title { font-size: 12.5px; font-weight: 700; fill: #F1F5F9; }
+      .card-body { font-size: 11px; fill: #94A3B8; }
+      .mono { font-family: 'SFMono-Regular', Menlo, Monaco, Consolas, monospace; font-size: 10.5px; }
+      .boundary-text { font-size: 12px; font-weight: 700; fill: #C7D2FE; }
+      .footer-title { font-size: 12px; font-weight: 700; fill: #F1F5F9; }
+      .footer-sub { font-size: 10.5px; fill: #94A3B8; }
+    </style>
+  </defs>
+
+  <!-- 暗色画布背景 -->
+  <rect x="0" y="0" width="1440" height="1060" rx="12" fill="#0D1117" stroke="#30363D" stroke-width="1"/>
+
+  <!-- 顶栏标题区 (y: 18..76) -->
+  <text x="24" y="42" class="title">obx / obxd — OceanBase 跳板机轻量租户运维工作台 · 系统分层技术架构图</text>
+  <text x="24" y="65" class="subtitle">双进程隔离 (UDS + SO_PEERCRED)  ·  纯 Go 零 CGO 静态编译  ·  MySQL / Oracle 双模式兼容  ·  prod / test 物理隔离</text>
+
+  <!-- 右侧紧凑图例 -->
+  <rect x="976" y="34" width="102" height="26" rx="6" fill="#0F1D32" stroke="#3B82F6" stroke-width="1.2"/>
+  <rect x="985" y="42" width="10" height="10" rx="2" fill="#2563EB"/>
+  <text x="1001" y="51" class="legend-text">非特权客户端</text>
+
+  <rect x="1088" y="34" width="104" height="26" rx="6" fill="#0B2030" stroke="#0284C7" stroke-width="1.2"/>
+  <rect x="1097" y="42" width="10" height="10" rx="2" fill="#0284C7"/>
+  <text x="1113" y="51" class="legend-text">特权守护进程</text>
+
+  <rect x="1202" y="34" width="96" height="26" rx="6" fill="#1A1330" stroke="#8B5CF6" stroke-width="1.2"/>
+  <rect x="1211" y="42" width="10" height="10" rx="2" fill="#7C3AED"/>
+  <text x="1227" y="51" class="legend-text">低权沙箱</text>
+
+  <rect x="1308" y="34" width="108" height="26" rx="6" fill="#241A0E" stroke="#D97706" stroke-width="1.2"/>
+  <rect x="1317" y="42" width="10" height="10" rx="2" fill="#D97706"/>
+  <text x="1333" y="51" class="legend-text">纵贯治理支柱</text>
+
+  <!-- ===================================================================== -->
+  <!-- 左侧纵贯支柱：安全与隔离治理体系 (x: 24, w: 184, y: 92, h: 856)        -->
+  <!-- ===================================================================== -->
+  <rect x="24" y="92" width="184" height="856" rx="10" fill="#241A0E" stroke="#D97706" stroke-width="1.6"/>
+  <path d="M24,102 a10,10 0 0 1 10,-10 h164 a10,10 0 0 1 10,10 v24 h-184 z" fill="#B45309"/>
+  <text x="116" y="114" text-anchor="middle" class="pillar-title">安全与隔离治理体系</text>
+
+  <!-- 左支柱卡片 1 -->
+  <rect x="34" y="140" width="164" height="146" rx="8" fill="#161B22" stroke="#B45309" stroke-width="1.2"/>
+  <text x="45" y="162" class="card-title">三级 OS RBAC</text>
+  <line x1="45" y1="171" x2="187" y2="171" stroke="#451A03" stroke-width="1"/>
+  <text x="45" y="191" class="card-body">
+    <tspan x="45" dy="0">• root → admin (全权限)</tspan>
+    <tspan x="45" dy="19">• obuser/obtest → operator</tspan>
+    <tspan x="45" dy="19">• view → viewer (只读/弱读)</tspan>
+    <tspan x="45" dy="19">• 未映射账号默认拒绝</tspan>
+    <tspan x="45" dy="19">• 客户端/服务端双重裁剪</tspan>
+  </text>
+
+  <!-- 左支柱卡片 2 -->
+  <rect x="34" y="298" width="164" height="146" rx="8" fill="#161B22" stroke="#B45309" stroke-width="1.2"/>
+  <text x="45" y="320" class="card-title">4 组 Vault 门禁</text>
+  <line x1="45" y1="329" x2="187" y2="329" stroke="#451A03" stroke-width="1"/>
+  <text x="45" y="349" class="card-body">
+    <tspan x="45" dy="0">• reveal：查密与交付单</tspan>
+    <tspan x="45" dy="19">• secret_mutate：密钥变更</tspan>
+    <tspan x="45" dy="19">• remote_change：远端变更</tspan>
+    <tspan x="45" dy="19">• local_admin：删除与策略</tspan>
+    <tspan x="45" dy="19">• Argon2id + 离线重置</tspan>
+  </text>
+
+  <!-- 左支柱卡片 3 -->
+  <rect x="34" y="456" width="164" height="146" rx="8" fill="#161B22" stroke="#B45309" stroke-width="1.2"/>
+  <text x="45" y="478" class="card-title">全链路零明文</text>
+  <line x1="45" y1="487" x2="187" y2="487" stroke="#451A03" stroke-width="1"/>
+  <text x="45" y="507" class="card-body">
+    <tspan x="45" dy="0">• AES-256-GCM 行级加密</tspan>
+    <tspan x="45" dy="19">• AAD 绑定防跨租户替换</tspan>
+    <tspan x="45" dy="19">• 匿名 unlink fd 首包擦除</tspan>
+    <tspan x="45" dy="19">• 瞬时解密用毕内存清零</tspan>
+    <tspan x="45" dy="19">• 30s 备用屏阅后即焚</tspan>
+  </text>
+
+  <!-- 左支柱卡片 4 -->
+  <rect x="34" y="614" width="164" height="146" rx="8" fill="#161B22" stroke="#B45309" stroke-width="1.2"/>
+  <text x="45" y="636" class="card-title">防误操作硬护栏</text>
+  <line x1="45" y1="645" x2="187" y2="645" stroke="#451A03" stroke-width="1"/>
+  <text x="45" y="665" class="card-body">
+    <tspan x="45" dy="0">• 屏蔽高危覆写导数参数</tspan>
+    <tspan x="45" dy="19">• 建租户四道防误续跑护栏</tspan>
+    <tspan x="45" dy="19">• 导入手打目标名强确认</tspan>
+    <tspan x="45" dy="19">• 跨租户导入红字高亮告警</tspan>
+    <tspan x="45" dy="19">• 基线静态项仅导出 SQL</tspan>
+  </text>
+
+  <!-- 左支柱卡片 5 -->
+  <rect x="34" y="772" width="164" height="164" rx="8" fill="#161B22" stroke="#B45309" stroke-width="1.2"/>
+  <text x="45" y="794" class="card-title">测试/生产物理隔离</text>
+  <line x1="45" y1="803" x2="187" y2="803" stroke="#451A03" stroke-width="1"/>
+  <text x="45" y="823" class="card-body">
+    <tspan x="45" dy="0">• prod/test 独立部署一套</tspan>
+    <tspan x="45" dy="19">• 不跨环境共享元库与密钥</tspan>
+    <tspan x="45" dy="19">• 红色 [PROD] 防手滑提醒</tspan>
+    <tspan x="45" dy="19">• prod 禁手输绕过未纳管</tspan>
+    <tspan x="45" dy="19">• prod 只读强制/默认弱读</tspan>
+  </text>
+
+  <!-- ===================================================================== -->
+  <!-- 中央六层横向主体区 (x: 224, w: 992, y: 92..948)                        -->
+  <!-- ===================================================================== -->
+
+  <!-- Layer 1: 用户接入与客户端交互层 (y: 92, h: 112) -->
+  <rect x="224" y="92" width="992" height="112" rx="10" fill="#0F1D32" stroke="#3B82F6" stroke-width="1.6"/>
+  <text x="240" y="114" class="layer-title" fill="#60A5FA">Layer 1 · 用户接入与客户端交互层 (obx 非特权进程 · 0755)</text>
+
+  <!-- 右上角 OS 角色接入徽标 -->
+  <rect x="786" y="98" width="106" height="20" rx="10" fill="#1E3A5F" stroke="#3B82F6" stroke-width="1"/>
+  <text x="839" y="112" text-anchor="middle" class="badge-text" fill="#BFDBFE">root (admin)</text>
+  <rect x="900" y="98" width="176" height="20" rx="10" fill="#1E3A5F" stroke="#3B82F6" stroke-width="1"/>
+  <text x="988" y="112" text-anchor="middle" class="badge-text" fill="#BFDBFE">obuser · obtest (operator)</text>
+  <rect x="1084" y="98" width="118" height="20" rx="10" fill="#1E3A5F" stroke="#3B82F6" stroke-width="1"/>
+  <text x="1143" y="112" text-anchor="middle" class="badge-text" fill="#BFDBFE">view (viewer)</text>
+
+  <!-- L1 卡片 1..4 (w: 232, h: 68, y: 126) -->
+  <rect x="238" y="126" width="232" height="68" rx="7" fill="#161B22" stroke="#1D4ED8" stroke-width="1.2"/>
+  <text x="250" y="146" class="card-title">Cobra CLI 双栖入口</text>
+  <text x="250" y="164" class="card-body">
+    <tspan x="250" dy="0">4 组中文帮助 / --non-interactive</tspan>
+    <tspan x="250" dy="16">资源列表优先 / 等效 CLI 脱敏回显</tspan>
+  </text>
+
+  <rect x="482" y="126" width="232" height="68" rx="7" fill="#161B22" stroke="#1D4ED8" stroke-width="1.2"/>
+  <text x="494" y="146" class="card-title">Bubble Tea Inline TUI</text>
+  <text x="494" y="164" class="card-body">
+    <tspan x="494" dy="0">原地刷新配置面板 / 大列表多选分页</tspan>
+    <tspan x="494" dy="16">Esc 回退 / --ui shell 纯文本降级</tspan>
+  </text>
+
+  <rect x="726" y="126" width="232" height="68" rx="7" fill="#161B22" stroke="#1D4ED8" stroke-width="1.2"/>
+  <text x="738" y="146" class="card-title">模糊检索与阅后即焚</text>
+  <text x="738" y="164" class="card-body">
+    <tspan x="738" dy="0">fzf 多字段匹配 + Frecency 置顶</tspan>
+    <tspan x="738" dy="16">重名防误连弹窗 / 全屏 30s 查密</tspan>
+  </text>
+
+  <rect x="970" y="126" width="232" height="68" rx="7" fill="#161B22" stroke="#1D4ED8" stroke-width="1.2"/>
+  <text x="982" y="146" class="card-title">终端桥接与生命周期</text>
+  <text x="982" y="164" class="card-body">
+    <tspan x="982" dy="0">PTY 桥接与 SIGWINCH 窗口同步</tspan>
+    <tspan x="982" dy="16">obx init 引导 / upgrade 无损回滚</tspan>
+  </text>
+
+  <!-- 进程安全通信边界条 (y: 214, h: 36) -->
+  <rect x="224" y="214" width="992" height="36" rx="8" fill="#1E1B4B" stroke="#6366F1" stroke-width="1.5" stroke-dasharray="6 4"/>
+  <text x="720" y="236" text-anchor="middle" class="boundary-text">▼  Unix Domain Socket (/run/obx/obxd.sock, 0666)  ·  HTTP/1.1-over-UDS &amp; PTY 升级流  ·  内核 SO_PEERCRED (UID/GID/PID) 不可伪造鉴权  ▼</text>
+
+  <!-- Layer 2: 核心运维业务引擎层 (y: 260, h: 204) -->
+  <rect x="224" y="260" width="992" height="204" rx="10" fill="#0B2030" stroke="#0284C7" stroke-width="1.6"/>
+  <text x="240" y="282" class="layer-title" fill="#38BDF8">Layer 2 · 核心运维业务引擎层 (obxd 特权守护进程 · root 运行)</text>
+  <rect x="990" y="266" width="212" height="20" rx="10" fill="#0C4A6E" stroke="#0284C7" stroke-width="1"/>
+  <text x="1096" y="280" text-anchor="middle" class="badge-text" fill="#BAE6FD">HTTP RPC 鉴权拦截 + 任务托管</text>
+
+  <!-- L2 2x2 卡片 (w: 478, h: 76) -->
+  <rect x="238" y="294" width="478" height="76" rx="7" fill="#161B22" stroke="#0369A1" stroke-width="1.2"/>
+  <text x="252" y="314" class="card-title">资产同步与三层渐进纳管 (onboard + filter)</text>
+  <text x="252" y="332" class="card-body">
+    <tspan x="252" dy="0">• OCP 读写双凭证同步 + 直连 sys 兜底 / 三层零文件交互纳管 + YAML 清单</tspan>
+    <tspan x="252" dy="17">• 5 类角色候选密码池与防锁号探测 / obx filter 通配过滤、判角与 reconcile 重算</tspan>
+  </text>
+
+  <rect x="728" y="294" width="474" height="76" rx="7" fill="#161B22" stroke="#0369A1" stroke-width="1.2"/>
+  <text x="742" y="314" class="card-title">租户标准化部署引擎 (provision)</text>
+  <text x="742" y="332" class="card-body">
+    <tspan x="742" dy="0">• OCP 建租户 + 前两 Zone 均衡推荐 Primary Zone / TP·AP 与 OB 4.3+ loadType 联动</tspan>
+    <tspan x="742" dy="17">• 数据库化角色模板与预存密码 / provision_jobs 断点续跑四护栏与双交付单</tspan>
+  </text>
+
+  <rect x="238" y="378" width="478" height="76" rx="7" fill="#161B22" stroke="#0369A1" stroke-width="1.2"/>
+  <text x="252" y="398" class="card-title">版本化基线与漂移巡检修复 (baseline)</text>
+  <text x="252" y="416" class="card-body">
+    <tspan x="252" dy="0">• 集群级 + 租户级 (OB &lt;4.4 通用 / &gt;=4.4 按负载分流) / 标杆一键抓取与导入导出</tspan>
+    <tspan x="252" dy="17">• 语义等价比对 Diff / 多 Sheet 报告与修复回滚 SQL / EDIT_LEVEL 分级在线多选修复</tspan>
+  </text>
+
+  <rect x="728" y="378" width="474" height="76" rx="7" fill="#161B22" stroke="#0369A1" stroke-width="1.2"/>
+  <text x="742" y="398" class="card-title">双引擎安全导数与任务中心 (transfer + task)</text>
+  <text x="742" y="416" class="card-body">
+    <tspan x="742" dy="0">• 纯 Go 轻量快导 (xlsx/csv/sql/md/json) + 多版本 obdumper/obloader 三级路由</tspan>
+    <tspan x="742" dy="17">• 两道前置预检 / 1.5s Watchdog 防爆盘 / 0700 暂存移交 / b 切后台与定期日志清理</tspan>
+  </text>
+
+  <!-- Layer 3: 统一数据库访问与双适配层 (y: 476, h: 108) -->
+  <rect x="224" y="476" width="992" height="108" rx="10" fill="#09221A" stroke="#10B981" stroke-width="1.6"/>
+  <text x="240" y="498" class="layer-title" fill="#34D399">Layer 3 · 统一数据库访问与双适配层 (零 CGO · internal/ob + ptyrunner)</text>
+  <rect x="1032" y="482" width="170" height="20" rx="10" fill="#064E3B" stroke="#10B981" stroke-width="1"/>
+  <text x="1117" y="496" text-anchor="middle" class="badge-text" fill="#A7F3D0">无 Oracle Instant Client</text>
+
+  <!-- L3 3 张卡片 (w: 314, h: 66, y: 509) -->
+  <rect x="238" y="509" width="314" height="66" rx="7" fill="#161B22" stroke="#047857" stroke-width="1.2"/>
+  <text x="250" y="529" class="card-title">OB 版本适配层 (2.x/3.x vs 4.x)</text>
+  <text x="250" y="547" class="card-body">
+    <tspan x="250" dy="0">系统视图、Unit DDL 与参数表差异封装</tspan>
+    <tspan x="250" dy="16">OB &lt;4.0 自动 --no-sys 或静默 sys 凭据适配</tspan>
+  </text>
+
+  <rect x="564" y="509" width="314" height="66" rx="7" fill="#161B22" stroke="#047857" stroke-width="1.2"/>
+  <text x="576" y="529" class="card-title">方言适配层 (ob.OpenSession)</text>
+  <text x="576" y="547" class="card-body">
+    <tspan x="576" dy="0">MySQL：go-sql-driver/mysql 单连接直连</tspan>
+    <tspan x="576" dy="16">Oracle：透明路由 obclient -B --quick 管道</tspan>
+  </text>
+
+  <rect x="890" y="509" width="312" height="66" rx="7" fill="#161B22" stroke="#047857" stroke-width="1.2"/>
+  <text x="902" y="529" class="card-title">会话与弱读控制 (ptyrunner)</text>
+  <text x="902" y="547" class="card-body">
+    <tspan x="902" dy="0">prod 只读/弱读全链路联动 (支持切回强读)</tspan>
+    <tspan x="902" dy="16">空闲超时提示与客户端断连进程组强杀回收</tspan>
+  </text>
+
+  <!-- Layer 4: 低权隔离执行沙箱 (y: 596, h: 108) -->
+  <rect x="224" y="596" width="992" height="108" rx="10" fill="#1A1330" stroke="#8B5CF6" stroke-width="1.6"/>
+  <text x="240" y="618" class="layer-title" fill="#A78BFA">Layer 4 · 低权隔离执行沙箱 (_obxrunner · nologin 无特权子进程)</text>
+  <rect x="1032" y="602" width="170" height="20" rx="10" fill="#3B0764" stroke="#8B5CF6" stroke-width="1"/>
+  <text x="1117" y="616" text-anchor="middle" class="badge-text" fill="#DDD6FE">SysProcAttr 降权执行</text>
+
+  <!-- L4 3 张卡片 (w: 314, h: 66, y: 629) -->
+  <rect x="238" y="629" width="314" height="66" rx="7" fill="#161B22" stroke="#6D28D9" stroke-width="1.2"/>
+  <text x="250" y="649" class="card-title">交互式 obclient (多版本)</text>
+  <text x="250" y="667" class="card-body">
+    <tspan x="250" dy="0">匿名 unlink fd (/dev/fd/3) 传密首包擦除</tspan>
+    <tspan x="250" dy="16">强制 --local-infile=0 / 探测开启 --sandbox</tspan>
+  </text>
+
+  <rect x="564" y="629" width="314" height="66" rx="7" fill="#161B22" stroke="#6D28D9" stroke-width="1.2"/>
+  <text x="576" y="649" class="card-title">Oracle 批处理 obclient 管道</text>
+  <text x="576" y="667" class="card-body">
+    <tspan x="576" dy="0">0600 临时 my.cnf + stdin 传 SQL 零 -e 泄露</tspan>
+    <tspan x="576" dy="16">注入 --connect-timeout=5 与 Setpgid 隔离</tspan>
+  </text>
+
+  <rect x="890" y="629" width="312" height="66" rx="7" fill="#161B22" stroke="#6D28D9" stroke-width="1.2"/>
+  <text x="902" y="649" class="card-title">多版本 obdumper / obloader</text>
+  <text x="902" y="667" class="card-body">
+    <tspan x="902" dy="0">多级探测 JAVA_HOME + 私有隔离工作目录</tspan>
+    <tspan x="902" dy="16">强制配额 --thread/--mem + 0700 自适应暂存</tspan>
+  </text>
+
+  <!-- Layer 5: 密钥体系与本地持久化层 (y: 716, h: 108) -->
+  <rect x="224" y="716" width="992" height="108" rx="10" fill="#131922" stroke="#64748B" stroke-width="1.6"/>
+  <text x="240" y="738" class="layer-title" fill="#CBD5E1">Layer 5 · 密钥体系与本地持久化层 (root 独占 · 普通用户物理不可读)</text>
+
+  <!-- L5 4 张卡片 (w: 232, h: 66, y: 749) -->
+  <rect x="238" y="749" width="232" height="66" rx="7" fill="#161B22" stroke="#475569" stroke-width="1.2"/>
+  <text x="250" y="769" class="card-title">SQLite WAL 元库 (18 表)</text>
+  <text x="250" y="787" class="card-body">
+    <tspan x="250" dy="0">/var/lib/obx/obx.db (0750)</tspan>
+    <tspan x="250" dy="16">资产/密文/基线/模板/任务/熔断/审计</tspan>
+  </text>
+
+  <rect x="482" y="749" width="232" height="66" rx="7" fill="#161B22" stroke="#475569" stroke-width="1.2"/>
+  <text x="494" y="769" class="card-title">主密钥与配置信任根</text>
+  <text x="494" y="787" class="card-body">
+    <tspan x="494" dy="0">/etc/obx/master.key (0400) 分离存储</tspan>
+    <tspan x="494" dy="16">key rotate 重加密 / config.yaml (0600)</tspan>
+  </text>
+
+  <rect x="726" y="749" width="232" height="66" rx="7" fill="#161B22" stroke="#475569" stroke-width="1.2"/>
+  <text x="738" y="769" class="card-title">在线策略单源 (meta_kv)</text>
+  <text x="738" y="787" class="card-body">
+    <tspan x="738" dy="0">transfer-policy / secret policy</tspan>
+    <tspan x="738" dy="16">guard policy 免重启热更新与重置</tspan>
+  </text>
+
+  <rect x="970" y="749" width="232" height="66" rx="7" fill="#161B22" stroke="#475569" stroke-width="1.2"/>
+  <text x="982" y="769" class="card-title">任务与暂存隔离工作区</text>
+  <text x="982" y="787" class="card-body">
+    <tspan x="982" dy="0">/var/lib/obx/jobs (root:_obxrunner)</tspan>
+    <tspan x="982" dy="16">0700 跨分区移交与过期目录清理</tspan>
+  </text>
+
+  <!-- Layer 6: 外部受管系统与生态层 (y: 836, h: 112) -->
+  <rect x="224" y="836" width="992" height="112" rx="10" fill="#111827" stroke="#475569" stroke-width="1.6"/>
+  <text x="240" y="858" class="layer-title" fill="#E2E8F0">Layer 6 · 外部受管系统与生态层</text>
+
+  <!-- L6 2 张卡片 (w: 478, h: 70, y: 869) -->
+  <rect x="238" y="869" width="478" height="70" rx="7" fill="#161B22" stroke="#334155" stroke-width="1.2"/>
+  <text x="252" y="889" class="card-title">OceanBase 集群 (OBProxy / OBServer · 2.x / 3.x / 4.x)</text>
+  <text x="252" y="907" class="card-body">
+    <tspan x="252" dy="0">• 兼容 MySQL 与 Oracle 双模式，覆盖 sys 租户巡检与业务租户日常运维</tspan>
+    <tspan x="252" dy="17">• 承载免密交互连库、非交互 SQL 执行、基线参数对齐及轻量/专业安全导数</tspan>
+  </text>
+
+  <rect x="728" y="869" width="474" height="70" rx="7" fill="#161B22" stroke="#334155" stroke-width="1.2"/>
+  <text x="742" y="889" class="card-title">OCP 开放平台 (OCP OpenAPI · V4.1+ / V4.5)</text>
+  <text x="742" y="907" class="card-body">
+    <tspan x="742" dy="0">• 支持 AK/SK (HMACSHA1) 与 HTTP Basic，内置 429 限流识别与指数退避重试</tspan>
+    <tspan x="742" dy="17">• 读写双槽位凭证隔离：只读发现集群/OBProxy/租户/规格，写槽位建租户与轮询</tspan>
+  </text>
+
+  <!-- ===================================================================== -->
+  <!-- 右侧纵贯支柱：连接护栏与可观测体系 (x: 1232, w: 184, y: 92, h: 856)     -->
+  <!-- ===================================================================== -->
+  <rect x="1232" y="92" width="184" height="856" rx="10" fill="#0B2222" stroke="#0D9488" stroke-width="1.6"/>
+  <path d="M1232,102 a10,10 0 0 1 10,-10 h164 a10,10 0 0 1 10,10 v24 h-184 z" fill="#0F766E"/>
+  <text x="1324" y="114" text-anchor="middle" class="pillar-title">连接护栏与可观测体系</text>
+
+  <!-- 右支柱卡片 1 -->
+  <rect x="1242" y="140" width="164" height="146" rx="8" fill="#161B22" stroke="#0F766E" stroke-width="1.2"/>
+  <text x="1253" y="162" class="card-title">跨用户并发闸门</text>
+  <line x1="1253" y1="171" x2="1395" y2="171" stroke="#134E4A" stroke-width="1"/>
+  <text x="1253" y="191" class="card-body">
+    <tspan x="1253" dy="0">• 单集群 sys 串行上限</tspan>
+    <tspan x="1253" dy="19">• 集群/租户短连接并发控制</tspan>
+    <tspan x="1253" dy="19">• 全局/单租户导数任务上限</tspan>
+    <tspan x="1253" dy="19">• 排队等待与超限快速拒绝</tspan>
+    <tspan x="1253" dy="19">• obx guard status 实时可视</tspan>
+  </text>
+
+  <!-- 右支柱卡片 2 -->
+  <rect x="1242" y="298" width="164" height="146" rx="8" fill="#161B22" stroke="#0F766E" stroke-width="1.2"/>
+  <text x="1253" y="320" class="card-title">持久化冷却熔断</text>
+  <line x1="1253" y1="329" x2="1395" y2="329" stroke="#134E4A" stroke-width="1"/>
+  <text x="1253" y="349" class="card-body">
+    <tspan x="1253" dy="0">• auth_circuit_breakers 落盘</tspan>
+    <tspan x="1253" dy="19">• 错密/锁号与网络异常分离</tspan>
+    <tspan x="1253" dy="19">• 冷却期内阻断自动探测</tspan>
+    <tspan x="1253" dy="19">• 改密验证成功自动清除</tspan>
+    <tspan x="1253" dy="19">• 支持 guard unlock 解锁</tspan>
+  </text>
+
+  <!-- 右支柱卡片 3 -->
+  <rect x="1242" y="456" width="164" height="146" rx="8" fill="#161B22" stroke="#0F766E" stroke-width="1.2"/>
+  <text x="1253" y="478" class="card-title">连接收口与 SQL 溯源</text>
+  <line x1="1253" y1="487" x2="1395" y2="487" stroke="#134E4A" stroke-width="1"/>
+  <text x="1253" y="507" class="card-body">
+    <tspan x="1253" dy="0">• MySQL MaxOpenConns=1</tspan>
+    <tspan x="1253" dy="19">• 合并参数与变量批量查询</tspan>
+    <tspan x="1253" dy="19">• connectionAttributes 标识</tspan>
+    <tspan x="1253" dy="19">• SQL 尾注 /* obx:op user */</tspan>
+    <tspan x="1253" dy="19">• 短查 15s 超时与行数封顶</tspan>
+  </text>
+
+  <!-- 右支柱卡片 4 -->
+  <rect x="1242" y="614" width="164" height="146" rx="8" fill="#161B22" stroke="#0F766E" stroke-width="1.2"/>
+  <text x="1253" y="636" class="card-title">防爆盘与路径隔离</text>
+  <line x1="1253" y1="645" x2="1395" y2="645" stroke="#134E4A" stroke-width="1"/>
+  <text x="1253" y="665" class="card-body">
+    <tspan x="1253" dy="0">• 输出/暂存双分区水位预检</tspan>
+    <tspan x="1253" dy="19">• 1.5s Watchdog 实时熔断</tspan>
+    <tspan x="1253" dy="19">• 熔断即清理半成品与暂存</tspan>
+    <tspan x="1253" dy="19">• 非管理员专属根目录锁定</tspan>
+    <tspan x="1253" dy="19">• 祖先路径 symlink 防逃逸</tspan>
+  </text>
+
+  <!-- 右支柱卡片 5 -->
+  <rect x="1242" y="772" width="164" height="164" rx="8" fill="#161B22" stroke="#0F766E" stroke-width="1.2"/>
+  <text x="1253" y="794" class="card-title">不可篡改操作审计</text>
+  <line x1="1253" y1="803" x2="1395" y2="803" stroke="#134E4A" stroke-width="1"/>
+  <text x="1253" y="823" class="card-body">
+    <tspan x="1253" dy="0">• audit_logs 只增不改落盘</tspan>
+    <tspan x="1253" dy="19">• 覆盖连库/导数/建租户/巡检</tspan>
+    <tspan x="1253" dy="19">• 记录查密/策略变更/越权</tspan>
+    <tspan x="1253" dy="19">• 留存 UID/角色/用途/单号</tspan>
+    <tspan x="1253" dy="19">• 脱敏详情零明文密码记录</tspan>
+  </text>
+
+  <!-- ===================================================================== -->
+  <!-- 底部运行态基座条 (x: 24, y: 966, w: 1392, h: 70)                       -->
+  <!-- ===================================================================== -->
+  <rect x="24" y="966" width="1392" height="70" rx="10" fill="#131922" stroke="#30363D" stroke-width="1.4"/>
+
+  <rect x="38" y="978" width="330" height="46" rx="7" fill="#161B22" stroke="#30363D" stroke-width="1"/>
+  <text x="52" y="998" class="footer-title">systemd 托管 obxd</text>
+  <text x="52" y="1015" class="footer-sub">开机自动加载 master.key 恢复免密服务</text>
+
+  <rect x="382" y="978" width="330" height="46" rx="7" fill="#161B22" stroke="#30363D" stroke-width="1"/>
+  <text x="396" y="998" class="footer-title">CGO_ENABLED=0 单二进制静态编译</text>
+  <text x="396" y="1015" class="footer-sub">零外部运行库依赖，支持离线安装包与校验分发</text>
+
+  <rect x="726" y="978" width="330" height="46" rx="7" fill="#161B22" stroke="#30363D" stroke-width="1"/>
+  <text x="740" y="998" class="footer-title">devlab 3 容器离线仿真 E2E 回归</text>
+  <text x="740" y="1015" class="footer-sub">obsim + test + prod 全链路自动验收闭环</text>
+
+  <rect x="1070" y="978" width="332" height="46" rx="7" fill="#161B22" stroke="#30363D" stroke-width="1"/>
+  <text x="1084" y="998" class="footer-title">操作系统级边界加固</text>
+  <text x="1084" y="1015" class="footer-sub">/proc hidepid=2 隔离进程参数 + 最小权限目录</text>
+</svg>

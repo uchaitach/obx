@@ -1,29 +1,50 @@
+<div align="center">
+
+<picture>
+  <source media="(prefers-color-scheme: dark)" srcset="docs/assets/logo-light.svg" />
+  <source media="(prefers-color-scheme: light)" srcset="docs/assets/logo-dark.svg" />
+  <img src="docs/assets/logo-dark.svg" alt="obx logo" width="88" />
+</picture>
+
 # obx
 
-**OceanBase 跳板机轻量租户运维工作台** — 采用非特权客户端 `obx` 与本地特权守护进程 `obxd` 双进程隔离架构，基于纯 Go 零 CGO 静态编译，为 OceanBase 多租户集群提供安全、可控的标准化交付、分级免密连库、基线巡检与通用导数能力。
+**OceanBase 跳板机轻量租户运维工作台**
 
-![obx / obxd 系统分层技术架构图](docs/assets/architecture-layered.svg)
+[![Release](https://img.shields.io/github/v/tag/uchaitach/obx?label=version&sort=semver&style=flat-square&color=38BDF8&labelColor=0F172A)](https://github.com/uchaitach/obx/releases)
+[![CI](https://img.shields.io/github/actions/workflow/status/uchaitach/obx/ci.yml?branch=main&label=CI&style=flat-square&labelColor=0F172A)](https://github.com/uchaitach/obx/actions/workflows/ci.yml)
+[![Go](https://img.shields.io/badge/Go-1.25%2B-00ADD8?style=flat-square&logo=go&logoColor=white&labelColor=0F172A)](go.mod)
+[![Zero CGO](https://img.shields.io/badge/CGO-0%20(Static)-22C55E?style=flat-square&labelColor=0F172A)](#快速开始)
+[![OceanBase](https://img.shields.io/badge/OceanBase-2.x%20%7C%203.x%20%7C%204.x-64748B?style=flat-square&labelColor=0F172A)](#核心能力)
+[![MIT License](https://img.shields.io/badge/license-MIT-22C55E?style=flat-square&labelColor=0F172A)](LICENSE)
 
-## 核心特性
+简体中文 · [快速开始](#快速开始) · [核心能力](#核心能力) · [系统架构](#系统架构) · [常用命令](#常用命令) · [详细设计](docs/DESIGN.md)
 
-- **双进程隔离与零明文链路**：`obx` 与 `obxd` 通过 Unix Domain Socket + `SO_PEERCRED` 内核凭据鉴权隔离；支持三级 OS 角色映射（`admin` / `operator` / `viewer`）、`prod` / `test` 物理隔离、AES-256-GCM 凭证 Vault 与 `obx key rotate` 主密钥轮换、`_obxrunner` 降权 PTY 连库与匿名凭据文件瞬时擦除，以及连接并发/认证冷却护栏（`obx guard`）。
-- **跨版本与双模式适配**：兼容 OceanBase 2.x / 3.x / 4.x（MySQL 模式与 Oracle 模式）。MySQL 模式由纯 Go `go-sql-driver/mysql` 原生直连，Oracle 模式透明路由本机 `obclient -B --quick` 批处理管道，全程 `CGO_ENABLED=0`，跳板机无需安装 Oracle Instant Client 或系统级依赖。
-- **标准化交付与资产治理**：支持 OCP OpenAPI 集群发现与勾选同步、三层无中间文件老租户批量渐进纳管（`obx onboard`）、标准化新建租户与断点续跑（`obx tenant create` / `resume`），以及集群/租户参数基线巡检与受控动态项对齐修复（`obx baseline`）。
-- **双引擎安全导数与导入**：支持纯 Go 所见即所得轻量快导与多版本 `obdumper` / `obloader` 三级路由，执行权限/路径/双分区水位两道前置预检与 1.5s Watchdog 熔断保护，永久屏蔽高危覆写参数。
-- **CLI 与交互式 TUI 双栖**：交互终端默认采用 Inline 原地刷新 TUI（保留正常终端滚屏便于划词复制），支持 `--ui shell` 纯 Shell 分页问答模式与 `--non-interactive` 脚本自动化模式。
+</div>
+
+<br />
+
+**`obx` / `obxd`** 采用非特权客户端与本地特权守护进程双进程隔离架构，纯 Go 零 CGO 静态编译，为 OceanBase 多租户跳板机场景补齐**标准化交付、分级免密连库、基线巡检与安全通用导数**最后一公里体验，并作为唯一安全入口隔离高权限凭据与高危操作。
+
+| 外部运行依赖 | 凭据安全 | 支持版本与模式 | 终端体验 |
+| :---: | :---: | :---: | :---: |
+| **0**<br><sub>`CGO_ENABLED=0` 静态编译 · 无 OCI 依赖</sub> | **全链路零明文**<br><sub>`SO_PEERCRED` · AES-256-GCM · 匿名 fd 擦除</sub> | **OB 2.x ~ 4.x**<br><sub>MySQL + Oracle 双模式透明适配</sub> | **TUI / Shell / CLI**<br><sub>Inline 原地刷新 · 堡垒机划词友好</sub> |
+
+<p align="center">
+  <img src="docs/assets/terminal-preview.svg" alt="obx 终端工作台免密连库与安全导数界面预览" width="100%" />
+</p>
 
 ## 快速开始
 
-### 1. 使用预编译离线包部署（Linux x86_64）
+### 预编译离线包部署（Linux x86_64）
 
-从 GitHub Releases 下载对应版本的 `obx-<version>-linux-amd64.tar.gz` 与 `.sha256` 校验文件：
+从 [GitHub Releases](https://github.com/uchaitach/obx/releases) 下载对应版本的 `obx-<version>-linux-amd64.tar.gz` 与 `.sha256` 校验文件：
 
 ```bash
 sha256sum -c obx-<version>-linux-amd64.tar.gz.sha256
 tar -xzf obx-<version>-linux-amd64.tar.gz
 ```
 
-在目标跳板机上以 `root` 身份执行一站式引导初始化（自动部署二进制、创建 `_obxrunner` 低权账号、初始化主密钥与配置并启动 `systemd` 服务）：
+在目标跳板机上以 `root` 身份执行一站式引导初始化（自动安装 `obx`/`obxd`、创建 `_obxrunner` 低权账号、生成主密钥与配置并启动 `systemd` 服务）：
 
 ```bash
 ./obx init --env prod   # 生产跳板机
@@ -31,7 +52,11 @@ tar -xzf obx-<version>-linux-amd64.tar.gz
 ./obx init --env test   # 测试跳板机
 ```
 
-### 2. 从源码构建
+> [!TIP]
+> 在老旧 SSH 客户端或网页堡垒机环境下，可通过 `obx --ui shell` 或 `OBX_UI=shell` 一键降级为纯 Shell 编号分页菜单；生产跳板机建议配合 `/proc` 挂载 `hidepid=2`，屏蔽普通用户对子进程参数的跨用户可见性。
+
+<details>
+<summary>更多部署方式（源码构建、交叉打包与无损升级）</summary>
 
 需要 Go 1.25+：
 
@@ -49,34 +74,84 @@ make build-linux
 make package-linux
 ```
 
-## 常用命令速览
+已有跳板机环境升级时，可执行无损升级命令（自动备份 SQLite 元库、原子替换二进制、重启健康检查并支持失败自动回滚）：
 
-| 命令 | 说明 |
-| :--- | :--- |
-| `obx [--ui auto\|tui\|shell]` | 启动角色专属交互式主工作台 |
-| `obx conn [cluster/tenant] [-u role_or_user]` | 免密交互连库（支持模糊搜索与 Frecency 排序） |
-| `obx exec <cluster/tenant> (-e sql \| -f file) [-o out]` | 免密执行单条 SQL 或脚本文件，支持导出表格/JSON/SQL 等格式 |
-| `obx dump [cluster/tenant] [flags]` | 数据与结构安全导出（轻量快导 / `obdumper` 双引擎） |
-| `obx load [cluster/tenant] [flags]` | 数据与结构安全导入（支持表重映射与目标强确认） |
-| `obx task [list \| logs \| cancel]` | 查看导数/导入任务进度、日志及中止运行中任务 |
-| `obx tenant [list \| create \| resume \| delete \| ...]` | 租户清单查看、标准化建租户、断点续跑与本地安全下线 |
-| `obx onboard [pool \| rescan \| coverage \| run \| ...]` | 三层老租户资产发现、运维候选池探测与渐进纳管 |
-| `obx baseline [list \| diff \| import \| export \| ...]` | 集群与租户参数基线管理、Excel/CSV/SQL 导入导出与漂移巡检 |
-| `obx ocp [add \| edit \| test \| sync \| list \| delete]` | OCP 数据源配置、连通性测试与集群同步 |
-| `obx cluster [add \| list \| set-endpoint \| set-sys \| ...]` | 集群管理、接入点覆盖与 `sys` 凭证纳管 |
-| `obx secret [reveal \| preset \| policy \| reset-passphrase]` | 管理员阅后即焚查密、运维预设密码与 Vault 门禁策略管理 |
-| `obx guard [status \| policy \| unlock]` | 连接并发/导数占用查看、护栏参数调整与认证冷却解锁 |
-| `obx transfer-policy [show \| set \| reset]` | 在线查看与热更新导出路径限制、水位红线与角色配额 |
-| `obx audit [list]` | 按动作筛选查询操作审计日志 |
-| `obx init [--env prod\|test]` | 一站式交互引导初始化跳板机环境 |
-| `obx upgrade \| update [--from dir]` | 无损升级 `obx`/`obxd`（自动备份元库并支持失败回滚） |
+```bash
+obx upgrade --from /path/to/unpacked-dir
+```
 
-完整命令参数、安全矩阵与权限边界请参见 [架构与详细设计文档](docs/DESIGN.md)。
+</details>
+
+## 核心能力
+
+| 维度 | 传统跳板机运维痛点 | `obx` 解决方案 |
+| :--- | :--- | :--- |
+| **安全隔离与凭据治理** | 明文脚本、`my.cnf` 残留或环境变量暴露密码，权限难分级 | `UDS + SO_PEERCRED` 内核鉴权与三级 RBAC（`admin` / `operator` / `viewer`）；AES-256-GCM Vault + `obx key rotate` 轮换；`_obxrunner` 降权 + 匿名 `/dev/fd/3` 首包擦除 |
+| **双模式零依赖直连** | Oracle 租户常依赖 Oracle Instant Client 或重型客户端 | 兼容 OceanBase 2.x / 3.x / 4.x；MySQL 模式走纯 Go `go-sql-driver/mysql`，Oracle 模式透明路由本机 `obclient -B --quick`，全程 `CGO_ENABLED=0` |
+| **资产纳管与租户交付** | 老租户账号分散在文档中，建租户与初始化参数不统一 | OCP OpenAPI 读写双槽位集群发现；三层无文件渐进纳管（`obx onboard`）；标准化建租户与防误续跑四护栏；集群/租户基线巡检与受控动态修复 |
+| **双引擎安全导数** | `obdumper`/`obloader` 参数繁杂，易打满磁盘或误用覆写参数 | 纯 Go 轻量快导 + 多版本 `obdumper`/`obloader` 三级路由；两道前置预检 + 1.5s Watchdog 熔断；永久屏蔽高危覆写参数 |
+| **环境物理隔离** | 测试与生产共用脚本易误操作，缺乏只读/弱读保护 | `prod` / `test` 独立部署不共享元库与密钥；红色 `[PROD]` 防呆标识；`prod` 下 `viewer` 强制只读弱读、`readonly` 账号默认弱读 |
+
+> [!IMPORTANT]
+> `obx` 聚焦跳板机终端下的**标准化交付、免密连库、基线巡检与通用导数**最后一公里，不替代 OCP（集群部署/扩缩容/备份恢复/监控）、ODC（图形 SQL 研发）与 OMS（实时增量链路）。
+
+## 系统架构
+
+系统采用横向六层架构与双侧纵贯治理支柱：`obx`（`0755` 非特权客户端）与 `obxd`（`root` 特权守护进程）通过 Unix Domain Socket 通信并由内核 `SO_PEERCRED` 鉴权，所有数据库访问收口至 `ob.OpenSession` 双适配层与 `_obxrunner` 低权沙箱。
+
+<p align="center">
+  <picture>
+    <source media="(prefers-color-scheme: dark)" srcset="docs/assets/architecture-layered-dark.svg" />
+    <source media="(prefers-color-scheme: light)" srcset="docs/assets/architecture-layered.svg" />
+    <img src="docs/assets/architecture-layered.svg" alt="obx / obxd 系统分层技术架构图" width="100%" />
+  </picture>
+</p>
+
+| 组件 | 权限身份 | 核心职责 |
+| :--- | :--- | :--- |
+| **`obx`** | 普通 OS 用户（`0755`） | Cobra CLI 入口、Bubble Tea Inline TUI、`fzf` + Frecency 模糊选租户、全屏 30s 阅后即焚弹窗与 PTY 终端桥接 |
+| **`obxd`** | `root` systemd 常驻（`0700`） | `SO_PEERCRED` 鉴权、Vault 分级门禁、并发闸门与冷却熔断（`obx guard`）、OCP 同步、基线引擎、导数调度与 `audit_logs` 落盘 |
+| **`_obxrunner`** | `nologin` 低权隔离账号 | 承接交互式 `obclient`、Oracle 批处理管道与 `obdumper`/`obloader` 子进程，配合 `0700` 家目录自适应暂存移交 |
+| **`obx.db` + `master.key`** | `root` 独占（`0750` / `0400`） | 本地 SQLite WAL 单源台账（18 张表）与分离存放的主密钥，运行时策略通过 `meta_kv` 热更新 |
+
+## 常用命令
+
+| 高频命令 | 说明 | 允许角色 |
+| :--- | :--- | :--- |
+| `obx [--ui auto\|tui\|shell]` | 启动角色专属交互式工作台（支持 Inline TUI 与纯 Shell 切换） | 全角色 |
+| `obx conn [cluster/tenant] [-u role_or_user]` | 免密交互连库（重名租户自动弹窗确认，支持模糊搜索） | 全角色 |
+| `obx exec <cluster/tenant> (-e sql \| -f file) [-o out]` | 免密执行单条 SQL 或脚本，支持导出 `.xlsx`/`.csv`/`.sql`/`.md`/`.json` | 全角色（受账号读写范围约束） |
+| `obx dump [cluster/tenant] [flags]` | 数据/结构导出（轻量所见即所得快导与专业 `obdumper` 双引擎） | 全角色（受配额与弱读约束） |
+| `obx load [cluster/tenant] [flags]` | 安全数据/结构导入（支持 `--remap-table` 与手打目标强确认） | `prod` 默认 `admin`；`test` `admin`/`operator` |
+| `obx task [list \| logs \| cancel]` | 任务中心：查看导数/导入进度、日志及中止运行中任务 | 全角色 |
+
+<details>
+<summary>展开完整 DBA 与平台管理命令（租户、纳管、基线、OCP、凭据、护栏与审计）</summary>
+
+| 命令 | 说明 | 允许角色 |
+| :--- | :--- | :--- |
+| `obx tenant [list \| create \| resume \| close-job \| delete \| set-workload]` | 租户列表查看、OCP 标准化建租户、断点续跑、关单、负载设置与本地下线 | 列表全角色；变更仅 `admin` |
+| `obx onboard [pool \| rescan \| coverage \| run \| add-account \| scan \| apply]` | 三层零文件老租户发现、5 类运维候选池管理与渐进纳管 | `admin` |
+| `obx filter [list \| add \| enable \| disable \| delete \| reset \| role \| reconcile]` | 在线管理全局过滤、角色识别规则与存量台账重算 | `admin` |
+| `obx baseline [list \| diff \| import \| export \| template \| delete]` | 集群/租户基线管理、Excel/CSV/SQL 导入导出与漂移巡检修复 | `admin` |
+| `obx template [roles \| validate]` | 管理数据库化运维角色模板（含按类预存密码绑定）与零明文校验 | `admin` |
+| `obx ocp [add \| edit \| test \| sync \| list \| delete]` | OCP 数据源配置、读写双凭证测试与集群勾选同步 | `admin` |
+| `obx cluster [add \| list \| set-endpoint \| set-sys \| probe-sys \| delete]` | 集群管理、接入点覆盖、`sys` 凭证探测纳管与本地安全下线 | `admin` |
+| `obx tool [register \| list \| check]` | 注册与体检多版本 `ob-loader-dumper` 与 `obclient` | `admin` |
+| `obx secret [reveal \| preset \| policy \| reset-passphrase]` | 30s 阅后即焚查密、预设密码池、Vault 门禁策略与离线应急重置 | `admin` |
+| `obx key rotate` | 主密钥 `master.key` 在线原子重加密轮换 | `admin` |
+| `obx guard [status \| policy \| unlock]` | 查看活跃连接与认证冷却熔断、热调护栏参数与手动解锁 | `admin` |
+| `obx transfer-policy [show \| set \| reset]` | 在线查看与热更新默认导出目录、磁盘水位红线与角色配额 | `show` 全角色；`set`/`reset` 仅 `admin` |
+| `obx audit [list]` | 按动作筛选查询不可篡改操作审计日志 | `admin` |
+| `obx init [--env prod\|test]` | 一站式交互引导初始化跳板机环境 | `admin` |
+| `obx upgrade \| update [--from dir]` | 无损升级 `obx`/`obxd`（自动备份元库并支持失败回滚） | `admin` |
+
+</details>
 
 ## 开发与验证
 
 ```bash
-# 运行纯 Go 单元测试
+# 运行纯 Go 单元测试（零 CGO）
 CGO_ENABLED=0 go test ./...
 
 # 运行 Docker 3 容器离线仿真实验室 E2E 回归测试
@@ -85,6 +160,8 @@ make lab-e2e
 # 清理仿真实验室容器与网络
 make lab-down
 ```
+
+如需在本地用 Charm `vhs` 录制终端交互演示 GIF，仓库已内置录制模板 [docs/assets/demo.tape](docs/assets/demo.tape)。
 
 ## 相关文档与配置
 

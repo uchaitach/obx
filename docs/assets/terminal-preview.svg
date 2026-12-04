@@ -1,0 +1,104 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 1120 410" width="1120" height="410" font-family="'SFMono-Regular', Menlo, Monaco, Consolas, 'PingFang SC', 'Microsoft YaHei', monospace">
+  <defs>
+    <style>
+      .win-title { font-family: -apple-system, BlinkMacSystemFont, 'PingFang SC', 'Microsoft YaHei', sans-serif; font-size: 12px; font-weight: 600; fill: #94A3B8; }
+      .tag-text { font-family: -apple-system, BlinkMacSystemFont, 'PingFang SC', 'Microsoft YaHei', sans-serif; font-size: 10.5px; font-weight: 700; }
+      .mono { font-size: 12px; fill: #E2E8F0; }
+      .muted { font-size: 11.5px; fill: #64748B; }
+      .cyan { font-size: 12px; fill: #38BDF8; font-weight: 700; }
+      .green { font-size: 12px; fill: #22C55E; font-weight: 700; }
+      .amber { font-size: 12px; fill: #FBBF24; font-weight: 600; }
+      .red { font-size: 12px; fill: #F87171; font-weight: 700; }
+      .prompt { font-size: 12px; fill: #7DD3FC; }
+    </style>
+  </defs>
+
+  <!-- 左终端窗体：obx conn 免密交互连库 -->
+  <rect x="6" y="6" width="546" height="398" rx="12" fill="#0F172A" stroke="#334155" stroke-width="1.5"/>
+  <!-- 顶栏 -->
+  <path d="M6,18 a12,12 0 0 1 12,-12 h522 a12,12 0 0 1 12,12 v26 h-546 z" fill="#1E293B"/>
+  <line x1="6" y1="44" x2="552" y2="44" stroke="#334155" stroke-width="1"/>
+  <circle cx="24" cy="25" r="5.5" fill="#EF4444"/>
+  <circle cx="42" cy="25" r="5.5" fill="#F59E0B"/>
+  <circle cx="60" cy="25" r="5.5" fill="#22C55E"/>
+  <text x="279" y="29" text-anchor="middle" class="win-title">obx conn — 分级免密与零明文连库</text>
+
+  <!-- 顶部环境与角色条 -->
+  <rect x="22" y="58" width="52" height="20" rx="4" fill="#7F1D1D" stroke="#EF4444" stroke-width="1"/>
+  <text x="48" y="72" text-anchor="middle" class="tag-text" fill="#FECACA">PROD</text>
+  <rect x="82" y="58" width="96" height="20" rx="4" fill="#1E3A5F" stroke="#38BDF8" stroke-width="1"/>
+  <text x="130" y="72" text-anchor="middle" class="tag-text" fill="#BAE6FD">operator · obuser</text>
+  <text x="190" y="72" class="muted">UDS + SO_PEERCRED 已鉴权</text>
+
+  <!-- 命令行输入与模糊搜索 -->
+  <text x="22" y="102" class="green">$</text>
+  <text x="36" y="102" class="mono">obx conn order</text>
+
+  <rect x="22" y="114" width="514" height="26" rx="5" fill="#1E293B" stroke="#475569" stroke-width="1"/>
+  <text x="32" y="131" class="cyan">&gt;</text>
+  <text x="46" y="131" class="mono">order</text>
+  <text x="524" y="131" text-anchor="end" class="muted">3/48 matched · Frecency</text>
+
+  <!-- 选中行高亮 -->
+  <rect x="22" y="148" width="514" height="28" rx="5" fill="#0C4A6E" stroke="#38BDF8" stroke-width="1"/>
+  <text x="32" y="166" class="cyan">▸</text>
+  <text x="48" y="166" class="mono" font-weight="700">prod-ob4 / order_db</text>
+  <text x="255" y="166" class="prompt">MySQL · 4.3 · ob_ro</text>
+  <rect x="444" y="153" width="82" height="18" rx="4" fill="#064E3B" stroke="#10B981" stroke-width="1"/>
+  <text x="485" y="166" text-anchor="middle" class="tag-text" fill="#A7F3D0">WEAK READ</text>
+
+  <!-- 备选行 -->
+  <text x="48" y="196" class="muted">prod-ob4 / order_archive   MySQL · 4.3 · ob_ro [WEAK]</text>
+  <text x="48" y="218" class="muted">prod-ob3 / order_ora     Oracle · 4.2 · OB_READONLY</text>
+
+  <!-- 分隔线与瞬时擦除链路展示 -->
+  <line x1="22" y1="234" x2="536" y2="234" stroke="#1E293B" stroke-width="1.5"/>
+  <text x="22" y="256" class="green">✓</text>
+  <text x="38" y="256" class="mono">已通过 Vault + Guard 预检，降权 _obxrunner 拉起会话</text>
+  <text x="22" y="278" class="green">✓</text>
+  <text x="38" y="278" class="mono">凭据经匿名 unlink fd (/dev/fd/3) 注入，首包返回后已清零</text>
+  <text x="22" y="300" class="amber">!</text>
+  <text x="38" y="300" class="amber">prod 只读账号已自动注入只读事务与 ob_read_consistency = WEAK</text>
+
+  <!-- 模拟 obclient 交互提示符 -->
+  <rect x="22" y="316" width="514" height="72" rx="6" fill="#020617" stroke="#1E293B" stroke-width="1"/>
+  <text x="34" y="338" class="red">[PROD]</text>
+  <text x="82" y="338" class="prompt">[prod-ob4/order_db][ob_ro][WEAK]&gt;</text>
+  <text x="34" y="360" class="mono">SELECT tenant_name, zone_list FROM oceanbase.DBA_OB_TENANTS;</text>
+  <text x="34" y="378" class="muted">1 row in set (0.012 sec)   ·   obclient PTY 桥接中 (Esc/Ctrl+D 退出)</text>
+
+  <!-- 右终端窗体：obx dump 双预检与静默紧凑进度 -->
+  <rect x="568" y="6" width="546" height="398" rx="12" fill="#0F172A" stroke="#334155" stroke-width="1.5"/>
+  <path d="M568,18 a12,12 0 0 1 12,-12 h522 a12,12 0 0 1 12,12 v26 h-546 z" fill="#1E293B"/>
+  <line x1="568" y1="44" x2="1114" y2="44" stroke="#334155" stroke-width="1"/>
+  <circle cx="586" cy="25" r="5.5" fill="#EF4444"/>
+  <circle cx="604" cy="25" r="5.5" fill="#F59E0B"/>
+  <circle cx="622" cy="25" r="5.5" fill="#22C55E"/>
+  <text x="841" y="29" text-anchor="middle" class="win-title">obx dump — 双预检与静默紧凑进度区</text>
+
+  <text x="584" y="72" class="green">$</text>
+  <text x="598" y="72" class="mono">obx dump prod-ob4/order_db --format csv --table "t_order*"</text>
+
+  <!-- 预检框 -->
+  <rect x="584" y="88" width="514" height="90" rx="6" fill="#1E293B" stroke="#334155" stroke-width="1"/>
+  <text x="598" y="108" class="cyan">Preflight 两道安全预检通过</text>
+  <text x="598" y="128" class="mono">• 目标范围：16 张表 · 只读弱读 (--weak-read)</text>
+  <text x="598" y="148" class="mono">• 路径与水位：/data/obx-exports/ · 磁盘使用率 34% (红线 85%)</text>
+  <text x="598" y="168" class="mono">• 角色配额封顶：--thread 4 --mem 2G · 1.5s Watchdog 守护中</text>
+
+  <!-- 紧凑进度区 -->
+  <rect x="584" y="192" width="514" height="72" rx="6" fill="#0B2030" stroke="#0284C7" stroke-width="1"/>
+  <text x="598" y="213" class="prompt">[Task #418] obdumper v4.3 · 正在导出 (按 b 切后台)</text>
+  <rect x="598" y="224" width="380" height="10" rx="5" fill="#1E293B"/>
+  <rect x="598" y="224" width="380" height="10" rx="5" fill="#22C55E"/>
+  <text x="990" y="233" class="green">100% (16/16)</text>
+  <text x="598" y="252" class="muted">已静默收敛原始日志 · 用时 18.4s · 0700 暂存移交并恢复属主完成</text>
+
+  <!-- 汇总卡片 -->
+  <rect x="584" y="278" width="514" height="110" rx="6" fill="#020617" stroke="#1E293B" stroke-width="1"/>
+  <text x="598" y="300" class="green">✓ 导出完成 · 汇总卡片</text>
+  <text x="598" y="322" class="mono">数据目录：/data/obx-exports/job-418-order_db/ (428.6 MB)</text>
+  <text x="598" y="342" class="mono">完整日志：/var/lib/obx/jobs/418/obdumper.log  (obx task logs 418)</text>
+  <text x="598" y="362" class="muted">等效 CLI：obx dump prod-ob4/order_db --table "t_order*" --format csv</text>
+  <text x="598" y="378" class="muted">审计留痕：audit_logs #2049 已写入 (零明文密码记录)</text>
+</svg>
