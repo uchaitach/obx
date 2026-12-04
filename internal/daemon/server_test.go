@@ -912,7 +912,7 @@ func TestOCPSourceEditDualCredsTestAndProvisionIsolation(t *testing.T) {
 					"contents": []map[string]any{{"name": "4C16G", "minCpuCores": 4, "maxCpuCores": 4, "minMemoryGb": 16, "maxMemoryGb": 16}},
 				},
 			})
-		case r.URL.Path == "/api/v2/ob/clusters/101/tenants" && r.Method == http.MethodPost:
+		case r.URL.Path == "/api/v2/ob/clusters/101/tenants/createTenant" && r.Method == http.MethodPost:
 			if isAdminBasic {
 				createCaller = "admin_basic"
 			} else {

@@ -95,11 +95,11 @@ func TestRecommendPrimaryZonesAndPasswordSafety(t *testing.T) {
 		}
 	}
 
-	if SupportsLoadType("4.2.5.3") || SupportsLoadType("3.2.4.8") {
-		t.Fatalf("4.2 and 3.2 must NOT support loadType")
+	if SupportsLoadType("3.2.4.8") || SupportsLoadType("4.2.1.8") || SupportsLoadType("4.2.4.9") {
+		t.Fatalf("OB < 4.2.5.0 must NOT support loadType")
 	}
-	if !SupportsLoadType("4.3.5.3") || !SupportsLoadType("4.4.0.0") {
-		t.Fatalf("4.3 and 4.4 MUST support loadType")
+	if !SupportsLoadType("4.2.5.0") || !SupportsLoadType("4.2.5.3") || !SupportsLoadType("4.3.5.3") || !SupportsLoadType("4.4.2.3") {
+		t.Fatalf("4.2.5+, 4.3 and 4.4 MUST support loadType")
 	}
 
 	// 6 tenants on zone1, 4 tenants on zone2 -> MUST recommend zone2;zone1 (ignoring zone3)

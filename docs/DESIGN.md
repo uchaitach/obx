@@ -295,7 +295,7 @@ obtool/
 1. **OCP OpenAPI 对接规范（基于 OCP V4.1+ / V4.5）**：
    - **认证与读写双凭证隔离**：支持 **AK/SK 签名认证**（`Authorization: OCP-ACCESS-KEY-HMACSHA1 {AK}:{Signature}` + RFC1123 `Date`，严格按请求方法、Content-MD5、Content-Type、Date、Host、`x-ocp-headers`、URI+排序 Query 构造 `message` 计算 `HMAC-SHA1`）与 HTTP Basic 认证。每个 `ocp_sources` 数据源采用**双槽位凭证模型**，并允许两套凭证独立选择鉴权方式：
      - **查询（只读）凭证（必填）**：使用独立 AAD `ocp:<name>` 加密存储于 Vault；用于集群与 OBProxy 发现同步、租户列表扫描，以及建租户前拓扑/租户分布/Unit 规格只读拉取。
-     - **管理（建租户）凭证（可选）**：使用独立 AAD `ocp_admin:<name>` 加密存储于 Vault；专用于发起建租户（`POST /api/v2/ob/clusters/{id}/tenants`）及轮询该建租户异步任务（`GET /api/v2/tasks/instances/{taskId}`）。执行**严格隔离拦截**——未配置管理凭证的数据源禁止发起建租户并引导通过 `obx ocp edit` 补配；保存管理凭证默认调 `GET /api/v2/ob/clusters` 验通，同时支持 `--skip-verify` 以兼容无集群列表只读权限的专用账号。建租户在 OCP 侧属于集群级变更操作，管理账号需具备目标集群 `CLUSTER_MANAGER`（或含新建租户权限的自定义角色，仅 `TENANT_MANAGER` + `VIEWER` 通常会触发 HTTP 403）；`obx ocp test` 会在管理凭证连通后尽力调用 `GET /api/v2/profiles/me` 展示当前 OCP 角色并在缺少集群管理角色时预警。
+     - **管理（建租户）凭证（可选）**：使用独立 AAD `ocp_admin:<name>` 加密存储于 Vault；专用于发起建租户（`POST /api/v2/ob/clusters/{id}/tenants/createTenant`）及轮询该建租户异步任务（`GET /api/v2/tasks/instances/{taskId}`）。执行**严格隔离拦截**——未配置管理凭证的数据源禁止发起建租户并引导通过 `obx ocp edit` 补配；保存管理凭证默认调 `GET /api/v2/ob/clusters` 验通，同时支持 `--skip-verify` 以兼容无集群列表只读权限的专用账号。建租户在 OCP 侧属于集群级变更操作，管理账号需具备目标集群 `CLUSTER_MANAGER`（或含新建租户权限的自定义角色，仅 `TENANT_MANAGER` + `VIEWER` 通常会触发 HTTP 403）；`obx ocp test` 会在管理凭证连通后尽力调用 `GET /api/v2/profiles/me` 展示当前 OCP 角色并在缺少集群管理角色时预警。
    - **流控与容错**：识别 `HTTP 429` 与 `RateLimit-Reset` 响应头做指数退避重试，常规元数据同步缓存至本地元库，避免高频请求打满 OCP 限流窗口。
    - **核心使用接口**：
      - 集群与版本/Zone 拓扑发现：`GET /api/v2/ob/clusters`、`GET /api/v2/ob/clusters/{id}`
@@ -303,7 +303,7 @@ obtool/
      - Unit 规格套餐查询：`GET /api/v2/ob/unitSpecs`（按集群实时拉取规格选项，支持模糊筛选与勾选）
      - OBProxy 接入地址发现：`GET /api/v2/obproxy/clusters` 及关联集群关系
      - 当前账号角色自检：`GET /api/v2/profiles/me`（用于 `obx ocp test` 校验管理凭证角色）
-     - 标准化建租户：`POST /api/v2/ob/clusters/{id}/tenants` 并轮询异步任务实例状态 `GET /api/v2/tasks/instances/{taskId}`（注意：OCP 创建租户后不会明文返回或同步工具所需的业务/运维账号，由 `obx` 紧接着直连新租户接管初始化）。
+     - 标准化建租户：`POST /api/v2/ob/clusters/{id}/tenants/createTenant` 并轮询异步任务实例状态 `GET /api/v2/tasks/instances/{taskId}`（注意：OCP 创建租户后不会明文返回或同步工具所需的业务/运维账号，由 `obx` 紧接着直连新租户接管初始化）。
 2. **直连兜底模式**：
    - 针对未纳入 OCP 的集群，DBA 录入集群 OBProxy 地址与 `sys` 租户凭证后，`obxd` 支持直连 `sys` 租户做资产盘点、老租户纳管与运维查询；**新建租户本体当前统一通过 OCP API 完成**（暂不做直连 `sys` 执行 `CREATE TENANT`）。
 
@@ -322,8 +322,8 @@ obtool/
    - **兼容模式、字符集与字符序**：下拉选择 `MySQL` / `Oracle` 及字符集（`utf8mb4` / `gbk` / `gb18030`）。`MySQL` 模式下联动选择预设字符序（`utf8mb4_general_ci` 默认 / `utf8mb4_bin` / `utf8mb4_unicode_ci` / `utf8mb4_0900_ai_ci`、`gbk_chinese_ci` / `gbk_bin`、`gb18030_chinese_ci` / `gb18030_bin`）或手输自定义合规字符序，建业务库同步显式携带 `DEFAULT CHARACTER SET <charset> COLLATE <collation>`；`Oracle` 模式仅选字符集，不传字符序（由 OCP 默认处理）；
    - **细粒度逐级回退与前置校验**：向导全流程支持逐屏 `Esc` 精确退回上一屏并保留全部已填状态（回显上次光标位置）与顶部面包屑；租户名/业务库名/用户名在输入阶段即时校验标识符规则与集群已有租户重名拦截；手输密码强制非空并要求二次确认；支持从历史部署任务一键**克隆配置**快速发起新租户创建；
    - **版本化场景与 `loadType` 联动**：
-     - `OB < 4.3`：租户不拆分负载场景，调 OCP API 不传 `loadType`，仅依靠对应版本×模式的 `obx` 基线参数控制；
-     - `OB 4.3`：租户不拆分负载场景（统一匹配 `ob4.3-<mode>` 基线），允许在确认前选择、微调或显式跳过 OCP `loadType`（默认 `EXPRESS_OLTP`），OCP 建完后再由 `obx` 基线参数覆写团队最终规范；
+     - `OB < 4.2.5`：租户不拆分负载场景，调 OCP API 不传 `loadType`，仅依靠对应版本×模式的 `obx` 基线参数控制；
+     - `OB 4.2.5.0 ~ 4.3.x`：租户不拆分负载场景（分别匹配 `ob4.2-<mode>` / `ob4.3-<mode>` 基线），按 OCP 4.3.5+ 规范自动默认传入 `loadType`（默认 `EXPRESS_OLTP`，可选 `EXPRESS_OLTP` / `COMPLEX_OLTP` / `HTAP` / `OLAP` / `KV`，支持确认前微调或 `--no-load-type` 显式跳过），OCP 建完后再由 `obx` 基线参数覆写团队最终规范；
      - `OB >= 4.4`：向导必选业务负载场景（`oltp` / `htap` / `olap`），自动匹配对应场景基线并默认联动 `ocp_load_type`（`EXPRESS_OLTP` / `HTAP` / `OLAP`），同时持久化至 `tenants.workload_type`；
    - **业务标识、业务库与业务用户（单选联想 + 1:1 快捷通道）**：
      - 输入租户名，**业务系统名**支持置顶 1 键沿用租户名、搜索台账历史已登记系统名或手动输入新系统名（存入 `tenants.alias`，兼作模糊搜租户别名与安全交付单系统名）；
@@ -334,7 +334,7 @@ obtool/
    - 执行前输出完整脱敏确认卡片：OCP 建租户请求参数（集群/规格/Primary Zone/`loadType`/字符集与字符序）、拟建业务库与全部账号清单（含命名与密码策略，密码脱敏）、拟下发的租户参数与全局变量清单；
    - 确认菜单支持「预览完整脱敏 SQL 清单」与「修改指定配置项」单项微调（含切换目标集群与兼容模式时的不兼容项自动清理补全），校验未通过时严禁触发执行，按 `Esc` 退回基线选择，显式点击取消才退出向导；交互执行期间在终端实时展示已耗时 Spinner（遇 OCP 403 返回精准权限排查指引）。
 4. **阶段一：OCP 建租户与立即加密落库**：
-   - 调用 `POST /api/v2/ob/clusters/{id}/tenants` 创建租户并轮询 `GET /api/v2/tasks/instances/{taskId}` 至成功；
+   - 调用 `POST /api/v2/ob/clusters/{id}/tenants/createTenant` 创建租户并轮询 `GET /api/v2/tasks/instances/{taskId}` 至成功；
    - 一旦租户就绪，**立即**将租户元数据与管理员（`root`/`SYS`）密码加密写入本地 Vault，并在 `provision_jobs` 表推进任务状态，确保后续初始化阶段任何异常都不会丢失管理员密码。
 5. **阶段二：租户内幂等初始化与断点续跑**：
    - 自动探测 OBProxy 路由连通性（带重试等待路由刷新）；
@@ -736,7 +736,7 @@ CREATE TABLE IF NOT EXISTS baseline_profiles (
     ob_version        TEXT NOT NULL,                  -- 如 4.2 / 4.3 / 4.4 / 3.2
     compat_mode       TEXT NOT NULL DEFAULT '' CHECK (compat_mode IN ('', 'mysql', 'oracle')),
     workload_type     TEXT NOT NULL DEFAULT '' CHECK (workload_type IN ('', 'oltp', 'htap', 'olap')),
-    ocp_load_type     TEXT NOT NULL DEFAULT '',       -- OB >= 4.3 建租户默认 loadType (EXPRESS_OLTP|COMPLEX_OLTP|OLAP|HTAP)
+    ocp_load_type     TEXT NOT NULL DEFAULT '',       -- OB >= 4.2.5 建租户默认 loadType (EXPRESS_OLTP|COMPLEX_OLTP|OLAP|HTAP|KV)
     is_default        INTEGER NOT NULL DEFAULT 0,
     description       TEXT NOT NULL DEFAULT '',
     updated_at        DATETIME NOT NULL DEFAULT CURRENT_TIMESTAMP

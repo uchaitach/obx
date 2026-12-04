@@ -375,9 +375,9 @@ func (s *Store) GetRoleTemplate(roleKey string) (*protocol.RoleTemplateInfo, err
 
 // --- Baseline Profiles & Items DAO ---
 
-// DefaultOCPLoadType 根据 OB 版本与负载场景推导默认的 OCP 建租户 loadType（OB < 4.3 返回空）。
+// DefaultOCPLoadType 根据 OB 版本与负载场景推导默认的 OCP 建租户 loadType（OB < 4.2.5.0 返回空）。
 func DefaultOCPLoadType(obVersion, workloadType string) string {
-	if !isVersionAtLeast43(obVersion) {
+	if !isVersionAtLeast425(obVersion) {
 		return ""
 	}
 	switch strings.ToLower(strings.TrimSpace(workloadType)) {
@@ -968,6 +968,27 @@ func (s *Store) MatchTenantBaseline(obVersion, compatMode, workloadType string) 
 		return &all[0], nil
 	}
 	return nil, nil
+}
+
+func isVersionAtLeast425(obVersion string) bool {
+	v := strings.TrimPrefix(strings.TrimSpace(obVersion), "v")
+	parts := strings.Split(v, ".")
+	if len(parts) < 2 {
+		return false
+	}
+	var maj, min, patch int
+	if n, _ := fmt.Sscanf(parts[0], "%d", &maj); n != 1 {
+		return false
+	}
+	if n, _ := fmt.Sscanf(parts[1], "%d", &min); n != 1 {
+		return false
+	}
+	if len(parts) >= 3 {
+		if n, _ := fmt.Sscanf(parts[2], "%d", &patch); n != 1 {
+			return false
+		}
+	}
+	return maj > 4 || (maj == 4 && min > 2) || (maj == 4 && min == 2 && patch >= 5)
 }
 
 func isVersionAtLeast43(obVersion string) bool {

@@ -194,13 +194,16 @@ func TestOCPProvisionAPIsAndPostSignature(t *testing.T) {
 					},
 				},
 			})
-		case r.Method == http.MethodPost && r.URL.Path == "/api/v2/ob/clusters/10/tenants":
+		case r.Method == http.MethodPost && r.URL.Path == "/api/v2/ob/clusters/10/tenants/createTenant":
 			lastBody = nil
 			_ = json.NewDecoder(r.Body).Decode(&lastBody)
 			_ = json.NewEncoder(w).Encode(map[string]any{
 				"successful": true,
 				"data":       map[string]any{"id": 7001, "name": "Create tenant", "status": "RUNNING"},
 			})
+		case r.Method == http.MethodPost && r.URL.Path == "/api/v2/ob/clusters/10/tenants":
+			w.WriteHeader(http.StatusBadRequest)
+			_, _ = w.Write([]byte(`{"successful":false,"status":400,"error":{"code":"OBE22101","message":"当前接口不支持创建 4.4.2.3 版本的租户，请使用新版创建租户接口"}}`))
 		case r.Method == http.MethodGet && r.URL.Path == "/api/v2/tasks/instances/7001":
 			st := "RUNNING"
 			if atomic.AddInt32(&polls, 1) >= 2 {
@@ -270,7 +273,7 @@ func TestOCPProfileRolesAndCreateTenant403Hint(t *testing.T) {
 					},
 				},
 			})
-		case r.Method == http.MethodPost && r.URL.Path == "/api/v2/ob/clusters/10/tenants":
+		case r.Method == http.MethodPost && r.URL.Path == "/api/v2/ob/clusters/10/tenants/createTenant":
 			w.WriteHeader(http.StatusForbidden)
 			_, _ = w.Write([]byte(`{"successful":false,"status":403,"error":{"message":"Access Denied"}}`))
 		default:

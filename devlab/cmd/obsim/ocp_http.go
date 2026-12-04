@@ -302,14 +302,36 @@ func (s *SimState) handleOCPClusterSubroute(w http.ResponseWriter, r *http.Reque
 		return
 	}
 
+	// POST /api/v2/ob/clusters/{id}/tenants/createTenant -> New tenant creation API (OCP 4.3.5+)
+	if len(parts) == 3 && parts[1] == "tenants" && parts[2] == "createTenant" && r.Method == http.MethodPost {
+		s.handleOCPCreateTenant(w, r, cid)
+		return
+	}
+
 	if len(parts) != 2 || parts[1] != "tenants" {
 		w.WriteHeader(http.StatusNotFound)
 		return
 	}
 
-	// POST /api/v2/ob/clusters/{id}/tenants -> Create tenant via OCP API
+	// Deprecated POST /api/v2/ob/clusters/{id}/tenants -> Simulate OBE22101 rejection
 	if r.Method == http.MethodPost {
-		s.handleOCPCreateTenant(w, r, cid)
+		s.mu.RLock()
+		obVer := "unknown"
+		for _, c := range s.Clusters {
+			if c.OCPClusterID == cid {
+				obVer = c.OBVersion
+				break
+			}
+		}
+		s.mu.RUnlock()
+		writeJSONResp(w, http.StatusBadRequest, map[string]any{
+			"successful": false,
+			"status":     400,
+			"error": map[string]any{
+				"code":    "OBE22101",
+				"message": fmt.Sprintf("当前接口不支持创建 %s 版本的租户，请使用新版创建租户接口", obVer),
+			},
+		})
 		return
 	}
 
@@ -406,10 +428,18 @@ func (s *SimState) handleOCPCreateTenant(w http.ResponseWriter, r *http.Request,
 		writeJSONResp(w, http.StatusBadRequest, map[string]any{"successful": false, "status": 400, "error": map[string]any{"code": 400, "message": "invalid primaryZone: comma or RANDOM rejected"}})
 		return
 	}
-	// Strictly reject loadType on OB < 4.3 to enforce version compatibility
-	if req.LoadType != "" && !strings.HasPrefix(target.OBVersion, "4.3") && !strings.HasPrefix(target.OBVersion, "4.4") {
-		writeJSONResp(w, http.StatusBadRequest, map[string]any{"successful": false, "status": 400, "error": map[string]any{"code": 400, "message": fmt.Sprintf("loadType %q not supported on OB %s", req.LoadType, target.OBVersion)}})
-		return
+	// Strictly reject loadType on OB < 4.2.5.0 and validate allowed enum values
+	if req.LoadType != "" {
+		if !simVersionAtLeast425(target.OBVersion) {
+			writeJSONResp(w, http.StatusBadRequest, map[string]any{"successful": false, "status": 400, "error": map[string]any{"code": 400, "message": fmt.Sprintf("loadType %q not supported on OB %s", req.LoadType, target.OBVersion)}})
+			return
+		}
+		switch req.LoadType {
+		case "EXPRESS_OLTP", "COMPLEX_OLTP", "HTAP", "OLAP", "KV":
+		default:
+			writeJSONResp(w, http.StatusBadRequest, map[string]any{"successful": false, "status": 400, "error": map[string]any{"code": 400, "message": fmt.Sprintf("invalid loadType %q", req.LoadType)}})
+			return
+		}
 	}
 	if strings.EqualFold(req.Mode, "ORACLE") && strings.TrimSpace(req.Collation) != "" {
 		writeJSONResp(w, http.StatusBadRequest, map[string]any{"successful": false, "status": 400, "error": map[string]any{"code": 400, "message": fmt.Sprintf("collation %q not supported in ORACLE mode", req.Collation)}})
@@ -436,6 +466,27 @@ func (s *SimState) handleOCPCreateTenant(w http.ResponseWriter, r *http.Request,
 		"status":     200,
 		"data":       map[string]any{"id": taskID, "name": "Create tenant", "status": "RUNNING"},
 	})
+}
+
+func simVersionAtLeast425(obVersion string) bool {
+	v := strings.TrimPrefix(strings.TrimSpace(obVersion), "v")
+	parts := strings.Split(v, ".")
+	if len(parts) < 2 {
+		return false
+	}
+	var maj, min, patch int
+	if n, _ := fmt.Sscanf(parts[0], "%d", &maj); n != 1 {
+		return false
+	}
+	if n, _ := fmt.Sscanf(parts[1], "%d", &min); n != 1 {
+		return false
+	}
+	if len(parts) >= 3 {
+		if n, _ := fmt.Sscanf(parts[2], "%d", &patch); n != 1 {
+			return false
+		}
+	}
+	return maj > 4 || (maj == 4 && min > 2) || (maj == 4 && min == 2 && patch >= 5)
 }
 
 func (s *SimState) handleSimInjectParamFail(w http.ResponseWriter, r *http.Request) {

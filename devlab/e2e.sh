@@ -824,11 +824,14 @@ docker exec obx-lab-prod obx --non-interactive baseline delete custom-4.3-mysql 
 docker exec obx-lab-prod obx --non-interactive baseline delete custom-4.4-oracle-htap >/dev/null
 pass "9.1 数据库化角色模板(按类预存密)、Excel/CSV 与 SQL/k=v 批量导入导出及原子校验通过"
 
-# 9.2 Primary Zone 双主 Zone 均衡推荐 + OB 4.2 MySQL (字符序 / --no-baseline / 不传 loadType) 完整建租户 + 双交付单安全边界
+# 9.2 Primary Zone 双主 Zone 均衡推荐 + OB 4.2.5 MySQL (字符序 / --no-baseline / loadType>=4.2.5) 完整建租户 + 双交付单安全边界
 meta_42="$(docker exec obx-lab-prod obuds GET '/v1/provision/meta?cluster=aptv4')"
 assert_contains "$meta_42" '"ocp_admin_configured":true' "provision meta 应标记管理凭证已配置"
-assert_contains "$meta_42" '"supports_load_type":false' "OB 4.2 集群不应启用 loadType"
+assert_contains "$meta_42" '"supports_load_type":true' "OB 4.2.5.3 集群应启用 loadType (>= 4.2.5.0)"
 assert_contains "$meta_42" '"primary_zone":"zone2;zone1","recommended":true' "Primary Zone 应按 zone1/zone2 业务租户数均衡置顶推荐 zone2;zone1"
+
+meta_v3="$(docker exec obx-lab-prod obuds GET '/v1/provision/meta?cluster=cs_dev_v3')"
+assert_contains "$meta_v3" '"supports_load_type":false' "OB 3.x 集群不应启用 loadType"
 
 # 验证字符序/字符集非法组合拦截与显式跳过标志
 if docker exec obx-lab-prod obx --non-interactive tenant create \

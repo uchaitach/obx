@@ -64,19 +64,44 @@ func randChar(charset string) (byte, error) {
 	return charset[n.Int64()], nil
 }
 
-// SupportsLoadType reports whether the given OB version supports OCP/OB 4.3+ loadType parameter.
+// SupportsLoadType reports whether the given OB version supports OCP/OB 4.2.5.0+ loadType parameter.
 func SupportsLoadType(obVersion string) bool {
 	v := strings.TrimPrefix(strings.TrimSpace(obVersion), "v")
+	if v == "" {
+		return false
+	}
 	parts := strings.Split(v, ".")
 	if len(parts) < 2 {
 		return false
 	}
-	maj, err1 := strconv.Atoi(parts[0])
-	min, err2 := strconv.Atoi(parts[1])
-	if err1 != nil || err2 != nil {
+	parseNum := func(s string) (int, bool) {
+		var digits strings.Builder
+		for i := 0; i < len(s); i++ {
+			if s[i] < '0' || s[i] > '9' {
+				break
+			}
+			digits.WriteByte(s[i])
+		}
+		if digits.Len() == 0 {
+			return 0, false
+		}
+		n, err := strconv.Atoi(digits.String())
+		return n, err == nil
+	}
+	maj, ok1 := parseNum(parts[0])
+	min, ok2 := parseNum(parts[1])
+	if !ok1 || !ok2 {
 		return false
 	}
-	return maj > 4 || (maj == 4 && min >= 3)
+	patch := 0
+	if len(parts) >= 3 {
+		p, ok3 := parseNum(parts[2])
+		if !ok3 {
+			return false
+		}
+		patch = p
+	}
+	return maj > 4 || (maj == 4 && min > 2) || (maj == 4 && min == 2 && patch >= 5)
 }
 
 // RecommendPrimaryZones computes balanced semicolon-separated Primary Zone candidates.

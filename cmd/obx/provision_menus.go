@@ -1097,7 +1097,7 @@ func runProvisionWizardStep(ctx context.Context, cli *client.Client, st *provisi
 				break
 			}
 		}
-		ltDetail := "OB 4.3+ 创建默认建议值（建完后再由 obx 基线覆写最终规范）"
+		ltDetail := "OB 4.2.5+ 创建默认建议值（建完后再由 obx 基线覆写最终规范）"
 		if st.req.WorkloadType != "" {
 			ltDetail = fmt.Sprintf("由 %s 场景基线自动联动（建完后再由 obx 基线覆写最终规范）", strings.ToUpper(st.req.WorkloadType))
 		}
@@ -1107,7 +1107,8 @@ func runProvisionWizardStep(ctx context.Context, cli *client.Client, st *provisi
 			{ID: "COMPLEX_OLTP", Label: "COMPLEX_OLTP", Detail: "复杂事务 / 联表交易型"},
 			{ID: "OLAP", Label: "OLAP", Detail: "纯分析 / 数仓型"},
 			{ID: "HTAP", Label: "HTAP", Detail: "混合交易与分析型"},
-			{ID: provIDSkip, Label: "(不传 loadType)", Detail: "显式不传 loadType，全靠 obx 基线参数控制"},
+			{ID: "KV", Label: "KV", Detail: "键值 / 宽列（OBKV）高吞吐低延迟型"},
+			{ID: provIDSkip, Label: "(不传 loadType)", Detail: "显式不传 loadType（OCP 4.3.5 对 OB >= 4.2.5 必填，仅兼容旧版 OCP 时选用）"},
 		}
 		var dedup []tui.Option
 		seen := make(map[string]bool)
@@ -1124,7 +1125,7 @@ func runProvisionWizardStep(ctx context.Context, cli *client.Client, st *provisi
 		} else if st.req.OCPLoadType != "" {
 			curLT = st.req.OCPLoadType
 		}
-		ltSel, err := tui.SelectOneDefault(fmt.Sprintf("[3/6] 确认 OB %s 的 OCP loadType 参数", st.meta.OBVersion), formatSub(st.breadcrumb(), "仅 OB >= 4.3 展示此项，Esc 返回上一步"), dedup, false, curLT)
+		ltSel, err := tui.SelectOneDefault(fmt.Sprintf("[3/6] 确认 OB %s 的 OCP loadType 参数", st.meta.OBVersion), formatSub(st.breadcrumb(), "仅 OB >= 4.2.5 展示此项，Esc 返回上一步"), dedup, false, curLT)
 		if err != nil || ltSel == nil {
 			return false, err
 		}

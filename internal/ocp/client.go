@@ -160,7 +160,7 @@ type CreateTenantReq struct {
 	PrimaryZone  string                  `json:"primaryZone"`
 	Whitelist    string                  `json:"whitelist"`
 	RootPassword string                  `json:"rootPassword"`
-	LoadType     string                  `json:"loadType,omitempty"` // OB >= 4.3 only
+	LoadType     string                  `json:"loadType,omitempty"` // OB >= 4.2.5.0 required (EXPRESS_OLTP|COMPLEX_OLTP|HTAP|OLAP|KV)
 	Description  string                  `json:"description,omitempty"`
 	Zones        []CreateTenantZoneParam `json:"zones"`
 }
@@ -544,7 +544,7 @@ func (c *Client) CreateTenant(ctx context.Context, ocpClusterID int64, req Creat
 	if err != nil {
 		return nil, err
 	}
-	path := fmt.Sprintf("/api/v2/ob/clusters/%d/tenants", ocpClusterID)
+	path := fmt.Sprintf("/api/v2/ob/clusters/%d/tenants/createTenant", ocpClusterID)
 	var env apiEnvelope[TaskInstance]
 	if err := c.doRequest(ctx, http.MethodPost, path, body, &env); err != nil {
 		var httpErr *HTTPError
