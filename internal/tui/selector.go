@@ -73,6 +73,15 @@ func stripLeadingNumberPrefix(label string) string {
 	return leadingNumPrefixRe.ReplaceAllString(label, "")
 }
 
+// formatNumberedLabel formats 1-based item numbers right-aligned to the width of total.
+func formatNumberedLabel(idx, total int, label string) string {
+	digits := len(strconv.Itoa(total))
+	if digits < 1 {
+		digits = 1
+	}
+	return fmt.Sprintf("%*d. %s", digits, idx+1, stripLeadingNumberPrefix(label))
+}
+
 func (o Option) matchText() string {
 	var parts []string
 	if o.Label != "" {
@@ -177,11 +186,11 @@ func computeSelectorLayout(headers []string, opts []Option, maxRowWidth int, wit
 	rows := make([][]string, 0, len(opts))
 	hasDetail := false
 	for i, o := range opts {
-		lbl := stripLeadingNumberPrefix(o.Label)
-		if withNumPrefix && i < 9 {
-			lbl = fmt.Sprintf("%d. %s", i+1, lbl)
-		} else if withNumPrefix {
-			lbl = "   " + lbl
+		var lbl string
+		if withNumPrefix {
+			lbl = formatNumberedLabel(i, len(opts), o.Label)
+		} else {
+			lbl = stripLeadingNumberPrefix(o.Label)
 		}
 		if o.Detail != "" {
 			hasDetail = true
@@ -581,12 +590,7 @@ func (m selectorModel) View() string {
 			// 2-column or action row with uniform display-width padding on both selected & unselected states
 			lbl := o.Label
 			if withNum && !isTable {
-				lbl = stripLeadingNumberPrefix(lbl)
-				if i < 9 {
-					lbl = fmt.Sprintf("%d. %s", i+1, lbl)
-				} else {
-					lbl = "   " + lbl
-				}
+				lbl = formatNumberedLabel(i, len(m.filtered), lbl)
 			}
 
 			lblW := actionLblW
@@ -629,7 +633,7 @@ func (m selectorModel) View() string {
 	if m.searchable {
 		sb.WriteString("\n" + dimStyle.Render("方向键选择 | 直接输入过滤 | Enter 确认 | Esc 返回") + "\n")
 	} else {
-		sb.WriteString("\n" + dimStyle.Render("方向键或 1-9 选择 | Enter 确认 | Esc/q 返回") + "\n")
+		sb.WriteString("\n" + dimStyle.Render("方向键或 1-9 快捷选择 | Enter 确认 | Esc/q 返回") + "\n")
 	}
 	return sb.String()
 }

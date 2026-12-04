@@ -108,7 +108,7 @@ func (m DashboardModel) View() string {
 	// Compute exact display-cell widths across all menu items
 	rows := make([][]string, len(m.profile.Menus))
 	for i, item := range m.profile.Menus {
-		rows[i] = []string{fmt.Sprintf("%d. %s", i+1, item.Label), item.Description}
+		rows[i] = []string{formatNumberedLabel(i, len(m.profile.Menus), item.Label), item.Description}
 	}
 	widths := ComputeColumnWidths(nil, rows, maxRowW, 3)
 
@@ -128,7 +128,7 @@ func (m DashboardModel) View() string {
 	if m.status != "" {
 		sb.WriteString("\n" + m.status + "\n")
 	}
-	sb.WriteString("\n" + dimStyle.Render("方向键或 1-9 选择 | Enter 进入 | q 退出") + "\n")
+	sb.WriteString("\n" + dimStyle.Render("方向键或 1-9 快捷选择 | Enter 进入 | q 退出") + "\n")
 	return sb.String()
 }
 

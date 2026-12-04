@@ -433,3 +433,97 @@ func TestSelectorDefaultPreselectionAndShellDefaultEnter(t *testing.T) {
 		t.Fatalf("expected 0 to cancel even with defaultID, got %+v err=%v", chosenCancel, err)
 	}
 }
+
+func TestSelectorDoubleDigitNumberingAndAlignment(t *testing.T) {
+	opts := make([]Option, 0, 11)
+	for i := 1; i <= 11; i++ {
+		opts = append(opts, Option{
+			ID:     fmt.Sprintf("item_%d", i),
+			Label:  fmt.Sprintf("配置模块_%02d", i),
+			Detail: fmt.Sprintf("detail_%02d", i),
+		})
+	}
+
+	m := newSelectorModel("系统配置与审计中心", "测试两位数编号", nil, opts, false)
+	m.width = 100
+	m.height = 30
+	view := m.View()
+
+	for _, want := range []string{" 1. 配置模块_01", " 9. 配置模块_09", "10. 配置模块_10", "11. 配置模块_11"} {
+		if !strings.Contains(view, want) {
+			t.Fatalf("expected %q in view:\n%s", want, view)
+		}
+	}
+
+	// Verify item 1 and item 10 align on label start column and detail column.
+	var line1, line10 string
+	for _, ln := range strings.Split(view, "\n") {
+		if strings.Contains(ln, "配置模块_01") {
+			line1 = ln
+		}
+		if strings.Contains(ln, "配置模块_10") {
+			line10 = ln
+		}
+	}
+	if line1 == "" || line10 == "" {
+		t.Fatalf("missing rendered lines for item 1 or item 10:\n%s", view)
+	}
+	lblStart1 := strings.Index(line1, "配置模块_01")
+	lblStart10 := strings.Index(line10, "配置模块_10")
+	// line1 has "> " prefix wrapped in ANSI; compare suffix alignment after label/detail start.
+	detStart1 := strings.Index(line1, "detail_01")
+	detStart10 := strings.Index(line10, "detail_10")
+	if lblStart1 < 0 || lblStart10 < 0 || detStart1 < 0 || detStart10 < 0 {
+		t.Fatalf("missing expected label/detail markers: line1=%q line10=%q", line1, line10)
+	}
+	// Check relative distance from label start to detail start matches exactly across single/double digit items.
+	if DisplayWidth(line1[lblStart1:detStart1]) != DisplayWidth(line10[lblStart10:detStart10]) {
+		t.Fatalf("detail column misaligned between 1 and 10: w1=%d w10=%d\nline1=%q\nline10=%q",
+			DisplayWidth(line1[lblStart1:detStart1]), DisplayWidth(line10[lblStart10:detStart10]), line1, line10)
+	}
+	// On unselected lines (move cursor away from 0), check exact prefix alignment of item 2 and item 10.
+	moved, _ := m.Update(tea.KeyMsg{Type: tea.KeyDown})
+	unselectedView := moved.(selectorModel).View()
+	var uLine1, uLine10 string
+	for _, ln := range strings.Split(unselectedView, "\n") {
+		if strings.Contains(ln, "配置模块_01") {
+			uLine1 = ln
+		}
+		if strings.Contains(ln, "配置模块_10") {
+			uLine10 = ln
+		}
+	}
+	if strings.Index(uLine1, "配置模块_01") != strings.Index(uLine10, "配置模块_10") {
+		t.Fatalf("label start column misaligned: line1=%q line10=%q", uLine1, uLine10)
+	}
+	if strings.Index(uLine1, "detail_01") != strings.Index(uLine10, "detail_10") {
+		t.Fatalf("detail start column misaligned: line1=%q line10=%q", uLine1, uLine10)
+	}
+
+	// Verify <= 9 items keep compact "1. " format without leading space.
+	shortM := newSelectorModel("短菜单", "", nil, opts[:3], false)
+	shortM.width = 100
+	shortM.height = 24
+	shortView := shortM.View()
+	if !strings.Contains(shortView, "> 1. 配置模块_01") || strings.Contains(shortView, ">  1. 配置模块_01") {
+		t.Fatalf("expected compact '1. ' format for <= 9 items, got:\n%s", shortView)
+	}
+
+	// Verify quick key '1' selects item 1.
+	quickModel, _ := m.Update(tea.KeyMsg{Type: tea.KeyRunes, Runes: []rune{'1'}})
+	quickRes := quickModel.(selectorModel)
+	if quickRes.selected == nil || quickRes.selected.ID != "item_1" || !quickRes.quitting {
+		t.Fatalf("expected quick key '1' to select item_1, got selected=%+v quitting=%v", quickRes.selected, quickRes.quitting)
+	}
+
+	// Verify cursor navigation down to item 10 and Enter selects item 10.
+	navModel := tea.Model(m)
+	for i := 0; i < 9; i++ {
+		navModel, _ = navModel.Update(tea.KeyMsg{Type: tea.KeyDown})
+	}
+	navModel, _ = navModel.Update(tea.KeyMsg{Type: tea.KeyEnter})
+	navRes := navModel.(selectorModel)
+	if navRes.selected == nil || navRes.selected.ID != "item_10" || !navRes.quitting {
+		t.Fatalf("expected down x9 + enter to select item_10, got selected=%+v quitting=%v", navRes.selected, navRes.quitting)
+	}
+}
