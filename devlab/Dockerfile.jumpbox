@@ -1,4 +1,4 @@
-FROM alpine:latest
+FROM alpine:3.24
 
 RUN adduser -D -s /sbin/nologin _obxrunner \
  && adduser -D -s /bin/sh obuser \

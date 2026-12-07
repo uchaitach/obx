@@ -28,6 +28,9 @@ jobs:
           CGO_ENABLED=0 go vet ./...
           CGO_ENABLED=0 go test -count=1 ./...
 
+      - name: Run Container E2E
+        run: make lab-e2e
+
       - name: Build Linux Offline Package
         run: |
           make package-linux

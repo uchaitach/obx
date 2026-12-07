@@ -6,10 +6,10 @@
 
 ## 2. 开发与验收命令
 - 运行环境：Go 版本见 `go.mod`，必须保持纯 Go 零 CGO 静态编译（`CGO_ENABLED=0`），禁止引入 CGO 或 Oracle Instant Client 依赖。
-- 轻量验证（日常修改）：调试阶段对改动包运行 `go test -count=1 ./<目标包>`；每次提交前运行 `go test ./...`（不加 `-count=1`，利用 Go 原生依赖缓存自动重跑改动包及下游依赖）；发版打包前或排查偶发抖动时再执行 `go test -count=1 ./...` 全量冷跑。
-- 重量级验收（容器 E2E）：涉及跨模块核心重构、UDS 协议/RBAC/Vault 鉴权核心变更、Linux/PTY 连库、导数底层链路、`devlab/` 改动或发版打包前，提交前必跑 `make lab-e2e` 执行 `devlab/e2e.sh` 全量回归（普通 CLI 参数与局部小修靠 `go test ./...` 覆盖；新增核心 CLI/协议能力须同步补充回归用例；清理环境用 `make lab-down`）。
+- 日常验证：代码改动提交前运行 `CGO_ENABLED=0 go test ./...`（纯文档与非构建资源豁免；发版前或排查抖动加 `-count=1`）。
+- 容器 E2E：新功能默认用 `go test` 覆盖，仅 Linux 隔离/RBAC、PTY 传密、导数外部进程、Vault 门禁、Schema 迁移/密钥轮换、`devlab/` 代码改动或正式发版前，对最终交付候选跑一次 `make lab-e2e`（开发与评审复用结果；仅改版本号只需核验 `version`、`VERSION` 与 `.sha256`；清理用 `make lab-down`）。环境受限未跑完必跑项时，标注待验并暂缓推送/发版（单测未全过禁止提交）。
 - 构建与打包时序：`make build` 构建本地二进制；`make build package-linux` 产出 Linux 离线包与 `.sha256`。离线打包须在本地 `git commit` 之后执行，确保产物与 `VERSION` 携带最新 commit 短哈希。
-- GitHub 远端同步与发版：远端仓库为 `origin`（`git@github.com:uchaitach/obx.git`）。本仓库已授权在完成独立交付单元验收并执行本地 `git commit` 后，同步执行 `git push origin main` 推送到 GitHub（仅推送分支触发 CI，不自动打 tag）。仅在正式发包或里程碑节点按语义化版本打 tag（必要时同步更新 `Makefile` 中的 `BASE_VERSION`），执行 `git tag -a vX.Y.Z -m "..." && git push origin vX.Y.Z`，由 `.github/workflows/release.yml` 自动完成零 CGO 全量单测、静态打包与 GitHub Release 发布。
+- GitHub 远端同步与发版：远端仓库为 `origin`（`git@github.com:uchaitach/obx.git`）。本仓库已授权在完成独立交付单元验收并执行本地 `git commit` 后，同步执行 `git push origin main` 推送到 GitHub（仅推送分支触发 CI，不自动打 tag）。仅在正式发包或里程碑节点按语义化版本打 tag（必要时同步更新 `Makefile` 中的 `BASE_VERSION`），执行 `git tag -a vX.Y.Z -m "..." && git push origin vX.Y.Z`，由 `.github/workflows/release.yml` 自动完成零 CGO 全量单测、容器 E2E、静态打包与 GitHub Release 发布。
 
 ## 3. 强隔离边界
 - `cmd/obx/`：严禁直接访问 `/etc/obx/master.key` 或 `/var/lib/obx/obx.db`（停服离线特例仅限 `obx init` 与 `obx secret reset-passphrase`）。

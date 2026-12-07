@@ -1,4 +1,4 @@
-FROM alpine:latest
+FROM alpine:3.24
 
 COPY bin/obsim /usr/local/bin/obsim
 RUN chmod 0755 /usr/local/bin/obsim

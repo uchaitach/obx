@@ -43,7 +43,7 @@ package-linux: build-linux
 	@echo "离线包构建完成: $(LINUX_DIR)/$(TARBALL_NAME)"
 
 test:
-	go test -v ./...
+	CGO_ENABLED=0 go test -v ./...
 
 clean:
 	rm -rf bin/ devlab/bin/
