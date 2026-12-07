@@ -571,15 +571,49 @@ func (c *Client) GetTaskInstance(ctx context.Context, taskID int64) (*TaskInstan
 	return &env.Data, nil
 }
 
+// isDateAuthError identifies OCP's specific AK/SK date rejection. Other
+// authentication failures require operator attention.
+func isDateAuthError(err error) bool {
+	var httpErr *HTTPError
+	return errors.As(err, &httpErr) && httpErr.StatusCode == http.StatusUnauthorized &&
+		strings.Contains(httpErr.Body, "invalid accessKey authentication param Date/x-ocp-date")
+}
+
+// dateAuthRetryWait shifts consecutive retries off whole-second boundaries so
+// sub-second clock skew does not repeatedly hit the same edge.
+func (c *Client) dateAuthRetryWait(pollInterval time.Duration) time.Duration {
+	if c.retryBase > 0 && c.retryBase < 50*time.Millisecond {
+		return c.retryBase
+	}
+	wait := max(pollInterval, time.Second)
+	rem := wait % time.Second
+	if rem < 200*time.Millisecond || rem > 800*time.Millisecond {
+		wait += 350 * time.Millisecond
+	}
+	return wait
+}
+
 func (c *Client) WaitTask(ctx context.Context, taskID int64, pollInterval time.Duration) (*TaskInstance, error) {
 	if pollInterval <= 0 {
 		pollInterval = 2 * time.Second
 	}
+	dateRetries := 0
 	for {
 		ti, err := c.GetTaskInstance(ctx, taskID)
 		if err != nil {
-			return nil, err
+			if c.authType != AuthAKSK || !isDateAuthError(err) || dateRetries >= 2 {
+				return nil, fmt.Errorf("查询 OCP 任务 #%d 状态失败，请核对该任务的最终结果: %w", taskID, err)
+			}
+			dateRetries++
+			// A fresh GET after a non-whole-second shift gets a new signed HTTP Date.
+			select {
+			case <-ctx.Done():
+				return nil, ctx.Err()
+			case <-time.After(c.dateAuthRetryWait(pollInterval)):
+			}
+			continue
 		}
+		dateRetries = 0
 		switch strings.ToUpper(strings.TrimSpace(ti.Status)) {
 		case "SUCCESSFUL", "SUCCESS", "COMPLETED":
 			return ti, nil

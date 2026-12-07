@@ -4,6 +4,7 @@ import (
 	"context"
 	"fmt"
 	"math"
+	"regexp"
 	"strconv"
 	"strings"
 	"sync"
@@ -246,7 +247,7 @@ func diffClusterBaseline(ctx context.Context, st *store.Store, v *vault.Vault, r
 		if !ok {
 			live = queryOBParameter(ctx, sess, obMajor, "mysql", it.ParamName, "CLUSTER")
 		}
-		item := evaluateDiffItem(it, live)
+		item := evaluateDiffItem("mysql", it, live)
 		resp.Items = append(resp.Items, item)
 		accumulateDiffCounters(resp, item, &fixLines, &rollbackLines)
 	}
@@ -353,7 +354,7 @@ func diffTenantBaseline(ctx context.Context, st *store.Store, v *vault.Vault, re
 		default:
 			continue
 		}
-		item := evaluateDiffItem(it, live)
+		item := evaluateDiffItem(t.CompatMode, it, live)
 		resp.Items = append(resp.Items, item)
 		accumulateDiffCounters(resp, item, &fixLines, &rollbackLines)
 	}
@@ -581,10 +582,10 @@ func ExecuteBaselineFix(ctx context.Context, cfg *config.Config, st *store.Store
 			continue
 		}
 
-		fixSQL := buildParamFixSQL(sel.ItemKind, sel.ParamName, sel.ExpectedValue)
+		fixSQL := buildParamFixSQL(compatMode, sel.ItemKind, sel.ParamName, sel.ExpectedValue)
 		rbSQL := ""
 		if live.Found {
-			rbSQL = buildParamFixSQL(sel.ItemKind, sel.ParamName, live.Value)
+			rbSQL = buildParamFixSQL(compatMode, sel.ItemKind, sel.ParamName, live.Value)
 		}
 		res.FixSQL = fixSQL
 		res.RollbackSQL = rbSQL
@@ -629,7 +630,7 @@ func ExecuteBaselineFix(ctx context.Context, cfg *config.Config, st *store.Store
 	return resp, nil
 }
 
-func evaluateDiffItem(it protocol.BaselineItemInfo, live liveParamValue) protocol.BaselineDiffItem {
+func evaluateDiffItem(compatMode string, it protocol.BaselineItemInfo, live liveParamValue) protocol.BaselineDiffItem {
 	item := protocol.BaselineDiffItem{
 		ItemKind:      it.ItemKind,
 		ParamName:     it.ParamName,
@@ -650,8 +651,8 @@ func evaluateDiffItem(it protocol.BaselineItemInfo, live liveParamValue) protoco
 		return item
 	}
 	item.Status = "DRIFT"
-	item.FixSQL = buildParamFixSQL(it.ItemKind, it.ParamName, it.ParamValue)
-	item.RollbackSQL = buildParamFixSQL(it.ItemKind, it.ParamName, live.Value)
+	item.FixSQL = buildParamFixSQL(compatMode, it.ItemKind, it.ParamName, it.ParamValue)
+	item.RollbackSQL = buildParamFixSQL(compatMode, it.ItemKind, it.ParamName, live.Value)
 	canFix, reason := checkEditLevelFixable(it.ItemKind, live)
 	item.CanOnlineFix = canFix
 	item.BlockReason = reason
@@ -700,26 +701,33 @@ func accumulateDiffCounters(resp *protocol.BaselineDiffResp, item protocol.Basel
 	}
 }
 
-func buildParamFixSQL(itemKind, name, val string) string {
-	safeName := strings.ReplaceAll(store.StripParamNameQuotes(name), ";", "")
+func buildParamFixSQL(compatMode, itemKind, name, val string) string {
+	safeName := formatOBParamIdent(compatMode, name)
 	trimmedVal := strings.TrimSpace(val)
 	safeVal := strings.ReplaceAll(trimmedVal, "'", "''")
 	if itemKind == "global_var" {
 		if isUnquotedGlobalVarLiteral(trimmedVal) {
-			return fmt.Sprintf("SET GLOBAL %s = %s;", formatOBParamIdent(safeName), trimmedVal)
+			return fmt.Sprintf("SET GLOBAL %s = %s;", safeName, trimmedVal)
 		}
-		return fmt.Sprintf("SET GLOBAL %s = '%s';", formatOBParamIdent(safeName), safeVal)
+		return fmt.Sprintf("SET GLOBAL %s = '%s';", safeName, safeVal)
 	}
-	return fmt.Sprintf("ALTER SYSTEM SET %s = '%s';", formatOBParamIdent(safeName), safeVal)
+	return fmt.Sprintf("ALTER SYSTEM SET %s = '%s';", safeName, safeVal)
 }
 
-// formatOBParamIdent 格式化 OceanBase 参数标识符：以下划线开头的隐藏参数必须使用双引号包裹。
-func formatOBParamIdent(name string) string {
+var bareHiddenParam = regexp.MustCompile(`^_[A-Za-z0-9_]*$`)
+
+func formatOBParamIdent(compatMode, name string) string {
 	clean := strings.ReplaceAll(store.StripParamNameQuotes(name), ";", "")
-	if strings.HasPrefix(clean, "_") {
-		return fmt.Sprintf("%q", clean)
+	if !strings.HasPrefix(clean, "_") {
+		return clean
 	}
-	return clean
+	if ob.IsOracleCompat(compatMode) {
+		return `"` + strings.ReplaceAll(clean, `"`, `""`) + `"`
+	}
+	if bareHiddenParam.MatchString(clean) {
+		return clean
+	}
+	return "`" + strings.ReplaceAll(clean, "`", "``") + "`"
 }
 
 // isUnquotedGlobalVarLiteral reports whether val should be emitted without quotes in SET GLOBAL.

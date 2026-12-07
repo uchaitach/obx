@@ -259,6 +259,51 @@ func TestOCPProvisionAPIsAndPostSignature(t *testing.T) {
 	}
 }
 
+func TestWaitTaskDateAuthentication(t *testing.T) {
+	const dateError = "invalid accessKey authentication param Date/x-ocp-date"
+	for _, tc := range []struct {
+		name                string
+		message             string
+		failures, wantCalls int
+		wantSuccess         bool
+	}{
+		{"temporary date rejection", dateError, 1, 2, true},
+		{"persistent date rejection", dateError, 5, 3, false},
+		{"other authentication failure", "invalid accessKey", 1, 1, false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			var calls atomic.Int32
+			srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				if r.Method != http.MethodGet || r.URL.Path != "/api/v2/tasks/instances/42" {
+					t.Errorf("unexpected request: %s %s", r.Method, r.URL.Path)
+				}
+				if int(calls.Add(1)) <= tc.failures {
+					w.WriteHeader(http.StatusUnauthorized)
+					_ = json.NewEncoder(w).Encode(map[string]any{"error": map[string]string{"message": tc.message}})
+					return
+				}
+				_, _ = w.Write([]byte(`{"successful":true,"data":{"id":42,"status":"SUCCESSFUL"}}`))
+			}))
+			defer srv.Close()
+			cli := NewClient(srv.URL, AuthAKSK, "key", "secret", true)
+			if got := cli.dateAuthRetryWait(time.Second); got != 1350*time.Millisecond {
+				t.Fatalf("expected non-whole-second shift 1350ms, got %v", got)
+			}
+			if got := cli.dateAuthRetryWait(2 * time.Second); got != 2350*time.Millisecond {
+				t.Fatalf("expected non-whole-second shift 2350ms, got %v", got)
+			}
+			cli.retryBase = time.Millisecond
+			result, err := cli.WaitTask(context.Background(), 42, time.Millisecond)
+			if (err == nil) != tc.wantSuccess || int(calls.Load()) != tc.wantCalls {
+				t.Fatalf("calls=%d result=%+v err=%v", calls.Load(), result, err)
+			}
+			if err != nil && (!strings.Contains(err.Error(), "#42") || !strings.Contains(err.Error(), tc.message)) {
+				t.Fatalf("missing task or OCP error: %v", err)
+			}
+		})
+	}
+}
+
 func TestOCPProfileRolesAndCreateTenant403Hint(t *testing.T) {
 	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		switch {

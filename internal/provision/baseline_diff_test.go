@@ -42,54 +42,57 @@ func TestEvaluateDiffItemAndEditLevelGuards(t *testing.T) {
 	it := protocol.BaselineItemInfo{ItemKind: "tenant_param", ParamName: "undo_retention", ParamValue: "1800"}
 
 	// Match with equivalent unit
-	m := evaluateDiffItem(it, liveParamValue{Value: "1800s", EditLevel: "DYNAMIC_EFFECTIVE", Found: true})
+	m := evaluateDiffItem("mysql", it, liveParamValue{Value: "1800s", EditLevel: "DYNAMIC_EFFECTIVE", Found: true})
 	if m.Status != "MATCH" {
 		t.Fatalf("expected MATCH, got %+v", m)
 	}
 
 	// Drift DYNAMIC_EFFECTIVE -> fixable
-	dDyn := evaluateDiffItem(it, liveParamValue{Value: "900", EditLevel: "DYNAMIC_EFFECTIVE", Found: true})
+	dDyn := evaluateDiffItem("mysql", it, liveParamValue{Value: "900", EditLevel: "DYNAMIC_EFFECTIVE", Found: true})
 	if dDyn.Status != "DRIFT" || !dDyn.CanOnlineFix || !strings.Contains(dDyn.FixSQL, "1800") || !strings.Contains(dDyn.RollbackSQL, "900") {
 		t.Fatalf("expected fixable DRIFT, got %+v", dDyn)
 	}
 
 	// Drift STATIC_EFFECTIVE -> blocked from online fix, still produces FixSQL for script export
-	dStat := evaluateDiffItem(it, liveParamValue{Value: "900", EditLevel: "STATIC_EFFECTIVE", Found: true})
+	dStat := evaluateDiffItem("mysql", it, liveParamValue{Value: "900", EditLevel: "STATIC_EFFECTIVE", Found: true})
 	if dStat.Status != "DRIFT" || dStat.CanOnlineFix || dStat.FixSQL == "" || !strings.Contains(dStat.BlockReason, "STATIC_EFFECTIVE") {
 		t.Fatalf("expected STATIC_EFFECTIVE to block online fix while keeping SQL, got %+v", dStat)
 	}
 
 	// Drift READONLY -> blocked
-	dRO := evaluateDiffItem(it, liveParamValue{Value: "900", EditLevel: "READONLY", Found: true})
+	dRO := evaluateDiffItem("mysql", it, liveParamValue{Value: "900", EditLevel: "READONLY", Found: true})
 	if dRO.Status != "DRIFT" || dRO.CanOnlineFix || !strings.Contains(dRO.BlockReason, "READONLY") {
 		t.Fatalf("expected READONLY to block online fix, got %+v", dRO)
 	}
 
 	// Global var SQL quoting (unquoted for numeric/bool literals, single-quoted for strings)
-	if sql := buildParamFixSQL("global_var", "time_zone", "+08:00"); sql != "SET GLOBAL time_zone = '+08:00';" {
+	if sql := buildParamFixSQL("mysql", "global_var", "time_zone", "+08:00"); sql != "SET GLOBAL time_zone = '+08:00';" {
 		t.Fatalf("unexpected time_zone SQL: %s", sql)
 	}
-	if sql := buildParamFixSQL("global_var", "nls_date_format", "YYYY-MM-DD HH24:MI:SS"); sql != "SET GLOBAL nls_date_format = 'YYYY-MM-DD HH24:MI:SS';" {
+	if sql := buildParamFixSQL("mysql", "global_var", "nls_date_format", "YYYY-MM-DD HH24:MI:SS"); sql != "SET GLOBAL nls_date_format = 'YYYY-MM-DD HH24:MI:SS';" {
 		t.Fatalf("unexpected nls_date_format SQL: %s", sql)
 	}
-	if sql := buildParamFixSQL("global_var", "wait_timeout", "28800"); sql != "SET GLOBAL wait_timeout = 28800;" {
+	if sql := buildParamFixSQL("mysql", "global_var", "wait_timeout", "28800"); sql != "SET GLOBAL wait_timeout = 28800;" {
 		t.Fatalf("unexpected wait_timeout SQL: %s", sql)
 	}
-	if sql := buildParamFixSQL("global_var", "ob_query_timeout", "10000000"); sql != "SET GLOBAL ob_query_timeout = 10000000;" {
+	if sql := buildParamFixSQL("mysql", "global_var", "ob_query_timeout", "10000000"); sql != "SET GLOBAL ob_query_timeout = 10000000;" {
 		t.Fatalf("unexpected ob_query_timeout SQL: %s", sql)
 	}
-	if sql := buildParamFixSQL("global_var", "parallel_servers_target", "32"); sql != "SET GLOBAL parallel_servers_target = 32;" {
+	if sql := buildParamFixSQL("mysql", "global_var", "parallel_servers_target", "32"); sql != "SET GLOBAL parallel_servers_target = 32;" {
 		t.Fatalf("unexpected parallel_servers_target SQL: %s", sql)
 	}
-	if sql := buildParamFixSQL("global_var", "ob_enable_sql_audit", "true"); sql != "SET GLOBAL ob_enable_sql_audit = true;" {
+	if sql := buildParamFixSQL("mysql", "global_var", "ob_enable_sql_audit", "true"); sql != "SET GLOBAL ob_enable_sql_audit = true;" {
 		t.Fatalf("unexpected ob_enable_sql_audit SQL: %s", sql)
 	}
 	// Hidden underscore parameter quoting
-	if sql := buildParamFixSQL("tenant_param", "_enable_parallel_minor_merge", "FALSE"); sql != `ALTER SYSTEM SET "_enable_parallel_minor_merge" = 'FALSE';` {
+	if sql := buildParamFixSQL("mysql", "tenant_param", "_enable_parallel_minor_merge", "FALSE"); sql != `ALTER SYSTEM SET _enable_parallel_minor_merge = 'FALSE';` {
 		t.Fatalf("unexpected hidden tenant_param SQL: %s", sql)
 	}
-	if sql := buildParamFixSQL("cluster_param", `"_stream_rpc_max_wait_timeout"`, "1200s"); sql != `ALTER SYSTEM SET "_stream_rpc_max_wait_timeout" = '1200s';` {
+	if sql := buildParamFixSQL("mysql", "cluster_param", `"_stream_rpc_max_wait_timeout"`, "1200s"); sql != `ALTER SYSTEM SET _stream_rpc_max_wait_timeout = '1200s';` {
 		t.Fatalf("unexpected hidden cluster_param SQL: %s", sql)
+	}
+	if sql := buildParamFixSQL("oracle", "tenant_param", "_enable_parallel_minor_merge", "FALSE"); sql != `ALTER SYSTEM SET "_enable_parallel_minor_merge" = 'FALSE';` {
+		t.Fatalf("unexpected Oracle hidden parameter SQL: %s", sql)
 	}
 }
 

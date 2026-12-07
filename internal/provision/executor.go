@@ -488,7 +488,7 @@ func runInitSteps(
 		if isStepDone(steps, key) {
 			continue
 		}
-		q := strings.TrimSuffix(buildParamFixSQL("tenant_param", p.ParamName, p.ParamValue), ";")
+		q := strings.TrimSuffix(buildParamFixSQL(plan.CompatMode, "tenant_param", p.ParamName, p.ParamValue), ";")
 		if _, err := conn.ExecContext(ctx, q); err != nil {
 			recordFail(key, err)
 			continue
@@ -502,7 +502,7 @@ func runInitSteps(
 		if isStepDone(steps, key) {
 			continue
 		}
-		q := strings.TrimSuffix(buildParamFixSQL("global_var", gv.ParamName, gv.ParamValue), ";")
+		q := strings.TrimSuffix(buildParamFixSQL(plan.CompatMode, "global_var", gv.ParamName, gv.ParamValue), ";")
 		if _, err := conn.ExecContext(ctx, q); err != nil {
 			recordFail(key, err)
 			continue

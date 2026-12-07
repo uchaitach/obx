@@ -30,5 +30,5 @@
 - `obclient` 客户端兼容：始终注入 `--local-infile=0`；`--sandbox` 须探测缓存后按需开启；`--prompt` 保持纯文本避免老版 readline 光标错位。
 - `0700` 家目录降权访问：`_obxrunner` 无法穿越 `0700` 用户家目录，导数/导入读写须复用 `internal/transfer/staging_unix.go` 的自适应暂存与移交机制。
 - 导出路径隔离校验：`ValidateExportPathPolicy` 须向上定位最深已存在祖先目录做 `EvalSymlinks` 再拼回相对后缀，避免未创建子目录报错及 macOS `/tmp -> /private/tmp` 误判。
-- OceanBase `_` 隐藏参数与 `LIKE` 匹配：`_` 开头隐藏参数入库须剥离引号存裸名、生成 `ALTER SYSTEM SET`/`SET GLOBAL` SQL 时必须双引号包裹；`SHOW PARAMETERS LIKE` 中 `_` 为单字符通配符，须按 `name` 列精确过滤。
+- OceanBase `_` 隐藏参数与 `LIKE` 匹配：`_` 开头隐藏参数入库须剥离引号存裸名；生成 `ALTER SYSTEM SET`/`SET GLOBAL` SQL 时须按兼容模式区分——Oracle 模式使用双引号包裹，MySQL 模式（含 `sys` 租户）常规下划线参数输出裸名（避免默认 `sql_mode` 下双引号触发 `1064`）；`SHOW PARAMETERS LIKE` 中 `_` 为单字符通配符，须按 `name` 列精确过滤。
 - `devlab/e2e.sh` 管道 `SIGPIPE`：脚本启用 `set -o pipefail`，管道下游 `awk` 严禁写 `{print $1; exit}`（会触发上游退出码 141），须消费完标准输入（如 `!found && ... {print $1; found=1}`）。

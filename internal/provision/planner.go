@@ -391,10 +391,10 @@ func BuildPlan(st *store.Store, cluster store.ClusterRecord, zones []string, req
 			switch it.ItemKind {
 			case "tenant_param":
 				tenantParams = append(tenantParams, it)
-				sqlPreview = append(sqlPreview, buildParamFixSQL(it.ItemKind, it.ParamName, it.ParamValue))
+				sqlPreview = append(sqlPreview, buildParamFixSQL(req.CompatMode, it.ItemKind, it.ParamName, it.ParamValue))
 			case "global_var":
 				globalVars = append(globalVars, it)
-				sqlPreview = append(sqlPreview, buildParamFixSQL(it.ItemKind, it.ParamName, it.ParamValue))
+				sqlPreview = append(sqlPreview, buildParamFixSQL(req.CompatMode, it.ItemKind, it.ParamName, it.ParamValue))
 			}
 		}
 	}
