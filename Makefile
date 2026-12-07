@@ -2,7 +2,7 @@ BINARY_OBX := bin/obx
 BINARY_OBXD := bin/obxd
 LINUX_DIR := bin/linux-amd64
 
-BASE_VERSION := 0.8.0
+BASE_VERSION := 0.9.0
 GIT_TAG := $(shell git describe --tags --exact-match 2>/dev/null || true)
 GIT_COMMIT := $(shell git rev-parse --short HEAD 2>/dev/null || echo nogit)
 GIT_COUNT := $(shell git rev-list --count HEAD 2>/dev/null || echo 0)
