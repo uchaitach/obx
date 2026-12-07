@@ -70,6 +70,36 @@ func TestSelectOneShellFilterAndSelect(t *testing.T) {
 	}
 }
 
+func TestSelectPagedTableShellBoundsAndFiltersLongLists(t *testing.T) {
+	var opts []Option
+	for i := 1; i <= 105; i++ {
+		name := fmt.Sprintf("tenant_%03d", i)
+		opts = append(opts, Option{ID: name, Label: name, Columns: []string{name, "待纳管"}})
+	}
+	render := func(input string) (*Option, string) {
+		t.Helper()
+		var out bytes.Buffer
+		chosen, err := selectTableShellPaged(strings.NewReader(input), &out, "待纳管", "", []string{"租户", "详情"}, opts, true, "", 20)
+		if err != nil {
+			t.Fatal(err)
+		}
+		return chosen, out.String()
+	}
+
+	first, output := render("0\n")
+	if first != nil || !strings.Contains(output, "显示 1-20 / 共 105 项") || strings.Contains(output, "tenant_021") {
+		t.Fatalf("first page exceeds its viewport or does not return:\n%s", output)
+	}
+	last, output := render(strings.Repeat("n\n", 5) + "105\n")
+	if last == nil || last.ID != "tenant_105" || !strings.Contains(output, "显示 101-105 / 共 105 项") {
+		t.Fatalf("last page or its numbering is wrong: option=%+v\n%s", last, output)
+	}
+	filtered, output := render("n\n/tenant_105\n1\n")
+	if filtered == nil || filtered.ID != "tenant_105" || !strings.Contains(output, "当前筛选") {
+		t.Fatalf("filter did not restart on the first page: option=%+v\n%s", filtered, output)
+	}
+}
+
 func TestDisplayWidthAndCJKAlignment(t *testing.T) {
 	// CJK characters take 2 cells each; ASCII takes 1 cell.
 	s1 := "1. 免密连库"        // 3 + 8 = 11 cells

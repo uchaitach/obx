@@ -5,7 +5,6 @@ import (
 	"fmt"
 	"os"
 	"strconv"
-	"strings"
 
 	"github.com/spf13/cobra"
 
@@ -51,7 +50,11 @@ func buildTenantReconcileCmd() *cobra.Command {
 				}
 				return printTenantReconcileReport(resp, false)
 			}
-			return applyTenantReconcile(ctx, cli, req)
+			resp, err := applyTenantReconcile(ctx, cli, req)
+			if err != nil {
+				return err
+			}
+			return printTenantReconcileReport(resp, true)
 		},
 	}
 	cmd.Flags().StringVar(&cluster, "cluster", "", "指定本地集群名")
@@ -66,16 +69,12 @@ func buildTenantReconcileCmd() *cobra.Command {
 	return cmd
 }
 
-func applyTenantReconcile(ctx context.Context, cli *client.Client, req protocol.TenantReconcileReq) error {
+func applyTenantReconcile(ctx context.Context, cli *client.Client, req protocol.TenantReconcileReq) (*protocol.TenantReconcileResp, error) {
 	dryRun := false
 	req.DryRun = &dryRun
-	resp, err := callWithVaultGuard(ctx, "应用租户一致性对账", func(gctx context.Context) (*protocol.TenantReconcileResp, error) {
+	return callWithVaultGuard(ctx, "应用租户一致性对账", func(gctx context.Context) (*protocol.TenantReconcileResp, error) {
 		return cli.ReconcileTenants(gctx, req)
 	})
-	if err != nil {
-		return err
-	}
-	return printTenantReconcileReport(resp, true)
 }
 
 func printTenantReconcileReport(resp *protocol.TenantReconcileResp, applied bool) error {
@@ -135,105 +134,6 @@ func runAssetRegistryMenu(ctx context.Context, cli *client.Client, prof *protoco
 			pauseBeforeMenu()
 		}
 	}
-}
-
-func pickTenantReconcileCluster(ctx context.Context, cli *client.Client) error {
-	clusters, err := cli.ListClusters(ctx)
-	if err != nil {
-		return err
-	}
-	opts := []tui.Option{{ID: "all", Label: "全部集群", IsAction: true}}
-	for _, cluster := range clusters {
-		opts = append(opts, tui.Option{ID: "cluster:" + cluster.ClusterName, Label: cluster.ClusterName})
-	}
-	sel, err := tui.SelectOne("租户一致性对账", "选择要预览的集群", opts, true)
-	if err != nil || sel == nil {
-		return err
-	}
-	if sel.ID == "all" {
-		return runTenantReconcileMenu(ctx, cli, "")
-	}
-	return runTenantReconcileMenu(ctx, cli, strings.TrimPrefix(sel.ID, "cluster:"))
-}
-
-func runTenantReconcileMenu(ctx context.Context, cli *client.Client, clusterName string) error {
-	req := protocol.TenantReconcileReq{ClusterName: clusterName}
-	for {
-		resp, err := cli.ReconcileTenants(ctx, req)
-		if err != nil {
-			return err
-		}
-		var data, choices []tui.Option
-		items := make(map[string]protocol.TenantReconcileItem)
-		for _, cluster := range resp.Clusters {
-			for _, warning := range cluster.Warnings {
-				data = append(data, tui.Option{ID: "notice", Label: cluster.ClusterName, Columns: []string{cluster.ClusterName, warning}})
-			}
-			if cluster.Error != "" {
-				data = append(data, tui.Option{ID: "notice", Label: cluster.ClusterName, Columns: []string{cluster.ClusterName, "查询失败 · " + cluster.Error}})
-			}
-			for _, item := range cluster.Items {
-				name := cluster.ClusterName + "/" + reconcileItemName(item)
-				detail := reconcileItemDetail(item)
-				data = append(data, tui.Option{ID: "notice", Label: name, Columns: []string{name, detail}})
-				if item.TenantID > 0 && item.Action != "remote_status" {
-					id := strconv.FormatInt(item.TenantID, 10)
-					choices = append(choices, tui.Option{ID: id, Label: name, Detail: detail})
-					items[id] = item
-				}
-			}
-		}
-		var options []tui.Option
-		if len(choices) > 0 {
-			options = append(options, tui.Option{ID: "apply", Label: "选择要应用的变更", IsAction: true})
-		}
-		if !req.AllowEmptyRemote && hasEmptyRemoteBlock(resp.Clusters) {
-			options = append(options, tui.Option{ID: "allow_empty", Label: "允许空盘点结果并重新预览", IsAction: true})
-		}
-		options = append(options, data...)
-		if len(options) == 0 {
-			options = append(options, tui.Option{ID: "notice", Label: "台账一致", Columns: []string{"台账一致", ""}})
-		}
-		sel, err := tui.SelectTable("租户一致性对账预览", "请选择要应用的变更，按退出键返回", []string{"集群与租户", "对账结果"}, options, len(data) > 6)
-		if err != nil || sel == nil {
-			return err
-		}
-		switch sel.ID {
-		case "allow_empty":
-			confirmed, canceled, err := tui.PromptConfirm("允许空盘点结果", "确认远端没有用户租户后，才允许将本地业务租户标记为已失效。", false)
-			if err != nil {
-				return err
-			}
-			req.AllowEmptyRemote = confirmed && !canceled
-		case "apply":
-			chosen, canceled, err := tui.SelectMultiRequired("选择对账变更", "勾选要应用的条目，互换或链式改名需一并选择", choices, nil)
-			if err != nil {
-				return err
-			}
-			if canceled {
-				continue
-			}
-			applyReq := req
-			for _, choice := range chosen {
-				item := items[choice.ID]
-				applyReq.TenantIDs = append(applyReq.TenantIDs, item.TenantID)
-				applyReq.ExpectedChanges = append(applyReq.ExpectedChanges, item)
-			}
-			if err := applyTenantReconcile(ctx, cli, applyReq); err != nil {
-				fmt.Fprintln(os.Stderr, err)
-			}
-			pauseBeforeMenu()
-		}
-	}
-}
-
-func hasEmptyRemoteBlock(reports []protocol.TenantReconcileCluster) bool {
-	for _, report := range reports {
-		if report.EmptyRemoteBlocked {
-			return true
-		}
-	}
-	return false
 }
 
 func runTenantPurgeMenu(ctx context.Context, cli *client.Client, prof *protocol.SessionProfile) error {
@@ -315,11 +215,13 @@ func reconcileItemName(item protocol.TenantReconcileItem) string {
 	return item.TenantName
 }
 
+var tenantReconcileActionLabels = map[string]string{
+	"backfill": "补全租户编号", "rename": "迁移租户名称", "missing": "标记失效",
+	"restore": "恢复台账", "unmanaged": "待纳管", "remote_status": "远端状态",
+}
+
 func reconcileItemDetail(item protocol.TenantReconcileItem) string {
-	action := map[string]string{
-		"backfill": "补全租户编号", "rename": "迁移租户名称", "missing": "标记失效",
-		"restore": "恢复台账", "unmanaged": "待纳管", "remote_status": "远端状态",
-	}[item.Action]
+	action := tenantReconcileActionLabels[item.Action]
 	if item.MissingReason != "" {
 		action += " · " + tenantMissingReason(item.MissingReason)
 	}

@@ -1604,12 +1604,39 @@ assert_contains "$rc_preview" 'zz_reconcile → zz_reconcile_renamed' "应按不
 assert_contains "$rc_preview" '变更中' "存活的非正常远端状态应出现在报告"
 rc_cov="$(docker exec obx-lab-prod obx --non-interactive onboard coverage --cluster aptv4)"
 assert_contains "$rc_cov" 'obx tenant reconcile' "覆盖率应提示台账漂移"
-docker exec obx-lab-prod obx --non-interactive tenant reconcile --cluster aptv4 --apply >/dev/null
+docker exec obx-lab-prod obpty --timeout 30s \
+  --step 'wait:资产台账与对账' --step 'sleep:100ms' --step 'send:7' \
+  --step 'wait:选择要打开的管理功能' --step 'sleep:100ms' --step 'send:3' \
+  --step 'wait:选择要预览的集群' --step 'sleep:100ms' --step 'key:enter' \
+  --step 'wait:租户一致性对账汇总 · 全部集群' \
+  --step 'wait:选择要应用的变更' --step 'sleep:100ms' --step 'key:enter' \
+  --step 'wait:选择对账变更' --step 'sleep:100ms' --step 'send:zz_reconcile' \
+  --step 'wait:匹配 1 ' --step 'sleep:100ms' --step 'key:tab' \
+  --step 'wait:已选 1 /' --step 'sleep:100ms' --step 'key:enter' \
+  --step 'wait:已应用 1 项变更 · 剩余可应用' --step 'sleep:100ms' --step 'key:esc' \
+  --step 'wait:选择要预览的集群' --step 'sleep:100ms' --step 'key:esc' \
+  --step 'wait:选择要打开的管理功能' --step 'sleep:100ms' --step 'key:esc' \
+  --step 'wait:轻量运维工作台' --step 'sleep:100ms' --step 'key:q' --step 'wait-exit:0' \
+  -- obx --ui tui
 docker exec obx-lab-prod obx --non-interactive exec aptv4/zz_reconcile_renamed -u root -e 'SELECT 1' >/dev/null
-pass "13.1 OCP 多页纳管、非 NORMAL 保护、对账改名和迁移后连库"
+pass "13.1 OCP 多页纳管、非 NORMAL 保护、TUI 对账改名及应用后返回汇总"
 
 change_sim_tenant '{"cluster_name":"aptv4","tenant_name":"zz_reconcile_renamed","new_name":"zz_reconcile_bin","status":"NORMAL","in_recyclebin":true}'
-docker exec obx-lab-prod obx --non-interactive tenant reconcile --cluster aptv4 --apply >/dev/null
+docker exec obx-lab-prod obpty --timeout 30s \
+  --step 'wait:资产台账与对账' --step 'sendln:7' \
+  --step 'wait:选择要打开的管理功能' --step 'sendln:3' \
+  --step 'wait:选择要预览的集群' --step 'sendln:/aptv4' \
+  --step 'wait:当前筛选:' --step 'sendln:1' \
+  --step 'wait:租户一致性对账汇总 · aptv4' \
+  --step 'wait:选择要应用的变更' --step 'sendln:1' \
+  --step 'wait:选择对账变更' --step 'sendln:/zz_reconcile_renamed' \
+  --step 'wait:匹配 1/' --step 'sendln:1' \
+  --step 'wait:已选 1/' --step 'sendln:done' \
+  --step 'wait:已应用 1 项变更 · 剩余可应用' --step 'sendln:0' \
+  --step 'wait:选择要预览的集群' --step 'sendln:0' \
+  --step 'wait:选择要打开的管理功能' --step 'sendln:0' \
+  --step 'wait:轻量运维工作台' --step 'sendln:0' --step 'wait-exit:0' \
+  -- obx --ui shell
 rc_missing="$(docker exec obx-lab-prod obx --non-interactive tenant list --status missing)"
 assert_contains "$rc_missing" 'aptv4/zz_reconcile_renamed' "回收站租户应保留失效台账"
 assert_contains "$rc_missing" 'recyclebin' "失效原因应标记为回收站"
@@ -1640,7 +1667,7 @@ assert_contains "$rc_history" 'AdmPool#1' "轮换后应按本地主键读取历�
 change_sim_tenant '{"cluster_name":"aptv4","tenant_name":"zz_reconcile_bin","new_name":"zz_reconcile_recovered","in_recyclebin":false}'
 docker exec obx-lab-prod obx --non-interactive tenant reconcile --cluster aptv4 --apply >/dev/null
 docker exec obx-lab-prod obx --non-interactive exec aptv4/zz_reconcile_recovered -u root -e 'SELECT 1' >/dev/null
-pass "13.2 回收站失效、授权历史查密、主密钥轮换与闪回改名"
+pass "13.2 编号菜单对账失效及应用后返回汇总、主密钥轮换与闪回改名"
 
 change_sim_tenant '{"cluster_name":"aptv4","tenant_name":"zz_reconcile_recovered","delete":true}'
 curl -sf -X POST http://127.0.0.1:18080/_sim/add-tenant \

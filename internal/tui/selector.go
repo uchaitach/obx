@@ -143,6 +143,18 @@ func SelectTable(title, subtitle string, headers []string, opts []Option, search
 	return SelectTableDefault(title, subtitle, headers, opts, searchable, "")
 }
 
+// SelectPagedTable bounds long lists in both the TUI and the numbered menu.
+func SelectPagedTable(title, subtitle string, headers []string, opts []Option, searchable bool) (*Option, error) {
+	if len(opts) == 0 {
+		return nil, nil
+	}
+	if IsShellMode() {
+		pageSize := ComputePageSize(TerminalHeight(), 10+strings.Count(subtitle, "\n"), 4, 20)
+		return selectTableShellPaged(os.Stdin, os.Stderr, title, subtitle, headers, opts, searchable, "", pageSize)
+	}
+	return selectTableTUI(title, subtitle, headers, opts, searchable)
+}
+
 // SelectTableDefault renders a multi-column aligned inline table selector with optional defaultID pre-selection.
 func SelectTableDefault(title, subtitle string, headers []string, opts []Option, searchable bool, defaultID string) (*Option, error) {
 	if len(opts) == 0 {
@@ -214,11 +226,23 @@ func selectTableShell(in io.Reader, out io.Writer, title, subtitle string, heade
 }
 
 func selectTableShellDefault(in io.Reader, out io.Writer, title, subtitle string, headers []string, opts []Option, searchable bool, defaultID string) (*Option, error) {
+	return selectTableShellPaged(in, out, title, subtitle, headers, opts, searchable, defaultID, 0)
+}
+
+func selectTableShellPaged(in io.Reader, out io.Writer, title, subtitle string, headers []string, opts []Option, searchable bool, defaultID string, pageSize int) (*Option, error) {
 	reader := bufio.NewReader(in)
 	query := ""
+	page := 0
 	termW := TerminalWidth()
 	for {
-		visible := filterOptions(opts, query)
+		matches := filterOptions(opts, query)
+		start, end, pages := 0, len(matches), 1
+		if pageSize > 0 && len(matches) > pageSize {
+			pages = (len(matches) + pageSize - 1) / pageSize
+			start = page * pageSize
+			end = min(start+pageSize, len(matches))
+		}
+		visible := matches[start:end]
 		fmt.Fprintf(out, "\n=== %s ===\n", title)
 		if subtitle != "" {
 			fmt.Fprintf(out, "%s\n", subtitle)
@@ -254,18 +278,19 @@ func selectTableShellDefault(in io.Reader, out io.Writer, title, subtitle string
 					fmt.Fprintf(out, "      %s\n", FormatDivider(maxRowWidth))
 				}
 				prevAction = o.IsAction
+				number := start + i + 1
 				if isTable && !o.IsAction && len(o.Columns) > 0 {
-					fmt.Fprintf(out, "  %2d) %s\n", i+1, FormatRow(o.Columns, colWidths, 2))
+					fmt.Fprintf(out, "  %2d) %s\n", number, FormatRow(o.Columns, colWidths, 2))
 				} else if isTable && o.IsAction {
 					if o.Detail != "" {
-						fmt.Fprintf(out, "  %2d) %s  %s\n", i+1, PadRight(o.Label, actionLblW), TruncateWidth(o.Detail, maxRowWidth-actionLblW-2))
+						fmt.Fprintf(out, "  %2d) %s  %s\n", number, PadRight(o.Label, actionLblW), TruncateWidth(o.Detail, maxRowWidth-actionLblW-2))
 					} else {
-						fmt.Fprintf(out, "  %2d) %s\n", i+1, o.Label)
+						fmt.Fprintf(out, "  %2d) %s\n", number, o.Label)
 					}
 				} else if len(colWidths) >= 2 && o.Detail != "" {
-					fmt.Fprintf(out, "  %2d) %s   %s\n", i+1, PadRight(stripLeadingNumberPrefix(o.Label), colWidths[0]), TruncateWidth(o.Detail, colWidths[1]))
+					fmt.Fprintf(out, "  %2d) %s   %s\n", number, PadRight(stripLeadingNumberPrefix(o.Label), colWidths[0]), TruncateWidth(o.Detail, colWidths[1]))
 				} else {
-					fmt.Fprintf(out, "  %2d) %s\n", i+1, stripLeadingNumberPrefix(o.Label))
+					fmt.Fprintf(out, "  %2d) %s\n", number, stripLeadingNumberPrefix(o.Label))
 				}
 			}
 		}
@@ -279,11 +304,14 @@ func selectTableShellDefault(in io.Reader, out io.Writer, title, subtitle string
 			}
 		}
 		fmt.Fprintln(out, "   0) 返回 / 退出")
+		if pages > 1 {
+			fmt.Fprintf(out, "第 %d/%d 页 · 显示 %d-%d / 共 %d 项 (n/p 翻页)\n", page+1, pages, start+1, end, len(matches))
+		}
 		switch {
 		case defaultIdx >= 0 && searchable:
-			fmt.Fprintf(out, "请输入编号 [默认 %d] (或输入关键字筛选，0/q 返回): ", defaultIdx+1)
+			fmt.Fprintf(out, "请输入编号 [默认 %d] (或输入关键字筛选，0/q 返回): ", start+defaultIdx+1)
 		case defaultIdx >= 0:
-			fmt.Fprintf(out, "请输入编号 [默认 %d] (0/q 返回): ", defaultIdx+1)
+			fmt.Fprintf(out, "请输入编号 [默认 %d] (0/q 返回): ", start+defaultIdx+1)
 		case searchable:
 			fmt.Fprint(out, "请输入编号 (或输入关键字筛选，0/q 返回): ")
 		default:
@@ -304,20 +332,27 @@ func selectTableShellDefault(in io.Reader, out io.Writer, title, subtitle string
 		if ans == "0" || strings.EqualFold(ans, "q") || strings.EqualFold(ans, "quit") || strings.EqualFold(ans, "back") {
 			return nil, nil
 		}
+		if pages > 1 {
+			switch strings.ToLower(ans) {
+			case "n":
+				page = min(page+1, pages-1)
+				continue
+			case "p":
+				page = max(page-1, 0)
+				continue
+			}
+		}
 		if idx, convErr := strconv.Atoi(ans); convErr == nil {
-			if idx >= 1 && idx <= len(visible) {
-				chosen := visible[idx-1]
+			if idx > start && idx <= end {
+				chosen := matches[idx-1]
 				return &chosen, nil
 			}
 			fmt.Fprintf(out, "无效编号 %d，请重新输入。\n", idx)
 			continue
 		}
 		if searchable {
-			if ans == "/" {
-				query = ""
-			} else {
-				query = strings.TrimPrefix(ans, "/")
-			}
+			query = strings.TrimPrefix(ans, "/")
+			page = 0
 			continue
 		}
 		fmt.Fprintln(out, "请输入有效编号。")
@@ -325,20 +360,21 @@ func selectTableShellDefault(in io.Reader, out io.Writer, title, subtitle string
 }
 
 type selectorModel struct {
-	title      string
-	subtitle   string
-	headers    []string
-	all        []Option
-	filtered   []Option
-	searchable bool
-	input      textinput.Model
-	cursor     int
-	offset     int
-	width      int
-	height     int
-	selected   *Option
-	cancelled  bool
-	quitting   bool
+	title             string
+	subtitle          string
+	multilineSubtitle bool
+	headers           []string
+	all               []Option
+	filtered          []Option
+	searchable        bool
+	input             textinput.Model
+	cursor            int
+	offset            int
+	width             int
+	height            int
+	selected          *Option
+	cancelled         bool
+	quitting          bool
 }
 
 func newSelectorModel(title, subtitle string, headers []string, opts []Option, searchable bool) selectorModel {
@@ -376,7 +412,11 @@ func newSelectorModelDefault(title, subtitle string, headers []string, opts []Op
 }
 
 func (m selectorModel) pageSize() int {
-	return ComputePageSize(m.height, 10, 4, 16)
+	overhead := 10
+	if m.multilineSubtitle {
+		overhead += strings.Count(m.subtitle, "\n")
+	}
+	return ComputePageSize(m.height, overhead, 4, 16)
 }
 
 func (m *selectorModel) applyFilter() {
@@ -539,7 +579,13 @@ func (m selectorModel) View() string {
 	var sb strings.Builder
 	sb.WriteString("\n" + headerStyle.Render(m.title) + "\n")
 	if m.subtitle != "" {
-		sb.WriteString(dimStyle.Render(TruncateWidth(m.subtitle, termW-2)) + "\n")
+		if m.multilineSubtitle {
+			for line := range strings.SplitSeq(m.subtitle, "\n") {
+				sb.WriteString(dimStyle.Render(TruncateWidth(line, termW-2)) + "\n")
+			}
+		} else {
+			sb.WriteString(dimStyle.Render(TruncateWidth(m.subtitle, termW-2)) + "\n")
+		}
 	}
 	if m.searchable {
 		sb.WriteString("搜索: " + m.input.View() + "\n")
@@ -639,11 +685,16 @@ func (m selectorModel) View() string {
 }
 
 func selectTableTUI(title, subtitle string, headers []string, opts []Option, searchable bool) (*Option, error) {
-	return selectTableTUIDefault(title, subtitle, headers, opts, searchable, "")
+	m := newSelectorModel(title, subtitle, headers, opts, searchable)
+	m.multilineSubtitle = true
+	return runSelector(m)
 }
 
 func selectTableTUIDefault(title, subtitle string, headers []string, opts []Option, searchable bool, defaultID string) (*Option, error) {
-	m := newSelectorModelDefault(title, subtitle, headers, opts, searchable, defaultID)
+	return runSelector(newSelectorModelDefault(title, subtitle, headers, opts, searchable, defaultID))
+}
+
+func runSelector(m selectorModel) (*Option, error) {
 	fm, err := tea.NewProgram(m).Run()
 	if err != nil {
 		return nil, err

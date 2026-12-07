@@ -438,6 +438,7 @@ obtool/
   3. **标记失效（`missing`，界面展示「已失效」）**：远端消失/删除中/回收站的本地租户先标为 `missing` 并记录 `missing_at`（UTC）与 `missing_reason`，同时清除对应 `auth_circuit_breakers`；默认列表隐藏且拦截连库、`exec`、导数与基线 Diff（`operator`/`viewer` 不可见），保留本地密文与历史。
   4. **删旧建新同名**：同集群同名但 `ob_tenant_id` 变化时，将老记录标为 `missing` 隔离旧密文并释放名称（清除旧熔断），新租户进入未纳管列表供正常纳管。
   5. **闪回自动恢复**：已标 `missing` 的记录若远端同 ID 恢复为存活状态，自动恢复为 `active`（若名称同时变更则同步完成改名与 AAD 重加密）。
+- **交互对账汇总**：默认 TUI 和 `obx --ui shell` 编号菜单按集群汇总全部集群的盘点结果，优先显示查询失败和告警。进入单集群后按变更类型查看明细，待纳管、远端状态及告警可单独查看。长列表支持筛选和翻页，可应用的变更集中在同一勾选页。应用后返回原范围的汇总，顶部显示已应用数量和重新盘点后的剩余变更。重新盘点失败时保留已确认的应用数量，并可重试盘点。独立 `obx tenant reconcile` 继续逐行输出对账报告。
 - **失效租户查密与本地物理清理**：清理前允许 `admin` 按主键 `tenants.id` 查阅 `missing` 租户历史密码（复用 `reveal` Vault 门禁、单账号阅后即焚与审计）；管理员二次确认后，通过 TUI「失效租户清理」或 CLI `--purge-missing --yes` 批量清理 **obx 本地** SQLite 记录（连带删除关联 `tenant_accounts`、`usage_history`、`transfer_tasks` 及熔断记录，绝不操作远端 OB / OCP）。`audit_logs` 与 `provision_jobs` 历史记录保持原名不可篡改。
 - **覆盖率联动与连库报错引导**：`obx onboard coverage` 与「老租户纳管」第 2 层同步展示漂移提示并支持跳转对账；`obx conn` / `exec` / `dump` / `load` 遇到远端「租户不存在」类错误时提示管理员执行 `obx tenant reconcile`。
 
