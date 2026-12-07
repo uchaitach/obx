@@ -16,6 +16,7 @@ import (
 
 	"obtool/internal/auth"
 	"obtool/internal/config"
+	"obtool/internal/ob"
 	"obtool/internal/protocol"
 	"obtool/internal/store"
 	"obtool/internal/transfer/quickexport"
@@ -425,9 +426,9 @@ func (m *Manager) runQuickDump(ctx context.Context, taskID, logPath string, rs *
 			_, derr := checkDiskGuard(filepath.Dir(req.OutputPath), policy)
 			return derr
 		},
-		OwnerUID:        int(sc.OSUID),
-		OwnerGID:        int(sc.OSGID),
-		LogWriter:       lf,
+		OwnerUID:  int(sc.OSUID),
+		OwnerGID:  int(sc.OSGID),
+		LogWriter: lf,
 		ProgressCb: func(rows int64, line string) {
 			rs.setProgress(line, rows, 0)
 		},
@@ -443,8 +444,9 @@ func (m *Manager) runQuickDump(ctx context.Context, taskID, logPath string, rs *
 			fmt.Fprintf(lf, "\n[CANCELED] 任务已被用户中止\n")
 			_ = m.st.UpdateTransferTaskStatus(taskID, "canceled", "")
 		} else {
-			rs.setProgress(runErr.Error(), 0, 0)
-			fmt.Fprintf(lf, "\n[FAILED] %v\n", runErr)
+			message := ob.WithTenantReconcileHint(runErr.Error())
+			rs.setProgress(message, 0, 0)
+			fmt.Fprintf(lf, "\n[FAILED] %s\n", message)
 			_ = m.st.UpdateTransferTaskStatus(taskID, "failed", "")
 		}
 		return
@@ -649,6 +651,7 @@ func (m *Manager) runProProcess(ctx context.Context, taskID, taskDir, logPath st
 	}
 
 	// Stream child output silently to log file while updating compact progress line
+	tenantNotFound := false
 	scanDone := make(chan struct{})
 	go func() {
 		defer close(scanDone)
@@ -657,6 +660,7 @@ func (m *Manager) runProProcess(ctx context.Context, taskID, taskDir, logPath st
 		for scanner.Scan() {
 			line := scanner.Text()
 			fmt.Fprintln(lf, line)
+			tenantNotFound = tenantNotFound || ob.IsTenantNotFound(line)
 			trimmed := strings.TrimSpace(line)
 			if trimmed != "" {
 				rs.setProgress(trimmed, 0, 0)
@@ -697,6 +701,10 @@ func (m *Manager) runProProcess(ctx context.Context, taskID, taskDir, logPath st
 	}
 	if waitErr != nil {
 		fmt.Fprintf(lf, "\n[FAILED] 进程退出异常: %v\n", waitErr)
+		if tenantNotFound {
+			fmt.Fprintln(lf, ob.TenantReconcileHint)
+			rs.setProgress(ob.TenantReconcileHint, 0, 0)
+		}
 		if isDump && dumpReq != nil && !needStageOut {
 			chownRecursive(dumpReq.OutputPath, int(sc.OSUID), int(sc.OSGID))
 		}

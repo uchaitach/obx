@@ -81,19 +81,20 @@ func (r sessionSQLResult) LastInsertId() (int64, error) { return 0, nil }
 func (r sessionSQLResult) RowsAffected() (int64, error) { return int64(r), nil }
 
 type ExecuteInput struct {
-	Store         *store.Store
-	Vault         *vault.Vault
-	OCPClient     OCPProvisionAPI
-	SQLOpener     SQLOpener
-	Cluster       store.ClusterRecord
-	Zones         []string
-	Request       protocol.ProvisionReq
-	OSUID         uint32
-	OSUser        string
-	Env           string
-	PollInterval  time.Duration
-	RouteWaitStep time.Duration
-	RouteRetries  int
+	Store          *store.Store
+	Vault          *vault.Vault
+	OCPClient      OCPProvisionAPI
+	OCPQueryClient *ocp.Client
+	SQLOpener      SQLOpener
+	Cluster        store.ClusterRecord
+	Zones          []string
+	Request        protocol.ProvisionReq
+	OSUID          uint32
+	OSUser         string
+	Env            string
+	PollInterval   time.Duration
+	RouteWaitStep  time.Duration
+	RouteRetries   int
 }
 
 func newJobID() string {
@@ -120,6 +121,14 @@ func Execute(ctx context.Context, in ExecuteInput) (*protocol.ProvisionExecResp,
 	plan, err := BuildPlan(in.Store, in.Cluster, in.Zones, in.Request)
 	if err != nil {
 		return nil, err
+	}
+
+	existing, _, err := in.Store.GetTenantByKey(in.Cluster.ClusterName, plan.TenantName)
+	if err != nil {
+		return nil, err
+	}
+	if existing != nil {
+		return nil, fmt.Errorf("租户 %s/%s 已登记，请先通过 obx tenant reconcile 核对台账", in.Cluster.ClusterName, plan.TenantName)
 	}
 
 	// Pre-resolve all passwords BEFORE calling OCP so missing vault_preset fails fast without creating a tenant!
@@ -199,8 +208,23 @@ func Execute(ctx context.Context, in ExecuteInput) (*protocol.ProvisionExecResp,
 	ocpDur := time.Since(ocpStart).Round(time.Millisecond).String()
 	markStep(steps, "ocp:create", "success", fmt.Sprintf("OCP task #%d completed (%s)", task.ID, ocpDur))
 
+	identity := ocp.TenantItem{}
+	if in.OCPQueryClient != nil {
+		lookupCtx, cancel := context.WithTimeout(ctx, 5*time.Second)
+		tenants, err := in.OCPQueryClient.ListClusterTenantsAllStates(lookupCtx, in.Cluster.OCPClusterID)
+		cancel()
+		if err == nil {
+			for _, item := range tenants {
+				if item.Name == plan.TenantName && !item.IsInRecycleBin() && (ob.DiscoveredTenant{Status: item.Status}).MissingReason() == "" {
+					identity = item
+					break
+				}
+			}
+		}
+	}
+
 	// Immediately persist tenant & admin credentials into SQLite Vault so admin password is NEVER lost
-	tid, err := persistTenantAndAdmin(in.Store, in.Vault, in.Cluster, plan, adminAcc.Username, adminPwd)
+	tid, err := persistTenantAndAdmin(in.Store, in.Vault, in.Cluster, plan, adminAcc.Username, adminPwd, identity)
 	if err != nil {
 		_ = saveJobState(in.Store, jobID, task.ID, "failed", steps, err.Error())
 		return nil, fmt.Errorf("持久化租户与管理员凭证失败: %w", err)
@@ -463,14 +487,15 @@ func runInitSteps(
 		isDef := pa.RoleType == "readonly" || (pa.RoleType == "biz" && bizIdx == 0)
 		now := time.Now()
 		if _, err := st.UpsertTenantAccount(store.AccountRecord{
-			TenantID:         tenantID,
-			RoleType:         pa.RoleType,
-			Username:         pa.Username,
-			IsDefault:        isDef,
-			CredentialStatus: "managed",
-			PwdCiphertext:    ct,
-			PwdNonce:         nonce,
-			LastVerifiedAt:   &now,
+			ExpectedTenantName: plan.TenantName,
+			TenantID:           tenantID,
+			RoleType:           pa.RoleType,
+			Username:           pa.Username,
+			IsDefault:          isDef,
+			CredentialStatus:   "managed",
+			PwdCiphertext:      ct,
+			PwdNonce:           nonce,
+			LastVerifiedAt:     &now,
 		}); err != nil {
 			recordFail(key, err)
 			continue
@@ -519,10 +544,12 @@ func runInitSteps(
 	return nil
 }
 
-func persistTenantAndAdmin(st *store.Store, v *vault.Vault, cluster store.ClusterRecord, plan *protocol.ProvisionPlanResp, adminUser, adminPwd string) (int64, error) {
-	tid, err := st.UpsertTenant(store.TenantRecord{
+func persistTenantAndAdmin(st *store.Store, v *vault.Vault, cluster store.ClusterRecord, plan *protocol.ProvisionPlanResp, adminUser, adminPwd string, identity ocp.TenantItem) (int64, error) {
+	tid, err := st.CreateTenant(store.TenantRecord{
 		ClusterID:     cluster.ID,
 		TenantName:    plan.TenantName,
+		OBTenantID:    identity.OBTenantID,
+		OCPTenantID:   identity.ID,
 		CompatMode:    plan.CompatMode,
 		WorkloadType:  plan.WorkloadType,
 		Alias:         plan.SystemAlias,
@@ -540,14 +567,15 @@ func persistTenantAndAdmin(st *store.Store, v *vault.Vault, cluster store.Cluste
 	}
 	now := time.Now()
 	if _, err := st.UpsertTenantAccount(store.AccountRecord{
-		TenantID:         tid,
-		RoleType:         "admin",
-		Username:         adminUser,
-		IsDefault:        true,
-		CredentialStatus: "managed",
-		PwdCiphertext:    ct,
-		PwdNonce:         nonce,
-		LastVerifiedAt:   &now,
+		ExpectedTenantName: plan.TenantName,
+		TenantID:           tid,
+		RoleType:           "admin",
+		Username:           adminUser,
+		IsDefault:          true,
+		CredentialStatus:   "managed",
+		PwdCiphertext:      ct,
+		PwdNonce:           nonce,
+		LastVerifiedAt:     &now,
 	}); err != nil {
 		return 0, err
 	}

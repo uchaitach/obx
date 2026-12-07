@@ -208,9 +208,10 @@ obtool/
 | **4. 导数任务列表与日志** | 仅看本人发起任务 | 仅看本人发起任务 | 查看全部用户任务 | — |
 | **5. 租户标准化部署** | **隐藏 & 拦截** | **隐藏 & 拦截** | 可见 | — |
 | **6. 老租户纳管** | **隐藏 & 拦截** | **隐藏 & 拦截** | 可见 | — |
-| **7. 基线管理与漂移巡检（Diff & 修复）** | **隐藏 & 拦截** | **隐藏 & 拦截** | 可见 | — |
-| **8. 用户密码解密（`secret reveal`）** | **隐藏 & 拦截** | **隐藏 & 拦截** | 可见（单账号 + 可选口令） | 全账号（单次仅限 1 个） |
-| **9. 系统配置 / 工具版本 / 审计中心** | **隐藏 & 拦截** | **隐藏 & 拦截** | 可见 | — |
+| **7. 资产台账与对账** | **隐藏 & 拦截** | **隐藏 & 拦截** | 可见（集群管理、租户台账、一致性对账、失效清理） | — |
+| **8. 基线管理与漂移巡检（Diff & 修复）** | **隐藏 & 拦截** | **隐藏 & 拦截** | 可见 | — |
+| **9. 用户密码解密（`secret reveal`）** | **隐藏 & 拦截** | **隐藏 & 拦截** | 可见（单账号 + 可选口令，含已失效租户历史密码） | 全账号（单次仅限 1 个） |
+| **10. 系统配置与审计中心** | **隐藏 & 拦截** | **隐藏 & 拦截** | 可见（OCP 数据源、凭据预设、工具、策略、护栏、模板、密钥轮换、审计） | — |
 
 ### 3.3 双进程隔离与零明文密码暴露
 
@@ -244,7 +245,7 @@ obtool/
    - **分组 1（明文密码暴露 `reveal`）**：单账号明文密码解密（`secret reveal`）、历史重打交付单，以及新建租户/断点续跑当次完成后的明文安全交付单（同一操作流前序已校验过口令时不重复输入）。
    - **分组 2（密钥与凭据变更 `secret_mutate`）**：在线轮换主密钥（`obx key rotate`）、预设密码增删改、探测密码池修改/清空/从预设导入，以及已有集群 `sys`、OCP 查询/管理凭据（含已有管理凭据覆盖/清空与修改 OCP `endpoint`）、租户账号密码的覆盖或清空（首次纳管探测、未纳管账号首次补录与首次补配 OCP 管理凭证不拦截）。
    - **分组 3（远端集群与租户变更 `remote_change`）**：标准化建租户（`provision execute`）、部署断点续跑（`provision resume`）、基线一键修复（`baseline fix`）。
-   - **分组 4（本地资产删除与策略变更 `local_admin`）**：下线/删除本地集群、租户、OCP 数据源记录及其关联密文，修改/重置导数与磁盘保护策略（`transfer_policy`），以及在线调整/重置数据库连接护栏策略与手动解除认证冷却熔断（`obx guard`）。
+   - **分组 4（本地资产删除与策略变更 `local_admin`）**：下线/删除本地集群、租户、OCP 数据源记录及其关联密文，应用租户一致性对账变更（改名重加密、标记失效、闪回恢复、ID 回填）与批量清理已失效租户本地记录，修改/重置导数与磁盘保护策略（`transfer_policy`），以及在线调整/重置数据库连接护栏策略与手动解除认证冷却熔断（`obx guard`）。
    - **策略管理底线与应急恢复**：门禁启用状态下，修改分组开关、修改或关闭 Vault 密码本身始终强制校验当前 Vault 密码；CLI 非交互场景通过 `--passphrase-stdin` 从标准输入读取口令（不提供明文命令行参数）。若遗忘密码，提供受控本机离线命令 `obx secret reset-passphrase`，强制要求先停止 `obxd` 服务并校验主机 `master.key`/`obx.db` 读写权限与手打确认词后重置，并写入 `vault.passphrase.reset` 高危审计日志。
 3. **可选用途与单号**：支持通过 `--reason` / `--ticket`（或 TUI 表单可选项）记录查看原因与变更单号。
 4. **防留痕阅后即焚展示**：
@@ -299,13 +300,13 @@ obtool/
    - **流控与容错**：识别 `HTTP 429` 与 `RateLimit-Reset` 响应头做指数退避重试，常规元数据同步缓存至本地元库，避免高频请求打满 OCP 限流窗口。
    - **核心使用接口**：
      - 集群与版本/Zone 拓扑发现：`GET /api/v2/ob/clusters`、`GET /api/v2/ob/clusters/{id}`
-     - 租户列表与详情：`GET /api/v2/ob/clusters/{id}/tenants`、`GET /api/v2/ob/tenants`
+     - 租户列表与详情：`GET /api/v2/ob/clusters/{id}/tenants`（支持多页分页拉取全量与全状态租户，解析不可变 `obTenantId` 与 OCP 主键 `id`）、`GET /api/v2/ob/tenants`
      - Unit 规格套餐查询：`GET /api/v2/ob/unitSpecs`（按集群实时拉取规格选项，支持模糊筛选与勾选）
      - OBProxy 接入地址发现：`GET /api/v2/obproxy/clusters` 及关联集群关系
      - 当前账号角色自检：`GET /api/v2/profiles/me`（用于 `obx ocp test` 校验管理凭证角色）
      - 标准化建租户：`POST /api/v2/ob/clusters/{id}/tenants/createTenant` 并轮询异步任务实例状态 `GET /api/v2/tasks/instances/{taskId}`（注意：OCP 创建租户后不会明文返回或同步工具所需的业务/运维账号，由 `obx` 紧接着直连新租户接管初始化）。
 2. **直连兜底模式**：
-   - 针对未纳入 OCP 的集群，DBA 录入集群 OBProxy 地址与 `sys` 租户凭证后，`obxd` 支持直连 `sys` 租户做资产盘点、老租户纳管与运维查询；**新建租户本体当前统一通过 OCP API 完成**（暂不做直连 `sys` 执行 `CREATE TENANT`）。
+   - 针对未纳入 OCP 的集群，DBA 录入集群 OBProxy 地址与 `sys` 租户凭证后，`obxd` 支持直连 `sys` 租户做资产盘点（OB 4.x 读 `DBA_OB_TENANTS` 的 `TENANT_ID`/`STATUS`/`IN_RECYCLEBIN`，OB 3.x 读 `__all_tenant`）、老租户纳管、租户一致性对账与运维查询；**新建租户本体当前统一通过 OCP API 完成**（暂不做直连 `sys` 执行 `CREATE TENANT`）。
 
 ---
 
@@ -388,7 +389,7 @@ obtool/
 针对存量老租户“数量多、账号命名不标准、只读密码相对统一、业务用户密码未知”的现实痛点，设计如下模型与流水线：
 
 #### 4.3.1 1 对多账号建模与渐进纳管原则
-- **唯一键**：所有资产与账号以 **`集群名/租户名`** 作为绝对唯一标识。
+- **唯一键与不可变锚点**：活跃租户（非 `missing`）在集群内以 **`集群名/租户名`** 作为唯一业务标识；同时记录集群内不可变的 OceanBase `ob_tenant_id`（优先）与 OCP 主键 `ocp_tenant_id`（兜底），用于跨改名与删旧建新场景精确识别实体。
 - **1 对多账号绑定**：每个租户下的 6 类角色标签（`admin` / `biz` / `readonly` / `sync` / `monitor` / `archive`）支持绑定**多个非标准实际用户名**（例如同时存在 `app_rw`、`pay_rw` 两个 `biz` 账号，或 `view_app`、`ro_bi` 两个 `readonly` 账号），并可指定其中 1 个为默认账号。
 - **必选 vs 按需边界**：
   - **必选基线**：租户元数据 + 管理员账号（`root` / `SYS`）；
@@ -423,6 +424,22 @@ obtool/
 - **内置规则不可硬删、重启不复活**：首次初始化一次性注入系统内置过滤与常见角色命名规则（如 `oraauditor`、`lbacsys`、`proxyro`、`oms*`、`*dbmon*`、`dlm*`），通过 `meta_kv` 标记防止重启重复复活；内置规则支持按需启用/禁用（如临时放开 `test` 库）及一键 `reset` 恢复，自定义规则支持完整增删改。
 - **软过滤边界与 Oracle Schema 联动**：仅作用于自动扫描发现和导数选库列表，CLI 显式传 `-D` 或手工录入账号继续放行；Oracle 模式下导数检索 Schema 列表时自动叠加 `system_user` 规则避免重复维护，并在交互选库末尾提供「显示全部库/Schema（含已过滤项）」切换。
 - **存量台账预览清理与重算（`obx filter reconcile`）**：规则变更不自动覆盖历史存量记录，由 DBA 按需触发预览（Dry-Run）与确认应用：若租户存在可用管理员凭证则先连库拉取最新权限，否则降级仅按命名规则重算；仅清理命中 `system_user` 的 `unmanaged` 账号（绝不删除 `managed` 凭证及 `root`/`SYS` 主管理员占位），并按新规则修正错配角色。
+
+#### 4.3.6 租户一致性对账与失效生命周期（`obx tenant reconcile`）
+针对远端 OCP 或 OceanBase 侧执行租户改名、删除或删旧建新导致的本地台账漂移，提供覆盖 OCP 与直连集群的按需双向对账机制（每个集群独立对账，不引入守护进程后台轮询）：
+- **不可变身份锚定**：新建租户、纳管租户写入时持久化已取得的 `ob_tenant_id` 与 `ocp_tenant_id`。离线 YAML 计划携带扫描时取得的编号，旧计划和 OCP 暂时未返回编号的新租户可在对账时回填。不提供无 ID 历史改名的手动配对或跨租户密码交叉探测（防止触发账号锁定与共用密码池误配）。
+- **全状态拉取与防误判护栏**：
+  - OCP 集群按多页分页拉取全状态租户；直连集群通过 `sys` 租户查询全状态。支持 `IN_RECYCLEBIN` 的 OB 4.x 视图直接读取该列，OB 3.x 和缺少该列的 OB 4.x 通过 `SHOW RECYCLEBIN` 识别回收站中的租户。
+  - 处于 `MODIFYING`、`LOCKED`、`RESTORING`、`CREATING`、`UNAVAILABLE` 等存活非 `NORMAL` 状态的租户保持 `active`，仅在报告中提示远端状态；仅远端彻底消失、`DROPPING`/`DELETING` 或处于回收站的租户进入失效判定。
+  - 若远端返回 0 条用户租户且本地存在 `active` 租户，默认拒绝全量标失效并告警，仅在显式传入 `--allow-empty-remote` 时放行。
+- **两阶段预览与应用（`dry-run` → `apply`）**：默认只读预览（免 Vault 口令）。TUI 支持选择应用条目，互换和链式改名须一并选择所依赖的变更。服务端应用前重新盘点远端，若所选变更与预览不一致则要求重新预览。全集群操作会逐个报告盘点失败，盘点成功的集群可继续应用。确认应用接入 `local_admin` Vault 门禁并写入结构化审计日志：
+  1. **ID 回填**：同集群同名且本地无 ID，补全 `ob_tenant_id` / `ocp_tenant_id`。
+  2. **改名迁移**：同集群不可变 ID 匹配但 `tenant_name` 变更，在同一 SQLite 事务内更新租户名并以旧/新 `vault.AccountAAD` 自动重加密该租户全部已纳管 `tenant_accounts` 密文（支持 `A ↔ B` 互换/链式改名临时占位防冲突），同时迁移 `auth_circuit_breakers` 键名。
+  3. **标记失效（`missing`，界面展示「已失效」）**：远端消失/删除中/回收站的本地租户先标为 `missing` 并记录 `missing_at`（UTC）与 `missing_reason`，同时清除对应 `auth_circuit_breakers`；默认列表隐藏且拦截连库、`exec`、导数与基线 Diff（`operator`/`viewer` 不可见），保留本地密文与历史。
+  4. **删旧建新同名**：同集群同名但 `ob_tenant_id` 变化时，将老记录标为 `missing` 隔离旧密文并释放名称（清除旧熔断），新租户进入未纳管列表供正常纳管。
+  5. **闪回自动恢复**：已标 `missing` 的记录若远端同 ID 恢复为存活状态，自动恢复为 `active`（若名称同时变更则同步完成改名与 AAD 重加密）。
+- **失效租户查密与本地物理清理**：清理前允许 `admin` 按主键 `tenants.id` 查阅 `missing` 租户历史密码（复用 `reveal` Vault 门禁、单账号阅后即焚与审计）；管理员二次确认后，通过 TUI「失效租户清理」或 CLI `--purge-missing --yes` 批量清理 **obx 本地** SQLite 记录（连带删除关联 `tenant_accounts`、`usage_history`、`transfer_tasks` 及熔断记录，绝不操作远端 OB / OCP）。`audit_logs` 与 `provision_jobs` 历史记录保持原名不可篡改。
+- **覆盖率联动与连库报错引导**：`obx onboard coverage` 与「老租户纳管」第 2 层同步展示漂移提示并支持跳转对账；`obx conn` / `exec` / `dump` / `load` 遇到远端「租户不存在」类错误时提示管理员执行 `obx tenant reconcile`。
 
 ---
 
@@ -591,21 +608,27 @@ CREATE TABLE IF NOT EXISTS clusters (
     updated_at          DATETIME NOT NULL DEFAULT CURRENT_TIMESTAMP
 );
 
--- 4. 纳管租户台账（集群名+租户名唯一）
+-- 4. 纳管租户台账（活跃租户集群内名称唯一；已失效 missing 记录按主键 id 保留）
 CREATE TABLE IF NOT EXISTS tenants (
     id              INTEGER PRIMARY KEY AUTOINCREMENT,
     cluster_id      INTEGER NOT NULL REFERENCES clusters(id) ON DELETE CASCADE,
     tenant_name     TEXT NOT NULL,
+    ob_tenant_id    INTEGER NOT NULL DEFAULT 0,     -- OceanBase 内部不可变 TENANT_ID（0 表示待回填）
+    ocp_tenant_id   INTEGER NOT NULL DEFAULT 0,     -- OCP 侧租户主键 id（0 表示无/待回填）
     compat_mode     TEXT NOT NULL CHECK (compat_mode IN ('mysql', 'oracle')),
-    workload_type   TEXT NOT NULL DEFAULT '',       -- 独立业务场景（OB >= 4.4 区分 tp/ap）
+    workload_type   TEXT NOT NULL DEFAULT '',       -- 独立业务场景（OB >= 4.4 区分 oltp/htap/olap）
     alias           TEXT NOT NULL DEFAULT '',       -- 业务中文别名（用于模糊检索）
     tags            TEXT NOT NULL DEFAULT '',       -- 逗号分隔标签
-    status          TEXT NOT NULL DEFAULT 'active' CHECK (status IN ('active', 'disabled')),
+    status          TEXT NOT NULL DEFAULT 'active' CHECK (status IN ('active', 'disabled', 'missing')),
+    missing_at      DATETIME,                       -- 标记失效时间（UTC）
+    missing_reason  TEXT NOT NULL DEFAULT '',       -- 失效原因（not_found / dropping / recyclebin / recreated）
     onboard_source  TEXT NOT NULL CHECK (onboard_source IN ('provisioned', 'onboarded')),
     created_at      DATETIME NOT NULL DEFAULT CURRENT_TIMESTAMP,
-    updated_at      DATETIME NOT NULL DEFAULT CURRENT_TIMESTAMP,
-    UNIQUE(cluster_id, tenant_name)
+    updated_at      DATETIME NOT NULL DEFAULT CURRENT_TIMESTAMP
 );
+CREATE UNIQUE INDEX IF NOT EXISTS idx_tenants_live_name ON tenants(cluster_id, tenant_name) WHERE status != 'missing';
+CREATE INDEX IF NOT EXISTS idx_tenants_ob_id ON tenants(cluster_id, ob_tenant_id);
+CREATE INDEX IF NOT EXISTS idx_tenants_ocp_id ON tenants(cluster_id, ocp_tenant_id);
 
 -- 5. 租户账号与加密凭证（1对多非标准账号模型）
 CREATE TABLE IF NOT EXISTS tenant_accounts (
@@ -821,6 +844,7 @@ CREATE TABLE IF NOT EXISTS auth_circuit_breakers (
   1. `obx` 发起 UDS 连接；`obxd` 连接拦截器从底层 `net.UnixConn` 提取 `SO_PEERCRED`（`UID`、`GID`、`PID`），查 `/etc/passwd` 与 `/etc/group` 解析 OS 用户名及组，匹配 `config.yaml` 角色（`admin`/`operator`/`viewer`）。
   2. `GET /v1/session/profile`：返回当前环境标签（`prod`/`test`）、用户角色、可见功能菜单列表与允许使用的账号类型。
   3. **交互连库 PTY 协议**：`obx` 发送 `POST /v1/connect/pty`（目标租户、账号、初始终端 `rows/cols`），升级为全双工流传输 stdin/stdout 及 `WINCH` 窗口尺寸变更帧；`obxd` 后端以 `_obxrunner` 拉起 `obclient` 并绑定 PTY，连接结束后自动归档审计耗时。
+  4. **租户对账与失效管理协议**：`GET /v1/tenants` 默认仅返回非 `missing` 租户（`admin` 可传 `?status=missing|all` 查询已失效记录）；`POST /v1/tenants/reconcile` 执行单集群/全集群预览（`dry_run=true`）与应用（含选择性 ID 列表、`allow_empty_remote`）；`POST /v1/tenants/purge` 按 `tenant_ids` 批量物理清理本地 `missing` 租户（接入 `local_admin` 门禁）；`POST /v1/secret/reveal` 支持可选 `tenant_id` 字段精准定位已失效租户历史密码。
 
 ---
 
@@ -852,7 +876,9 @@ CREATE TABLE IF NOT EXISTS auth_circuit_breakers (
 | `obx dump [cluster/tenant] [flags]` | 数据/结构导出（支持轻量所见即所得快导与专业 `obdumper` 双引擎、Preflight 预检、静默紧凑进度区） | 全角色（受配额与弱读约束） |
 | `obx load [cluster/tenant] [flags]` | 安全数据/结构导入（支持 `obx dump` 目录 / 第三方 CSV / SQL、`--remap-table`、手打目标强确认与防跨租户误导） | 生产默认 `admin`；测试 `admin`/`operator` |
 | `obx task [list \| logs \| cancel]` | 任务中心：查看进度与日志、强杀中止运行中任务（非 admin 仅看本人任务；失败后重新走 `dump`/`load` 完整校验流程） | 全角色 |
-| `obx tenant [list \| delete <cluster/tenant>]` | 无参进入租户资源列表交互菜单；`list` 查清单；`delete` 本地安全下线（仅 `admin`，绝不动远端 OB） | 列表/直连全角色；`delete` 仅 `admin` |
+| `obx tenant [list [--status active\|missing\|all] \| delete <cluster/tenant>]` | 无参进入租户资源列表交互菜单；`list` 默认隐藏已失效记录（`admin` 可筛选 `missing`/`all`）；`delete` 本地安全下线（仅 `admin`，绝不动远端 OB） | 列表/直连全角色；`missing`/`delete` 仅 `admin` |
+| `obx tenant reconcile [--cluster <name> \| --all] [--apply] [--purge-missing] [--allow-empty-remote] [--yes]` | 拉取远端全状态租户执行一致性对账（默认 `dry-run` 预览）；`--apply` 批量应用改名重加密/标记失效/闪回恢复/编号回填；`--purge-missing` 清理本地失效记录 | `admin` |
+| `obx secret reveal --tenant-id <id> -u <username>` | 按本地租户编号查看指定账号的密码，支持已失效租户 | `admin` |
 | `obx tenant create [--names ... --env-suffixes ... --charset ... --collation ... --no-baseline --no-load-type --dry-run]` / `resume <job_id>` / `close-job <job_id>` | 通过 OCP API 标准化新建租户（`test` 环境支持 `--names`/`--env-suffixes` 批量创建 `dev`/`sit`/`uat`）+ 租户内初始化 + 受护栏约束的断点续跑 + 关单作废 + 双交付单 | `admin` |
 | `obx tenant set-workload <cluster/tenant> <oltp\|htap\|olap>` | 设置租户独立的业务负载场景（用于 OB 4.4+ 基线巡检精确匹配） | `admin` |
 | `obx onboard [pool \| rescan \| coverage \| run \| add-account \| scan \| apply]` | 无参进入三层纳管交互菜单；支持 5 类运维候选池管理（含预设导入）、第 3 层批量重扫/补探与批量渐进纳管老租户 | `admin` |

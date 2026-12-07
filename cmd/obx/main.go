@@ -248,6 +248,8 @@ func runInteractiveDashboard() error {
 			return true, doRevealInteractive(ctx, cli, prof)
 		case "onboard":
 			return true, runOnboardInteractiveMenu(ctx, cli)
+		case "assets":
+			return true, runAssetRegistryMenu(ctx, cli, prof)
 		case "admin_center":
 			return true, runAdminCenterMenu(ctx, cli, prof)
 		default:
@@ -841,11 +843,13 @@ func buildTenantCmd() *cobra.Command {
 			return runTenantInteractiveMenu(ctx, cli, prof)
 		},
 	}
+	var listStatus string
 	listCmd := &cobra.Command{
 		Use:   "list",
 		Short: "查看已纳管租户清单",
+		Args:  cobra.NoArgs,
 		RunE: func(cmd *cobra.Command, args []string) error {
-			list, err := newClient().ListTenants(context.Background())
+			list, err := newClient().ListTenantsByStatus(cmd.Context(), listStatus)
 			if err != nil {
 				return err
 			}
@@ -853,6 +857,8 @@ func buildTenantCmd() *cobra.Command {
 			return nil
 		},
 	}
+
+	listCmd.Flags().StringVar(&listStatus, "status", "", "租户状态（active、missing 或 all，默认隐藏已失效租户）")
 
 	var delYes bool
 	delCmd := &cobra.Command{
@@ -1139,7 +1145,7 @@ func buildTenantCmd() *cobra.Command {
 		},
 	}
 
-	tenantCmd.AddCommand(listCmd, createCmd, resumeCmd, closeJobCmd, jobsCmd, setWLCmd, delCmd)
+	tenantCmd.AddCommand(listCmd, buildTenantReconcileCmd(), createCmd, resumeCmd, closeJobCmd, jobsCmd, setWLCmd, delCmd)
 	return tenantCmd
 }
 
@@ -1827,6 +1833,13 @@ func buildOnboardCmd() *cobra.Command {
 			}
 			fmt.Printf("集群 %s (发现源:%s) -> 现网共 %d | 已纳管 %d | 未纳管缺口 %d | 已忽略 %d\n",
 				cov.ClusterName, cov.Source, cov.TotalRemote, cov.ManagedCount, cov.UnmanagedCount, cov.IgnoredCount)
+			fmt.Printf("台账漂移: %d\n", cov.DriftCount)
+			if cov.DriftCount > 0 || cov.DriftWarning != "" {
+				fmt.Printf("运行 obx tenant reconcile --cluster %s 预览。\n", cov.ClusterName)
+			}
+			if cov.DriftWarning != "" {
+				fmt.Fprintln(os.Stderr, cov.DriftWarning)
+			}
 			w := tabwriter.NewWriter(os.Stdout, 0, 2, 2, ' ', 0)
 			fmt.Fprintln(w, "TENANT\tMODE\tSTATUS\tACCOUNTS\tHAS_ADMIN\tHAS_RO\tUNMANAGED\tNOTE")
 			for _, it := range cov.Items {
@@ -2088,14 +2101,22 @@ func buildSecretCmd() *cobra.Command {
 
 	var revealUser, reason, ticket string
 	var plain bool
+	var tenantID int64
 	revealCmd := &cobra.Command{
-		Use:   "reveal <cluster/tenant>",
+		Use:   "reveal [cluster/tenant]",
 		Short: "DBA 单账号密码解密（默认 30s 阅后即焚弹窗）",
-		Args:  cobra.ExactArgs(1),
+		Args:  cobra.MaximumNArgs(1),
 		RunE: func(cmd *cobra.Command, args []string) error {
-			parts := strings.SplitN(args[0], "/", 2)
-			if len(parts) != 2 || revealUser == "" {
-				return fmt.Errorf("用法: obx secret reveal <cluster/tenant> -u <username>")
+			var cluster, tenant string
+			target := fmt.Sprintf("租户编号 %d", tenantID)
+			if len(args) == 1 {
+				parts := strings.SplitN(args[0], "/", 2)
+				if len(parts) == 2 {
+					cluster, tenant, target = parts[0], parts[1], args[0]
+				}
+			}
+			if tenantID < 0 || revealUser == "" || (len(args) == 1 && (cluster == "" || tenant == "")) || (tenantID == 0 && len(args) == 0) {
+				return fmt.Errorf("用法为 obx secret reveal <cluster/tenant> -u <username> 或 obx secret reveal --tenant-id <id> -u <username>")
 			}
 			ctx := context.Background()
 			cli := newClient()
@@ -2103,11 +2124,12 @@ func buildSecretCmd() *cobra.Command {
 			if plain {
 				mode = "plain"
 			}
-			resp, err := callWithVaultGuard(ctx, "解密账号 "+args[0]+"/"+revealUser+" 明文密码", func(gctx context.Context) (*protocol.SecretRevealResp, error) {
+			resp, err := callWithVaultGuard(ctx, "解密账号 "+target+"/"+revealUser+" 明文密码", func(gctx context.Context) (*protocol.SecretRevealResp, error) {
 				pass, _ := client.VaultPassphraseFromContext(gctx)
 				return cli.RevealSecret(gctx, protocol.SecretRevealReq{
-					ClusterName:     parts[0],
-					TenantName:      parts[1],
+					TenantID:        tenantID,
+					ClusterName:     cluster,
+					TenantName:      tenant,
 					Username:        revealUser,
 					VaultPassphrase: pass,
 					Reason:          reason,
@@ -2125,6 +2147,7 @@ func buildSecretCmd() *cobra.Command {
 			return tui.ShowBurnAfterReadModal(*resp)
 		},
 	}
+	revealCmd.Flags().Int64Var(&tenantID, "tenant-id", 0, "按本地租户编号查看密码，支持已失效租户")
 	revealCmd.Flags().StringVarP(&revealUser, "user", "u", "", "精确的数据库用户名")
 	revealCmd.Flags().StringVar(&reason, "reason", "", "查看用途（可选）")
 	revealCmd.Flags().StringVar(&ticket, "ticket", "", "关联单号（可选）")

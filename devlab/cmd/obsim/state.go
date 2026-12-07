@@ -16,6 +16,9 @@ type SimUser struct {
 }
 
 type SimTenant struct {
+	OBTenantID       int64
+	Status           string
+	InRecycleBin     bool
 	ID               int64
 	TenantName       string
 	CompatMode       string // mysql | oracle
@@ -195,7 +198,7 @@ func (s *SimState) addSysTenant(c *SimCluster, rootPwd, roUser, roPwd string) {
 		users[roUser] = &SimUser{Username: roUser, Password: roPwd, Role: "readonly", PrivilegeSummary: "GRANT SELECT ON oceanbase.* TO '" + roUser + "'@'%'"}
 	}
 	c.Tenants["sys"] = &SimTenant{
-		ID: tid, TenantName: "sys", CompatMode: "mysql", LockoutThreshold: 5, Users: users,
+		ID: 100000 + tid, OBTenantID: 1, Status: "NORMAL", TenantName: "sys", CompatMode: "mysql", LockoutThreshold: 5, Users: users,
 	}
 }
 
@@ -219,7 +222,9 @@ func (s *SimState) addBizTenant(c *SimCluster, name, mode string, threshold int,
 		pz = "zone2;zone1"
 	}
 	c.Tenants[name] = &SimTenant{
-		ID:               tid,
+		ID:               100000 + tid,
+		OBTenantID:       tid,
+		Status:           "NORMAL",
 		TenantName:       name,
 		CompatMode:       strings.ToLower(mode),
 		PrimaryZone:      pz,
@@ -242,6 +247,9 @@ func (s *SimState) AddTenantDynamic(clusterName, tenantName, mode, adminPwd, roU
 	c, ok := s.Clusters[clusterName]
 	if !ok {
 		return fmt.Errorf("cluster %q not found", clusterName)
+	}
+	if _, exists := c.Tenants[tenantName]; exists {
+		return fmt.Errorf("tenant %s/%s already exists", clusterName, tenantName)
 	}
 	if mode == "" {
 		mode = "mysql"

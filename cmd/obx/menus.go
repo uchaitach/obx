@@ -48,8 +48,6 @@ func confirmTypedName(warning, expected string) bool {
 func runAdminCenterMenu(ctx context.Context, cli *client.Client, prof *protocol.SessionProfile) error {
 	for {
 		opts := []tui.Option{
-			{ID: "cluster", Label: "集群管理 (obx cluster)", Detail: "查看集群、配置/探测 sys 凭证、改接入点、下线删除"},
-			{ID: "tenant", Label: "租户台账管理 (obx tenant)", Detail: "模糊检索租户、直连、执行 SQL、管理账号、下线删除"},
 			{ID: "ocp", Label: "OCP 4.x 数据源 (obx ocp)", Detail: "接入 OCP、测试连通性、勾选同步集群、删除数据源"},
 			{ID: "secret", Label: "凭据与预设密码 (obx secret)", Detail: "单账号阅后即焚查密、管理 vault_preset 预设密码"},
 			{ID: "tool", Label: "多版本工具管理 (obx tool)", Detail: "注册与健康检查 ob-loader-dumper / obclient"},
@@ -67,16 +65,6 @@ func runAdminCenterMenu(ctx context.Context, cli *client.Client, prof *protocol.
 			return nil
 		}
 		switch sel.ID {
-		case "cluster":
-			if err := runClusterInteractiveMenu(ctx, cli); err != nil {
-				fmt.Fprintf(os.Stderr, "操作提示: %v\n", err)
-				pauseBeforeMenu()
-			}
-		case "tenant":
-			if err := runTenantInteractiveMenu(ctx, cli, prof); err != nil {
-				fmt.Fprintf(os.Stderr, "操作提示: %v\n", err)
-				pauseBeforeMenu()
-			}
 		case "ocp":
 			if err := runOCPInteractiveMenu(ctx, cli); err != nil {
 				fmt.Fprintf(os.Stderr, "操作提示: %v\n", err)
@@ -658,11 +646,11 @@ func runTenantInteractiveMenu(ctx context.Context, cli *client.Client, prof *pro
 		for i, t := range tenants {
 			nameCol := t.ClusterName + "/" + t.TenantName
 			if t.IsSystem {
-				nameCol = "[SYS] " + nameCol
+				nameCol = "系统租户 " + nameCol
 			}
 			var accParts []string
 			for _, a := range t.Accounts {
-				mark := "OK"
+				mark := "已纳管"
 				if a.CredentialStatus != "managed" {
 					mark = "未纳管"
 				}
@@ -682,6 +670,7 @@ func runTenantInteractiveMenu(ctx context.Context, cli *client.Client, prof *pro
 				Columns: []string{
 					nameCol,
 					t.CompatMode,
+					tenantStatusLabel(t.Status),
 					"v" + t.OBVersion,
 					alias,
 					accSummary,
@@ -695,7 +684,7 @@ func runTenantInteractiveMenu(ctx context.Context, cli *client.Client, prof *pro
 		}
 
 		subtitle := fmt.Sprintf("可见 %d 个租户（当前身份: %s / %s）- 输入关键字过滤，Enter 查看操作，Esc 返回", len(tenants), prof.OSUser, prof.Role)
-		headers := []string{"集群/租户", "模式", "版本", "别名", "可用账号"}
+		headers := []string{"集群/租户", "模式", "状态", "版本", "别名", "可用账号"}
 		sel, err := tui.SelectTable("租户台账管理 (obx tenant)", subtitle, headers, opts, true)
 		if err != nil {
 			return err
@@ -1842,6 +1831,15 @@ func runPresetInteractiveMenu(ctx context.Context, cli *client.Client) error {
 }
 
 func doRevealForTenant(ctx context.Context, cli *client.Client, prof *protocol.SessionProfile, t protocol.TenantSummary) error {
+	if t.Status == "missing" {
+		var managed []protocol.AccountSummary
+		for _, account := range t.Accounts {
+			if account.CredentialStatus == "managed" {
+				managed = append(managed, account)
+			}
+		}
+		t.Accounts = managed
+	}
 	acc, err := tui.PickAccountInteractive(t, prof.AllowedAccountRoles)
 	if err != nil || acc == nil {
 		return err
@@ -1849,7 +1847,7 @@ func doRevealForTenant(ctx context.Context, cli *client.Client, prof *protocol.S
 	resp, err := callWithVaultGuard(ctx, "解密账号 "+t.ClusterName+"/"+t.TenantName+"/"+acc.Username+" 明文密码", func(gctx context.Context) (*protocol.SecretRevealResp, error) {
 		pass, _ := client.VaultPassphraseFromContext(gctx)
 		return cli.RevealSecret(gctx, protocol.SecretRevealReq{
-			ClusterName: t.ClusterName, TenantName: t.TenantName,
+			TenantID: t.ID, ClusterName: t.ClusterName, TenantName: t.TenantName,
 			Username: acc.Username, VaultPassphrase: pass, Mode: "tui_burn",
 		})
 	})
@@ -2061,13 +2059,13 @@ func runTemplateValidateAction(ctx context.Context, cli *client.Client) error {
 
 func printTenantsTable(list []protocol.TenantSummary) {
 	w := tabwriter.NewWriter(os.Stdout, 0, 2, 2, ' ', 0)
-	fmt.Fprintln(w, "CLUSTER/TENANT\tMODE\tVERSION\tALIAS\tACCOUNTS")
+	fmt.Fprintln(w, "CLUSTER/TENANT\tMODE\tVERSION\tALIAS\tACCOUNTS\tID\tSTATUS\tMISSING SINCE\tREASON")
 	for _, t := range list {
 		var accs []string
 		for _, a := range t.Accounts {
 			accs = append(accs, fmt.Sprintf("%s(%s:%s)", a.Username, a.RoleType, a.CredentialStatus))
 		}
-		fmt.Fprintf(w, "%s/%s\t%s\t%s\t%s\t%s\n", t.ClusterName, t.TenantName, t.CompatMode, t.OBVersion, t.Alias, strings.Join(accs, ", "))
+		fmt.Fprintf(w, "%s/%s\t%s\t%s\t%s\t%s\t%d\t%s\t%s\t%s\n", t.ClusterName, t.TenantName, t.CompatMode, t.OBVersion, t.Alias, strings.Join(accs, ", "), t.ID, t.Status, tenantMissingTime(t), t.MissingReason)
 	}
 	_ = w.Flush()
 }

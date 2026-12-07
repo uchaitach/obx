@@ -52,7 +52,7 @@ func TestRoleResolutionAndRBAC(t *testing.T) {
 	if len(VisibleMenus(RoleOperator)) != 4 {
 		t.Fatalf("expected 4 menus for operator, got %d", len(VisibleMenus(RoleOperator)))
 	}
-	if len(VisibleMenus(RoleAdmin)) != 9 {
-		t.Fatalf("expected 9 menus for admin, got %d", len(VisibleMenus(RoleAdmin)))
+	if menus := VisibleMenus(RoleAdmin); len(menus) != 10 || menus[6].ID != "assets" {
+		t.Fatalf("expected 10 menus with assets at position 7, got %+v", menus)
 	}
 }

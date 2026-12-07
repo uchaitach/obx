@@ -651,6 +651,11 @@ docker exec obx-lab-prod sh -c '
     kill "$VP_PID" 2>/dev/null || true
     exit 1
   fi
+  if obx --config /tmp/vp_test/config.yaml --socket /tmp/vp_test/obxd.sock --non-interactive \
+       tenant reconcile --apply >/dev/null 2>&1; then
+    kill "$VP_PID" 2>/dev/null || true
+    exit 1
+  fi
   printf "VaultLook#2026\n" | obx --config /tmp/vp_test/config.yaml --socket /tmp/vp_test/obxd.sock --non-interactive --passphrase-stdin \
        secret policy set --burn-seconds 45 >/dev/null
   burn_show="$(obx --config /tmp/vp_test/config.yaml --socket /tmp/vp_test/obxd.sock --non-interactive secret policy show)"
@@ -1571,5 +1576,99 @@ guard_rst="$(docker exec obx-lab-prod obx --non-interactive guard policy reset)"
 assert_contains "$guard_rst" "单集群=4" "guard policy reset 后应恢复 prod 默认单集群并发=4"
 assert_contains "$guard_rst" "纳管探测上限=3次" "guard policy reset 后应恢复默认纳管探测上限=3次"
 pass "12.7 生产连接护栏 (obx guard 状态/热配置/RBAC/错密冷却拦截与手动解锁) 验证通过"
+
+# ==============================================================================
+step "13. 租户一致性对账、历史凭据与本地清理"
+# ==============================================================================
+change_sim_tenant() {
+  curl -sf -X POST http://127.0.0.1:18080/_sim/change-tenant -d "$1" >/dev/null
+}
+
+curl -sf -X POST http://127.0.0.1:18080/_sim/add-tenant \
+  -d '{"cluster_name":"aptv4","tenant_name":"zz_reconcile","compat_mode":"mysql","admin_password":"AdmPool#1"}' >/dev/null
+rc_onboard="$(docker exec obx-lab-prod obuds POST /v1/onboard/cluster '{"cluster_name":"aptv4","tenant_names":["zz_reconcile"],"admin_passwords":["AdmPool#1"]}')"
+assert_contains "$rc_onboard" '"onboarded_tenants":1' "OCP 末页租户应能正常纳管"
+rc_old_id="$(docker exec obx-lab-prod obx --non-interactive tenant list | awk '$1 == "aptv4/zz_reconcile" && !seen {print $(NF-2); seen=1}')"
+[[ "$rc_old_id" =~ ^[0-9]+$ ]] || fail "未找到新纳管租户的本地编号"
+change_sim_tenant '{"cluster_name":"aptv4","tenant_name":"zz_reconcile","new_name":"zz_reconcile_renamed","status":"MODIFYING"}'
+if rc_exec="$(docker exec obx-lab-prod obx --non-interactive exec aptv4/zz_reconcile -u root -e 'SELECT 1' 2>&1)"; then
+  fail "对账前旧租户名应连库失败"
+fi
+assert_contains "$rc_exec" 'obx tenant reconcile' "租户不存在时应提示对账"
+docker exec obx-lab-prod obpty --timeout 12s \
+  --step 'wait:obx tenant reconcile' \
+  --step 'wait-exit:1' \
+  -- obx conn aptv4/zz_reconcile -u root
+rc_preview="$(docker exec obx-lab-prod obx --non-interactive tenant reconcile --cluster aptv4)"
+assert_contains "$rc_preview" 'zz_reconcile → zz_reconcile_renamed' "应按不可变编号发现改名"
+assert_contains "$rc_preview" '变更中' "存活的非正常远端状态应出现在报告"
+rc_cov="$(docker exec obx-lab-prod obx --non-interactive onboard coverage --cluster aptv4)"
+assert_contains "$rc_cov" 'obx tenant reconcile' "覆盖率应提示台账漂移"
+docker exec obx-lab-prod obx --non-interactive tenant reconcile --cluster aptv4 --apply >/dev/null
+docker exec obx-lab-prod obx --non-interactive exec aptv4/zz_reconcile_renamed -u root -e 'SELECT 1' >/dev/null
+pass "13.1 OCP 多页纳管、非 NORMAL 保护、对账改名和迁移后连库"
+
+change_sim_tenant '{"cluster_name":"aptv4","tenant_name":"zz_reconcile_renamed","new_name":"zz_reconcile_bin","status":"NORMAL","in_recyclebin":true}'
+docker exec obx-lab-prod obx --non-interactive tenant reconcile --cluster aptv4 --apply >/dev/null
+rc_missing="$(docker exec obx-lab-prod obx --non-interactive tenant list --status missing)"
+assert_contains "$rc_missing" 'aptv4/zz_reconcile_renamed' "回收站租户应保留失效台账"
+assert_contains "$rc_missing" 'recyclebin' "失效原因应标记为回收站"
+docker exec obx-lab-prod obpty --timeout 15s \
+  --step 'wait:资产台账与对账' --step 'sleep:100ms' --step 'send:7' \
+  --step 'wait:选择要打开的管理功能' --step 'sleep:100ms' --step 'send:4' \
+  --step 'wait:失效原因' --step 'sleep:100ms' --step 'key:esc' \
+  --step 'wait:选择要打开的管理功能' --step 'sleep:100ms' --step 'key:esc' \
+  --step 'wait:轻量运维工作台' --step 'sleep:100ms' --step 'key:q' --step 'wait-exit:0' \
+  -- obx
+docker exec obx-lab-prod obpty --timeout 15s \
+  --step 'wait:资产台账与对账' --step 'sendln:7' \
+  --step 'wait:选择要打开的管理功能' --step 'sendln:4' \
+  --step 'wait:失效原因' --step 'sendln:0' \
+  --step 'wait:选择要打开的管理功能' --step 'sendln:0' \
+  --step 'wait:轻量运维工作台' --step 'sendln:0' --step 'wait-exit:0' \
+  -- obx --ui shell
+rc_default="$(docker exec obx-lab-prod obx --non-interactive tenant list)"
+assert_not_contains "$rc_default" 'aptv4/zz_reconcile_renamed' "默认台账应隐藏失效租户"
+for role in obuser view; do
+  if docker exec -u "$role" obx-lab-prod obx --non-interactive tenant list --status missing >/dev/null 2>&1; then
+    fail "非管理员读取失效台账应被拦截"
+  fi
+done
+docker exec obx-lab-prod obx --non-interactive key rotate >/dev/null
+rc_history="$(docker exec obx-lab-prod obx --non-interactive secret reveal --tenant-id "$rc_old_id" -u root --plain)"
+assert_contains "$rc_history" 'AdmPool#1' "轮换后应按本地主键读取历史密码"
+change_sim_tenant '{"cluster_name":"aptv4","tenant_name":"zz_reconcile_bin","new_name":"zz_reconcile_recovered","in_recyclebin":false}'
+docker exec obx-lab-prod obx --non-interactive tenant reconcile --cluster aptv4 --apply >/dev/null
+docker exec obx-lab-prod obx --non-interactive exec aptv4/zz_reconcile_recovered -u root -e 'SELECT 1' >/dev/null
+pass "13.2 回收站失效、授权历史查密、主密钥轮换与闪回改名"
+
+change_sim_tenant '{"cluster_name":"aptv4","tenant_name":"zz_reconcile_recovered","delete":true}'
+curl -sf -X POST http://127.0.0.1:18080/_sim/add-tenant \
+  -d '{"cluster_name":"aptv4","tenant_name":"zz_reconcile_recovered","compat_mode":"mysql","admin_password":"AdmPool#1"}' >/dev/null
+docker exec obx-lab-prod obx --non-interactive tenant reconcile --cluster aptv4 --apply >/dev/null
+rc_recreated="$(docker exec obx-lab-prod obx --non-interactive tenant list --status missing)"
+assert_contains "$rc_recreated" 'recreated' "同名重建应隔离旧台账"
+rc_reonboard="$(docker exec obx-lab-prod obuds POST /v1/onboard/cluster '{"cluster_name":"aptv4","tenant_names":["zz_reconcile_recovered"],"admin_passwords":["AdmPool#1"]}')"
+assert_contains "$rc_reonboard" '"onboarded_tenants":1' "同名新租户应可独立纳管"
+if docker exec obx-lab-prod obx --non-interactive tenant reconcile --cluster aptv4 --purge-missing >/dev/null 2>&1; then
+  fail "无 --yes 不得清理本地失效台账"
+fi
+docker exec obx-lab-prod obx --non-interactive tenant reconcile --cluster aptv4 --purge-missing --yes >/dev/null
+docker exec obx-lab-prod obx --non-interactive exec aptv4/zz_reconcile_recovered -u root -e 'SELECT 1' >/dev/null
+if docker exec obx-lab-prod obx --non-interactive secret reveal --tenant-id "$rc_old_id" -u root --plain >/dev/null 2>&1; then
+  fail "清理后原台账编号应查不到历史凭据"
+fi
+pass "13.3 删旧建新同名、二次确认清理和新租户凭据隔离"
+
+docker exec obx-lab-prod obuds POST /v1/clusters '{"cluster_name":"cs_dev_v3","source_type":"direct","ob_version":"3.2.4.8","obproxy_host":"obsim","obproxy_port":2883,"sys_user":"root","sys_password":"SysRoot#2026"}' >/dev/null
+change_sim_tenant '{"cluster_name":"cs_dev_v3","tenant_name":"t_dev_v3","new_name":"t_dev_v3_recycle","in_recyclebin":true}'
+rc_ob3="$(docker exec obx-lab-prod obx --non-interactive tenant reconcile --cluster cs_dev_v3)"
+assert_contains "$rc_ob3" '远端租户在回收站' "OB 3.x 直连应以回收站名称识别原租户编号"
+change_sim_tenant '{"cluster_name":"cs_dev_v3","tenant_name":"t_dev_v3_recycle","delete":true}'
+rc_empty="$(docker exec obx-lab-prod obx --non-interactive tenant reconcile --cluster cs_dev_v3 --apply)"
+assert_contains "$rc_empty" '已暂停此集群的失效标记' "直连返回 0 条用户租户时不得默认标记全量失效"
+rc_override="$(docker exec obx-lab-prod obx --non-interactive tenant reconcile --cluster cs_dev_v3 --allow-empty-remote --apply)"
+assert_contains "$rc_override" '已应用 1 项变更' "显式允许空盘点后应标记失效"
+pass "13.4 OB 3.x 直连回收站识别与空盘点保护"
 
 printf "\n\033[32m🎉 Docker Linux 全功能仿真测试矩阵全部通过 (共 %d 项实测 [PASS])！\033[0m\n" "$PASS_COUNT"

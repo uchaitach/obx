@@ -5,6 +5,7 @@ import (
 	"errors"
 	"fmt"
 	"net"
+	"regexp"
 	"strings"
 	"syscall"
 	"time"
@@ -70,6 +71,21 @@ func IsConcurrencyLimitError(err error) bool {
 	return errors.As(err, &cle)
 }
 
+var tenantNotFoundPattern = regexp.MustCompile(`(?i)\b(?:unknown tenant|(?:ob_)?tenant_not_exist|tenant(?:\s+['"\x60][^'"\x60\r\n]*['"\x60])? (?:not exist|does not exist|not found))\b`)
+
+func IsTenantNotFound(message string) bool {
+	return tenantNotFoundPattern.MatchString(message) || strings.Contains(message, "租户不存在")
+}
+
+const TenantReconcileHint = "请联系管理员执行 obx tenant reconcile 核对租户台账。"
+
+func WithTenantReconcileHint(message string) string {
+	if IsTenantNotFound(message) && !strings.Contains(message, TenantReconcileHint) {
+		return message + "\n" + TenantReconcileHint
+	}
+	return message
+}
+
 // ClassifyConnError categorizes database connection errors into locked, auth, connectivity, or other.
 func ClassifyConnError(err error) ErrorKind {
 	if err == nil {
@@ -93,6 +109,9 @@ func ClassifyConnError(err error) ErrorKind {
 	}
 
 	low := strings.ToLower(err.Error())
+	if IsTenantNotFound(low) {
+		return ErrKindConnectivity
+	}
 
 	// 1. Account locked must be checked before generic auth errors
 	if (strings.Contains(low, "account is locked") ||
@@ -126,9 +145,6 @@ func ClassifyConnError(err error) ErrorKind {
 		"unexpected eof",
 		"eof",
 		"connection reset",
-		"unknown tenant",
-		"tenant not exist",
-		"tenant does not exist",
 		"fail to connect",
 		"can't connect to",
 		"lost connection",

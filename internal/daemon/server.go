@@ -47,8 +47,9 @@ type Server struct {
 	transferMgr *transfer.Manager
 	guard       *GuardManager
 
-	vaultMu sync.RWMutex
-	vault   *vault.Vault
+	vaultMu  sync.RWMutex
+	tenantMu sync.RWMutex
+	vault    *vault.Vault
 
 	httpSrv       *http.Server
 	listener      net.Listener
@@ -83,6 +84,8 @@ func NewServer(cfg *config.Config, st *store.Store, v *vault.Vault) *Server {
 	mux.HandleFunc("/v1/session/profile", s.handleSessionProfile)
 	mux.HandleFunc("/v1/tenants", s.handleTenants)
 	mux.HandleFunc("/v1/tenants/", s.handleTenantByKey)
+	mux.HandleFunc("/v1/tenants/reconcile", s.handleTenantReconcile)
+	mux.HandleFunc("/v1/tenants/purge", s.handleTenantPurge)
 	mux.HandleFunc("/v1/tenants/account-meta", s.handleUpdateAccountMeta)
 	mux.HandleFunc("/v1/tenants/workload", s.handleUpdateTenantWorkload)
 	mux.HandleFunc("/v1/clusters", s.handleClusters)
@@ -274,7 +277,18 @@ func (s *Server) handleTenants(w http.ResponseWriter, r *http.Request) {
 	if !ok {
 		return
 	}
-	list, err := s.st.ListTenantsWithAccounts(pc.Identity.UID)
+	status := r.URL.Query().Get("status")
+	switch status {
+	case "", "active", "missing", "all":
+	default:
+		writeError(w, http.StatusBadRequest, "status must be active, missing or all")
+		return
+	}
+	if (status == "missing" || status == "all") && pc.Role != auth.RoleAdmin {
+		writeError(w, http.StatusForbidden, "missing tenant status is restricted to admin role")
+		return
+	}
+	list, err := s.st.ListTenantsWithStatus(pc.Identity.UID, status)
 	if err != nil {
 		writeError(w, http.StatusInternalServerError, err.Error())
 		return
@@ -290,7 +304,7 @@ func (s *Server) handleTenants(w http.ResponseWriter, r *http.Request) {
 		list[i].Accounts = filtered
 	}
 	// Admin exclusively sees each cluster's virtual [SYS] tenant entry (never visible to operator/viewer)
-	if pc.Role == auth.RoleAdmin {
+	if pc.Role == auth.RoleAdmin && status != "missing" {
 		clusters, cerr := s.st.ListClusters()
 		if cerr == nil {
 			for _, c := range clusters {
@@ -706,14 +720,15 @@ func (s *Server) handleAddAccount(w http.ResponseWriter, r *http.Request) {
 	}
 
 	accID, err := s.st.UpsertTenantAccount(store.AccountRecord{
-		TenantID:         tenantID,
-		RoleType:         req.RoleType,
-		Username:         req.Username,
-		IsDefault:        req.IsDefault,
-		CredentialStatus: credStatus,
-		PwdCiphertext:    ct,
-		PwdNonce:         nonce,
-		LastVerifiedAt:   verifiedAt,
+		ExpectedTenantName: req.TenantName,
+		TenantID:           tenantID,
+		RoleType:           req.RoleType,
+		Username:           req.Username,
+		IsDefault:          req.IsDefault,
+		CredentialStatus:   credStatus,
+		PwdCiphertext:      ct,
+		PwdNonce:           nonce,
+		LastVerifiedAt:     verifiedAt,
 	})
 	if err != nil {
 		writeError(w, http.StatusInternalServerError, err.Error())
@@ -731,6 +746,10 @@ func (s *Server) handleAddAccount(w http.ResponseWriter, r *http.Request) {
 }
 
 func (s *Server) resolveSessionCredential(pc peerContext, clusterName, tenantName, accountTarget, manualPwd string) (*store.TenantRecord, *store.ClusterRecord, *store.AccountRecord, string, error) {
+	s.tenantMu.RLock()
+	defer s.tenantMu.RUnlock()
+	s.vaultMu.RLock()
+	defer s.vaultMu.RUnlock()
 	if strings.EqualFold(tenantName, "sys") {
 		if pc.Role != auth.RoleAdmin {
 			return nil, nil, nil, "", fmt.Errorf("FORBIDDEN: sys tenant is restricted to admin role")
@@ -764,7 +783,7 @@ func (s *Server) resolveSessionCredential(pc peerContext, clusterName, tenantNam
 		if len(ct) == 0 {
 			return nil, nil, nil, "", fmt.Errorf("sys account %s@sys on cluster %s is unmanaged; run 'obx cluster set-sys %s'", username, clusterName, clusterName)
 		}
-		pt, err := s.currentVault().Decrypt(ct, nonce, vault.ClusterSysAAD(c.ClusterName, username))
+		pt, err := s.vault.Decrypt(ct, nonce, vault.ClusterSysAAD(c.ClusterName, username))
 		if err != nil {
 			return nil, nil, nil, "", fmt.Errorf("decrypt sys credential failed: %w", err)
 		}
@@ -813,7 +832,7 @@ func (s *Server) resolveSessionCredential(pc peerContext, clusterName, tenantNam
 		return nil, nil, nil, "", fmt.Errorf("account %s in %s/%s is unmanaged; contact DBA to onboard credentials", acc.Username, clusterName, tenantName)
 	}
 
-	pt, err := s.currentVault().Decrypt(acc.PwdCiphertext, acc.PwdNonce, vault.AccountAAD(c.ClusterName, t.TenantName, acc.Username))
+	pt, err := s.vault.Decrypt(acc.PwdCiphertext, acc.PwdNonce, vault.AccountAAD(c.ClusterName, t.TenantName, acc.Username))
 	if err != nil {
 		return nil, nil, nil, "", fmt.Errorf("decrypt credential failed: %w", err)
 	}
@@ -968,7 +987,7 @@ func (s *Server) handleExec(w http.ResponseWriter, r *http.Request) {
 	errMsg := ""
 	if err != nil {
 		res = "failed"
-		errMsg = err.Error()
+		errMsg = ob.WithTenantReconcileHint(err.Error())
 	} else if t.ID > 0 {
 		_ = s.st.RecordUsage(pc.Identity.UID, t.ID)
 	}
@@ -983,7 +1002,7 @@ func (s *Server) handleExec(w http.ResponseWriter, r *http.Request) {
 		if strings.Contains(err.Error(), "restricted to read-only") {
 			status = http.StatusForbidden
 		}
-		writeError(w, status, err.Error())
+		writeError(w, status, errMsg)
 		return
 	}
 	writeJSON(w, http.StatusOK, resp)
@@ -1003,14 +1022,35 @@ func (s *Server) handleSecretReveal(w http.ResponseWriter, r *http.Request) {
 	if !ok {
 		return
 	}
-	if req.ClusterName == "" || req.TenantName == "" || req.Username == "" {
-		writeError(w, http.StatusBadRequest, "cluster_name, tenant_name and username are required (single account only)")
+	if req.TenantID < 0 || req.Username == "" || (req.TenantID == 0 && (req.ClusterName == "" || req.TenantName == "")) {
+		writeError(w, http.StatusBadRequest, "username and either tenant_id or cluster_name and tenant_name are required (single account only)")
 		return
 	}
 	if req.Mode == "" {
 		req.Mode = "tui_burn"
 	}
 
+	s.tenantMu.RLock()
+	defer s.tenantMu.RUnlock()
+	s.vaultMu.RLock()
+	defer s.vaultMu.RUnlock()
+	var byID *store.TenantRecord
+	var clusterByID *store.ClusterRecord
+	if req.TenantID > 0 {
+		var err error
+		byID, clusterByID, err = s.st.GetTenantByID(req.TenantID)
+		if err != nil {
+			writeError(w, http.StatusInternalServerError, err.Error())
+			return
+		}
+		if byID == nil || strings.EqualFold(byID.TenantName, "sys") ||
+			(req.ClusterName != "" && req.ClusterName != byID.ClusterName) ||
+			(req.TenantName != "" && req.TenantName != byID.TenantName) {
+			writeError(w, http.StatusNotFound, "tenant_id does not match a registered business tenant")
+			return
+		}
+		req.ClusterName, req.TenantName = byID.ClusterName, byID.TenantName
+	}
 	if _, ok := s.requireVaultPassphrase(w, r, pc, vaultGuardReveal, req.VaultPassphrase, "secret.reveal", req.ClusterName, req.TenantName, req.Username); !ok {
 		return
 	}
@@ -1044,7 +1084,7 @@ func (s *Server) handleSecretReveal(w http.ResponseWriter, r *http.Request) {
 			return
 		}
 		aad = vault.ClusterSysAAD(c.ClusterName, accUsername)
-		pt, derr := s.currentVault().Decrypt(ct, nonce, aad)
+		pt, derr := s.vault.Decrypt(ct, nonce, aad)
 		if derr != nil {
 			_ = s.st.InsertAuditLog(protocol.AuditLogEntry{
 				OSUID: pc.Identity.UID, OSUser: pc.Identity.Username, Role: string(pc.Role),
@@ -1081,7 +1121,11 @@ func (s *Server) handleSecretReveal(w http.ResponseWriter, r *http.Request) {
 
 	var t *store.TenantRecord
 	var err error
-	t, c, err = s.st.GetTenantByKey(req.ClusterName, req.TenantName)
+	if byID != nil {
+		t, c = byID, clusterByID
+	} else {
+		t, c, err = s.st.GetTenantByKey(req.ClusterName, req.TenantName)
+	}
 	if err != nil || t == nil || c == nil {
 		writeError(w, http.StatusNotFound, fmt.Sprintf("tenant %s/%s not found", req.ClusterName, req.TenantName))
 		return
@@ -1099,7 +1143,7 @@ func (s *Server) handleSecretReveal(w http.ResponseWriter, r *http.Request) {
 	ct, nonce = acc.PwdCiphertext, acc.PwdNonce
 	aad = vault.AccountAAD(c.ClusterName, t.TenantName, accUsername)
 
-	pt, err := s.currentVault().Decrypt(ct, nonce, aad)
+	pt, err := s.vault.Decrypt(ct, nonce, aad)
 	if err != nil {
 		_ = s.st.InsertAuditLog(protocol.AuditLogEntry{
 			OSUID: pc.Identity.UID, OSUser: pc.Identity.Username, Role: string(pc.Role),
@@ -1116,11 +1160,14 @@ func (s *Server) handleSecretReveal(w http.ResponseWriter, r *http.Request) {
 		OSUID: pc.Identity.UID, OSUser: pc.Identity.Username, Role: string(pc.Role),
 		Action: "secret.reveal", TargetCluster: c.ClusterName, TargetTenant: t.TenantName, TargetUser: accUsername,
 		Reason: req.Reason, Ticket: req.Ticket,
-		DetailJSON: fmt.Sprintf(`{"mode":%q,"role_type":%q}`, req.Mode, accRole),
+		DetailJSON: fmt.Sprintf(`{"mode":%q,"role_type":%q,"tenant_id":%d,"tenant_status":%q}`, req.Mode, accRole, t.ID, t.Status),
 		Result:     "success",
 	})
 
-	connStr := fmt.Sprintf("obclient -h%s -P%d -u%s -p'<hidden>'", c.OBProxyHost, c.OBProxyPort, ob.BuildOBProxyUser(accUsername, t.TenantName, c.ClusterName))
+	connStr := ""
+	if t.Status != "missing" {
+		connStr = fmt.Sprintf("obclient -h%s -P%d -u%s -p'<hidden>'", c.OBProxyHost, c.OBProxyPort, ob.BuildOBProxyUser(accUsername, t.TenantName, c.ClusterName))
+	}
 	writeJSON(w, http.StatusOK, protocol.SecretRevealResp{
 		ClusterName: c.ClusterName,
 		TenantName:  t.TenantName,

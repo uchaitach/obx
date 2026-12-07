@@ -21,22 +21,23 @@ const (
 type Action string
 
 const (
-	ActionSessionProfile Action = "session.profile"
-	ActionTenantList     Action = "tenant.list"
-	ActionConnect        Action = "connect.pty"
-	ActionExecRead       Action = "exec.read"
-	ActionExecWrite      Action = "exec.write"
-	ActionDump           Action = "transfer.dump"
-	ActionLoad           Action = "transfer.load"
-	ActionTaskList       Action = "task.list"
-	ActionTenantCreate   Action = "tenant.create"
-	ActionOnboard        Action = "onboard.manage"
-	ActionBaseline       Action = "baseline.diff"
-	ActionSecretReveal   Action = "secret.reveal"
-	ActionSecretPreset   Action = "secret.preset"
-	ActionKeyRotate      Action = "key.rotate"
-	ActionAuditRead      Action = "audit.read"
-	ActionConfigManage   Action = "config.manage"
+	ActionSessionProfile  Action = "session.profile"
+	ActionTenantList      Action = "tenant.list"
+	ActionConnect         Action = "connect.pty"
+	ActionExecRead        Action = "exec.read"
+	ActionExecWrite       Action = "exec.write"
+	ActionDump            Action = "transfer.dump"
+	ActionLoad            Action = "transfer.load"
+	ActionTaskList        Action = "task.list"
+	ActionTenantCreate    Action = "tenant.create"
+	ActionTenantReconcile Action = "tenant.reconcile"
+	ActionOnboard         Action = "onboard.manage"
+	ActionBaseline        Action = "baseline.diff"
+	ActionSecretReveal    Action = "secret.reveal"
+	ActionSecretPreset    Action = "secret.preset"
+	ActionKeyRotate       Action = "key.rotate"
+	ActionAuditRead       Action = "audit.read"
+	ActionConfigManage    Action = "config.manage"
 )
 
 type PeerIdentity struct {
@@ -206,9 +207,10 @@ func VisibleMenusForEnv(role Role, env string, allowOperatorLoadInProd bool) []M
 			{ID: "tasks", Label: "任务中心", Description: "查看与管控全部用户的导数任务、日志与取消"},
 			{ID: "provision", Label: "租户标准化部署", Description: "OCP API 建租户、数据库化模板基线与双交付单"},
 			{ID: "onboard", Label: "老租户纳管", Description: "资产缺口发现、账号补录与并发纳管"},
+			{ID: "assets", Label: "资产台账与对账", Description: "集群与租户台账、租户一致性对账和已失效租户清理"},
 			{ID: "baseline", Label: "基线模板管理", Description: "集群与租户 (版本×模式×TP/AP) 基线管理与标杆抓取"},
 			{ID: "secret_reveal", Label: "用户密码解密", Description: "单账号明文密码阅后即焚查看"},
-			{ID: "admin_center", Label: "系统配置与审计中心", Description: "集群/OCP/工具版本/密钥轮换/审计日志"},
+			{ID: "admin_center", Label: "系统配置与审计中心", Description: "数据源、工具版本、密钥轮换与审计日志"},
 		}
 	default:
 		return nil

@@ -387,6 +387,11 @@ func runLayer2ClusterTenantGapMenu(ctx context.Context, cli *client.Client, prof
 					Columns:    []string{it.TenantName, it.CompatMode, "未纳管", "无可用管理员凭证（不入连库列表）"},
 					SearchText: it.TenantName + " " + it.CompatMode + " 未纳管",
 				})
+			} else if it.Status == "drift" {
+				gapOpts = append(gapOpts, tui.Option{
+					ID: "drift:" + it.TenantName, Label: it.TenantName,
+					Columns: []string{it.TenantName, it.CompatMode, "待对账", "查看台账漂移"},
+				})
 			} else if it.Status == "ignored" {
 				ignoredCount++
 			}
@@ -408,6 +413,9 @@ func runLayer2ClusterTenantGapMenu(ctx context.Context, cli *client.Client, prof
 
 		// Pin batch actions at the very top so they remain visible on the first screen even when >14 tenants exist.
 		var opts []tui.Option
+		if cov.DriftCount > 0 || cov.DriftWarning != "" {
+			opts = append(opts, tui.Option{ID: "action:reconcile", Label: "租户一致性对账", Detail: cov.DriftWarning, IsAction: true})
+		}
 		if len(unmanagedItems) > 0 {
 			opts = append(opts, tui.Option{
 				ID:       "action:onboard_all",
@@ -435,8 +443,8 @@ func runLayer2ClusterTenantGapMenu(ctx context.Context, cli *client.Client, prof
 		opts = append(opts, gapOpts...)
 		opts = append(opts, managedOpts...)
 
-		sub := fmt.Sprintf("来源:%s | 现网共 %d 个租户 -> 已纳管 %d | 未纳管缺口 %d | 已忽略 %d",
-			cov.Source, cov.TotalRemote, cov.ManagedCount, cov.UnmanagedCount, cov.IgnoredCount)
+		sub := fmt.Sprintf("来源:%s | 现网共 %d 个租户 -> 已纳管 %d | 未纳管缺口 %d | 已忽略 %d | 台账漂移 %d",
+			cov.Source, cov.TotalRemote, cov.ManagedCount, cov.UnmanagedCount, cov.IgnoredCount, cov.DriftCount)
 		headers := []string{"租户名", "模式", "状态", "账号与凭证概览"}
 		sel, err := tui.SelectTable("第 2 层: 集群租户缺口 — "+clusterName, sub, headers, opts, len(cov.Items) > 6)
 		if err != nil {
@@ -447,6 +455,10 @@ func runLayer2ClusterTenantGapMenu(ctx context.Context, cli *client.Client, prof
 		}
 
 		switch {
+		case sel.ID == "action:reconcile" || strings.HasPrefix(sel.ID, "drift:"):
+			if err := runTenantReconcileMenu(ctx, cli, clusterName); err != nil {
+				return err
+			}
 		case sel.ID == "action:onboard_all":
 			if err := interactiveOnboardCluster(ctx, cli, prof, clusterName, nil); err != nil {
 				if errors.Is(err, tui.ErrCancelled) {
@@ -749,11 +761,11 @@ func printOnboardClusterResult(resp *protocol.OnboardClusterResp) {
 // --- Layer 3: Managed Tenants -> Account Gaps & Governance ---
 
 type tenantOpsGapSummary struct {
-	HasRO         bool
-	HasOpsGap     bool
-	HasAnyGap     bool
-	UnmanagedCnt  int
-	OpsGapLabel   string
+	HasRO        bool
+	HasOpsGap    bool
+	HasAnyGap    bool
+	UnmanagedCnt int
+	OpsGapLabel  string
 }
 
 func summarizeTenantOpsGap(t protocol.TenantSummary) tenantOpsGapSummary {

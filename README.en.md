@@ -146,7 +146,7 @@ Interactive mode (`obx` or bare subcommand groups like `obx tenant` / `obx dump`
 
 | Command | Description | Allowed Roles |
 | :--- | :--- | :--- |
-| `obx tenant [list \| create \| resume \| close-job \| delete \| set-workload]` | List tenants, standardize provisioning via OCP, resume jobs, set workload, or remove local records | List: all roles; mutations: `admin` |
+| `obx tenant [list \| reconcile \| create \| resume \| close-job \| delete \| set-workload]` | List tenants (including missing filter), reconcile renames/deletions, standardize provisioning via OCP, resume jobs, set workload, or remove local records | Default list: all roles. Missing-tenant view, reconciliation, and mutations: `admin` |
 | `obx onboard [pool \| rescan \| coverage \| run \| add-account \| scan \| apply]` | 3-layer fileless legacy tenant discovery, 5-role candidate pools, and progressive onboarding | `admin` |
 | `obx filter [list \| add \| enable \| disable \| delete \| reset \| role \| reconcile]` | Manage global filter/role-matching rules online and reconcile existing inventory | `admin` |
 | `obx baseline [list \| diff \| import \| export \| template \| delete]` | Manage cluster/tenant parameter baselines, Excel/CSV/SQL import-export, and drift remediation | `admin` |

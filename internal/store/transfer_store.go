@@ -35,13 +35,22 @@ func (s *Store) CreateTransferTask(rec TransferTaskRecord) error {
 	if rec.AccountID > 0 {
 		accID = rec.AccountID
 	}
-	_, err := s.db.Exec(`
+	res, err := s.db.Exec(`
 		INSERT INTO transfer_tasks (
 			id, task_type, os_uid, os_user, tenant_id, account_id,
 			tool_version, params_summary, output_or_input, status, log_path, started_at
-		) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, CURRENT_TIMESTAMP)
-	`, rec.ID, rec.TaskType, rec.OSUID, rec.OSUser, rec.TenantID, accID,
-		rec.ToolVersion, rec.ParamsSummary, rec.OutputOrInput, rec.Status, rec.LogPath)
+		)
+		SELECT ?, ?, ?, ?, t.id, ?, ?, ?, ?, ?, ?, CURRENT_TIMESTAMP
+		FROM tenants t WHERE t.id = ? AND t.status != 'missing' AND (? = '' OR t.tenant_name = ?)
+	`, rec.ID, rec.TaskType, rec.OSUID, rec.OSUser, accID, rec.ToolVersion, rec.ParamsSummary,
+		rec.OutputOrInput, rec.Status, rec.LogPath, rec.TenantID, rec.TenantName, rec.TenantName)
+	if err != nil {
+		return err
+	}
+	n, err := res.RowsAffected()
+	if err == nil && n == 0 {
+		return ErrTenantReconcileStale
+	}
 	return err
 }
 

@@ -14,18 +14,18 @@ import (
 )
 
 const (
-	capLongPassword            uint32 = 0x00000001
-	capFoundRows               uint32 = 0x00000002
-	capLongFlag                uint32 = 0x00000004
-	capConnectWithDB           uint32 = 0x00000008
-	capProtocol41              uint32 = 0x00000200
-	capTransactions            uint32 = 0x00002000
-	capSecureConnection        uint32 = 0x00008000
-	capMultiStatements         uint32 = 0x00010000
-	capMultiResults            uint32 = 0x00020000
-	capPluginAuth              uint32 = 0x00080000
-	capConnectAttrs            uint32 = 0x00100000
-	capPluginAuthLenencClient  uint32 = 0x00200000
+	capLongPassword           uint32 = 0x00000001
+	capFoundRows              uint32 = 0x00000002
+	capLongFlag               uint32 = 0x00000004
+	capConnectWithDB          uint32 = 0x00000008
+	capProtocol41             uint32 = 0x00000200
+	capTransactions           uint32 = 0x00002000
+	capSecureConnection       uint32 = 0x00008000
+	capMultiStatements        uint32 = 0x00010000
+	capMultiResults           uint32 = 0x00020000
+	capPluginAuth             uint32 = 0x00080000
+	capConnectAttrs           uint32 = 0x00100000
+	capPluginAuthLenencClient uint32 = 0x00200000
 
 	comQuit   byte = 0x01
 	comInitDB byte = 0x02
@@ -112,7 +112,7 @@ func (s *SimState) authenticate(clusterName, tenantName, username string, authRe
 		tenantName = "sys"
 	}
 	tenant, ok := cluster.Tenants[tenantName]
-	if !ok {
+	if !ok || tenant.InRecycleBin || tenant.Status == "DROPPING" || tenant.Status == "DELETING" {
 		return nil, nil, 1045, "28000", fmt.Sprintf("Access denied: unknown tenant %q in cluster %q", tenantName, clusterName)
 	}
 	if strings.EqualFold(tenant.CompatMode, "oracle") && !isOBClient {
@@ -329,30 +329,45 @@ func (s *SimState) handleQuery(conn net.Conn, seq byte, cluster *SimCluster, ten
 		_ = writeResultSet(conn, seq, []string{"1"}, [][]string{{"1"}})
 	case strings.Contains(upper, "SELECT USER()"):
 		_ = writeResultSet(conn, seq, []string{"USER()"}, [][]string{{fmt.Sprintf("%s@%s#%s", username, tenant.TenantName, cluster.ClusterName)}})
-	case strings.Contains(upper, "DBA_OB_TENANTS"):
+	case strings.Contains(upper, "DBA_OB_TENANTS"), strings.Contains(upper, "__ALL_TENANT"):
 		s.mu.RLock()
 		var rows [][]string
+		full := strings.Contains(upper, "TENANT_ID,")
+		modern := strings.Contains(upper, "DBA_OB_TENANTS")
 		for _, tn := range sortedTenantNames(cluster) {
 			if tn == "sys" {
 				continue
 			}
 			t := cluster.Tenants[tn]
-			rows = append(rows, []string{t.TenantName, t.CompatMode})
+			if strings.Contains(upper, "STATUS = 'NORMAL'") && t.Status != "NORMAL" {
+				continue
+			}
+			if !full {
+				rows = append(rows, []string{t.TenantName, t.CompatMode})
+				continue
+			}
+			recycle := "NO"
+			if modern && t.InRecycleBin {
+				recycle = "YES"
+			}
+			rows = append(rows, []string{strconv.FormatInt(t.OBTenantID, 10), t.TenantName, t.CompatMode, t.Status, recycle})
 		}
 		s.mu.RUnlock()
-		_ = writeResultSet(conn, seq, []string{"TENANT_NAME", "COMPATIBILITY_MODE"}, rows)
-	case strings.Contains(upper, "__ALL_TENANT"):
+		columns := []string{"TENANT_NAME", "COMPATIBILITY_MODE"}
+		if full {
+			columns = []string{"TENANT_ID", "TENANT_NAME", "COMPATIBILITY_MODE", "STATUS", "IN_RECYCLEBIN"}
+		}
+		_ = writeResultSet(conn, seq, columns, rows)
+	case upper == "SHOW RECYCLEBIN":
 		s.mu.RLock()
 		var rows [][]string
 		for _, tn := range sortedTenantNames(cluster) {
-			if tn == "sys" {
-				continue
+			if cluster.Tenants[tn].InRecycleBin {
+				rows = append(rows, []string{tn, tn, "TENANT"})
 			}
-			t := cluster.Tenants[tn]
-			rows = append(rows, []string{t.TenantName, t.CompatMode})
 		}
 		s.mu.RUnlock()
-		_ = writeResultSet(conn, seq, []string{"tenant_name", "compat_mode"}, rows)
+		_ = writeResultSet(conn, seq, []string{"OBJECT_NAME", "ORIGINAL_NAME", "TYPE"}, rows)
 	case strings.Contains(upper, "CONNECTION_CONTROL_FAILED_CONNECTIONS_THRESHOLD"):
 		_ = writeResultSet(conn, seq, []string{"Variable_name", "Value"}, [][]string{
 			{"connection_control_failed_connections_threshold", strconv.Itoa(tenant.LockoutThreshold)},

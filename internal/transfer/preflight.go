@@ -57,7 +57,7 @@ type PreflightContext struct {
 func RunDumpPreflight(ctx context.Context, pc PreflightContext, req protocol.TransferDumpReq) (*protocol.TransferPreflightResp, error) {
 	resp := &protocol.TransferPreflightResp{OK: true}
 	addCheck := func(name, status, msg string) {
-		resp.Checks = append(resp.Checks, protocol.TransferPreflightCheck{Name: name, Status: status, Message: msg})
+		resp.Checks = append(resp.Checks, protocol.TransferPreflightCheck{Name: name, Status: status, Message: ob.WithTenantReconcileHint(msg)})
 		if status == "error" {
 			resp.OK = false
 		} else if status == "warn" {
@@ -263,7 +263,7 @@ func RunDumpPreflight(ctx context.Context, pc PreflightContext, req protocol.Tra
 func RunLoadPreflight(ctx context.Context, pc PreflightContext, req protocol.TransferLoadReq) (*protocol.TransferPreflightResp, error) {
 	resp := &protocol.TransferPreflightResp{OK: true}
 	addCheck := func(name, status, msg string) {
-		resp.Checks = append(resp.Checks, protocol.TransferPreflightCheck{Name: name, Status: status, Message: msg})
+		resp.Checks = append(resp.Checks, protocol.TransferPreflightCheck{Name: name, Status: status, Message: ob.WithTenantReconcileHint(msg)})
 		if status == "error" {
 			resp.OK = false
 		} else if status == "warn" {

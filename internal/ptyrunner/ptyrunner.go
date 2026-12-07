@@ -391,25 +391,30 @@ func RunOBClientPTY(conn net.Conn, p ConnectParams) int {
 	}
 
 	var wg sync.WaitGroup
+	var tenantNotFound bool
 	wg.Add(1)
 	go func() {
 		defer wg.Done()
 		buf := make([]byte, 32*1024)
 		var outWindow string
-		wiped := false
+		wiped, opened := false, false
 		for {
 			n, rerr := ptmx.Read(buf)
 			if n > 0 {
 				chunk := buf[:n]
-				if !wiped {
+				if !opened {
 					outWindow += string(chunk)
 					if len(outWindow) > 4096 {
 						outWindow = outWindow[len(outWindow)-4096:]
 					}
-					if shouldWipeAuthOutput(outWindow, promptTag) {
+					tenantNotFound = tenantNotFound || ob.IsTenantNotFound(outWindow)
+					if !wiped && shouldWipeAuthOutput(outWindow, promptTag) {
 						wiped = true
-						outWindow = ""
 						authFile.wipe()
+					}
+					opened = strings.Contains(outWindow, promptTag) || strings.Contains(outWindow, "Welcome to")
+					if opened {
+						outWindow = ""
 					}
 				}
 				sendFrame(FrameData, chunk)
@@ -447,8 +452,11 @@ func RunOBClientPTY(conn net.Conn, p ConnectParams) int {
 	}()
 
 	waitErr := cmd.Wait()
-	_ = ptmx.Close()
+	// Drain the client's last error before closing the PTY. A child that kept the
+	// slave open must not prevent the session from exiting.
+	drainTimer := time.AfterFunc(200*time.Millisecond, func() { _ = ptmx.Close() })
 	wg.Wait()
+	drainTimer.Stop()
 
 	if idleTimedOut.Load() {
 		return 124
@@ -460,6 +468,9 @@ func RunOBClientPTY(conn net.Conn, p ConnectParams) int {
 		} else {
 			exitCode = 1
 		}
+	}
+	if exitCode != 0 && tenantNotFound {
+		sendFrame(FrameData, []byte("\r\n"+ob.TenantReconcileHint+"\r\n"))
 	}
 	return exitCode
 }

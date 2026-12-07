@@ -147,9 +147,31 @@ func (c *Client) SessionProfile(ctx context.Context) (*protocol.SessionProfile, 
 }
 
 func (c *Client) ListTenants(ctx context.Context) ([]protocol.TenantSummary, error) {
+	return c.ListTenantsByStatus(ctx, "")
+}
+
+func (c *Client) ListTenantsByStatus(ctx context.Context, status string) ([]protocol.TenantSummary, error) {
+	path := "/v1/tenants"
+	if status != "" {
+		path += "?status=" + url.QueryEscape(status)
+	}
 	var out []protocol.TenantSummary
-	err := c.doJSON(ctx, http.MethodGet, "/v1/tenants", nil, &out)
+	err := c.doJSON(ctx, http.MethodGet, path, nil, &out)
 	return out, err
+}
+
+func (c *Client) ReconcileTenants(ctx context.Context, req protocol.TenantReconcileReq) (*protocol.TenantReconcileResp, error) {
+	req.VaultPassphrase, _ = VaultPassphraseFromContext(ctx)
+	var out protocol.TenantReconcileResp
+	err := c.doJSONWithTimeout(ctx, 0, http.MethodPost, "/v1/tenants/reconcile", req, &out)
+	return &out, err
+}
+
+func (c *Client) PurgeMissingTenants(ctx context.Context, ids []int64) (*protocol.TenantPurgeResp, error) {
+	passphrase, _ := VaultPassphraseFromContext(ctx)
+	var out protocol.TenantPurgeResp
+	err := c.doJSON(ctx, http.MethodPost, "/v1/tenants/purge", protocol.TenantPurgeReq{TenantIDs: ids, VaultPassphrase: passphrase}, &out)
+	return &out, err
 }
 
 func (c *Client) ListClusters(ctx context.Context) ([]protocol.ClusterInfo, error) {

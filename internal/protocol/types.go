@@ -233,6 +233,10 @@ type AccountSummary struct {
 }
 
 type TenantSummary struct {
+	OBTenantID    int64            `json:"ob_tenant_id,omitempty"`
+	OCPTenantID   int64            `json:"ocp_tenant_id,omitempty"`
+	MissingAt     *time.Time       `json:"missing_at,omitempty"`
+	MissingReason string           `json:"missing_reason,omitempty"`
 	ID            int64            `json:"id"`
 	ClusterID     int64            `json:"cluster_id"`
 	ClusterName   string           `json:"cluster_name"`
@@ -322,6 +326,7 @@ type ExecResp struct {
 }
 
 type SecretRevealReq struct {
+	TenantID        int64  `json:"tenant_id,omitempty"`
 	ClusterName     string `json:"cluster_name"`
 	TenantName      string `json:"tenant_name"`
 	Username        string `json:"username"`
@@ -448,7 +453,7 @@ type ProbePoolImportPresetsResp struct {
 type ClusterTenantGapItem struct {
 	TenantName     string `json:"tenant_name"`
 	CompatMode     string `json:"compat_mode"`
-	Status         string `json:"status"` // managed | unmanaged | ignored
+	Status         string `json:"status"` // managed | unmanaged | ignored | drift
 	IgnoreReason   string `json:"ignore_reason,omitempty"`
 	AccountCount   int    `json:"account_count"`
 	HasAdmin       bool   `json:"has_admin"`
@@ -457,6 +462,8 @@ type ClusterTenantGapItem struct {
 }
 
 type ClusterTenantCoverageResp struct {
+	DriftCount     int                    `json:"drift_count"`
+	DriftWarning   string                 `json:"drift_warning,omitempty"`
 	ClusterName    string                 `json:"cluster_name"`
 	Source         string                 `json:"source"` // ocp | sys
 	TotalRemote    int                    `json:"total_remote"`

@@ -96,15 +96,18 @@ type OBProxyClusterItem struct {
 }
 
 type TenantItem struct {
-	ID          int64  `json:"id"`
-	Name        string `json:"name"`
-	ClusterID   int64  `json:"clusterId"`
-	ClusterName string `json:"clusterName"`
-	Mode        string `json:"mode"`
-	Status      string `json:"status"`
-	PrimaryZone string `json:"primaryZone"`
-	Description string `json:"description"`
-	OBVersion   string `json:"obVersion"`
+	Locked       bool            `json:"locked"`
+	OBTenantID   int64           `json:"obTenantId"`
+	InRecycleBin json.RawMessage `json:"inRecyclebin"`
+	ID           int64           `json:"id"`
+	Name         string          `json:"name"`
+	ClusterID    int64           `json:"clusterId"`
+	ClusterName  string          `json:"clusterName"`
+	Mode         string          `json:"mode"`
+	Status       string          `json:"status"`
+	PrimaryZone  string          `json:"primaryZone"`
+	Description  string          `json:"description"`
+	OBVersion    string          `json:"obVersion"`
 }
 
 type ClusterZoneItem struct {
@@ -216,10 +219,10 @@ func HasClusterCreateRole(roles []string) bool {
 }
 
 type apiEnvelope[T any] struct {
-	Successful bool   `json:"successful"`
-	Success    bool   `json:"success"`
-	Status     int    `json:"status"`
-	Data       T      `json:"data"`
+	Successful bool `json:"successful"`
+	Success    bool `json:"success"`
+	Status     int  `json:"status"`
+	Data       T    `json:"data"`
 	Error      *struct {
 		Code    int    `json:"code"`
 		Message string `json:"message"`
@@ -228,6 +231,11 @@ type apiEnvelope[T any] struct {
 
 type pagedData[T any] struct {
 	Contents []T `json:"contents"`
+	Page     *struct {
+		TotalPages    int  `json:"totalPages"`
+		TotalPage     int  `json:"totalPage"`
+		TotalElements *int `json:"totalElements"`
+	} `json:"page,omitempty"`
 }
 
 // SignMessage computes the canonical OCP HMAC-SHA1 signature per OCP V4.1 API Reference §3.
@@ -385,29 +393,83 @@ func (c *Client) ListOBProxyClusters(ctx context.Context) ([]OBProxyClusterItem,
 }
 
 func (c *Client) ListClusterTenants(ctx context.Context, ocpClusterID int64) ([]TenantItem, error) {
-	path := fmt.Sprintf("/api/v2/ob/clusters/%d/tenants?page=1&size=2000", ocpClusterID)
-	var env apiEnvelope[pagedData[TenantItem]]
-	if err := c.doRequest(ctx, http.MethodGet, path, nil, &env); err != nil {
+	all, err := c.ListClusterTenantsAllStates(ctx, ocpClusterID)
+	if err != nil {
 		return nil, err
 	}
-	if !env.Successful && env.Error != nil {
-		return nil, fmt.Errorf("OCP error %d: %s", env.Error.Code, env.Error.Message)
-	}
 	var out []TenantItem
-	for _, t := range env.Data.Contents {
-		if strings.EqualFold(t.Name, "sys") {
-			continue
+	for _, t := range all {
+		if (t.Status == "" || strings.EqualFold(t.Status, "NORMAL")) && !t.IsInRecycleBin() {
+			out = append(out, t)
 		}
-		if t.Status != "" && !strings.EqualFold(t.Status, "NORMAL") {
-			continue
-		}
-		t.Mode = strings.ToLower(t.Mode)
-		if t.Mode != "oracle" {
-			t.Mode = "mysql"
-		}
-		out = append(out, t)
 	}
 	return out, nil
+}
+
+func (t TenantItem) IsInRecycleBin() bool {
+	value := strings.Trim(strings.ToUpper(string(t.InRecycleBin)), `"`)
+	return value == "TRUE" || value == "YES" || value == "1"
+}
+
+func (c *Client) ListClusterTenantsAllStates(ctx context.Context, ocpClusterID int64) ([]TenantItem, error) {
+	const size = 2000
+	var out []TenantItem
+	var previousPages, previousTotal, count int
+	var knownTotal bool
+	for page := 1; ; page++ {
+		path := fmt.Sprintf("/api/v2/ob/clusters/%d/tenants?page=%d&size=%d", ocpClusterID, page, size)
+		var env apiEnvelope[pagedData[TenantItem]]
+		if err := c.doRequest(ctx, http.MethodGet, path, nil, &env); err != nil {
+			return nil, err
+		}
+		if !env.Successful && !env.Success {
+			if env.Error != nil {
+				return nil, fmt.Errorf("OCP error %d: %s", env.Error.Code, env.Error.Message)
+			}
+			return nil, fmt.Errorf("OCP tenant listing did not report success")
+		}
+		if env.Data.Contents == nil && env.Data.Page == nil {
+			return nil, fmt.Errorf("OCP tenant listing did not return a page")
+		}
+		pages := 0
+		if meta := env.Data.Page; meta != nil {
+			pages = max(meta.TotalPages, meta.TotalPage)
+			if meta.TotalElements != nil {
+				if knownTotal && previousTotal != *meta.TotalElements {
+					return nil, fmt.Errorf("OCP tenant count changed during pagination")
+				}
+				previousTotal, knownTotal = *meta.TotalElements, true
+			}
+		}
+		if page > 1 && pages != previousPages {
+			return nil, fmt.Errorf("OCP tenant page count changed during pagination")
+		}
+		previousPages = pages
+		for _, t := range env.Data.Contents {
+			if strings.EqualFold(t.Name, "sys") {
+				continue
+			}
+			t.Mode = strings.ToLower(t.Mode)
+			if t.Mode != "oracle" {
+				t.Mode = "mysql"
+			}
+			out = append(out, t)
+		}
+		count += len(env.Data.Contents)
+		more := page < pages || (pages == 0 && len(env.Data.Contents) == size)
+		if pages == 0 && knownTotal && count < previousTotal {
+			more = true
+		}
+		if !more {
+			if knownTotal && count != previousTotal {
+				return nil, fmt.Errorf("OCP tenant listing returned %d of %d records", count, previousTotal)
+			}
+			return out, nil
+		}
+		if len(env.Data.Contents) == 0 {
+			return nil, fmt.Errorf("OCP tenant listing returned an empty intermediate page")
+		}
+	}
 }
 
 // DiscoverClusters retrieves all OB clusters from OCP and resolves their OBProxy access endpoints.

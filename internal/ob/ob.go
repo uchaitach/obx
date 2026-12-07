@@ -3,6 +3,7 @@ package ob
 import (
 	"context"
 	"database/sql"
+	"errors"
 	"fmt"
 	"net/url"
 	"sort"
@@ -10,12 +11,17 @@ import (
 	"strings"
 	"time"
 
-	_ "github.com/go-sql-driver/mysql"
+	"github.com/go-sql-driver/mysql"
 )
 
 type DiscoveredTenant struct {
-	TenantName string
-	CompatMode string
+	OBTenantID   int64
+	OCPTenantID  int64
+	Status       string
+	InRecycleBin bool
+	Locked       bool
+	TenantName   string
+	CompatMode   string
 }
 
 type DiscoveredUser struct {
@@ -139,30 +145,100 @@ func ListTenantsFromSys(ctx context.Context, sysDB *sql.DB, obMajor int) ([]Disc
 
 // ListTenantsFromSysSession discovers user tenants through a guarded ob.Session on sys.
 func ListTenantsFromSysSession(ctx context.Context, sess Session, obMajor int) ([]DiscoveredTenant, error) {
-	var query string
-	if obMajor >= 4 {
-		query = `SELECT TENANT_NAME, LOWER(COMPATIBILITY_MODE) FROM oceanbase.DBA_OB_TENANTS WHERE TENANT_TYPE = 'USER' AND STATUS = 'NORMAL'`
-	} else {
-		query = `SELECT tenant_name, CASE compatibility_mode WHEN 1 THEN 'oracle' ELSE 'mysql' END FROM oceanbase.__all_tenant WHERE tenant_id > 1000`
-	}
-	res, err := sess.Query(ctx, query)
+	all, err := ListTenantsFromSysAllStates(ctx, sess, obMajor)
 	if err != nil {
 		return nil, err
 	}
-
 	var out []DiscoveredTenant
-	for _, row := range res.Rows {
-		if len(row) < 2 {
+	for _, t := range all {
+		if t.MissingReason() != "" || (obMajor >= 4 && t.Status != "NORMAL") {
 			continue
 		}
-		dt := DiscoveredTenant{
-			TenantName: row[0].String(),
-			CompatMode: row[1].String(),
+		out = append(out, t)
+	}
+	return out, nil
+}
+
+func (t DiscoveredTenant) ReportStatus() string {
+	if t.Locked && (t.Status == "" || t.Status == "NORMAL") {
+		return "LOCKED"
+	}
+	return t.Status
+}
+
+func (t DiscoveredTenant) MissingReason() string {
+	switch NormalizeTenantStatus(t.Status) {
+	case "RECYCLEBIN", "RECYCLE_BIN", "IN_RECYCLEBIN":
+		return "recyclebin"
+	}
+	if t.InRecycleBin {
+		return "recyclebin"
+	}
+	switch NormalizeTenantStatus(t.Status) {
+	case "DROPPING", "DELETING":
+		return "dropping"
+	}
+	return ""
+}
+
+func NormalizeTenantStatus(status string) string {
+	return strings.TrimPrefix(strings.ToUpper(strings.TrimSpace(status)), "TENANT_STATUS_")
+}
+
+func ListTenantsFromSysAllStates(ctx context.Context, sess Session, obMajor int) ([]DiscoveredTenant, error) {
+	const legacy = `SELECT tenant_id, tenant_name, CASE compatibility_mode WHEN 1 THEN 'oracle' ELSE 'mysql' END, status, 'NO' FROM oceanbase.__all_tenant WHERE tenant_id > 1000`
+	const query = `SELECT TENANT_ID, TENANT_NAME, LOWER(COMPATIBILITY_MODE), STATUS, %s FROM oceanbase.DBA_OB_TENANTS WHERE TENANT_TYPE = 'USER'`
+	statement := legacy
+	readRecycleBin := obMajor < 4
+	if obMajor >= 4 {
+		statement = fmt.Sprintf(query, "IN_RECYCLEBIN")
+	}
+	res, err := sess.Query(ctx, statement)
+	var myErr *mysql.MySQLError
+	// Some OB 4.x views omit IN_RECYCLEBIN; query the recycle bin separately.
+	if obMajor >= 4 && errors.As(err, &myErr) && myErr.Number == 1054 && strings.Contains(strings.ToUpper(myErr.Message), "IN_RECYCLEBIN") {
+		res, err = sess.Query(ctx, fmt.Sprintf(query, "'NO'"))
+		readRecycleBin = true
+	}
+	if err != nil {
+		return nil, err
+	}
+	inRecycleBin := make(map[string]bool)
+	if readRecycleBin && len(res.Rows) > 0 {
+		recycle, err := sess.Query(ctx, "SHOW RECYCLEBIN")
+		if err != nil {
+			return nil, fmt.Errorf("list tenant recycle bin: %w", err)
 		}
-		if dt.CompatMode != "oracle" {
-			dt.CompatMode = "mysql"
+		for _, row := range recycle.Rows {
+			if len(row) < 3 {
+				return nil, fmt.Errorf("unexpected SHOW RECYCLEBIN result")
+			}
+			if strings.EqualFold(row[2].String(), "TENANT") {
+				inRecycleBin[row[0].String()] = true
+			}
 		}
-		out = append(out, dt)
+	}
+	out := make([]DiscoveredTenant, 0, len(res.Rows))
+	for _, row := range res.Rows {
+		if len(row) != 5 {
+			return nil, fmt.Errorf("unexpected tenant metadata: expected 5 columns, got %d", len(row))
+		}
+		id, err := strconv.ParseInt(row[0].String(), 10, 64)
+		name := row[1].String()
+		if err != nil || id <= 0 || strings.TrimSpace(name) == "" {
+			return nil, fmt.Errorf("invalid tenant identity returned by sys")
+		}
+		if strings.EqualFold(name, "sys") {
+			continue
+		}
+		t := DiscoveredTenant{
+			OBTenantID: id, TenantName: name, CompatMode: strings.ToLower(row[2].String()),
+			Status: NormalizeTenantStatus(row[3].String()), InRecycleBin: strings.EqualFold(row[4].String(), "YES") || inRecycleBin[name],
+		}
+		if t.CompatMode != "oracle" {
+			t.CompatMode = "mysql"
+		}
+		out = append(out, t)
 	}
 	return out, nil
 }

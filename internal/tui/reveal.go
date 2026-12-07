@@ -72,20 +72,22 @@ func (m RevealModel) View() string {
 		pwdDisplay = m.resp.Password
 	}
 
+	connection := fmt.Sprintf("  接入地址  : %s:%d\n  连接命令  : %s\n", m.resp.OBProxyHost, m.resp.OBProxyPort, m.resp.ConnectStr)
+	if m.resp.ConnectStr == "" {
+		connection = "  台账状态  : 已失效\n"
+	}
 	body := fmt.Sprintf(
 		"%s\n\n"+
 			"  集群/租户 : %s / %s (%s)\n"+
-			"  接入地址  : %s:%d\n"+
 			"  账号名称  : %s [%s]\n"+
 			"  明文密码  : %s\n"+
-			"  连接命令  : %s\n\n"+
+			"%s\n"+
 			"  ⏳ 将在 %d 秒后自动清屏销毁 · 按 [m] 切换掩码 · 按任意其他键立即关闭",
 		title,
 		m.resp.ClusterName, m.resp.TenantName, m.resp.CompatMode,
-		m.resp.OBProxyHost, m.resp.OBProxyPort,
 		m.resp.Username, m.resp.RoleType,
 		lipgloss.NewStyle().Bold(true).Foreground(lipgloss.Color("226")).Render(pwdDisplay),
-		m.resp.ConnectStr,
+		connection,
 		m.remaining,
 	)
 	return "\n" + box.Render(body) + "\n"

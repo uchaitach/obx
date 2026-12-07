@@ -21,6 +21,7 @@ func (s *SimState) NewHTTPHandler() http.Handler {
 		writeJSONResp(w, http.StatusOK, map[string]string{"status": "ok"})
 	})
 	mux.HandleFunc("/_sim/add-tenant", s.handleSimAddTenant)
+	mux.HandleFunc("/_sim/change-tenant", s.handleSimChangeTenant)
 	mux.HandleFunc("/_sim/add-user", s.handleSimAddUser)
 	mux.HandleFunc("/_sim/inject-param-fail", s.handleSimInjectParamFail)
 	mux.HandleFunc("/_sim/reset-locks", func(w http.ResponseWriter, r *http.Request) {
@@ -356,24 +357,41 @@ func (s *SimState) handleOCPClusterSubroute(w http.ResponseWriter, r *http.Reque
 	}
 	sort.Strings(names)
 
-	var contents []map[string]any
+	const maxPageSize = 5 // Force multi-page inventory in the lab.
+	page, _ := strconv.Atoi(r.URL.Query().Get("page"))
+	page = max(page, 1)
+	size, _ := strconv.Atoi(r.URL.Query().Get("size"))
+	if size <= 0 || size > maxPageSize {
+		size = maxPageSize
+	}
+	total := len(names)
+	pages := (total + size - 1) / size
+	if page > pages {
+		names = nil
+	} else {
+		start := (page - 1) * size
+		names = names[start:min(start+size, total)]
+	}
+	contents := make([]map[string]any, 0, len(names))
 	for _, tn := range names {
 		t := target.Tenants[tn]
 		contents = append(contents, map[string]any{
-			"id":          t.ID,
-			"name":        t.TenantName,
-			"clusterId":   target.OCPClusterID,
-			"clusterName": target.ClusterName,
-			"mode":        strings.ToUpper(t.CompatMode),
-			"status":      "NORMAL",
-			"primaryZone": t.PrimaryZone,
-			"obVersion":   target.OBVersion,
+			"id":           t.ID,
+			"obTenantId":   t.OBTenantID,
+			"inRecyclebin": t.InRecycleBin,
+			"name":         t.TenantName,
+			"clusterId":    target.OCPClusterID,
+			"clusterName":  target.ClusterName,
+			"mode":         strings.ToUpper(t.CompatMode),
+			"status":       t.Status,
+			"primaryZone":  t.PrimaryZone,
+			"obVersion":    target.OBVersion,
 		})
 	}
 	writeJSONResp(w, http.StatusOK, map[string]any{
 		"successful": true,
 		"status":     200,
-		"data":       map[string]any{"contents": contents},
+		"data":       map[string]any{"contents": contents, "page": map[string]int{"totalPages": pages, "totalElements": total, "number": page}},
 	})
 }
 
@@ -528,6 +546,55 @@ func (s *SimState) handleSimAddTenant(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	writeJSONResp(w, http.StatusOK, map[string]string{"status": "added", "tenant": fmt.Sprintf("%s/%s", req.ClusterName, req.TenantName)})
+}
+
+func (s *SimState) handleSimChangeTenant(w http.ResponseWriter, r *http.Request) {
+	if r.Method != http.MethodPost {
+		w.WriteHeader(http.StatusMethodNotAllowed)
+		return
+	}
+	var req struct {
+		Cluster string `json:"cluster_name"`
+		Tenant  string `json:"tenant_name"`
+		NewName string `json:"new_name"`
+		Status  string `json:"status"`
+		Recycle *bool  `json:"in_recyclebin"`
+		Delete  bool   `json:"delete"`
+	}
+	if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
+		writeJSONResp(w, http.StatusBadRequest, map[string]string{"error": err.Error()})
+		return
+	}
+	if req.Tenant == "" || strings.EqualFold(req.Tenant, "sys") || strings.EqualFold(req.NewName, "sys") {
+		writeJSONResp(w, http.StatusBadRequest, map[string]string{"error": "business tenant required"})
+		return
+	}
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	cluster := s.Clusters[req.Cluster]
+	if cluster == nil || cluster.Tenants[req.Tenant] == nil {
+		writeJSONResp(w, http.StatusNotFound, map[string]string{"error": "tenant not found"})
+		return
+	}
+	if req.NewName != "" && req.NewName != req.Tenant && cluster.Tenants[req.NewName] != nil {
+		writeJSONResp(w, http.StatusConflict, map[string]string{"error": "target tenant name already exists"})
+		return
+	}
+	t := *cluster.Tenants[req.Tenant]
+	delete(cluster.Tenants, req.Tenant)
+	if !req.Delete {
+		if req.NewName != "" {
+			t.TenantName = req.NewName
+		}
+		if req.Status != "" {
+			t.Status = strings.ToUpper(req.Status)
+		}
+		if req.Recycle != nil {
+			t.InRecycleBin = *req.Recycle
+		}
+		cluster.Tenants[t.TenantName] = &t
+	}
+	writeJSONResp(w, http.StatusOK, map[string]any{"obTenantId": t.OBTenantID, "id": t.ID})
 }
 
 func (s *SimState) handleSimAddUser(w http.ResponseWriter, r *http.Request) {

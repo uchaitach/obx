@@ -82,7 +82,7 @@ func (s *Server) handleTransferInspectDatabases(w http.ResponseWriter, r *http.R
 		Password:    pwd,
 	}, req.IncludeFiltered)
 	if err != nil {
-		writeError(w, http.StatusBadRequest, fmt.Sprintf("查询数据库列表失败: %v", err))
+		writeError(w, http.StatusBadRequest, ob.WithTenantReconcileHint(fmt.Sprintf("查询数据库列表失败: %v", err)))
 		return
 	}
 	writeJSON(w, http.StatusOK, protocol.InspectDatabasesResp{
@@ -132,7 +132,7 @@ func (s *Server) handleTransferInspectObjects(w http.ResponseWriter, r *http.Req
 		Database:    req.Database,
 	}, req.Database, req.ObjectTypes)
 	if err != nil {
-		writeError(w, http.StatusBadRequest, fmt.Sprintf("查询对象列表失败: %v", err))
+		writeError(w, http.StatusBadRequest, ob.WithTenantReconcileHint(fmt.Sprintf("查询对象列表失败: %v", err)))
 		return
 	}
 	writeJSON(w, http.StatusOK, protocol.InspectObjectsResp{
@@ -179,7 +179,7 @@ func (s *Server) handleTransferValidateObjects(w http.ResponseWriter, r *http.Re
 		Database:    req.Database,
 	}, req.Database, req.ObjectType, req.ObjectNames)
 	if err != nil {
-		writeError(w, http.StatusBadRequest, fmt.Sprintf("校验对象失败: %v", err))
+		writeError(w, http.StatusBadRequest, ob.WithTenantReconcileHint(fmt.Sprintf("校验对象失败: %v", err)))
 		return
 	}
 	writeJSON(w, http.StatusOK, resp)
@@ -328,7 +328,7 @@ func (s *Server) handleTransferDump(w http.ResponseWriter, r *http.Request) {
 	taskID := ""
 	if err != nil {
 		res = "failed"
-		errMsg = err.Error()
+		errMsg = ob.WithTenantReconcileHint(err.Error())
 	} else {
 		taskID = task.ID
 		if t.ID > 0 {
@@ -347,7 +347,7 @@ func (s *Server) handleTransferDump(w http.ResponseWriter, r *http.Request) {
 		if strings.HasPrefix(err.Error(), "FORBIDDEN:") {
 			status = http.StatusForbidden
 		}
-		writeError(w, status, err.Error())
+		writeError(w, status, errMsg)
 		return
 	}
 	writeJSON(w, http.StatusOK, task)
@@ -410,7 +410,7 @@ func (s *Server) handleTransferLoad(w http.ResponseWriter, r *http.Request) {
 	taskID := ""
 	if err != nil {
 		res = "failed"
-		errMsg = err.Error()
+		errMsg = ob.WithTenantReconcileHint(err.Error())
 	} else {
 		taskID = task.ID
 		if t.ID > 0 {
@@ -429,7 +429,7 @@ func (s *Server) handleTransferLoad(w http.ResponseWriter, r *http.Request) {
 		if strings.HasPrefix(err.Error(), "FORBIDDEN:") {
 			status = http.StatusForbidden
 		}
-		writeError(w, status, err.Error())
+		writeError(w, status, errMsg)
 		return
 	}
 	writeJSON(w, http.StatusOK, task)

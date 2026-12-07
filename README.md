@@ -143,7 +143,7 @@ obx upgrade --from /path/to/unpacked-dir
 
 | 命令 | 说明 | 允许角色 |
 | :--- | :--- | :--- |
-| `obx tenant [list \| create \| resume \| close-job \| delete \| set-workload]` | 租户列表查看、OCP 标准化建租户、断点续跑、关单、负载设置与本地下线 | 列表全角色；变更仅 `admin` |
+| `obx tenant [list \| reconcile \| create \| resume \| close-job \| delete \| set-workload]` | 租户列表查看（含失效筛选）、删除/改名一致性对账与清理、OCP 标准化建租户、断点续跑、关单、负载设置与本地下线 | 默认列表全角色；失效视图、对账及变更仅 `admin` |
 | `obx onboard [pool \| rescan \| coverage \| run \| add-account \| scan \| apply]` | 三层零文件老租户发现、5 类运维候选池管理与渐进纳管 | `admin` |
 | `obx filter [list \| add \| enable \| disable \| delete \| reset \| role \| reconcile]` | 在线管理全局过滤、角色识别规则与存量台账重算 | `admin` |
 | `obx baseline [list \| diff \| import \| export \| template \| delete]` | 集群/租户基线管理、Excel/CSV/SQL 导入导出与漂移巡检修复 | `admin` |

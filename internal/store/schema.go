@@ -45,20 +45,7 @@ CREATE TABLE IF NOT EXISTS clusters (
     updated_at          DATETIME NOT NULL DEFAULT CURRENT_TIMESTAMP
 );
 
-CREATE TABLE IF NOT EXISTS tenants (
-    id              INTEGER PRIMARY KEY AUTOINCREMENT,
-    cluster_id      INTEGER NOT NULL REFERENCES clusters(id) ON DELETE CASCADE,
-    tenant_name     TEXT NOT NULL,
-    compat_mode     TEXT NOT NULL CHECK (compat_mode IN ('mysql', 'oracle')),
-    workload_type   TEXT NOT NULL DEFAULT '',
-    alias           TEXT NOT NULL DEFAULT '',
-    tags            TEXT NOT NULL DEFAULT '',
-    status          TEXT NOT NULL DEFAULT 'active' CHECK (status IN ('active', 'disabled')),
-    onboard_source  TEXT NOT NULL CHECK (onboard_source IN ('provisioned', 'onboarded')),
-    created_at      DATETIME NOT NULL DEFAULT CURRENT_TIMESTAMP,
-    updated_at      DATETIME NOT NULL DEFAULT CURRENT_TIMESTAMP,
-    UNIQUE(cluster_id, tenant_name)
-);
+CREATE TABLE IF NOT EXISTS tenants ` + tenantsTableColumns + `
 
 CREATE TABLE IF NOT EXISTS tenant_accounts (
     id                  INTEGER PRIMARY KEY AUTOINCREMENT,
@@ -252,3 +239,21 @@ CREATE TABLE IF NOT EXISTS auth_circuit_breakers (
     PRIMARY KEY (cluster_name, tenant_name, username)
 );
 `
+
+const tenantsTableColumns = `(
+    id              INTEGER PRIMARY KEY AUTOINCREMENT,
+    cluster_id      INTEGER NOT NULL REFERENCES clusters(id) ON DELETE CASCADE,
+    tenant_name     TEXT NOT NULL,
+    ob_tenant_id    INTEGER NOT NULL DEFAULT 0,
+    ocp_tenant_id   INTEGER NOT NULL DEFAULT 0,
+    compat_mode     TEXT NOT NULL CHECK (compat_mode IN ('mysql', 'oracle')),
+    workload_type   TEXT NOT NULL DEFAULT '',
+    alias           TEXT NOT NULL DEFAULT '',
+    tags            TEXT NOT NULL DEFAULT '',
+    status          TEXT NOT NULL DEFAULT 'active' CHECK (status IN ('active', 'disabled', 'missing')),
+    missing_at      DATETIME,
+    missing_reason  TEXT NOT NULL DEFAULT '',
+    onboard_source  TEXT NOT NULL CHECK (onboard_source IN ('provisioned', 'onboarded')),
+    created_at      DATETIME NOT NULL DEFAULT CURRENT_TIMESTAMP,
+    updated_at      DATETIME NOT NULL DEFAULT CURRENT_TIMESTAMP
+);`

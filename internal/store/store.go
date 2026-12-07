@@ -17,17 +17,17 @@ import (
 )
 
 const (
-	MetaKeyRevealPassphraseHash            = "vault_reveal_passphrase_hash"
-	MetaKeyVaultPolicyOverride             = "vault_guard_policy_override"
+	MetaKeyRevealPassphraseHash             = "vault_reveal_passphrase_hash"
+	MetaKeyVaultPolicyOverride              = "vault_guard_policy_override"
 	MetaKeyConfigMigrationRuntimePoliciesV1 = "config_migration_runtime_policies_v1"
-	metaKeyMigrationProvisionAbandonedV1 = "schema_migration_provision_jobs_abandoned_v1"
-	metaKeyMigrationBaselineModelV2      = "schema_migration_baseline_model_v2"
-	metaKeyMigrationOCPAdminCredsV1      = "schema_migration_ocp_admin_creds_v1"
-	metaKeyMigrationProbePoolsV2         = "schema_migration_probe_pools_v2"
-	metaKeyMigrationSecretPresetsRoleKeyV1 = "schema_migration_secret_presets_role_key_v1"
-	metaKeyMigrationOracleSQLAuditV1       = "schema_migration_oracle_sql_audit_v1"
-	metaKeySeedRoleTemplatesV1             = "seed_role_templates_v1"
-	metaKeySeedBaselinesV1                 = "seed_baseline_profiles_v1"
+	metaKeyMigrationProvisionAbandonedV1    = "schema_migration_provision_jobs_abandoned_v1"
+	metaKeyMigrationBaselineModelV2         = "schema_migration_baseline_model_v2"
+	metaKeyMigrationOCPAdminCredsV1         = "schema_migration_ocp_admin_creds_v1"
+	metaKeyMigrationProbePoolsV2            = "schema_migration_probe_pools_v2"
+	metaKeyMigrationSecretPresetsRoleKeyV1  = "schema_migration_secret_presets_role_key_v1"
+	metaKeyMigrationOracleSQLAuditV1        = "schema_migration_oracle_sql_audit_v1"
+	metaKeySeedRoleTemplatesV1              = "seed_role_templates_v1"
+	metaKeySeedBaselinesV1                  = "seed_baseline_profiles_v1"
 )
 
 type Store struct {
@@ -104,6 +104,9 @@ func migrateSchema(db *sql.DB) error {
 		if _, err := db.Exec(`ALTER TABLE tenants ADD COLUMN workload_type TEXT NOT NULL DEFAULT ''`); err != nil {
 			return fmt.Errorf("add column tenants.workload_type: %w", err)
 		}
+	}
+	if err := migrateTenantsReconcile(db); err != nil {
+		return err
 	}
 	if err := migrateProvisionJobsAbandonedStage(db); err != nil {
 		return err
@@ -1084,8 +1087,8 @@ func (s *Store) ListClusters() ([]protocol.ClusterInfo, error) {
 }
 
 var (
-	ErrNotFound            = errors.New("not found")
-	ErrClusterHasTenants   = errors.New("cluster has managed tenants")
+	ErrNotFound          = errors.New("not found")
+	ErrClusterHasTenants = errors.New("cluster has managed tenants")
 )
 
 // DeleteCluster removes a cluster from the local SQLite registry (never touches remote OB/OCP).
@@ -1149,7 +1152,7 @@ func (s *Store) DeleteTenant(clusterName, tenantName string) (deletedAccounts, d
 	err = tx.QueryRow(`
 		SELECT t.id FROM tenants t
 		JOIN clusters c ON t.cluster_id = c.id
-		WHERE c.cluster_name = ? AND t.tenant_name = ?
+		WHERE c.cluster_name = ? AND t.tenant_name = ? AND t.status != 'missing'
 	`, clusterName, tenantName).Scan(&tenantID)
 	if errors.Is(err, sql.ErrNoRows) {
 		return 0, 0, fmt.Errorf("tenant %s/%s %w", clusterName, tenantName, ErrNotFound)
@@ -1158,18 +1161,8 @@ func (s *Store) DeleteTenant(clusterName, tenantName string) (deletedAccounts, d
 		return 0, 0, err
 	}
 
-	if err := tx.QueryRow(`SELECT COUNT(*) FROM tenant_accounts WHERE tenant_id = ?`, tenantID).Scan(&deletedAccounts); err != nil {
-		return 0, 0, err
-	}
-	resTasks, err := tx.Exec(`DELETE FROM transfer_tasks WHERE tenant_id = ?`, tenantID)
+	deletedAccounts, deletedTasks, err = deleteTenantTx(tx, tenantID, clusterName, tenantName, false)
 	if err != nil {
-		return 0, 0, err
-	}
-	if n, _ := resTasks.RowsAffected(); n > 0 {
-		deletedTasks = int(n)
-	}
-
-	if _, err := tx.Exec(`DELETE FROM tenants WHERE id = ?`, tenantID); err != nil {
 		return 0, 0, err
 	}
 	if err := tx.Commit(); err != nil {
@@ -1179,6 +1172,10 @@ func (s *Store) DeleteTenant(clusterName, tenantName string) (deletedAccounts, d
 }
 
 type TenantRecord struct {
+	OBTenantID    int64
+	OCPTenantID   int64
+	MissingAt     *time.Time
+	MissingReason string
 	ID            int64
 	ClusterID     int64
 	ClusterName   string
@@ -1192,29 +1189,69 @@ type TenantRecord struct {
 }
 
 func (s *Store) UpsertTenant(t TenantRecord) (int64, error) {
+	return s.writeTenant(t, false)
+}
+
+func (s *Store) CreateTenant(t TenantRecord) (int64, error) {
+	return s.writeTenant(t, true)
+}
+
+func (s *Store) writeTenant(t TenantRecord, insertOnly bool) (int64, error) {
 	if t.Status == "" {
 		t.Status = "active"
 	}
 	if t.OnboardSource == "" {
 		t.OnboardSource = "onboarded"
 	}
-	_, err := s.db.Exec(`
-		INSERT INTO tenants (cluster_id, tenant_name, compat_mode, workload_type, alias, tags, status, onboard_source, updated_at)
-		VALUES (?, ?, ?, ?, ?, ?, ?, ?, CURRENT_TIMESTAMP)
-		ON CONFLICT(cluster_id, tenant_name) DO UPDATE SET
+	if t.Status == "missing" || t.OBTenantID < 0 || t.OCPTenantID < 0 {
+		return 0, fmt.Errorf("invalid tenant upsert status or identity")
+	}
+	tx, err := s.db.Begin()
+	if err != nil {
+		return 0, err
+	}
+	defer tx.Rollback()
+	if t.OBTenantID > 0 || t.OCPTenantID > 0 {
+		var conflict bool
+		err = tx.QueryRow(`
+			SELECT EXISTS (SELECT 1 FROM tenants WHERE cluster_id = ?
+				AND ((ob_tenant_id > 0 AND ob_tenant_id = ?)
+				     OR (ocp_tenant_id > 0 AND ocp_tenant_id = ? AND (ob_tenant_id = 0 OR ? = 0)))
+				AND (tenant_name != ? OR status = 'missing'))
+		`, t.ClusterID, t.OBTenantID, t.OCPTenantID, t.OBTenantID, t.TenantName).Scan(&conflict)
+		if err != nil {
+			return 0, err
+		}
+		if conflict {
+			return 0, fmt.Errorf("tenant identity already registered; run obx tenant reconcile")
+		}
+	}
+	var id int64
+	err = tx.QueryRow(`
+		INSERT INTO tenants (cluster_id, tenant_name, ob_tenant_id, ocp_tenant_id, compat_mode, workload_type, alias, tags, status, onboard_source, updated_at)
+		VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, CURRENT_TIMESTAMP)
+		ON CONFLICT(cluster_id, tenant_name) WHERE status != 'missing' DO UPDATE SET
+			ob_tenant_id = CASE WHEN excluded.ob_tenant_id > 0 THEN excluded.ob_tenant_id ELSE tenants.ob_tenant_id END,
+			ocp_tenant_id = CASE WHEN excluded.ocp_tenant_id > 0 THEN excluded.ocp_tenant_id ELSE tenants.ocp_tenant_id END,
 			compat_mode = excluded.compat_mode,
 			workload_type = CASE WHEN excluded.workload_type != '' THEN excluded.workload_type ELSE tenants.workload_type END,
 			alias = CASE WHEN excluded.alias != '' THEN excluded.alias ELSE tenants.alias END,
 			tags = CASE WHEN excluded.tags != '' THEN excluded.tags ELSE tenants.tags END,
 			status = excluded.status,
 			updated_at = CURRENT_TIMESTAMP
-	`, t.ClusterID, t.TenantName, strings.ToLower(t.CompatMode), strings.ToLower(strings.TrimSpace(t.WorkloadType)), t.Alias, t.Tags, t.Status, t.OnboardSource)
+		WHERE NOT ? AND (tenants.ob_tenant_id = 0 OR excluded.ob_tenant_id = 0 OR tenants.ob_tenant_id = excluded.ob_tenant_id)
+		  AND ((tenants.ob_tenant_id > 0 AND excluded.ob_tenant_id > 0)
+		       OR tenants.ocp_tenant_id = 0 OR excluded.ocp_tenant_id = 0 OR tenants.ocp_tenant_id = excluded.ocp_tenant_id)
+		RETURNING id
+	`, t.ClusterID, t.TenantName, t.OBTenantID, t.OCPTenantID, strings.ToLower(t.CompatMode),
+		strings.ToLower(strings.TrimSpace(t.WorkloadType)), t.Alias, t.Tags, t.Status, t.OnboardSource, insertOnly).Scan(&id)
+	if errors.Is(err, sql.ErrNoRows) {
+		return 0, fmt.Errorf("tenant name is already registered; run obx tenant reconcile")
+	}
 	if err != nil {
 		return 0, err
 	}
-	var id int64
-	err = s.db.QueryRow(`SELECT id FROM tenants WHERE cluster_id = ? AND tenant_name = ?`, t.ClusterID, t.TenantName).Scan(&id)
-	return id, err
+	return id, tx.Commit()
 }
 
 func (s *Store) UpdateTenantWorkloadType(clusterName, tenantName, workloadType string) error {
@@ -1224,7 +1261,7 @@ func (s *Store) UpdateTenantWorkloadType(clusterName, tenantName, workloadType s
 	}
 	res, err := s.db.Exec(`
 		UPDATE tenants SET workload_type = ?, updated_at = CURRENT_TIMESTAMP
-		WHERE tenant_name = ? AND cluster_id = (SELECT id FROM clusters WHERE cluster_name = ?)
+		WHERE tenant_name = ? AND status != 'missing' AND cluster_id = (SELECT id FROM clusters WHERE cluster_name = ?)
 	`, wl, tenantName, clusterName)
 	if err != nil {
 		return err
@@ -1237,17 +1274,26 @@ func (s *Store) UpdateTenantWorkloadType(clusterName, tenantName, workloadType s
 }
 
 func (s *Store) GetTenantByKey(clusterName, tenantName string) (*TenantRecord, *ClusterRecord, error) {
+	return s.getTenant(`c.cluster_name = ? AND t.tenant_name = ? AND t.status != 'missing'`, clusterName, tenantName)
+}
+
+func (s *Store) GetTenantByID(tenantID int64) (*TenantRecord, *ClusterRecord, error) {
+	return s.getTenant(`t.id = ?`, tenantID)
+}
+
+func (s *Store) getTenant(where string, args ...any) (*TenantRecord, *ClusterRecord, error) {
 	var t TenantRecord
 	var c ClusterRecord
 	err := s.db.QueryRow(`
 		SELECT t.id, t.cluster_id, c.cluster_name, t.tenant_name, t.compat_mode, t.workload_type, t.alias, t.tags, t.status, t.onboard_source,
+		       t.ob_tenant_id, t.ocp_tenant_id, t.missing_at, t.missing_reason,
 		       c.id, c.cluster_name, c.source_type, c.ob_version, c.obproxy_host, c.obproxy_port, c.sys_user, c.sys_pwd_ciphertext, c.sys_pwd_nonce,
 		       c.sys_ro_user, c.sys_ro_pwd_ciphertext, c.sys_ro_pwd_nonce, c.bound_tool_version
 		FROM tenants t
 		JOIN clusters c ON t.cluster_id = c.id
-		WHERE c.cluster_name = ? AND t.tenant_name = ?
-	`, clusterName, tenantName).Scan(
+		WHERE `+where, args...).Scan(
 		&t.ID, &t.ClusterID, &t.ClusterName, &t.TenantName, &t.CompatMode, &t.WorkloadType, &t.Alias, &t.Tags, &t.Status, &t.OnboardSource,
+		&t.OBTenantID, &t.OCPTenantID, &t.MissingAt, &t.MissingReason,
 		&c.ID, &c.ClusterName, &c.SourceType, &c.OBVersion, &c.OBProxyHost, &c.OBProxyPort, &c.SysUser, &c.SysPwdCiphertext, &c.SysPwdNonce,
 		&c.SysROUser, &c.SysROPwdCiphertext, &c.SysROPwdNonce, &c.BoundToolVersion,
 	)
@@ -1261,15 +1307,16 @@ func (s *Store) GetTenantByKey(clusterName, tenantName string) (*TenantRecord, *
 }
 
 type AccountRecord struct {
-	ID               int64
-	TenantID         int64
-	RoleType         string
-	Username         string
-	IsDefault        bool
-	CredentialStatus string
-	PwdCiphertext    []byte
-	PwdNonce         []byte
-	LastVerifiedAt   *time.Time
+	ExpectedTenantName string // Name used to bind credential AAD on writes.
+	ID                 int64
+	TenantID           int64
+	RoleType           string
+	Username           string
+	IsDefault          bool
+	CredentialStatus   string
+	PwdCiphertext      []byte
+	PwdNonce           []byte
+	LastVerifiedAt     *time.Time
 }
 
 func (s *Store) UpsertTenantAccount(a AccountRecord) (int64, error) {
@@ -1278,6 +1325,15 @@ func (s *Store) UpsertTenantAccount(a AccountRecord) (int64, error) {
 		return 0, err
 	}
 	defer tx.Rollback()
+
+	var tenantName, tenantStatus string
+	err = tx.QueryRow(`SELECT tenant_name, status FROM tenants WHERE id = ?`, a.TenantID).Scan(&tenantName, &tenantStatus)
+	if errors.Is(err, sql.ErrNoRows) || tenantStatus == "missing" || (a.ExpectedTenantName != "" && tenantName != a.ExpectedTenantName) {
+		return 0, ErrTenantReconcileStale
+	}
+	if err != nil {
+		return 0, err
+	}
 
 	if a.CredentialStatus == "" {
 		if len(a.PwdCiphertext) > 0 {
@@ -1400,15 +1456,26 @@ func normalizeRoleShortcut(in string) string {
 }
 
 func (s *Store) ListTenantsWithAccounts(osUID uint32) ([]protocol.TenantSummary, error) {
-	rows, err := s.db.Query(`
+	return s.ListTenantsWithStatus(osUID, "")
+}
+
+func (s *Store) ListTenantsWithStatus(osUID uint32, status string) ([]protocol.TenantSummary, error) {
+	tx, err := s.db.Begin()
+	if err != nil {
+		return nil, err
+	}
+	defer tx.Rollback()
+	rows, err := tx.Query(`
 		SELECT t.id, t.cluster_id, c.cluster_name, t.tenant_name, c.ob_version, t.compat_mode, t.workload_type,
-		       t.alias, t.tags, t.status, t.onboard_source,
+		       t.alias, t.tags, t.status, t.onboard_source, t.ob_tenant_id, t.ocp_tenant_id, t.missing_at, t.missing_reason,
 		       COALESCE(u.use_count, 0), u.last_used
 		FROM tenants t
 		JOIN clusters c ON t.cluster_id = c.id
 		LEFT JOIN usage_history u ON u.tenant_id = t.id AND u.os_uid = ?
-		ORDER BY c.cluster_name, t.tenant_name
-	`, osUID)
+		WHERE CASE ? WHEN 'all' THEN true WHEN 'missing' THEN t.status = 'missing'
+		             WHEN 'active' THEN t.status = 'active' ELSE t.status != 'missing' END
+		ORDER BY c.cluster_name, t.tenant_name, t.id
+	`, osUID, status)
 	if err != nil {
 		return nil, err
 	}
@@ -1421,7 +1488,8 @@ func (s *Store) ListTenantsWithAccounts(osUID uint32) ([]protocol.TenantSummary,
 		var lastUsed sql.NullTime
 		if err := rows.Scan(
 			&ts.ID, &ts.ClusterID, &ts.ClusterName, &ts.TenantName, &ts.OBVersion, &ts.CompatMode, &ts.WorkloadType,
-			&ts.Alias, &ts.Tags, &ts.Status, &ts.OnboardSource, &ts.UseCount, &lastUsed,
+			&ts.Alias, &ts.Tags, &ts.Status, &ts.OnboardSource, &ts.OBTenantID, &ts.OCPTenantID, &ts.MissingAt, &ts.MissingReason,
+			&ts.UseCount, &lastUsed,
 		); err != nil {
 			return nil, err
 		}
@@ -1436,7 +1504,7 @@ func (s *Store) ListTenantsWithAccounts(osUID uint32) ([]protocol.TenantSummary,
 		return nil, err
 	}
 
-	accRows, err := s.db.Query(`
+	accRows, err := tx.Query(`
 		SELECT id, tenant_id, role_type, username, is_default, credential_status, last_verified_at
 		FROM tenant_accounts
 		ORDER BY tenant_id, role_type, is_default DESC, username
@@ -2172,7 +2240,7 @@ func (s *Store) GetTenantAccount(clusterName, tenantName, username string) (*Acc
 		FROM tenant_accounts a
 		JOIN tenants t ON a.tenant_id = t.id
 		JOIN clusters c ON t.cluster_id = c.id
-		WHERE c.cluster_name = ? AND t.tenant_name = ? AND a.username = ?
+		WHERE c.cluster_name = ? AND t.tenant_name = ? AND t.status != 'missing' AND a.username = ?
 	`, clusterName, tenantName, username).Scan(
 		&r.ID, &r.TenantID, &r.RoleType, &r.Username, &isDef, &r.CredentialStatus,
 		&r.PwdCiphertext, &r.PwdNonce, &lv,

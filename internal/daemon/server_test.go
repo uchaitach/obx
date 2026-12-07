@@ -121,7 +121,7 @@ func TestDaemonRBACSecretRevealAndKeyRotate(t *testing.T) {
 	if err != nil {
 		t.Fatalf("SessionProfile: %v", err)
 	}
-	if prof.Role != auth.RoleAdmin || len(prof.Menus) != 9 || !prof.RequireRevealPassword {
+	if prof.Role != auth.RoleAdmin || len(prof.Menus) != 10 || prof.Menus[6].ID != "assets" || !prof.RequireRevealPassword {
 		t.Fatalf("unexpected profile: %+v", prof)
 	}
 

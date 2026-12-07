@@ -24,12 +24,14 @@ type Plan struct {
 }
 
 type PlanTenant struct {
-	TenantName string        `yaml:"tenant_name"`
-	CompatMode string        `yaml:"compat_mode"`
-	Alias      string        `yaml:"alias,omitempty"`
-	Tags       string        `yaml:"tags,omitempty"`
-	Action     string        `yaml:"action"` // onboard | skip
-	Accounts   []PlanAccount `yaml:"accounts"`
+	OBTenantID  int64         `yaml:"ob_tenant_id,omitempty"`
+	OCPTenantID int64         `yaml:"ocp_tenant_id,omitempty"`
+	TenantName  string        `yaml:"tenant_name"`
+	CompatMode  string        `yaml:"compat_mode"`
+	Alias       string        `yaml:"alias,omitempty"`
+	Tags        string        `yaml:"tags,omitempty"`
+	Action      string        `yaml:"action"` // onboard | skip
+	Accounts    []PlanAccount `yaml:"accounts"`
 }
 
 type PlanAccount struct {
@@ -127,6 +129,25 @@ func inspectTenantWithAdmin(ctx context.Context, prober Prober, c store.ClusterR
 
 // DiscoverClusterTenants discovers live user tenants for a cluster (OCP API first, sys SQL fallback).
 func DiscoverClusterTenants(ctx context.Context, st *store.Store, v *vault.Vault, clusterName string) ([]ob.DiscoveredTenant, string, *store.ClusterRecord, error) {
+	all, source, cluster, err := DiscoverClusterTenantsAllStates(ctx, st, v, clusterName)
+	if err != nil {
+		return nil, "", nil, err
+	}
+	return eligibleForOnboard(all, source, cluster), source, cluster, nil
+}
+
+func eligibleForOnboard(all []ob.DiscoveredTenant, source string, cluster *store.ClusterRecord) []ob.DiscoveredTenant {
+	var out []ob.DiscoveredTenant
+	for _, t := range all {
+		if t.MissingReason() == "" && (t.Status == "" || t.Status == "NORMAL" ||
+			(source == "sys" && ob.ParseMajorVersion(cluster.OBVersion) < 4)) {
+			out = append(out, t)
+		}
+	}
+	return out
+}
+
+func DiscoverClusterTenantsAllStates(ctx context.Context, st *store.Store, v *vault.Vault, clusterName string) ([]ob.DiscoveredTenant, string, *store.ClusterRecord, error) {
 	cluster, err := st.GetClusterByName(clusterName)
 	if err != nil {
 		return nil, "", nil, err
@@ -152,15 +173,20 @@ func DiscoverClusterTenants(ctx context.Context, st *store.Store, v *vault.Vault
 
 		ocpCli := ocp.NewClient(src.Endpoint, ocp.AuthType(src.AuthType), src.AKOrUser, sk, src.InsecureTLS)
 		sk = ""
-		ocpTenants, err := ocpCli.ListClusterTenants(ctx, cluster.OCPClusterID)
+		ocpTenants, err := ocpCli.ListClusterTenantsAllStates(ctx, cluster.OCPClusterID)
 		if err != nil {
 			return nil, "", nil, fmt.Errorf("list tenants from OCP for cluster %s: %w", cluster.ClusterName, err)
 		}
 		var out []ob.DiscoveredTenant
 		for _, ot := range ocpTenants {
 			out = append(out, ob.DiscoveredTenant{
-				TenantName: ot.Name,
-				CompatMode: ot.Mode,
+				TenantName:   ot.Name,
+				CompatMode:   ot.Mode,
+				OBTenantID:   ot.OBTenantID,
+				OCPTenantID:  ot.ID,
+				Status:       ob.NormalizeTenantStatus(ot.Status),
+				Locked:       ot.Locked,
+				InRecycleBin: ot.IsInRecycleBin(),
 			})
 		}
 		return out, "ocp", cluster, nil
@@ -192,7 +218,7 @@ func DiscoverClusterTenants(ctx context.Context, st *store.Store, v *vault.Vault
 	defer sysSess.Close()
 
 	obMajor := ob.ParseMajorVersion(cluster.OBVersion)
-	out, err := ob.ListTenantsFromSysSession(ctx, sysSess, obMajor)
+	out, err := ob.ListTenantsFromSysAllStates(ctx, sysSess, obMajor)
 	if err != nil {
 		return nil, "", nil, fmt.Errorf("list tenants from sys: %w", err)
 	}
@@ -201,11 +227,30 @@ func DiscoverClusterTenants(ctx context.Context, st *store.Store, v *vault.Vault
 
 // InspectClusterTenantCoverage compares live cluster tenants with local managed tenants and ignored list.
 func InspectClusterTenantCoverage(ctx context.Context, st *store.Store, v *vault.Vault, clusterName string) (*protocol.ClusterTenantCoverageResp, error) {
-	discovered, srcType, _, err := DiscoverClusterTenants(ctx, st, v, clusterName)
+	all, srcType, cluster, err := DiscoverClusterTenantsAllStates(ctx, st, v, clusterName)
 	if err != nil {
 		return nil, err
 	}
-
+	discovered := eligibleForOnboard(all, srcType, cluster)
+	local, err := st.ListTenantIdentities(cluster.ID)
+	if err != nil {
+		return nil, err
+	}
+	items, _, warnings, err := PlanTenantReconcile(local, all, false)
+	if err != nil {
+		warnings = append(warnings, err.Error())
+	}
+	drift := make(map[string]bool)
+	driftCount := 0
+	for _, item := range items {
+		if item.Action == "rename" || item.Action == "missing" || item.Action == "restore" {
+			drift[item.TenantName] = true
+			if item.NewName != "" {
+				drift[item.NewName] = true
+			}
+			driftCount++
+		}
+	}
 	existingTenants, err := st.ListTenantsWithAccounts(0)
 	if err != nil {
 		return nil, err
@@ -229,9 +274,11 @@ func InspectClusterTenantCoverage(ctx context.Context, st *store.Store, v *vault
 	}
 
 	resp := &protocol.ClusterTenantCoverageResp{
-		ClusterName: clusterName,
-		Source:      srcType,
-		TotalRemote: len(discovered),
+		ClusterName:  clusterName,
+		Source:       srcType,
+		TotalRemote:  len(discovered),
+		DriftCount:   driftCount,
+		DriftWarning: strings.Join(warnings, " "),
 	}
 	for _, dt := range discovered {
 		item := protocol.ClusterTenantGapItem{
@@ -243,6 +290,8 @@ func InspectClusterTenantCoverage(ctx context.Context, st *store.Store, v *vault
 			item.Status = "ignored"
 			item.IgnoreReason = reason
 			resp.IgnoredCount++
+		} else if drift[dt.TenantName] {
+			item.Status = "drift"
 		} else if lt, ok := localMap[dt.TenantName]; ok {
 			item.Status = "managed"
 			item.AccountCount = len(lt.Accounts)
@@ -428,6 +477,8 @@ func onboardSingleTenant(
 	tid, err := st.UpsertTenant(store.TenantRecord{
 		ClusterID:     cluster.ID,
 		TenantName:    dt.TenantName,
+		OBTenantID:    dt.OBTenantID,
+		OCPTenantID:   dt.OCPTenantID,
 		CompatMode:    dt.CompatMode,
 		Status:        "active",
 		OnboardSource: "onboarded",
@@ -446,7 +497,8 @@ func onboardSingleTenant(
 	}
 	now := time.Now()
 	if _, err := st.UpsertTenantAccount(store.AccountRecord{
-		TenantID: tid, RoleType: "admin", Username: adminUser,
+		ExpectedTenantName: dt.TenantName,
+		TenantID:           tid, RoleType: "admin", Username: adminUser,
 		IsDefault: true, CredentialStatus: "managed", PwdCiphertext: ct, PwdNonce: nonce, LastVerifiedAt: &now,
 	}); err != nil {
 		res.Status = "failed"
@@ -524,7 +576,8 @@ func saveOrProbeDiscoveredUser(
 		if stop {
 			// Still record the discovered user as unmanaged before short-circuiting the tenant
 			_, _ = st.UpsertTenantAccount(store.AccountRecord{
-				TenantID: tenantID, RoleType: role, Username: du.Username,
+				ExpectedTenantName: tenantName,
+				TenantID:           tenantID, RoleType: role, Username: du.Username,
 				CredentialStatus: "unmanaged",
 			})
 			return false, true, cdSkipped, perr
@@ -539,7 +592,8 @@ func saveOrProbeDiscoveredUser(
 	}
 
 	_, err = st.UpsertTenantAccount(store.AccountRecord{
-		TenantID: tenantID, RoleType: role, Username: du.Username,
+		ExpectedTenantName: tenantName,
+		TenantID:           tenantID, RoleType: role, Username: du.Username,
 		CredentialStatus: "unmanaged",
 	})
 	return false, false, cooldownSkipped, err
@@ -580,7 +634,8 @@ func probeAndManageAccount(
 	}
 	now := time.Now()
 	if _, err := st.UpsertTenantAccount(store.AccountRecord{
-		TenantID: tenantID, RoleType: roleType, Username: username, IsDefault: isDefault,
+		ExpectedTenantName: tenantName,
+		TenantID:           tenantID, RoleType: roleType, Username: username, IsDefault: isDefault,
 		CredentialStatus: "managed", PwdCiphertext: ct, PwdNonce: nonce, LastVerifiedAt: &now,
 	}); err != nil {
 		return false, false, false, err
@@ -968,9 +1023,11 @@ func ScanCluster(
 			adminUser = "SYS"
 		}
 		pt := PlanTenant{
-			TenantName: dt.TenantName,
-			CompatMode: dt.CompatMode,
-			Action:     "onboard",
+			TenantName:  dt.TenantName,
+			OBTenantID:  dt.OBTenantID,
+			OCPTenantID: dt.OCPTenantID,
+			CompatMode:  dt.CompatMode,
+			Action:      "onboard",
 			Accounts: []PlanAccount{
 				{RoleType: "admin", Username: adminUser, IsDefault: true, Action: "probe"},
 			},
@@ -1062,6 +1119,18 @@ func ApplyPlan(
 		in.MaxProbeAttempts = 3
 	}
 
+	remoteIDs := make(map[string]ob.DiscoveredTenant)
+	var fetched bool
+	if !in.SkipVerify {
+		if all, _, _, err := DiscoverClusterTenantsAllStates(ctx, st, v, plan.ClusterName); err == nil {
+			fetched = true
+			for _, item := range all {
+				if item.MissingReason() == "" {
+					remoteIDs[item.TenantName] = item
+				}
+			}
+		}
+	}
 	resp := &protocol.OnboardApplyResp{}
 	failedPlan := Plan{
 		Version:     "1",
@@ -1079,9 +1148,30 @@ func ApplyPlan(
 			continue
 		}
 
+		remote, found := remoteIDs[pt.TenantName]
+		identityChanged := found && ((pt.OBTenantID > 0 && remote.OBTenantID > 0 && pt.OBTenantID != remote.OBTenantID) ||
+			((pt.OBTenantID == 0 || remote.OBTenantID == 0) && pt.OCPTenantID > 0 && remote.OCPTenantID > 0 && pt.OCPTenantID != remote.OCPTenantID))
+		if identityChanged || (fetched && !found && (pt.OBTenantID > 0 || pt.OCPTenantID > 0)) {
+			resp.FailedCount++
+			resp.Results = append(resp.Results, protocol.OnboardApplyItemResult{
+				ClusterName: plan.ClusterName, TenantName: pt.TenantName, Status: "failed",
+				Message: "租户编号或状态已变化，请重新扫描后应用纳管计划",
+			})
+			failedPlan.Tenants = append(failedPlan.Tenants, pt)
+			continue
+		}
+		if remote.OBTenantID > 0 {
+			pt.OBTenantID = remote.OBTenantID
+		}
+		if remote.OCPTenantID > 0 {
+			pt.OCPTenantID = remote.OCPTenantID
+		}
+
 		tid, err := st.UpsertTenant(store.TenantRecord{
 			ClusterID:     cluster.ID,
 			TenantName:    pt.TenantName,
+			OBTenantID:    pt.OBTenantID,
+			OCPTenantID:   pt.OCPTenantID,
 			CompatMode:    pt.CompatMode,
 			Alias:         pt.Alias,
 			Tags:          pt.Tags,
@@ -1107,11 +1197,12 @@ func ApplyPlan(
 			}
 			if pa.Action == "unmanaged" {
 				_, err := st.UpsertTenantAccount(store.AccountRecord{
-					TenantID:         tid,
-					RoleType:         pa.RoleType,
-					Username:         pa.Username,
-					IsDefault:        pa.IsDefault,
-					CredentialStatus: "unmanaged",
+					ExpectedTenantName: pt.TenantName,
+					TenantID:           tid,
+					RoleType:           pa.RoleType,
+					Username:           pa.Username,
+					IsDefault:          pa.IsDefault,
+					CredentialStatus:   "unmanaged",
 				})
 				if err != nil {
 					resp.FailedCount++
@@ -1129,7 +1220,8 @@ func ApplyPlan(
 			if len(pool) == 0 {
 				if in.SkipVerify {
 					_, _ = st.UpsertTenantAccount(store.AccountRecord{
-						TenantID: tid, RoleType: pa.RoleType, Username: pa.Username, IsDefault: pa.IsDefault, CredentialStatus: "unmanaged",
+						ExpectedTenantName: pt.TenantName,
+						TenantID:           tid, RoleType: pa.RoleType, Username: pa.Username, IsDefault: pa.IsDefault, CredentialStatus: "unmanaged",
 					})
 					resp.UnmanagedCount++
 					continue
@@ -1187,14 +1279,15 @@ func ApplyPlan(
 			}
 			now := time.Now()
 			if _, err := st.UpsertTenantAccount(store.AccountRecord{
-				TenantID:         tid,
-				RoleType:         pa.RoleType,
-				Username:         pa.Username,
-				IsDefault:        pa.IsDefault,
-				CredentialStatus: "managed",
-				PwdCiphertext:    ct,
-				PwdNonce:         nonce,
-				LastVerifiedAt:   &now,
+				ExpectedTenantName: pt.TenantName,
+				TenantID:           tid,
+				RoleType:           pa.RoleType,
+				Username:           pa.Username,
+				IsDefault:          pa.IsDefault,
+				CredentialStatus:   "managed",
+				PwdCiphertext:      ct,
+				PwdNonce:           nonce,
+				LastVerifiedAt:     &now,
 			}); err != nil {
 				resp.FailedCount++
 				failedAccounts = append(failedAccounts, pa)

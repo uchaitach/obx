@@ -547,19 +547,20 @@ func (s *Server) handleProvisionExecute(w http.ResponseWriter, r *http.Request) 
 	}
 
 	resp, execErr := provision.Execute(r.Context(), provision.ExecuteInput{
-		Store:         s.st,
-		Vault:         s.currentVault(),
-		OCPClient:     adminCli,
-		SQLOpener:     provision.LiveSQLOpener{},
-		Cluster:       *cluster,
-		Zones:         zoneNames,
-		Request:       req,
-		OSUID:         pc.Identity.UID,
-		OSUser:        pc.Identity.Username,
-		Env:           s.cfg.Env,
-		PollInterval:  1 * time.Second,
-		RouteWaitStep: 500 * time.Millisecond,
-		RouteRetries:  10,
+		Store:          s.st,
+		Vault:          s.currentVault(),
+		OCPClient:      adminCli,
+		OCPQueryClient: queryCli,
+		SQLOpener:      provision.LiveSQLOpener{},
+		Cluster:        *cluster,
+		Zones:          zoneNames,
+		Request:        req,
+		OSUID:          pc.Identity.UID,
+		OSUser:         pc.Identity.Username,
+		Env:            s.cfg.Env,
+		PollInterval:   1 * time.Second,
+		RouteWaitStep:  500 * time.Millisecond,
+		RouteRetries:   10,
 	})
 	if execErr != nil {
 		jobID := ""
