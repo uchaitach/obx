@@ -5,6 +5,8 @@ import (
 	"path/filepath"
 	"strings"
 	"testing"
+	"testing/synctest"
+	"time"
 
 	"obtool/internal/config"
 	"obtool/internal/ob"
@@ -208,3 +210,85 @@ func TestBatchQueryOBParametersAndGlobalVarsCompressQueries(t *testing.T) {
 	}
 }
 
+type baselineFixSession struct {
+	batchCountingSession
+	values   map[string][]string
+	readings map[string]int
+	writes   []string
+}
+
+func (s *baselineFixSession) Exec(_ context.Context, query string) (int64, error) {
+	s.writes = append(s.writes, query)
+	return 0, nil
+}
+
+func (s *baselineFixSession) Query(_ context.Context, query string) (*ob.QueryResult, error) {
+	for name, values := range s.values {
+		if strings.Contains(query, "'"+name+"'") {
+			read := s.readings[name]
+			s.readings[name]++
+			value := values[min(read, len(values)-1)]
+			return &ob.QueryResult{Rows: [][]ob.Cell{{
+				{Valid: true, Text: value}, {Valid: true, Text: "DYNAMIC_EFFECTIVE"},
+			}}}, nil
+		}
+	}
+	return &ob.QueryResult{}, nil
+}
+
+func TestBaselineFixRechecksDelayedVisibility(t *testing.T) {
+	// The first read is the rollback value, followed by the reads after ALTER.
+	const delayed = "_io_callback_thread_count"
+	const immediate = "undo_retention"
+	sess := &baselineFixSession{
+		values: map[string][]string{
+			delayed:   {"0", "0", "64"},
+			immediate: {"900", "1800"},
+		},
+		readings: make(map[string]int),
+	}
+	resp := executeBaselineFixItems(t.Context(), sess, 4, "mysql", "tenant", protocol.BaselineFixReq{
+		ClusterName: "cluster",
+		TenantName:  "app",
+		Items: []protocol.BaselineFixSelection{
+			{ItemKind: "tenant_param", ParamName: delayed, ExpectedValue: "64"},
+			{ItemKind: "tenant_param", ParamName: immediate, ExpectedValue: "1800"},
+		},
+	})
+	if got := resp.Results[0]; !got.Verified || got.ActualAfter != "64" || got.OldValue != "0" {
+		t.Fatalf("delayed parameter did not verify: %+v", got)
+	}
+	if got := resp.Results[1]; !got.Verified || sess.readings[immediate] != 2 {
+		t.Fatalf("immediate parameter was unnecessarily rechecked: result=%+v reads=%d", got, sess.readings[immediate])
+	}
+	if len(sess.writes) != 2 || !strings.Contains(resp.RollbackScript, "SET "+delayed+" = '0';") {
+		t.Fatalf("verification changed the writes or rollback: writes=%v rollback=%s", sess.writes, resp.RollbackScript)
+	}
+}
+
+func TestBaselineFixSharesTheRecheckDeadline(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		sess := &baselineFixSession{
+			values:   map[string][]string{"first_param": {"0"}, "second_param": {"0"}},
+			readings: make(map[string]int),
+		}
+		start := time.Now()
+		resp := executeBaselineFixItems(t.Context(), sess, 4, "mysql", "tenant", protocol.BaselineFixReq{
+			Items: []protocol.BaselineFixSelection{
+				{ItemKind: "tenant_param", ParamName: "first_param", ExpectedValue: "64"},
+				{ItemKind: "tenant_param", ParamName: "second_param", ExpectedValue: "64"},
+			},
+		})
+		if elapsed := time.Since(start); elapsed != 5*time.Second {
+			t.Fatalf("verification elapsed %s, want one shared 5s window", elapsed)
+		}
+		for _, result := range resp.Results {
+			if result.Status != "success" || result.Verified || result.ActualAfter != "0" || sess.readings[result.ParamName] <= 2 {
+				t.Errorf("persistent mismatch was not rechecked and retained: %+v", result)
+			}
+		}
+		if len(sess.writes) != 2 {
+			t.Fatalf("rechecks repeated writes: %v", sess.writes)
+		}
+	})
+}

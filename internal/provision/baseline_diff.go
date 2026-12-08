@@ -8,6 +8,7 @@ import (
 	"strconv"
 	"strings"
 	"sync"
+	"time"
 
 	"obtool/internal/config"
 	"obtool/internal/ob"
@@ -521,6 +522,10 @@ func ExecuteBaselineFix(ctx context.Context, cfg *config.Config, st *store.Store
 	}
 	defer sess.Close()
 
+	return executeBaselineFixItems(ctx, sess, obMajor, compatMode, scope, req), nil
+}
+
+func executeBaselineFixItems(ctx context.Context, sess ob.Session, obMajor int, compatMode, scope string, req protocol.BaselineFixReq) *protocol.BaselineFixResp {
 	resp := &protocol.BaselineFixResp{
 		Scope:        scope,
 		ClusterName:  req.ClusterName,
@@ -601,27 +606,8 @@ func ExecuteBaselineFix(ctx context.Context, cfg *config.Config, st *store.Store
 			continue
 		}
 
-		// Re-query to verify effect
-		var after liveParamValue
-		switch sel.ItemKind {
-		case "cluster_param":
-			after = queryOBParameter(ctx, sess, obMajor, compatMode, sel.ParamName, "CLUSTER")
-		case "tenant_param":
-			after = queryOBParameter(ctx, sess, obMajor, compatMode, sel.ParamName, "TENANT")
-		case "global_var":
-			after = queryGlobalVar(ctx, sess, sel.ParamName)
-		}
-		res.ActualAfter = after.Value
-		res.Verified = after.Found && ValuesEquivalent(sel.ExpectedValue, after.Value)
 		res.Status = "success"
-		if sel.ItemKind == "global_var" {
-			res.Message = "已生效（SET GLOBAL 仅对新建连接生效）"
-		} else {
-			res.Message = "已动态生效并复查通过"
-		}
-		if !res.Verified {
-			res.Message = fmt.Sprintf("SQL 执行成功但复查值为 %q（请人工核对）", after.Value)
-		}
+		verifyBaselineFixItem(ctx, sess, obMajor, compatMode, &res)
 		resp.Succeeded++
 		if rbSQL != "" {
 			rollbackLines = append(rollbackLines, fmt.Sprintf("-- %s (%s -> %s)\n%s", sel.ParamName, sel.ExpectedValue, live.Value, rbSQL))
@@ -629,8 +615,75 @@ func ExecuteBaselineFix(ctx context.Context, cfg *config.Config, st *store.Store
 		resp.Results = append(resp.Results, res)
 	}
 
+	recheckBaselineFixResults(ctx, sess, obMajor, compatMode, resp.Results)
 	resp.RollbackScript = formatSQLScript("本次变更回滚 SQL", req.ClusterName, req.TenantName, req.BaselineName, rollbackLines)
-	return resp, nil
+	return resp
+}
+
+func verifyBaselineFixItem(ctx context.Context, sess ob.Session, obMajor int, compatMode string, result *protocol.BaselineFixItemResult) {
+	var after liveParamValue
+	switch result.ItemKind {
+	case "cluster_param":
+		after = queryOBParameter(ctx, sess, obMajor, compatMode, result.ParamName, "CLUSTER")
+	case "tenant_param":
+		after = queryOBParameter(ctx, sess, obMajor, compatMode, result.ParamName, "TENANT")
+	case "global_var":
+		after = queryGlobalVar(ctx, sess, result.ParamName)
+	}
+	if !after.Found {
+		// Keep the last observed value if a later read fails.
+		if result.Message == "" {
+			result.Message = "SQL 执行成功，回查未读取到值（请人工核对）"
+		}
+		return
+	}
+	result.ActualAfter = after.Value
+	result.Verified = ValuesEquivalent(result.NewValue, after.Value)
+	switch {
+	case !result.Verified:
+		result.Message = fmt.Sprintf("SQL 执行成功但复查值为 %q（请人工核对）", after.Value)
+	case result.ItemKind == "global_var":
+		result.Message = "已生效（SET GLOBAL 仅对新建连接生效）"
+	default:
+		result.Message = "已动态生效并复查通过"
+	}
+}
+
+func recheckBaselineFixResults(ctx context.Context, sess ob.Session, obMajor int, compatMode string, results []protocol.BaselineFixItemResult) {
+	var pending []*protocol.BaselineFixItemResult
+	for i := range results {
+		result := &results[i]
+		if result.Status == "success" && !result.Verified {
+			pending = append(pending, result)
+		}
+	}
+	if len(pending) == 0 {
+		return
+	}
+
+	// Share a single verification window across all unsettled items in the batch.
+	recheckCtx, cancel := context.WithTimeout(ctx, 5*time.Second)
+	defer cancel()
+	ticker := time.NewTicker(time.Second)
+	defer ticker.Stop()
+	for len(pending) > 0 {
+		select {
+		case <-recheckCtx.Done():
+			return
+		case <-ticker.C:
+		}
+		remaining := pending[:0]
+		for _, result := range pending {
+			if recheckCtx.Err() != nil {
+				return
+			}
+			verifyBaselineFixItem(recheckCtx, sess, obMajor, compatMode, result)
+			if !result.Verified {
+				remaining = append(remaining, result)
+			}
+		}
+		pending = remaining
+	}
 }
 
 func evaluateDiffItem(compatMode string, it protocol.BaselineItemInfo, live liveParamValue) protocol.BaselineDiffItem {
