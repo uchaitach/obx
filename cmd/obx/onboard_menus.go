@@ -677,7 +677,7 @@ func interactiveOnboardCluster(
 	// 3. Environment-aware biz account strategy
 	tryBizSameName := false
 	if prof != nil && prof.Env == config.EnvTest {
-		yes, cancelled, err := askConfirm("当前为 TEST 环境：业务账号是否自动尝试「与用户名同名的密码」?", "仅测试环境开放", true)
+		yes, cancelled, err := askConfirm("当前为 TEST 环境：业务账号是否自动尝试「与用户名同名的密码（含大小写变体）」?", "仅测试环境开放", true)
 		if err != nil || cancelled {
 			return tui.ErrCancelled
 		}
@@ -1143,7 +1143,7 @@ func runLayer3BatchGovWizard(
 
 	tryBiz := false
 	if mode == "rescan_and_probe" && prof != nil && prof.Env == config.EnvTest {
-		yes, cancelled, cerr := askConfirm("TEST 环境: 新增业务账号是否尝试同名密码?", "仅测试环境开放", false)
+		yes, cancelled, cerr := askConfirm("TEST 环境: 新增业务账号是否尝试同名密码（自动尝试大小写）?", "仅测试环境开放", false)
 		if cerr != nil || cancelled {
 			return tui.ErrCancelled
 		}
@@ -1273,7 +1273,7 @@ func runLayer3SingleTenantGovMenu(ctx context.Context, cli *client.Client, prof 
 			}
 			tryBiz := false
 			if prof != nil && prof.Env == config.EnvTest {
-				yes, cancelled, cerr := askConfirm("TEST 环境: 新增业务账号是否尝试同名密码?", "仅测试环境开放", true)
+				yes, cancelled, cerr := askConfirm("TEST 环境: 新增业务账号是否尝试同名密码（自动尝试大小写）?", "仅测试环境开放", true)
 				if cerr != nil || cancelled {
 					continue
 				}

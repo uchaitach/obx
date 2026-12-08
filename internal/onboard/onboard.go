@@ -567,13 +567,9 @@ func saveOrProbeDiscoveredUser(
 		role = "biz"
 	}
 
-	candidates, singleTry := selectCandidatesForAccount(role, du.Username, allowedRoles, rolePools, tryUsernameAsBiz)
+	candidates := selectCandidatesForAccount(role, du.Username, compatMode, allowedRoles, rolePools, tryUsernameAsBiz)
 	if len(candidates) > 0 && safeCap > 0 {
-		capLimit := safeCap
-		if singleTry {
-			capLimit = 1
-		}
-		ok, stop, cdSkipped, perr := probeAndManageAccount(ctx, st, v, prober, cluster, tenantID, tenantName, compatMode, du.Username, role, false, candidates, capLimit)
+		ok, stop, cdSkipped, perr := probeAndManageAccount(ctx, st, v, prober, cluster, tenantID, tenantName, compatMode, du.Username, role, false, candidates, safeCap)
 		if stop {
 			// Still record the discovered user as unmanaged before short-circuiting the tenant
 			_, _ = st.UpsertTenantAccount(store.AccountRecord{
@@ -702,16 +698,15 @@ func RescanManagedTenant(
 		type pendingAcc struct {
 			acc        store.AccountRecord
 			candidates []string
-			singleTry  bool
 		}
 		var pending []pendingAcc
 		for _, ea := range existingAccs {
 			if ea.CredentialStatus == "managed" {
 				continue
 			}
-			cands, singleTry := selectCandidatesForAccount(ea.RoleType, ea.Username, allowedRoles, rolePools, in.TryUsernameAsBizPwd)
+			cands := selectCandidatesForAccount(ea.RoleType, ea.Username, t.CompatMode, allowedRoles, rolePools, in.TryUsernameAsBizPwd)
 			if len(cands) > 0 {
-				pending = append(pending, pendingAcc{acc: ea, candidates: cands, singleTry: singleTry})
+				pending = append(pending, pendingAcc{acc: ea, candidates: cands})
 			}
 		}
 		if len(pending) == 0 {
@@ -745,11 +740,7 @@ func RescanManagedTenant(
 		skippedCooldown := 0
 		var shortCircuitErr error
 		for _, p := range pending {
-			capLimit := safeCap
-			if p.singleTry {
-				capLimit = 1
-			}
-			ok, stopTenant, cdSkipped, perr := probeAndManageAccount(ctx, st, v, prober, *c, t.ID, t.TenantName, t.CompatMode, p.acc.Username, p.acc.RoleType, p.acc.IsDefault, p.candidates, capLimit)
+			ok, stopTenant, cdSkipped, perr := probeAndManageAccount(ctx, st, v, prober, *c, t.ID, t.TenantName, t.CompatMode, p.acc.Username, p.acc.RoleType, p.acc.IsDefault, p.candidates, safeCap)
 			if cdSkipped {
 				skippedCooldown++
 			}
@@ -812,13 +803,9 @@ func RescanManagedTenant(
 			if ea.CredentialStatus == "managed" {
 				continue
 			}
-			cands, singleTry := selectCandidatesForAccount(ea.RoleType, ea.Username, allowedRoles, rolePools, in.TryUsernameAsBizPwd)
+			cands := selectCandidatesForAccount(ea.RoleType, ea.Username, t.CompatMode, allowedRoles, rolePools, in.TryUsernameAsBizPwd)
 			if len(cands) > 0 && safeCap > 0 {
-				capLimit := safeCap
-				if singleTry {
-					capLimit = 1
-				}
-				ok, stopTenant, cdSkipped, perr := probeAndManageAccount(ctx, st, v, prober, *c, t.ID, t.TenantName, t.CompatMode, ea.Username, ea.RoleType, ea.IsDefault, cands, capLimit)
+				ok, stopTenant, cdSkipped, perr := probeAndManageAccount(ctx, st, v, prober, *c, t.ID, t.TenantName, t.CompatMode, ea.Username, ea.RoleType, ea.IsDefault, cands, safeCap)
 				if cdSkipped {
 					skippedCooldown++
 				}
@@ -1437,26 +1424,50 @@ func buildRoleFilterSet(roles []string) map[string]bool {
 	return out
 }
 
+func sameNameBizPasswordCandidates(username, compatMode string) []string {
+	if username == "" {
+		return nil
+	}
+	lower := strings.ToLower(username)
+	upper := strings.ToUpper(username)
+	var ordered []string
+	if ob.IsOracleCompat(compatMode) {
+		ordered = []string{lower, username, upper}
+	} else {
+		ordered = []string{username, lower, upper}
+	}
+	out := make([]string, 0, len(ordered))
+	seen := make(map[string]bool, len(ordered))
+	for _, cand := range ordered {
+		if cand == "" || seen[cand] {
+			continue
+		}
+		seen[cand] = true
+		out = append(out, cand)
+	}
+	return out
+}
+
 func selectCandidatesForAccount(
-	roleType, username string,
+	roleType, username, compatMode string,
 	allowedRoles map[string]bool,
 	rolePools map[string][]string,
 	trySameNameBiz bool,
-) ([]string, bool) {
+) []string {
 	switch roleType {
 	case "readonly", "sync", "monitor", "archive":
 		if allowedRoles != nil && !allowedRoles[roleType] {
-			return nil, false
+			return nil
 		}
 		cands := rolePools[roleType]
 		if len(cands) == 0 {
-			return nil, false
+			return nil
 		}
-		return cands, false
+		return cands
 	case "biz":
 		if trySameNameBiz && username != "" {
-			return []string{username}, true
+			return sameNameBizPasswordCandidates(username, compatMode)
 		}
 	}
-	return nil, false
+	return nil
 }

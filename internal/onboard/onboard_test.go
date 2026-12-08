@@ -437,3 +437,178 @@ func TestOnboardConnectivityShortCircuitAndCooldownSkip(t *testing.T) {
 	}
 }
 
+type recordingBizProber struct {
+	threshold int
+	valid     map[string]string
+	users     map[string][]ob.DiscoveredUser
+	tried     map[string][]string
+}
+
+func (p *recordingBizProber) Ping(_ context.Context, _ store.ClusterRecord, tenantName, _ string, username, password string) error {
+	if p.tried == nil {
+		p.tried = make(map[string][]string)
+	}
+	key := tenantName + ":" + username
+	p.tried[key] = append(p.tried[key], password)
+	if want, ok := p.valid[key]; ok && want == password {
+		return nil
+	}
+	return errors.New("access denied")
+}
+
+func (p *recordingBizProber) LockoutThreshold(_ context.Context, _ store.ClusterRecord, _, _, _, _ string) int {
+	return p.threshold
+}
+
+func (p *recordingBizProber) ListUsers(_ context.Context, _ store.ClusterRecord, tenantName, _, _, _ string) ([]ob.DiscoveredUser, error) {
+	return p.users[tenantName], nil
+}
+
+func TestSameNameBizPasswordCaseVariantsAndSafeCap(t *testing.T) {
+	// 1. 候选生成顺序与去重校验
+	cases := []struct {
+		name       string
+		username   string
+		compatMode string
+		want       []string
+	}{
+		{name: "oracle_upper", username: "APP_USER", compatMode: "oracle", want: []string{"app_user", "APP_USER"}},
+		{name: "oracle_mixed", username: "AppUser", compatMode: "ORACLE", want: []string{"appuser", "AppUser", "APPUSER"}},
+		{name: "mysql_lower", username: "app_user", compatMode: "mysql", want: []string{"app_user", "APP_USER"}},
+		{name: "mysql_mixed", username: "AppUser", compatMode: "mysql", want: []string{"AppUser", "appuser", "APPUSER"}},
+		{name: "digits_only", username: "12345", compatMode: "mysql", want: []string{"12345"}},
+	}
+	for _, tc := range cases {
+		got := sameNameBizPasswordCandidates(tc.username, tc.compatMode)
+		if len(got) != len(tc.want) {
+			t.Fatalf("%s: got %v, want %v", tc.name, got, tc.want)
+		}
+		for i := range tc.want {
+			if got[i] != tc.want[i] {
+				t.Fatalf("%s[%d]: got %q, want %q (all=%v)", tc.name, i, got[i], tc.want[i], got)
+			}
+		}
+	}
+
+	dir := t.TempDir()
+	st, err := store.Open(filepath.Join(dir, "obx.db"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer st.Close()
+	key, err := vault.GenerateMasterKey(filepath.Join(dir, "master.key"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	v, err := vault.New(key)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer v.Close()
+	if _, err := st.UpsertCluster(store.ClusterRecord{
+		ClusterName: "ob_test_case", SourceType: "direct", OBVersion: "4.3.5.0", OBProxyHost: "127.0.0.1", OBProxyPort: 2883,
+	}); err != nil {
+		t.Fatal(err)
+	}
+	cluster, _ := st.GetClusterByName("ob_test_case")
+
+	// 2. Oracle 租户：APP_USER 优先命中全小写 app_user（1 次即中），APP_UPPER 第 2 次命中原样大写，MixedUser 命中全大写（第 3 次）
+	oraProber := &recordingBizProber{
+		threshold: 6, // safeCap = min(4, 3) = 3
+		valid: map[string]string{
+			"t_ora:SYS":       "AdmPass!",
+			"t_ora:APP_USER":  "app_user",
+			"t_ora:APP_UPPER": "APP_UPPER",
+			"t_ora:MixedUser": "MIXEDUSER",
+		},
+		users: map[string][]ob.DiscoveredUser{
+			"t_ora": {
+				{Username: "APP_USER", SuggestedRole: "biz"},
+				{Username: "APP_UPPER", SuggestedRole: "biz"},
+				{Username: "MixedUser", SuggestedRole: "biz"},
+			},
+		},
+	}
+	rOra := onboardSingleTenant(context.Background(), st, v, oraProber, *cluster, ob.DiscoveredTenant{TenantName: "t_ora", CompatMode: "oracle"}, OnboardClusterInput{
+		ClusterName:         "ob_test_case",
+		AdminPasswords:      []string{"AdmPass!"},
+		TryUsernameAsBizPwd: true,
+		MaxProbeAttempts:    3,
+	})
+	if rOra.Status != "onboarded" || rOra.ManagedAccounts != 4 || rOra.UnmanagedAccounts != 0 {
+		t.Fatalf("unexpected oracle onboard result: %+v", rOra)
+	}
+	if got := oraProber.tried["t_ora:APP_USER"]; len(got) != 1 || got[0] != "app_user" {
+		t.Fatalf("expected Oracle APP_USER to hit lowercase first in 1 try, got %v", got)
+	}
+	if got := oraProber.tried["t_ora:APP_UPPER"]; len(got) != 2 || got[0] != "app_upper" || got[1] != "APP_UPPER" {
+		t.Fatalf("expected Oracle APP_UPPER tries [app_upper APP_UPPER], got %v", got)
+	}
+	if got := oraProber.tried["t_ora:MixedUser"]; len(got) != 3 || got[0] != "mixeduser" || got[1] != "MixedUser" || got[2] != "MIXEDUSER" {
+		t.Fatalf("expected Oracle MixedUser tries [mixeduser MixedUser MIXEDUSER], got %v", got)
+	}
+
+	// 3. MySQL 租户：app_upper 优先试原样后第 2 次命中全大写，且 probe_only 模式同样生效
+	myProber := &recordingBizProber{
+		threshold: 6,
+		valid: map[string]string{
+			"t_my:root":      "AdmPass!",
+			"t_my:app_upper": "APP_UPPER",
+		},
+		users: map[string][]ob.DiscoveredUser{
+			"t_my": {
+				{Username: "app_upper", SuggestedRole: "biz"},
+			},
+		},
+	}
+	// 先不开启同名探测使其保持 unmanaged，再通过 probe_only 补探命中
+	rMy := onboardSingleTenant(context.Background(), st, v, myProber, *cluster, ob.DiscoveredTenant{TenantName: "t_my", CompatMode: "mysql"}, OnboardClusterInput{
+		ClusterName:         "ob_test_case",
+		AdminPasswords:      []string{"AdmPass!"},
+		TryUsernameAsBizPwd: false,
+		MaxProbeAttempts:    3,
+	})
+	if rMy.ManagedAccounts != 1 || rMy.UnmanagedAccounts != 1 {
+		t.Fatalf("expected initial mysql onboard 1 managed + 1 unmanaged, got %+v", rMy)
+	}
+	probeResp, err := RescanManagedTenant(context.Background(), st, v, myProber, RescanTenantInput{
+		ClusterName:         "ob_test_case",
+		TenantName:          "t_my",
+		Mode:                "probe_only",
+		TryUsernameAsBizPwd: true,
+		MaxProbeAttempts:    3,
+	})
+	if err != nil || probeResp.NewlyManaged != 1 || probeResp.RemainingUnmanaged != 0 {
+		t.Fatalf("probe_only should match uppercase biz pwd, got resp=%+v err=%v", probeResp, err)
+	}
+	if got := myProber.tried["t_my:app_upper"]; len(got) != 2 || got[0] != "app_upper" || got[1] != "APP_UPPER" {
+		t.Fatalf("expected MySQL app_upper tries [app_upper APP_UPPER], got %v", got)
+	}
+
+	// 4. 低锁号阈值护栏校验：threshold=3 => safeCap=1，Oracle 仅尝试最高优先级全小写，绝不突破护栏
+	strictProber := &recordingBizProber{
+		threshold: 3, // safeCap = 3 - 2 = 1
+		valid: map[string]string{
+			"t_strict:SYS":      "AdmPass!",
+			"t_strict:APP_ONLY": "APP_ONLY", // 第 2 个候选，safeCap=1 下不得尝试
+		},
+		users: map[string][]ob.DiscoveredUser{
+			"t_strict": {
+				{Username: "APP_ONLY", SuggestedRole: "biz"},
+			},
+		},
+	}
+	rStrict := onboardSingleTenant(context.Background(), st, v, strictProber, *cluster, ob.DiscoveredTenant{TenantName: "t_strict", CompatMode: "oracle"}, OnboardClusterInput{
+		ClusterName:         "ob_test_case",
+		AdminPasswords:      []string{"AdmPass!"},
+		TryUsernameAsBizPwd: true,
+		MaxProbeAttempts:    3,
+	})
+	if rStrict.ManagedAccounts != 1 || rStrict.UnmanagedAccounts != 1 {
+		t.Fatalf("strict lockout tenant should stop after 1st candidate, got %+v", rStrict)
+	}
+	if got := strictProber.tried["t_strict:APP_ONLY"]; len(got) != 1 || got[0] != "app_only" {
+		t.Fatalf("expected exactly 1 try [app_only] under safeCap=1, got %v", got)
+	}
+}
+

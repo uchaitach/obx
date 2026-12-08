@@ -1896,7 +1896,7 @@ func buildOnboardCmd() *cobra.Command {
 	}
 	runCmd.Flags().StringVar(&runCluster, "cluster", "", "目标集群名称")
 	runCmd.Flags().BoolVar(&runUseSaved, "use-saved-pools", true, "复用 Vault 中已保存的管理员及 4 类运维候选密码池")
-	runCmd.Flags().BoolVar(&runTryBiz, "try-same-name-biz", true, "测试环境尝试用户名同名业务密码（生产环境自动禁用）")
+	runCmd.Flags().BoolVar(&runTryBiz, "try-same-name-biz", true, "测试环境尝试用户名同名业务密码（自动尝试大小写，生产环境自动禁用）")
 	runCmd.Flags().IntVar(&runConcurrency, "concurrency", 8, "并发探测协程数")
 
 	poolCmd := &cobra.Command{
@@ -2074,7 +2074,7 @@ func buildOnboardCmd() *cobra.Command {
 	rescanCmd.Flags().StringVar(&rsMode, "mode", "rescan", "治理模式 (rescan: 重扫现网+补探 | probe-only: 仅补探已有 unmanaged)")
 	rescanCmd.Flags().StringVar(&rsRolesRaw, "roles", "", "限定补探运维角色 (逗号分隔，默认 readonly,sync,monitor,archive)")
 	rescanCmd.Flags().BoolVar(&rsUseSaved, "use-saved-pools", true, "复用 Vault 中已保存的 4 类运维候选密码池")
-	rescanCmd.Flags().BoolVar(&rsTryBiz, "try-same-name-biz", false, "测试环境尝试用户名同名业务密码（生产环境自动禁用）")
+	rescanCmd.Flags().BoolVar(&rsTryBiz, "try-same-name-biz", false, "测试环境尝试用户名同名业务密码（自动尝试大小写，生产环境自动禁用）")
 	rescanCmd.Flags().IntVar(&rsConcurrency, "concurrency", 4, "并发治理协程数")
 
 	onboardCmd.AddCommand(coverageCmd, runCmd, rescanCmd, poolCmd, addAccountCmd, scanCmd, applyCmd)

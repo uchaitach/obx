@@ -834,7 +834,7 @@ func runTenantDetailMenu(ctx context.Context, cli *client.Client, prof *protocol
 			}
 			tryBiz := false
 			if prof.Env == config.EnvTest {
-				yes, cancelled, cerr := askConfirm("TEST 环境: 新增业务账号是否尝试同名密码?", "仅在测试环境开放", true)
+				yes, cancelled, cerr := askConfirm("TEST 环境: 新增业务账号是否尝试同名密码（自动尝试大小写）?", "仅在测试环境开放", true)
 				if cerr != nil || cancelled {
 					continue
 				}
