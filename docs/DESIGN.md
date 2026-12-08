@@ -547,11 +547,12 @@ obtool/
   - **OB `>= 4.4`（融合版）**：以租户自身独立的 `tenants.workload_type`（`oltp` / `htap` / `olap`）为唯一准绳匹配基线（绝不盲目从集群继承掩盖错放）；未标定的 4.4 租户巡检时主动提示选择一次并入库；单次巡检均支持 `--baseline <name>` 临时覆盖。
 - **语义等价比对与透明呈现**：
   - 内置 OceanBase 语义等价归一（字节单位 `1G == 1024M`、布尔 `ON == 1 == true`、时间单位与大小写不敏感），杜绝格式差异导致假漂移；
-  - 逐项输出 `MATCH` / `DRIFT`（当前值 vs 期望值）/ `MISSING`，原样透明展示全部差异（不做隐藏豁免白名单，由 DBA 自行识别跳过合法例外）。
+  - 单目标交互巡检首页汇总匹配、漂移、缺失和可在线修复数量。可按需打开可搜索的分页明细，核对 `MATCH` / `DRIFT`（当前值与期望值）/ `MISSING` 并判断业务例外。非交互巡检保留完整输出。
 - **复选框多选受控修复与严格安全护栏**：
   - 修复仅限钻取到**单个集群或单个租户**内执行，绝不跨多租户一键盲改；支持 Space 多选勾选 1 项或多项，也支持一键导出「修复 SQL + 回滚 SQL」用于变更单审批；
   - 自动按 `EDIT_LEVEL` 分级：`DYNAMIC_EFFECTIVE` / `global_var` 允许勾选在线修复（`SET GLOBAL` 注明对新建连接生效）；`STATIC_EFFECTIVE`（需重启 OBServer 生效）标黄禁止直接在线勾选执行（仅写入导出 SQL）；`READONLY` 标灰禁选；
-  - 执行前展示变更前后值、修复 SQL 与回滚 SQL。生产环境在线修复需要手工输入或通过 `--confirm-target` 精确确认目标。租户级接受 `租户#集群` 和 `集群/租户`，集群级使用集群名。执行后回查结果并写入 `audit_logs`（`baseline.fix`）。
+  - 确认页汇总目标、基线及已选项。可按需核对本次选中项的前后值、修复 SQL 和预估回滚 SQL，其中预估回滚值来自巡检。生产环境在线修复需要手工输入或通过 `--confirm-target` 精确确认目标。租户级接受 `租户#集群` 和 `集群/租户`，集群级使用集群名。
+  - 执行后回查并写入 `audit_logs`（`baseline.fix`）。交互结果页汇总回查通过、待核对、失败和拦截，可查看异常、全部逐项结果和本次实际回滚 SQL。实际回滚值在执行前重新读取。返回巡检时重新比对并刷新摘要。带 `--fix-params` 执行仍输出完整逐项结果及实际回滚 SQL，`--json` 继续返回完整结构化响应。
 
 #### 4.6.2 操作审计（`obx audit`）
 - 覆盖全部关键事件：`auth.denied`（越权拦截）、`conn.open` / `conn.close`、`exec.sql`、`transfer.dump` / `transfer.load` / `transfer.cancel` / `transfer.retry`、`tenant.create` / `tenant.workload`、`baseline.save` / `baseline.import` / `baseline.delete` / `baseline.diff` / `baseline.fix`、`onboard.scan` / `onboard.apply`、`secret.reveal`、`key.rotate`、`config.change`。

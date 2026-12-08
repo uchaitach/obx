@@ -27,10 +27,7 @@ func runSingleBaselineDiffFlow(ctx context.Context, cli *client.Client, prof *pr
 	curWorkload := ""
 
 	for {
-		targetLabel := clusterName
-		if scope == "tenant" {
-			targetLabel = tenantref.Format(clusterName, tenantName)
-		}
+		targetLabel := baselineTargetLabel(scope, clusterName, tenantName)
 		tui.InlineStatus(fmt.Sprintf("正在连库巡检 %s (%s) 参数与全局变量...", targetLabel, scope))
 		resp, err := cli.DiffBaseline(ctx, protocol.BaselineDiffReq{
 			Scope:        scope,
@@ -72,31 +69,8 @@ func runSingleBaselineDiffFlow(ctx context.Context, cli *client.Client, prof *pr
 			continue
 		}
 
-		printBaselineDiffReport(resp)
 		printCLITip(buildBaselineDiffCLI(scope, clusterName, tenantName, curBaseline))
-
-		var opts []tui.Option
-		if resp.FixableCount > 0 {
-			opts = append(opts, tui.Option{
-				ID:     "fix_multi",
-				Label:  fmt.Sprintf("复选框多选勾选并执行受控对齐修复 (%d 项可动态安全修复)", resp.FixableCount),
-				Detail: "Space 逐项勾选 1 项或多项，自动跳过只读/需重启参数，附带回滚 SQL 与强确认",
-			})
-		}
-		if resp.DriftCount > 0 {
-			opts = append(opts, tui.Option{
-				ID:     "export_sql",
-				Label:  "一键导出「修复 SQL + 回滚 SQL」脚本文件",
-				Detail: "包含全部漂移项（含需重启参数的注释提示），用于生产变更审批单",
-			})
-		}
-		opts = append(opts,
-			tui.Option{ID: "export_report", Label: "导出本次巡检明细报告 (.xlsx / .csv)", Detail: "使用内置纯 Go 所见即所得表格引擎"},
-			tui.Option{ID: "switch_baseline", Label: "切换其他基线模板重新对比"},
-			tui.Option{ID: "back", Label: "返回上级菜单"},
-		)
-
-		sel, err := tui.SelectOne("基线漂移巡检操作: "+targetLabel, fmt.Sprintf("基线: %s | MATCH=%d DRIFT=%d MISSING=%d (可在线修复=%d)", resp.BaselineName, resp.MatchCount, resp.DriftCount, resp.MissingCount, resp.FixableCount), opts, false)
+		sel, err := selectBaselineDiffAction(targetLabel, resp)
 		if err != nil || sel == nil || sel.ID == "back" {
 			return err
 		}
@@ -165,26 +139,30 @@ func runSingleBaselineDiffFlow(ctx context.Context, cli *client.Client, prof *pr
 func runInteractiveBaselineFix(ctx context.Context, cli *client.Client, prof *protocol.SessionProfile, resp *protocol.BaselineDiffResp) error {
 	var fixOpts []tui.Option
 	itemMap := make(map[string]protocol.BaselineDiffItem)
-	var blockedNotes []string
+	var blocked int
+	rowWidth := max(24, tui.TerminalWidth()-14)
 
 	for _, it := range resp.Items {
 		if it.Status != "DRIFT" {
 			continue
 		}
 		if !it.CanOnlineFix {
-			blockedNotes = append(blockedNotes, fmt.Sprintf("  - %s [%s]: %s", it.ParamName, it.EditLevel, it.BlockReason))
+			blocked++
 			continue
 		}
 		key := it.ItemKind + ":" + it.ParamName
 		itemMap[key] = it
+		label := fmt.Sprintf("%s (%s)", it.ParamName, baselineItemKindLabel(it.ItemKind))
+		detail := fmt.Sprintf("%q → %q  [%s]", it.ActualValue, it.ExpectedValue, it.EditLevel)
+		if tui.IsShellMode() {
+			label = tui.TruncateWidth(label, rowWidth/2)
+		}
 		fixOpts = append(fixOpts, tui.Option{
-			ID:     key,
-			Label:  fmt.Sprintf("%s (%s)", it.ParamName, it.ItemKind),
-			Detail: fmt.Sprintf("当前: %s  ->  期望: %s  [%s]", it.ActualValue, it.ExpectedValue, it.EditLevel),
+			ID:         key,
+			Label:      label,
+			Detail:     tui.TruncateWidth(detail, rowWidth-min(tui.DisplayWidth(label), rowWidth/2)),
+			SearchText: it.ParamName + " " + detail,
 		})
-	}
-	if len(blockedNotes) > 0 {
-		fmt.Fprintf(os.Stderr, "\n\033[33m以下漂移项受安全护栏保护，不可在线勾选（请使用导出 SQL 走变更窗口）:\033[0m\n%s\n", strings.Join(blockedNotes, "\n"))
 	}
 	if len(fixOpts) == 0 {
 		fmt.Fprintln(os.Stderr, "没有可在线安全修复的动态漂移项。")
@@ -192,9 +170,13 @@ func runInteractiveBaselineFix(ctx context.Context, cli *client.Client, prof *pr
 		return nil
 	}
 
+	subtitle := "请跳过业务有意调整的参数"
+	if blocked > 0 {
+		subtitle += fmt.Sprintf(" · %d 项不可在线修复，原因见巡检明细", blocked)
+	}
 	chosen, canceled, err := tui.SelectMultiRequired(
 		"勾选要执行在线对齐修复的漂移项",
-		"提示：请跳过业务刻意调过的合法例外参数",
+		subtitle,
 		fixOpts,
 		nil,
 	)
@@ -202,62 +184,37 @@ func runInteractiveBaselineFix(ctx context.Context, cli *client.Client, prof *pr
 		return err
 	}
 
-	// Build preview card: before/after + fix SQL + rollback SQL
-	var selections []protocol.BaselineFixSelection
-	var fixSQLs, rbSQLs []string
-	hasGlobalVar := false
-	fmt.Fprintf(os.Stderr, "\n\033[1;33m════════════════════ 对齐修复变更确认单 ════════════════════\033[0m\n")
-	target := resp.ClusterName
-	if resp.Scope == "tenant" {
-		target = tenantref.Format(resp.ClusterName, resp.TenantName)
-	}
-	fmt.Fprintf(os.Stderr, "  目标   : %s (%s)\n", target, resp.Scope)
-	fmt.Fprintf(os.Stderr, "  基线   : %s\n", resp.BaselineName)
-	fmt.Fprintf(os.Stderr, "  已选   : %d 项动态参数/变量\n\n", len(chosen))
+	target := baselineTargetLabel(resp.Scope, resp.ClusterName, resp.TenantName)
+	items := make([]protocol.BaselineDiffItem, 0, len(chosen))
+	selections := make([]protocol.BaselineFixSelection, 0, len(chosen))
 	for _, c := range chosen {
 		it := itemMap[c.ID]
+		items = append(items, it)
 		selections = append(selections, protocol.BaselineFixSelection{
 			ItemKind:      it.ItemKind,
 			ParamName:     it.ParamName,
 			ExpectedValue: it.ExpectedValue,
 		})
-		if it.ItemKind == "global_var" {
-			hasGlobalVar = true
-		}
-		fmt.Fprintf(os.Stderr, "  • %-32s %s  -->  \033[32m%s\033[0m\n", it.ParamName, it.ActualValue, it.ExpectedValue)
-		fixSQLs = append(fixSQLs, it.FixSQL)
-		if it.RollbackSQL != "" {
-			rbSQLs = append(rbSQLs, it.RollbackSQL)
-		}
 	}
-	fmt.Fprintln(os.Stderr, "\n  [将执行的修复 SQL]")
-	for _, s := range fixSQLs {
-		fmt.Fprintf(os.Stderr, "    %s\n", s)
+	proceed, err := reviewBaselineFix(target, resp.BaselineName, items)
+	if err != nil || !proceed {
+		return err
 	}
-	fmt.Fprintln(os.Stderr, "\n  [对应的回滚 SQL]")
-	for _, s := range rbSQLs {
-		fmt.Fprintf(os.Stderr, "    %s\n", s)
-	}
-	if hasGlobalVar {
-		fmt.Fprintf(os.Stderr, "\n  \033[33m提示：包含 SET GLOBAL 变量变更，仅对新建立的数据库连接生效。\033[0m\n")
-	}
-	fmt.Fprintf(os.Stderr, "\033[1;33m════════════════════════════════════════════════════════════\033[0m\n")
 
-	confirmTarget := target
 	if prof.Env == config.EnvProd {
 		var alternatives []string
 		if resp.Scope == "tenant" {
 			alternatives = append(alternatives, tenantref.Legacy(resp.ClusterName, resp.TenantName))
 		}
 		ok, cerr := tui.PromptTypedConfirm("[生产环境强确认] 在线执行参数修复",
-			"将对生产环境在线变更参数/变量（上方已展示对应回滚 SQL）。", target, alternatives...)
+			fmt.Sprintf("将对生产环境在线修复 %d 项参数/变量。", len(selections)), target, alternatives...)
 		if cerr != nil || !ok {
 			fmt.Fprintln(os.Stderr, "已取消在线修复。")
 			pauseBeforeMenu()
 			return nil
 		}
 	} else {
-		yes, cancelled, cerr := askConfirm(fmt.Sprintf("确认在测试环境对 %s 执行以上 %d 项修复？", target, len(selections)), "", false)
+		yes, cancelled, cerr := askConfirm(fmt.Sprintf("确认在测试环境对 %s 执行 %d 项修复？", target, len(selections)), "", false)
 		if cerr != nil || cancelled || !yes {
 			fmt.Fprintln(os.Stderr, "已取消在线修复。")
 			pauseBeforeMenu()
@@ -271,7 +228,7 @@ func runInteractiveBaselineFix(ctx context.Context, cli *client.Client, prof *pr
 			ClusterName:   resp.ClusterName,
 			TenantName:    resp.TenantName,
 			BaselineName:  resp.BaselineName,
-			ConfirmTarget: confirmTarget,
+			ConfirmTarget: target,
 			Items:         selections,
 		})
 	})
@@ -279,9 +236,7 @@ func runInteractiveBaselineFix(ctx context.Context, cli *client.Client, prof *pr
 		return err
 	}
 
-	printBaselineFixResult(fixResp)
-	pauseBeforeMenu()
-	return nil
+	return showBaselineFixSummary(fixResp)
 }
 
 func runBatchBaselineDiffFlow(ctx context.Context, cli *client.Client, prof *protocol.SessionProfile, clusterFilter string, includeCluster bool) error {
