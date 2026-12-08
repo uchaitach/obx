@@ -26,10 +26,6 @@ func isInteractiveTTY() bool {
 	return !flagNonInteractive && term.IsTerminal(int(os.Stdin.Fd()))
 }
 
-func printCLITip(cmd string) {
-	fmt.Fprintf(os.Stderr, "\n\033[2m> 等效 CLI: %s\033[0m\n", cmd)
-}
-
 func pauseBeforeMenu() {
 	fmt.Fprint(os.Stderr, "\n按 Enter 返回菜单...")
 	_, _ = bufio.NewReader(os.Stdin).ReadString('\n')
@@ -177,7 +173,6 @@ func runClusterInteractiveMenu(ctx context.Context, cli *client.Client) error {
 				pauseBeforeMenu()
 			}
 		case sel.ID == "action:probe_sys":
-			printCLITip("obx cluster probe-sys")
 			if err := interactiveProbeClusterSys(ctx, cli, nil, "root", ""); err != nil && !errors.Is(err, tui.ErrCancelled) {
 				fmt.Fprintf(os.Stderr, "探测失败: %v\n", err)
 			}
@@ -249,7 +244,6 @@ func runClusterDetailMenu(ctx context.Context, cli *client.Client, prof *protoco
 				pauseBeforeMenu()
 				continue
 			}
-			printCLITip(fmt.Sprintf("obx conn %s/sys", clusterName))
 			if err := doConnectInteractive(ctx, cli, prof, clusterName+"/sys", ""); err != nil && !errors.Is(err, tui.ErrCancelled) {
 				fmt.Fprintf(os.Stderr, "连接结束: %v\n", err)
 				pauseBeforeMenu()
@@ -263,7 +257,6 @@ func runClusterDetailMenu(ctx context.Context, cli *client.Client, prof *protoco
 				pauseBeforeMenu()
 			}
 		case "probe_sys":
-			printCLITip(fmt.Sprintf("obx cluster probe-sys --clusters %s", clusterName))
 			if err := interactiveProbeClusterSys(ctx, cli, []string{clusterName}, current.SysUser, current.SysROUser); err != nil && !errors.Is(err, tui.ErrCancelled) {
 				fmt.Fprintf(os.Stderr, "探测失败: %v\n", err)
 			}
@@ -304,11 +297,6 @@ func runClusterDetailMenu(ctx context.Context, cli *client.Client, prof *protoco
 				} else {
 					fmt.Printf("✓ 已从本地下线集群 %s（连带清理本地租户 %d 个、账号 %d 个）\n",
 						resp.ClusterName, resp.DeletedTenants, resp.DeletedAccounts)
-					if current.TenantCount > 0 {
-						printCLITip(fmt.Sprintf("obx cluster delete %s --force --yes", clusterName))
-					} else {
-						printCLITip(fmt.Sprintf("obx cluster delete %s --yes", clusterName))
-					}
 					pauseBeforeMenu()
 					return nil // return to cluster list after deletion
 				}
@@ -369,7 +357,6 @@ func interactiveSetClusterEndpoint(ctx context.Context, cli *client.Client, clus
 				return false, err
 			}
 			fmt.Printf("✓ 集群 %s 接入地址已更新为 %s:%d\n", clusterName, host, port)
-			printCLITip(fmt.Sprintf("obx cluster set-endpoint %s --host %s --port %d", clusterName, host, port))
 			return true, nil
 		}
 	}
@@ -481,7 +468,6 @@ func interactiveAddCluster(ctx context.Context, cli *client.Client) (bool, error
 				return false, err
 			}
 			fmt.Printf("✓ 集群 %s (%s:%d) 注册成功\n", req.ClusterName, req.OBProxyHost, req.OBProxyPort)
-			printCLITip(fmt.Sprintf("obx cluster add --name %s --host %s --port %d --version %s", req.ClusterName, req.OBProxyHost, req.OBProxyPort, req.OBVersion))
 			return true, nil
 		}
 	}
@@ -577,7 +563,6 @@ func interactiveSetClusterSys(ctx context.Context, cli *client.Client, clusterNa
 				continue
 			}
 			skipVerify := !verifyConn
-			updated := 0
 			if sysPwd != "" {
 				if err := execWithVaultGuard(ctx, "更新集群 "+clusterName+" sys 管理员密码", func(gctx context.Context) error {
 					return cli.SetClusterSys(gctx, protocol.ClusterSetSysReq{
@@ -589,7 +574,6 @@ func interactiveSetClusterSys(ctx context.Context, cli *client.Client, clusterNa
 				}
 				sysPwd = ""
 				fmt.Printf("✓ 已纳管 %s/sys 管理员账号 %s\n", clusterName, sysUser)
-				updated++
 			}
 			if roUser != "" && roPwd != "" {
 				if err := execWithVaultGuard(ctx, "更新集群 "+clusterName+" sys 只读密码", func(gctx context.Context) error {
@@ -602,10 +586,6 @@ func interactiveSetClusterSys(ctx context.Context, cli *client.Client, clusterNa
 				}
 				roPwd = ""
 				fmt.Printf("✓ 已纳管 %s/sys 只读账号 %s\n", clusterName, roUser)
-				updated++
-			}
-			if updated > 0 {
-				printCLITip(fmt.Sprintf("obx cluster set-sys %s", clusterName))
 			}
 			return true, nil
 		}
@@ -722,7 +702,6 @@ func runTenantLedgerMenu(ctx context.Context, cli *client.Client, prof *protocol
 
 func runTenantDetailMenu(ctx context.Context, cli *client.Client, prof *protocol.SessionProfile, t protocol.TenantSummary) error {
 	targetKey := tenantref.Format(t.ClusterName, t.TenantName)
-	targetArg := tenantref.ShellArg(t.ClusterName, t.TenantName)
 	for {
 		subtitle := fmt.Sprintf("模式: %s | OB版本: %s | 别名: %s | 可用账号: %d", t.CompatMode, t.OBVersion, t.Alias, len(t.Accounts))
 		opts := []tui.Option{
@@ -753,7 +732,6 @@ func runTenantDetailMenu(ctx context.Context, cli *client.Client, prof *protocol
 
 		switch sel.ID {
 		case "connect":
-			printCLITip("obx conn " + targetArg)
 			if err := doConnectInteractive(ctx, cli, prof, targetKey, ""); err != nil && !errors.Is(err, tui.ErrCancelled) {
 				fmt.Fprintf(os.Stderr, "连接结束: %v\n", err)
 				pauseBeforeMenu()
@@ -789,7 +767,6 @@ func runTenantDetailMenu(ctx context.Context, cli *client.Client, prof *protocol
 				fmt.Fprintf(os.Stderr, "执行失败: %v\n", err)
 			} else {
 				printExecResp(resp)
-				printCLITip(fmt.Sprintf("obx exec %s -e %q", targetArg, sqlText))
 			}
 			pauseBeforeMenu()
 		case "accounts":
@@ -913,7 +890,6 @@ func runTenantDetailMenu(ctx context.Context, cli *client.Client, prof *protocol
 					pauseBeforeMenu()
 				} else {
 					fmt.Printf("✓ 已从本地下线租户 %s（清理账号 %d 个）\n", tenantref.Format(resp.ClusterName, resp.TenantName), resp.DeletedAccounts)
-					printCLITip(fmt.Sprintf("obx tenant delete %s --yes", targetArg))
 					pauseBeforeMenu()
 					return nil
 				}
@@ -1032,13 +1008,11 @@ func runOCPDetailMenu(ctx context.Context, cli *client.Client, name string) erro
 
 		switch sel.ID {
 		case "sync":
-			printCLITip("obx ocp sync " + src.Name)
 			if err := interactiveSyncOCPClusters(ctx, cli, src.Name, false); err != nil {
 				fmt.Fprintf(os.Stderr, "同步失败: %v\n", err)
 			}
 			pauseBeforeMenu()
 		case "sync_overwrite":
-			printCLITip("obx ocp sync " + src.Name + " --overwrite-endpoint")
 			if err := interactiveSyncOCPClusters(ctx, cli, src.Name, true); err != nil {
 				fmt.Fprintf(os.Stderr, "同步失败: %v\n", err)
 			}
@@ -1049,7 +1023,6 @@ func runOCPDetailMenu(ctx context.Context, cli *client.Client, name string) erro
 				pauseBeforeMenu()
 			}
 		case "test":
-			printCLITip("obx ocp test " + src.Name)
 			resp, terr := cli.TestOCPSource(ctx, src.Name)
 			if terr != nil {
 				fmt.Fprintf(os.Stderr, "OCP 连通性测试请求失败: %v\n", terr)
@@ -1066,7 +1039,6 @@ func runOCPDetailMenu(ctx context.Context, cli *client.Client, name string) erro
 					pauseBeforeMenu()
 				} else {
 					fmt.Printf("✓ OCP 数据源 %s 已删除\n", src.Name)
-					printCLITip("obx ocp delete " + src.Name)
 					pauseBeforeMenu()
 					return nil
 				}
@@ -1133,7 +1105,6 @@ func runOCPEditMenuByName(ctx context.Context, cli *client.Client, name string) 
 				continue
 			}
 			fmt.Printf("✓ OCP [%s] 连接设置已更新\n", src.Name)
-			printCLITip(fmt.Sprintf("obx ocp edit %s --endpoint %s --insecure-tls=%t", src.Name, ep, insec))
 			pauseBeforeMenu()
 
 		case "query":
@@ -1157,7 +1128,6 @@ func runOCPEditMenuByName(ctx context.Context, cli *client.Client, name string) 
 			}
 			sk = ""
 			fmt.Printf("✓ OCP [%s] 查询凭证已更新\n", src.Name)
-			printCLITip(fmt.Sprintf("obx ocp edit %s --auth-type %s --ak-or-user %s", src.Name, authType, ak))
 			pauseBeforeMenu()
 
 		case "admin":
@@ -1185,7 +1155,6 @@ func runOCPEditMenuByName(ctx context.Context, cli *client.Client, name string) 
 			}
 			sk = ""
 			fmt.Printf("✓ OCP [%s] 管理凭证已更新\n", src.Name)
-			printCLITip(fmt.Sprintf("obx ocp edit %s --admin-auth-type %s --admin-ak-or-user %s", src.Name, authType, ak))
 			pauseBeforeMenu()
 
 		case "clear_admin":
@@ -1204,7 +1173,6 @@ func runOCPEditMenuByName(ctx context.Context, cli *client.Client, name string) 
 				continue
 			}
 			fmt.Printf("✓ OCP [%s] 管理凭证已清空\n", src.Name)
-			printCLITip("obx ocp edit " + src.Name + " --clear-admin")
 			pauseBeforeMenu()
 		}
 	}
@@ -1387,7 +1355,6 @@ func doOnboardScanInteractive(ctx context.Context, cli *client.Client, clusterNa
 		return false, err
 	}
 	fmt.Printf("✓ 已扫描 %d 个未纳管租户并写入清单: %s (不含明文密码)\n", len(plan.Tenants), outFile)
-	printCLITip(fmt.Sprintf("obx onboard scan --cluster %s -o %s", clusterName, outFile))
 	if len(plan.Tenants) > 0 {
 		runNow, cancelled, cerr := askConfirm("是否立即使用内存密码池执行该纳管清单 (onboard apply)?", "", false)
 		if cerr != nil || cancelled {
@@ -1446,7 +1413,6 @@ func interactiveOnboardApplyFile(ctx context.Context, cli *client.Client, planFi
 		_ = os.WriteFile("failed_plan.yaml", []byte(resp.FailedPlanYAML), 0o600)
 		fmt.Println("失败条目已导出至 failed_plan.yaml（不含明文密码），补齐后可直接重跑 apply。")
 	}
-	printCLITip("obx onboard apply -f " + planFile)
 	return nil
 }
 
@@ -1604,7 +1570,6 @@ func interactiveAddAccount(ctx context.Context, cli *client.Client, clusterName,
 				return false, err
 			}
 			fmt.Printf("✓ 账号 %s (%s) 已登记至 %s\n", savedUser, req.RoleType, tenantref.Format(clusterName, savedTenant))
-			printCLITip(fmt.Sprintf("obx onboard add-account %s --role %s -u %s", tenantref.ShellArg(clusterName, savedTenant), req.RoleType, savedUser))
 			return true, nil
 		}
 	}
@@ -1769,11 +1734,6 @@ func runPresetInteractiveMenu(ctx context.Context, cli *client.Client) error {
 				fmt.Fprintf(os.Stderr, "保存失败: %v\n", err)
 			} else {
 				fmt.Printf("✓ 预设 %s (%s) 已加密存入 Vault\n", name, formatPresetRoleDisplay(roleKey))
-				tip := "obx secret preset set " + name
-				if roleKey != "" {
-					tip += " --role " + roleKey
-				}
-				printCLITip(tip)
 			}
 			pwd = ""
 			pauseBeforeMenu()
@@ -1849,7 +1809,6 @@ func runPresetInteractiveMenu(ctx context.Context, cli *client.Client) error {
 					fmt.Fprintf(os.Stderr, "删除失败: %v\n", err)
 				} else {
 					fmt.Printf("✓ 预设 %s 已删除\n", pName)
-					printCLITip("obx secret preset delete " + pName)
 				}
 				pauseBeforeMenu()
 			}
@@ -1927,11 +1886,6 @@ func runAuditInteractiveMenu(ctx context.Context, cli *client.Client) error {
 			fmt.Fprintf(os.Stderr, "查询失败: %v\n", err)
 		} else {
 			printAuditLogs(logs)
-			if action != "" {
-				printCLITip(fmt.Sprintf("obx audit list --action %s --limit %d", action, limit))
-			} else {
-				printCLITip(fmt.Sprintf("obx audit list --limit %d", limit))
-			}
 		}
 		pauseBeforeMenu()
 	}
@@ -1984,7 +1938,6 @@ func runToolInteractiveMenu(ctx context.Context, cli *client.Client) error {
 					fmt.Fprintf(w, "%s\t%s\t%v\t%s\n", r.ToolKind, r.VersionTag, r.Healthy, r.Detail)
 				}
 				_ = w.Flush()
-				printCLITip("obx tool check")
 			}
 			pauseBeforeMenu()
 		case "action:register":
@@ -2044,7 +1997,6 @@ func runToolInteractiveMenu(ctx context.Context, cli *client.Client) error {
 						fmt.Fprintf(w, "%s\t%s\t%v\t%s\n", r.ToolKind, r.VersionTag, r.Healthy, r.Detail)
 					}
 					_ = w.Flush()
-					printCLITip("obx tool check")
 				}
 				pauseBeforeMenu()
 			}
@@ -2063,7 +2015,6 @@ func runKeyRotateInteractive(ctx context.Context, cli *client.Client) (bool, err
 		return false, err
 	}
 	fmt.Println("✓ " + resp.Message)
-	printCLITip("obx key rotate")
 	return true, nil
 }
 

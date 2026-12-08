@@ -243,7 +243,7 @@ func runDumpWizard(ctx context.Context, cli *client.Client, prof *protocol.Sessi
 				step = 4
 				continue
 			}
-			printPreflightSummary("导出", pf, req.ClusterName, req.TenantName, req.Database, req.OutputPath)
+			printPreflightSummary("导出", pf, req.ClusterName, req.TenantName, req.Database, req.OutputPath, false)
 
 			var opts []tui.Option
 			if pf.OK {
@@ -261,7 +261,7 @@ func runDumpWizard(ctx context.Context, cli *client.Client, prof *protocol.Sessi
 				tui.Option{ID: "back", Label: "返回上一步"},
 				tui.Option{ID: "cancel", Label: "取消导出"},
 			)
-			sel, err := tui.SelectOne("导出确认与操作", "请核对预检结果与等价 CLI（可原地微调后直回此页）", opts, false)
+			sel, err := tui.SelectOne("导出确认与操作", "请核对预检结果，可调整选项后重新预检", opts, false)
 			if err != nil {
 				return err
 			}
@@ -302,14 +302,12 @@ func runDumpWizard(ctx context.Context, cli *client.Client, prof *protocol.Sessi
 					fmt.Fprintf(os.Stderr, "  任务 ID  : %s\n", task.ID)
 					fmt.Fprintf(os.Stderr, "  输出路径 : %s\n", task.OutputOrInput)
 					fmt.Fprintf(os.Stderr, "  查看日志 : obx task logs %s\n", task.ID)
-					printCLITip(pf.EquivalentCLI)
 					pauseBeforeMenu()
 					return nil
 				}
 				if err := watchTransferTask(ctx, cli, task.ID, req.Verbose); err != nil {
 					return err
 				}
-				printCLITip(pf.EquivalentCLI)
 				pauseBeforeMenu()
 				return nil
 			}
@@ -946,7 +944,7 @@ func runLoadWizard(ctx context.Context, cli *client.Client, prof *protocol.Sessi
 				step = 2
 				continue
 			}
-			printPreflightSummary("导入", pf, req.ClusterName, req.TenantName, req.Database, req.InputPath)
+			printPreflightSummary("导入", pf, req.ClusterName, req.TenantName, req.Database, req.InputPath, false)
 			fmt.Fprintf(os.Stderr, "\n\033[1;31m══════════════════════════════════════════════════════════\033[0m\n")
 			fmt.Fprintf(os.Stderr, "\033[1;31m  [写入目标核对] 租户#集群: %s | 库: %s | 账号: %s\033[0m\n", tenantref.Format(req.ClusterName, req.TenantName), req.Database, req.AccountTarget)
 			if selectedTenant != nil && selectedTenant.Alias != "" {
@@ -1004,14 +1002,12 @@ func runLoadWizard(ctx context.Context, cli *client.Client, prof *protocol.Sessi
 					fmt.Fprintf(os.Stderr, "\n✓ 导入任务已提交至后台运行\n")
 					fmt.Fprintf(os.Stderr, "  任务 ID  : %s\n", task.ID)
 					fmt.Fprintf(os.Stderr, "  查看日志 : obx task logs %s\n", task.ID)
-					printCLITip(pf.EquivalentCLI)
 					pauseBeforeMenu()
 					return nil
 				}
 				if err := watchTransferTask(ctx, cli, task.ID, req.Verbose); err != nil {
 					return err
 				}
-				printCLITip(pf.EquivalentCLI)
 				pauseBeforeMenu()
 				return nil
 			}
@@ -1019,7 +1015,7 @@ func runLoadWizard(ctx context.Context, cli *client.Client, prof *protocol.Sessi
 	}
 }
 
-func printPreflightSummary(opLabel string, pf *protocol.TransferPreflightResp, cluster, tenant, db, path string) {
+func printPreflightSummary(opLabel string, pf *protocol.TransferPreflightResp, cluster, tenant, db, path string, showCommand bool) {
 	fmt.Fprintf(os.Stderr, "\n── %s前置预检报告 (%s · %s) ─────────────────────\n", opLabel, tenantref.Format(cluster, tenant), db)
 	for _, c := range pf.Checks {
 		icon := "\033[32m✓\033[0m"
@@ -1034,7 +1030,7 @@ func printPreflightSummary(opLabel string, pf *protocol.TransferPreflightResp, c
 	if pf.ResolvedToolTag != "" {
 		fmt.Fprintf(os.Stderr, "  引擎   : %s (并发=%d, 内存=%s)\n", pf.ResolvedToolTag, pf.EffectiveThread, pf.EffectiveMem)
 	}
-	if pf.EquivalentCLI != "" {
+	if showCommand && pf.EquivalentCLI != "" {
 		fmt.Fprintf(os.Stderr, "  CLI    : \033[2m%s\033[0m\n", pf.EquivalentCLI)
 	}
 }

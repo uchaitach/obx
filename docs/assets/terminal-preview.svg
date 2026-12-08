@@ -138,9 +138,6 @@
   <text x="650" y="206" class="prompt">[order_db#prod-ob4][ob_ro][WEAK]&gt;</text>
   <text x="892" y="206" class="mono">SELECT ... (保留滚屏便于复制)</text>
 
-  <text x="602" y="226" class="dim">&gt; 等效 CLI: obx conn 'order_db#prod-ob4' -u ob_ro</text>
-  <text x="954" y="226" class="cyan">← 交互操作完自动教命令行</text>
-
   <!-- 下半区：按 8 进入用户密码解密 30s 阅后即焚弹窗 -->
   <line x1="602" y1="242" x2="1138" y2="242" stroke="#475569" stroke-width="1" stroke-dasharray="5 4"/>
   <text x="602" y="261" class="muted">按 [8] 查看单账号明文密码（Alternate Screen 全屏备用屏，绝不留痕于滚屏历史）：</text>

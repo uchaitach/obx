@@ -27,7 +27,7 @@
 
 | Runtime Dependencies | Credential Security | Compatibility | Interactive-First |
 | :---: | :---: | :---: | :---: |
-| **0**<br><sub>`CGO_ENABLED=0` static build · No OCI required</sub> | **Zero-Plaintext**<br><sub>`SO_PEERCRED` · AES-256-GCM · Anonymous fd wipe</sub> | **OB 2.x ~ 4.x**<br><sub>Transparent MySQL + Oracle dual-mode routing</sub> | **Run `obx`**<br><sub>Role-scoped TUI · Zero flags to memorize · CLI echo</sub> |
+| **0**<br><sub>`CGO_ENABLED=0` static build · No OCI required</sub> | **Zero-Plaintext**<br><sub>`SO_PEERCRED` · AES-256-GCM · Anonymous fd wipe</sub> | **OB 2.x ~ 4.x**<br><sub>Transparent MySQL + Oracle dual-mode routing</sub> | **Run `obx`**<br><sub>Role-scoped TUI · Zero flags to memorize</sub> |
 
 <p align="center">
   <img src="docs/assets/terminal-preview.svg" alt="obx role-scoped interactive workbench, fuzzy passwordless connect, and 30s burn-after-reading modal preview" width="100%" />
@@ -63,8 +63,6 @@ In day-to-day operations, you do not need to memorize `obclient`/`obdumper` opti
 obx           # Launch the role-tailored interactive workbench (1-9 / arrow keys, select-instead-of-type, Esc to step back)
 obx tenant    # Any subcommand group (onboard / baseline / dump / etc.) also opens its interactive menu directly
 ```
-
-After each interactive action, `obx` prints a sanitized `> 等效 CLI: ...` command hint so interactive workflows can be turned into repeatable scripts effortlessly.
 
 > [!TIP]
 > On legacy SSH clients or web bastion terminals, pass `obx --ui shell` or set `OBX_UI=shell` to fall back to a numbered paginated Shell menu. On production jumpboxes, mounting `/proc` with `hidepid=2` is recommended to hide subprocess command lines across OS users.

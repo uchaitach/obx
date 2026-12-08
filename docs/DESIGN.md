@@ -859,7 +859,7 @@ CREATE TABLE IF NOT EXISTS auth_circuit_breakers (
 ## 6. CLI 命令体系与配置文件规范
 
 ### 6.1 交互、半交互与命令模式规则（CLI + 交互双栖）
-- **双栖入口与资源列表优先**：在交互式 TTY 下裸敲 `obx` 或任意子命令组（`obx cluster`、`obx tenant`、`obx ocp`、`obx onboard`、`obx secret`、`obx audit`、`obx tool`），不吐帮助文本而是直接进入该模块的交互式驻留菜单（`cluster`/`tenant`/`ocp` 采用资源列表优先，底部附 `[+ 新增/同步]` 动作，选中资源后进入上下文动作菜单，按 `Esc`/`q` 逐级返回）；执行后自动输出脱敏的等效 CLI 提示。仅 `obx conn` 退出 `obclient` 后直接回到 Shell。
+- **双栖入口与资源列表优先**：在交互式 TTY 下直接运行 `obx` 或相应子命令组（`obx cluster`、`obx tenant`、`obx ocp`、`obx onboard`、`obx secret`、`obx audit`、`obx tool`）可进入驻留菜单。`cluster`、`tenant` 和 `ocp` 优先显示资源列表，底部提供 `[+ 新增/同步]` 操作。选中资源可进入操作菜单，按 `Esc`/`q` 逐级返回。交互界面展示操作结果和必要的后续提示。直接运行 `obx conn` 时，退出 `obclient` 后回到 Shell。
 - **双渲染后端（Inline 原地刷新 TUI + 纯 Shell 分页兜底）**：
   - 默认 **Inline 内联 TUI**（Bubble Tea 非全屏模式，不切 Alternate Screen）：所有单选菜单、租户模糊搜索、多选组件及统一输入原语（单行文本 `PromptInput`、掩码密码 `PromptPassword`、确认框 `PromptConfirm` 与危险操作目标名确认 `PromptTypedConfirm`）全仓均支持 `Esc` 原地清屏返回与 `Ctrl+U` 清空；多字段管理表单（工具注册/编辑、集群注册/编辑接入点/`sys` 凭证、手录账号、新建基线、导数/导回高级参数）统一采用**原地刷新配置面板**，支持任选字段点选编辑与即时提交。顶部面包屑与状态提示实时汇总上下文并查完即擦，而 SQL 查询结果、基线报告、导数汇总与报错提示仍完整留存在终端正常滚屏中，方便堡垒机划词复制。
   - **动态视口与大列表多选器**：按终端高度自适应计算单页可见行数并支持 `PgUp`/`PgDn` 翻页；导数选表与批量对象多选支持**常驻实时模糊搜索 + 跨搜索保留勾选**（`Tab` 勾选、`Ctrl+A` 全选当前筛选结果、`Ctrl+O` 切换仅看已选、`Esc` 清空搜索或返回）。

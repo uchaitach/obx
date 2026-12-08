@@ -1967,7 +1967,7 @@ func runProvisionDryRunLoop(ctx context.Context, cli *client.Client, st *provisi
 				pauseBeforeMenu()
 				return pwStepDryRun, true, nil
 			}
-			printProvisionExecSummary(ctx, cli, resp, st.req.Verbose)
+			printProvisionExecSummary(ctx, cli, resp, st.req.Verbose, false)
 			pauseBeforeMenu()
 			return pwStepDryRun, true, nil
 		}
@@ -2187,7 +2187,7 @@ func printProvisionDryRunCard(plan *protocol.ProvisionPlanResp) {
 	fmt.Println("==============================================================")
 }
 
-func printProvisionExecSummary(ctx context.Context, cli *client.Client, resp *protocol.ProvisionExecResp, verbose bool) {
+func printProvisionExecSummary(ctx context.Context, cli *client.Client, resp *protocol.ProvisionExecResp, verbose, showResumeCommand bool) {
 	job := resp.Job
 	plan := job.Plan
 
@@ -2257,7 +2257,9 @@ func printProvisionExecSummary(ctx context.Context, cli *client.Client, resp *pr
 		for _, fs := range failedSteps {
 			fmt.Printf("  ✗ [%s] %s: %s\n", fs.Category, fs.Target, fs.Detail)
 		}
-		printCLITip("obx tenant resume " + job.ID)
+		if showResumeCommand {
+			fmt.Fprintf(os.Stderr, "\n\033[2m> 等效 CLI: obx tenant resume %s\033[0m\n", job.ID)
+		}
 	}
 
 	if resp.Handoff != nil {
@@ -2606,8 +2608,7 @@ func runProvisionResumeMenu(ctx context.Context, cli *client.Client) error {
 	if err != nil {
 		return err
 	}
-	printProvisionExecSummary(ctx, cli, resp, false)
-	printCLITip("obx tenant resume " + sel.ID)
+	printProvisionExecSummary(ctx, cli, resp, false, false)
 	pauseBeforeMenu()
 	return nil
 }
@@ -2762,7 +2763,7 @@ func runProvisionJobDetailMenu(ctx context.Context, cli *client.Client, prof *pr
 		if err != nil {
 			return err
 		}
-		printProvisionExecSummary(ctx, cli, resp, false)
+		printProvisionExecSummary(ctx, cli, resp, false, false)
 		pauseBeforeMenu()
 	case "close":
 		reason, cancelled, rerr := askInput("输入关闭/作废原因（可选）", "例如：已由 DBA 手工补齐，按 Esc 取消", "可回车留空", "", nil)
@@ -2778,7 +2779,6 @@ func runProvisionJobDetailMenu(ctx context.Context, cli *client.Client, prof *pr
 			return err
 		}
 		fmt.Printf("✓ 任务 %s 已标记关闭（当前状态: %s）\n", info.ID, info.Stage)
-		printCLITip("obx tenant close-job " + selectedJob.ID)
 		pauseBeforeMenu()
 	}
 	return nil

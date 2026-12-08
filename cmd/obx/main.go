@@ -572,7 +572,7 @@ func buildDumpCmd() *cobra.Command {
 					return err
 				}
 				if !pf.OK {
-					printPreflightSummary("导出", pf, req.ClusterName, req.TenantName, req.Database, req.OutputPath)
+					printPreflightSummary("导出", pf, req.ClusterName, req.TenantName, req.Database, req.OutputPath, true)
 					return fmt.Errorf("导出前置预检未通过，请先修正上述错误项")
 				}
 			}
@@ -694,7 +694,7 @@ func buildLoadCmd() *cobra.Command {
 					return err
 				}
 				if !pf.OK {
-					printPreflightSummary("导入", pf, req.ClusterName, req.TenantName, req.Database, req.InputPath)
+					printPreflightSummary("导入", pf, req.ClusterName, req.TenantName, req.Database, req.InputPath, true)
 					return fmt.Errorf("导入前置预检未通过，请先修正上述错误项")
 				}
 			}
@@ -1034,7 +1034,7 @@ func buildTenantCmd() *cobra.Command {
 			if err != nil {
 				return err
 			}
-			printProvisionExecSummary(ctx, cli, resp, crVerbose)
+			printProvisionExecSummary(ctx, cli, resp, crVerbose, true)
 			return nil
 		},
 	}
@@ -1080,7 +1080,7 @@ func buildTenantCmd() *cobra.Command {
 			if err != nil {
 				return err
 			}
-			printProvisionExecSummary(ctx, cli, resp, false)
+			printProvisionExecSummary(ctx, cli, resp, false, true)
 			return nil
 		},
 	}

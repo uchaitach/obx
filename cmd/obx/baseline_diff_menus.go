@@ -69,7 +69,6 @@ func runSingleBaselineDiffFlow(ctx context.Context, cli *client.Client, prof *pr
 			continue
 		}
 
-		printCLITip(buildBaselineDiffCLI(scope, clusterName, tenantName, curBaseline))
 		sel, err := selectBaselineDiffAction(targetLabel, resp)
 		if err != nil || sel == nil || sel.ID == "back" {
 			return err
@@ -461,19 +460,6 @@ func exportBaselineDiffReport(outPath string, results []protocol.BaselineDiffRes
 	}
 	defer f.Close()
 	return quickexport.WriteTables(f, fmtName, []quickexport.TableResult{summaryTbl, detailTbl}, false)
-}
-
-func buildBaselineDiffCLI(scope, cluster, tenant, baseline string) string {
-	var parts []string
-	if scope == "cluster" {
-		parts = []string{"obx baseline diff --scope cluster", cluster}
-	} else {
-		parts = []string{"obx baseline diff", tenantref.ShellArg(cluster, tenant)}
-	}
-	if baseline != "" {
-		parts = append(parts, "--baseline", baseline)
-	}
-	return strings.Join(parts, " ")
 }
 
 func printJSONIndented(v any) error {

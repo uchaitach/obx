@@ -705,7 +705,6 @@ func interactiveOnboardCluster(
 	}
 
 	printOnboardClusterResult(resp)
-	printCLITip(fmt.Sprintf("obx onboard run --cluster %s", clusterName))
 	return nil
 }
 
@@ -1170,18 +1169,6 @@ func runLayer3BatchGovWizard(
 		return err
 	}
 	printBatchRescanReport(resp)
-	tipMode := "rescan"
-	if mode == "probe_only" {
-		tipMode = "probe-only"
-	}
-	tip := "obx onboard rescan --mode " + tipMode
-	if cliCluster != "" {
-		tip += " --cluster " + cliCluster
-	}
-	if len(targetRoles) > 0 {
-		tip += " --roles " + strings.Join(targetRoles, ",")
-	}
-	printCLITip(tip)
 	pauseBeforeMenu()
 	return nil
 }
@@ -1436,7 +1423,6 @@ func runProbePoolManagerMenu(ctx context.Context, cli *client.Client) error {
 				fmt.Fprintf(os.Stderr, "导入失败: %v\n", err)
 			} else {
 				printProbePoolImportResult(resp)
-				printCLITip("obx onboard pool import-presets")
 			}
 			pauseBeforeMenu()
 			continue
@@ -1484,11 +1470,6 @@ func runProbePoolManagerMenu(ctx context.Context, cli *client.Client) error {
 					fmt.Fprintf(os.Stderr, "保存失败: %v\n", err)
 				} else {
 					fmt.Printf("✓ %s 候选密码池已加密更新\n", pt)
-					tip := "obx onboard pool set " + pt
-					if appendMode {
-						tip += " --append"
-					}
-					printCLITip(tip)
 				}
 			}
 			pauseBeforeMenu()
@@ -1503,7 +1484,6 @@ func runProbePoolManagerMenu(ctx context.Context, cli *client.Client) error {
 				fmt.Fprintf(os.Stderr, "清空提示: %v\n", err)
 			} else {
 				fmt.Printf("✓ 已清空 %s 候选密码池\n", pt)
-				printCLITip("obx onboard pool delete " + pt + " --yes")
 			}
 			pauseBeforeMenu()
 		}

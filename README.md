@@ -27,7 +27,7 @@
 
 | 外部运行依赖 | 凭据安全 | 支持版本与模式 | 交互优先 |
 | :---: | :---: | :---: | :---: |
-| **0**<br><sub>`CGO_ENABLED=0` 静态编译 · 无 OCI 依赖</sub> | **全链路零明文**<br><sub>`SO_PEERCRED` · AES-256-GCM · 匿名 fd 擦除</sub> | **OB 2.x ~ 4.x**<br><sub>MySQL + Oracle 双模式透明适配</sub> | **裸敲 `obx`**<br><sub>角色动态菜单 · 以选代填 · 回显等效 CLI</sub> |
+| **0**<br><sub>`CGO_ENABLED=0` 静态编译 · 无 OCI 依赖</sub> | **全链路零明文**<br><sub>`SO_PEERCRED` · AES-256-GCM · 匿名 fd 擦除</sub> | **OB 2.x ~ 4.x**<br><sub>MySQL + Oracle 双模式透明适配</sub> | **裸敲 `obx`**<br><sub>角色动态菜单 · 以选代填</sub> |
 
 <p align="center">
   <img src="docs/assets/terminal-preview.svg" alt="obx 角色专属交互式工作台、模糊免密连库与 30s 阅后即焚弹窗预览" width="100%" />
@@ -60,8 +60,6 @@ tar -xzf obx-<version>-linux-amd64.tar.gz
 obx           # 启动角色专属主工作台（按 1-9 或方向键“以选代填”，Esc 逐级返回）
 obx tenant    # 同样支持直接进入指定模块的交互菜单（如 onboard / baseline / dump）
 ```
-
-每次交互操作完成后，终端会自动输出脱敏后的 `> 等效 CLI: ...` 提示，既能零门槛完成日常操作，也方便直接沉淀为自动化脚本。
 
 > [!TIP]
 > 在老旧 SSH 客户端或网页堡垒机环境下，可通过 `obx --ui shell` 或 `OBX_UI=shell` 一键降级为纯 Shell 编号分页菜单；生产跳板机建议配合 `/proc` 挂载 `hidepid=2`，屏蔽普通用户对子进程参数的跨用户可见性。

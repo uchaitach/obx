@@ -357,7 +357,6 @@ func runToolFormPanel(ctx context.Context, cli *client.Client, initial *protocol
 				return false, err
 			}
 			fmt.Printf("✓ 工具 %s (%s) 配置已保存\n", tv.ToolKind, tv.VersionTag)
-			printCLITip(fmt.Sprintf("obx tool register --kind %s --tag %s --dir %s", tv.ToolKind, tv.VersionTag, tv.InstallDir))
 			return true, nil
 		}
 	}

@@ -128,7 +128,7 @@
   <text x="250" y="146" class="card-title">Cobra CLI 双栖入口</text>
   <text x="250" y="164" class="card-body">
     <tspan x="250" dy="0">4 组中文帮助 / --non-interactive</tspan>
-    <tspan x="250" dy="16">资源列表优先 / 等效 CLI 脱敏回显</tspan>
+    <tspan x="250" dy="16">资源列表优先 / 按需查看明细</tspan>
   </text>
 
   <rect x="482" y="126" width="232" height="68" rx="7" fill="#161B22" stroke="#1D4ED8" stroke-width="1.2"/>
