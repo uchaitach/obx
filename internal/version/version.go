@@ -4,7 +4,7 @@ import "fmt"
 
 // Default values can be overridden at build time via -ldflags -X.
 var (
-	Version   = "0.9.0"
+	Version   = "0.10.0"
 	GitCommit = "unknown"
 	BuildTime = "unknown"
 )
