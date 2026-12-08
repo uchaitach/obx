@@ -6,6 +6,7 @@ import (
 	"errors"
 	"fmt"
 	"os"
+	"slices"
 	"strconv"
 	"strings"
 	"text/tabwriter"
@@ -49,16 +50,14 @@ func confirmTypedName(warning, expected string) bool {
 func runAdminCenterMenu(ctx context.Context, cli *client.Client, prof *protocol.SessionProfile) error {
 	for {
 		opts := []tui.Option{
-			{ID: "ocp", Label: "OCP 4.x 数据源 (obx ocp)", Detail: "接入 OCP、测试连通性、勾选同步集群、删除数据源"},
-			{ID: "secret", Label: "凭据与预设密码 (obx secret)", Detail: "单账号阅后即焚查密、管理 vault_preset 预设密码"},
+			{ID: "secret", Label: "凭据与 Vault 安全 (obx secret)", Detail: "管理预设密码、候选密码池与 Vault 门禁策略，在线轮换主密钥"},
 			{ID: "tool", Label: "多版本工具管理 (obx tool)", Detail: "注册与健康检查 ob-loader-dumper / obclient"},
 			{ID: "transfer_policy", Label: "导数与磁盘保护策略 (obx transfer-policy)", Detail: "在线热配默认导出根目录、非管理员隔离锁定、磁盘水位红线与单任务体积配额"},
 			{ID: "guard", Label: "连接护栏与熔断管理 (obx guard)", Detail: "查看实时连接/导数占用与认证熔断清单、在线热调并发与超时护栏、手动解锁"},
+			{ID: "filters", Label: "全局过滤与角色分类规则 (obx filter)", Detail: "管理系统用户与数据库过滤、账号角色分类和存量台账重算"},
 			{ID: "audit", Label: "操作审计日志 (obx audit)", Detail: "按动作类型筛选查看安全审计记录"},
-			{ID: "template", Label: "角色模板与基线管理 (obx template / baseline)", Detail: "工具内定制运维角色、预存密码绑定、集群与租户基线及导入导出"},
-			{ID: "key_rotate", Label: "在线轮换主密钥 (obx key rotate)", Detail: "原子重加密全部 Vault 凭证并替换 master.key"},
 		}
-		sel, err := tui.SelectOne("系统配置与审计中心", "选择模块进入（Esc/q 返回主菜单）", opts, false)
+		sel, err := tui.SelectOne("系统配置与审计", "选择模块进入（Esc/q 返回主菜单）", opts, false)
 		if err != nil {
 			return err
 		}
@@ -66,11 +65,6 @@ func runAdminCenterMenu(ctx context.Context, cli *client.Client, prof *protocol.
 			return nil
 		}
 		switch sel.ID {
-		case "ocp":
-			if err := runOCPInteractiveMenu(ctx, cli); err != nil {
-				fmt.Fprintf(os.Stderr, "操作提示: %v\n", err)
-				pauseBeforeMenu()
-			}
 		case "secret":
 			if err := runSecretInteractiveMenu(ctx, cli, prof); err != nil {
 				fmt.Fprintf(os.Stderr, "操作提示: %v\n", err)
@@ -91,21 +85,16 @@ func runAdminCenterMenu(ctx context.Context, cli *client.Client, prof *protocol.
 				fmt.Fprintf(os.Stderr, "连接护栏提示: %v\n", err)
 				pauseBeforeMenu()
 			}
+		case "filters":
+			if err := runGovernanceRulesMenu(ctx, cli); err != nil {
+				fmt.Fprintf(os.Stderr, "规则治理操作提示: %v\n", err)
+				pauseBeforeMenu()
+			}
 		case "audit":
 			if err := runAuditInteractiveMenu(ctx, cli); err != nil {
 				fmt.Fprintf(os.Stderr, "操作提示: %v\n", err)
 				pauseBeforeMenu()
 			}
-		case "template":
-			if err := runRoleTemplateManagerMenu(ctx, cli); err != nil {
-				fmt.Fprintf(os.Stderr, "校验失败: %v\n", err)
-			}
-			pauseBeforeMenu()
-		case "key_rotate":
-			if err := runKeyRotateInteractive(ctx, cli); err != nil {
-				fmt.Fprintf(os.Stderr, "密钥轮换失败: %v\n", err)
-			}
-			pauseBeforeMenu()
 		}
 	}
 }
@@ -239,8 +228,9 @@ func runClusterDetailMenu(ctx context.Context, cli *client.Client, prof *protoco
 			{ID: "set_sys", Label: "配置/更新 sys 租户凭证", Detail: "登记 root@sys 或自定义只读账号（如 view@sys）"},
 			{ID: "probe_sys", Label: "探活/探测该集群 sys 密码", Detail: "用内存候选密码池校验并纳管"},
 			{ID: "set_ep", Label: "修改 OBProxy 接入地址", Detail: "覆盖 VIP / 域名与端口"},
-			{ID: "scan_tenants", Label: "扫描并生成业务租户纳管清单", Detail: "自动发现未纳管租户 (onboard scan)"},
-			{ID: "list_tenants", Label: "查看该集群下已纳管租户", Detail: fmt.Sprintf("当前本地已纳管 %d 个业务租户", current.TenantCount)},
+			{ID: "scan_tenants", Label: "查看实时租户缺口与并发纳管", Detail: "比对远端租户与本地台账，选择缺口租户批量纳管"},
+			{ID: "list_tenants", Label: "查看该集群下已纳管租户", Detail: fmt.Sprintf("当前本地已纳管 %d 个业务租户，可进入租户详情", current.TenantCount)},
+			{ID: "baseline", Label: "集群参数基线巡检与修复", Detail: "对比集群参数与适用基线，检查漂移并按需修复"},
 			{ID: "delete", Label: "下线/删除本地集群记录", Detail: "仅删跳板机本地台账与 Vault 密文，不动远端 OB"},
 		}
 
@@ -287,28 +277,20 @@ func runClusterDetailMenu(ctx context.Context, cli *client.Client, prof *protoco
 				pauseBeforeMenu()
 			}
 		case "scan_tenants":
-			scanned, err := doOnboardScanInteractive(ctx, cli, clusterName)
-			if err != nil {
-				fmt.Fprintf(os.Stderr, "扫描失败: %v\n", err)
-				pauseBeforeMenu()
-			} else if scanned {
+			if err := runLayer2ClusterTenantGapMenu(ctx, cli, prof, clusterName); err != nil {
+				fmt.Fprintf(os.Stderr, "租户纳管提示: %v\n", err)
 				pauseBeforeMenu()
 			}
 		case "list_tenants":
-			tenants, err := cli.ListTenants(ctx)
-			if err != nil {
+			if err := runTenantLedgerMenu(ctx, cli, prof, clusterName); err != nil {
 				fmt.Fprintf(os.Stderr, "查询失败: %v\n", err)
-			} else {
-				var filtered []protocol.TenantSummary
-				for _, t := range tenants {
-					if t.ClusterName == clusterName {
-						filtered = append(filtered, t)
-					}
-				}
-				printTenantsTable(filtered)
-				printCLITip("obx tenant list")
+				pauseBeforeMenu()
 			}
-			pauseBeforeMenu()
+		case "baseline":
+			if err := runSingleBaselineDiffFlow(ctx, cli, prof, "cluster", clusterName, "", ""); err != nil {
+				fmt.Fprintf(os.Stderr, "集群巡检失败: %v\n", err)
+				pauseBeforeMenu()
+			}
 		case "delete":
 			warn := fmt.Sprintf("即将从本地台账下线集群 %q（将连带清理 %d 个本地纳管租户、%d 个账号密文）。",
 				clusterName, current.TenantCount, current.AccountCount)
@@ -632,15 +614,28 @@ func interactiveSetClusterSys(ctx context.Context, cli *client.Client, clusterNa
 
 // runTenantInteractiveMenu implements the resource-list-first interactive menu for `obx tenant`.
 func runTenantInteractiveMenu(ctx context.Context, cli *client.Client, prof *protocol.SessionProfile) error {
+	return runTenantLedgerMenu(ctx, cli, prof, "")
+}
+
+func runTenantLedgerMenu(ctx context.Context, cli *client.Client, prof *protocol.SessionProfile, clusterName string) error {
+	title := "租户台账管理 (obx tenant)"
+	if clusterName != "" {
+		title = "已纳管租户 — " + clusterName
+	}
 	for {
 		tenants, err := cli.ListTenants(ctx)
 		if err != nil {
 			return err
 		}
+		if clusterName != "" {
+			tenants = slices.DeleteFunc(tenants, func(t protocol.TenantSummary) bool {
+				return t.ClusterName != clusterName
+			})
+		}
 		var opts []tui.Option
-		if prof.Role == auth.RoleAdmin {
+		if clusterName == "" && prof.Role == auth.RoleAdmin {
 			opts = append(opts,
-				tui.Option{ID: "action:scan", Label: "[+ 扫描集群纳管业务租户]", Detail: "自动发现未纳管租户并生成 onboard_plan.yaml", IsAction: true},
+				tui.Option{ID: "action:scan", Label: "[+ 查看实时租户缺口与并发纳管]", Detail: "选择集群比对远端租户，批量纳管或单租户补录", IsAction: true},
 				tui.Option{ID: "action:add_acc", Label: "[+ 手动登记租户/账号凭证]", Detail: "按需补录租户及账号密码 (onboard add-account)", IsAction: true},
 			)
 		}
@@ -680,13 +675,18 @@ func runTenantInteractiveMenu(ctx context.Context, cli *client.Client, prof *pro
 			})
 		}
 		if len(opts) == 0 {
-			fmt.Println("当前没有可访问的已纳管租户。")
+			if clusterName == "" {
+				fmt.Println("当前没有可访问的已纳管租户。")
+			} else {
+				fmt.Printf("集群 %s 当前没有可访问的已纳管租户。\n", clusterName)
+				pauseBeforeMenu()
+			}
 			return nil
 		}
 
 		subtitle := fmt.Sprintf("可见 %d 个租户（当前身份: %s / %s）- 输入关键字过滤，Enter 查看操作，Esc 返回", len(tenants), prof.OSUser, prof.Role)
 		headers := []string{"租户#集群", "模式", "状态", "版本", "别名", "可用账号"}
-		sel, err := tui.SelectTable("租户台账管理 (obx tenant)", subtitle, headers, opts, true)
+		sel, err := tui.SelectTable(title, subtitle, headers, opts, true)
 		if err != nil {
 			return err
 		}
@@ -696,10 +696,10 @@ func runTenantInteractiveMenu(ctx context.Context, cli *client.Client, prof *pro
 
 		switch {
 		case sel.ID == "action:scan":
-			if err := interactivePickClusterAndScan(ctx, cli); err != nil {
-				fmt.Fprintf(os.Stderr, "扫描失败: %v\n", err)
+			if err := runLayer2PickClusterMenu(ctx, cli, prof); err != nil {
+				fmt.Fprintf(os.Stderr, "租户纳管提示: %v\n", err)
+				pauseBeforeMenu()
 			}
-			pauseBeforeMenu()
 		case sel.ID == "action:add_acc":
 			saved, err := interactiveAddAccount(ctx, cli, "", "")
 			if err != nil {
@@ -737,6 +737,7 @@ func runTenantDetailMenu(ctx context.Context, cli *client.Client, prof *protocol
 					tui.Option{ID: "rescan", Label: "重扫租户内新增用户并补探只读池", Detail: "自动发现后来新建的数据库账号"},
 					tui.Option{ID: "add_acc", Label: "补充/更新该租户账号凭证", Detail: "新增或更新该租户下某个数据库账号密码"},
 					tui.Option{ID: "fix_role", Label: "修正账号角色归属 / 设默认账号", Detail: "调整 biz/readonly/admin 等归类"},
+					tui.Option{ID: "baseline", Label: "租户基线漂移巡检与修复", Detail: "对比租户参数与全局变量，检查漂移并按需修复"},
 					tui.Option{ID: "delete", Label: "下线/删除本地租户记录", Detail: "仅删跳板机本地台账与密文，不动远端 OB"},
 				)
 			}
@@ -806,6 +807,11 @@ func runTenantDetailMenu(ctx context.Context, cli *client.Client, prof *protocol
 		case "reveal":
 			if err := doRevealForTenant(ctx, cli, prof, t); err != nil && !errors.Is(err, tui.ErrCancelled) {
 				fmt.Fprintf(os.Stderr, "解密失败: %v\n", err)
+				pauseBeforeMenu()
+			}
+		case "baseline":
+			if err := runSingleBaselineDiffFlow(ctx, cli, prof, "tenant", t.ClusterName, t.TenantName, ""); err != nil {
+				fmt.Fprintf(os.Stderr, "租户巡检失败: %v\n", err)
 				pauseBeforeMenu()
 			}
 		case "rescan":
@@ -1610,12 +1616,23 @@ func runSecretInteractiveMenu(ctx context.Context, cli *client.Client, prof *pro
 		return fmt.Errorf("权限不足: 敏感凭据管理仅限 admin 角色")
 	}
 	for {
-		opts := []tui.Option{
-			{ID: "reveal", Label: "单账号明文密码解密 (30s 阅后即焚)", Detail: "独立屏保护，严禁落入终端滚屏，自动记审计"},
-			{ID: "presets", Label: "预设密码管理 (vault_preset)", Detail: "查看、新增、更新或删除供 YAML 引用的加密预设密码"},
-			{ID: "policy", Label: "Vault 密码与门禁策略 (obx secret policy)", Detail: "在线启用/关闭/改密及配置 4 组高危操作门禁"},
+		poolDetail := "暂时无法读取候选密码池计数"
+		pools, err := cli.ListProbePools(ctx)
+		if err == nil {
+			counts := make(map[string]int, len(pools))
+			for _, pool := range pools {
+				counts[pool.PoolType] = pool.ItemCount
+			}
+			poolDetail = fmt.Sprintf("管理员 %d 条 · 只读 %d 条 · 同步 %d 条 · 监控 %d 条 · 归档 %d 条",
+				counts["admin"], counts["readonly"], counts["sync"], counts["monitor"], counts["archive"])
 		}
-		sel, err := tui.SelectOne("敏感凭据与预设密码 (obx secret)", "管理员专属 Vault 凭据中心（Esc 返回）", opts, false)
+		opts := []tui.Option{
+			{ID: "presets", Label: "预设密码管理 (vault_preset)", Detail: "查看、新增、更新或删除供 YAML 引用的加密预设密码"},
+			{ID: "pools", Label: "Vault 候选密码池管理 (obx onboard pool)", Detail: poolDetail},
+			{ID: "policy", Label: "Vault 密码与门禁策略 (obx secret policy)", Detail: "在线启用、关闭或修改 Vault 密码，配置操作门禁"},
+			{ID: "key_rotate", Label: "在线轮换主密钥 (obx key rotate)", Detail: "原子重加密全部 Vault 凭证并替换 master.key"},
+		}
+		sel, err := tui.SelectOne("凭据与 Vault 安全 (obx secret)", "管理员专属 Vault 凭据中心（Esc 返回）", opts, false)
 		if err != nil {
 			return err
 		}
@@ -1623,9 +1640,9 @@ func runSecretInteractiveMenu(ctx context.Context, cli *client.Client, prof *pro
 			return nil
 		}
 		switch sel.ID {
-		case "reveal":
-			if err := doRevealInteractive(ctx, cli, prof); err != nil {
-				fmt.Fprintf(os.Stderr, "解密提示: %v\n", err)
+		case "pools":
+			if err := runProbePoolManagerMenu(ctx, cli); err != nil {
+				fmt.Fprintf(os.Stderr, "密码池操作提示: %v\n", err)
 				pauseBeforeMenu()
 			}
 		case "presets":
@@ -1636,6 +1653,14 @@ func runSecretInteractiveMenu(ctx context.Context, cli *client.Client, prof *pro
 		case "policy":
 			if err := runVaultPolicyMenu(ctx, cli); err != nil {
 				fmt.Fprintf(os.Stderr, "策略配置提示: %v\n", err)
+				pauseBeforeMenu()
+			}
+		case "key_rotate":
+			rotated, err := runKeyRotateInteractive(ctx, cli)
+			if err != nil && !errors.Is(err, tui.ErrCancelled) {
+				fmt.Fprintf(os.Stderr, "密钥轮换失败: %v\n", err)
+				pauseBeforeMenu()
+			} else if rotated {
 				pauseBeforeMenu()
 			}
 		}
@@ -2027,36 +2052,19 @@ func runToolInteractiveMenu(ctx context.Context, cli *client.Client) error {
 	}
 }
 
-func runKeyRotateInteractive(ctx context.Context, cli *client.Client) error {
+func runKeyRotateInteractive(ctx context.Context, cli *client.Client) (bool, error) {
 	if !confirmTypedName("即将在线生成新 256-bit 主密钥并原子重加密 SQLite 中全部密文凭证。", "rotate") {
-		return nil
+		return false, nil
 	}
 	resp, err := callWithVaultGuard(ctx, "在线轮换 Vault 主密钥", func(gctx context.Context) (*protocol.KeyRotateResp, error) {
 		return cli.RotateKey(gctx)
 	})
 	if err != nil {
-		return err
+		return false, err
 	}
 	fmt.Println("✓ " + resp.Message)
 	printCLITip("obx key rotate")
-	return nil
-}
-
-func runTemplateValidateAction(ctx context.Context, cli *client.Client) error {
-	if cfg, err := config.Load(flagConfigPath); err == nil {
-		if err := config.ValidateTemplates(cfg.Templates.RolesFile, cfg.Templates.BaselinesDir); err != nil {
-			return err
-		}
-		fmt.Println("✓ YAML 模板校验通过（无语法错误及明文泄密风险）")
-		printCLITip("obx template validate")
-		return nil
-	}
-	if err := cli.ValidateTemplates(ctx); err != nil {
-		return err
-	}
-	fmt.Println("✓ YAML 模板校验通过")
-	printCLITip("obx template validate")
-	return nil
+	return true, nil
 }
 
 func printTenantsTable(list []protocol.TenantSummary) {

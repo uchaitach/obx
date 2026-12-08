@@ -397,9 +397,16 @@ tui_shell="$(docker exec obx-lab-prod obpty --timeout 12s --dump \
   -- obx --ui shell)"
 assert_contains "$tui_shell" "obx [PROD]" "--ui shell 编号菜单应显示当前环境与退出选项"
 
+# 租户台账的顶栏操作直达第 2 层，并可直接返回。
+docker exec obx-lab-prod obpty --timeout 12s \
+  --step 'wait:租户台账管理 (obx tenant)' --step 'sendln:1' \
+  --step 'wait:第 2 层: 选择要检查租户缺口的集群' --step 'sendln:0' \
+  --step 'wait:租户台账管理 (obx tenant)' --step 'sendln:0' --step 'wait-exit:0' \
+  -- obx --ui shell tenant
+
 # 遍历 admin 交互菜单: onboard / cluster / tenant / ocp / secret / tool / audit
 docker exec obx-lab-prod obpty --timeout 12s \
-  --step "wait:资产缺口与老租户纳管中心" \
+  --step "wait:老租户纳管 (obx onboard)" \
   --step "key:down" \
   --step "key:esc" \
   --step "wait-exit:0" \
@@ -424,7 +431,7 @@ docker exec obx-lab-prod obpty --timeout 12s \
   -- obx ocp
 
 docker exec obx-lab-prod obpty --timeout 12s \
-  --step "wait:敏感凭据与预设密码" \
+  --step "wait:凭据与 Vault 安全 (obx secret)" \
   --step "key:esc" \
   --step "wait-exit:0" \
   -- obx secret
@@ -441,27 +448,26 @@ docker exec obx-lab-prod obpty --timeout 12s \
   --step "wait-exit:0" \
   -- obx audit
 
-# 在 obx onboard 进入候选密码池查看一次并 Esc 返回再退出
-ob_sub_tui="$(docker exec obx-lab-prod obpty --timeout 15s --dump \
-  --step "wait:资产缺口与老租户纳管中心" \
-  --step "sleep:80ms" \
-  --step "key:down" \
-  --step "sleep:50ms" \
-  --step "key:down" \
-  --step "sleep:50ms" \
-  --step "key:down" \
-  --step "sleep:50ms" \
-  --step "key:enter" \
-  --step "wait:支持 5 类运维角色独立建池" \
-  --step "sleep:80ms" \
-  --step "key:esc" \
-  --step "wait:资产缺口与老租户纳管中心" \
-  --step "sleep:80ms" \
-  --step "key:esc" \
-  --step "wait-exit:0" \
-  -- obx onboard)"
-assert_contains "$ob_sub_tui" "支持 5 类运维角色独立建池" "onboard 交互进入密码池二级菜单并 Esc 返回应全程无异常"
-pass "5.1 真实 PTY 驱动全套 TUI 界面与 --ui shell 模式零 Panic 验证通过"
+# 从系统配置进入 Vault 候选池，并确认取消密钥轮换后直接返回菜单。
+ob_sub_tui="$(docker exec obx-lab-prod obpty --timeout 20s --dump \
+  --step 'wait:方向键或' --step 'sleep:100ms' --step 'send:9' \
+  --step 'wait:选择模块进入' --step 'sleep:100ms' --step 'send:1' \
+  --step 'wait:管理员专属 Vault 凭据中心' --step 'sleep:100ms' --step 'send:2' \
+  --step 'wait:支持 5 类运维角色独立建池' --step 'sleep:100ms' --step 'key:esc' \
+  --step 'wait:管理员专属 Vault 凭据中心' --step 'sleep:100ms' --step 'send:4' \
+  --step 'wait:请输入 "rotate" 确认' --step 'sleep:100ms' --step 'key:esc' \
+  --step 'wait:管理员专属 Vault 凭据中心' --step 'sleep:100ms' --step 'key:esc' \
+  --step 'wait:选择模块进入' --step 'sleep:100ms' --step 'key:esc' \
+  --step 'wait:方向键或' --step 'sleep:100ms' --step 'key:q' --step 'wait-exit:0' \
+  -- obx --ui tui)"
+assert_contains "$ob_sub_tui" "支持 5 类运维角色独立建池" "凭据与 Vault 安全应能打开候选密码池"
+assert_not_contains "$ob_sub_tui" "按 Enter 返回菜单" "取消轮换主密钥后应直接返回凭据与 Vault 安全"
+docker exec obx-lab-prod obpty --timeout 12s \
+  --step 'wait:凭据与 Vault 安全 (obx secret)' --step 'sendln:2' \
+  --step 'wait:支持 5 类运维角色独立建池' --step 'sendln:0' \
+  --step 'wait:凭据与 Vault 安全 (obx secret)' --step 'sendln:0' --step 'wait-exit:0' \
+  -- obx --ui shell secret
+pass "5.1 真实 PTY 驱动 TUI、编号菜单和 Vault 子菜单"
 
 # ==============================================================================
 step "6. 同名租户防误连、SQL文件执行、/proc 零密检与 test 未纳管输密"
@@ -743,7 +749,7 @@ pass "8.4 key rotate 6类密文全覆盖重加密与零明文落盘扫描通过"
 # ==============================================================================
 step "9. 租户标准化创建 (OCP API)、数据库化模板基线、断点续跑与双交付单"
 # ==============================================================================
-# 9.1 数据库化角色模板定制 + 按类预存固定密码绑定 + 标杆抓取 + YAML 导入导出
+# 9.1 数据库化角色模板定制、预存密码绑定与基线导入导出
 docker exec obx-lab-prod obpty --timeout 12s \
   --step "wait:输入预设" \
   --step "sendln:FixedAdm#2026" \
@@ -924,6 +930,21 @@ fail_job_id="$(printf '%s\n' "$jobs_list" | awk '!found && $2 == "t_ora_ap#apv4"
 [ -n "$fail_job_id" ] || fail "未能提取待续跑任务 ID"
 assert_contains "$fail_43_out" "$fail_job_id" "阶段二失败报错应包含真实任务编号 $fail_job_id"
 
+# 从部署中心打开失败任务并返回刷新后的历史列表，同时验证独立续跑入口。
+docker exec obx-lab-prod obpty --timeout 20s --cols 160 \
+  --step 'wait:轻量运维工作台' --step 'sendln:5' \
+  --step 'wait:可续跑 1 项' --step 'sendln:2' \
+  --step 'wait:部署任务与历史记录' --step 'wait:规格' --step 'wait:基线' \
+  --step 'sendln:/t_ora_ap' --step 'wait:当前筛选:' --step 'wait:8C32G' --step 'sendln:1' \
+  --step 'wait:断点续跑该任务' --step 'sendln:0' \
+  --step 'wait:部署任务与历史记录' --step 'sendln:0' \
+  --step 'wait:租户标准化部署中心' --step 'sendln:0' \
+  --step 'wait:轻量运维工作台' --step 'sendln:0' --step 'wait-exit:0' \
+  -- obx --ui shell
+docker exec obx-lab-prod obpty --timeout 12s \
+  --step 'wait:选择要断点续跑的部署任务' --step 'sleep:100ms' --step 'key:esc' \
+  --step 'wait-exit:0' -- obx tenant resume
+
 res_43="$(docker exec obx-lab-prod obx --non-interactive tenant resume "$fail_job_id")"
 assert_contains "$res_43" "loadType=OLAP" "OB 4.3 AP 场景应联动 OCP loadType=OLAP"
 assert_contains "$res_43" "状态: completed" "断点续跑后任务状态应转为 completed"
@@ -933,11 +954,14 @@ assert_contains "$ora_ap_exec" "4.3.5.3" "续跑完成的 Oracle AP 租户业务
 pass "9.3 OB 4.3 Oracle AP (no-load-type/loadType=OLAP/失败直出job_id) 故障注入与 obx tenant resume 断点续跑通过"
 
 # 9.4 真实 PTY 验证新增交互菜单与建租户向导字符序/逐级Esc回退零 Panic
-docker exec obx-lab-prod obpty --timeout 12s \
-  --step "wait:参数与变量基线管理" \
-  --step "key:esc" \
-  --step "wait-exit:0" \
-  -- obx baseline
+docker exec obx-lab-prod obpty --timeout 15s \
+  --step 'wait:选择巡检范围或维护基线模板' --step 'sendln:4' \
+  --step 'wait:集群按版本维护' --step 'sendln:2' \
+  --step 'wait:生成 Excel/CSV 多基线空模板' --step 'sendln:0' \
+  --step 'wait:集群按版本维护' --step 'sendln:0' \
+  --step 'wait:选择巡检范围或维护基线模板' --step 'sendln:0' \
+  --step 'wait-exit:0' \
+  -- obx --ui shell baseline
 
 docker exec obx-lab-prod obpty --timeout 12s \
   --step "wait:数据库化角色模板管理" \
@@ -1254,8 +1278,8 @@ if docker exec -u obuser obx-lab-prod obx --non-interactive task logs "$load_tas
   fail "obuser 越权查看 root 任务日志必须返回 403"
 fi
 root_tasks="$(docker exec obx-lab-prod obx --non-interactive task list)"
-assert_contains "$root_tasks" "$view_task_id" "root 全局任务中心应能看到 view 的任务"
-assert_contains "$root_tasks" "$load_task_id" "root 全局任务中心应能看到本人任务"
+assert_contains "$root_tasks" "$view_task_id" "管理员导数任务中心应能看到 view 的任务"
+assert_contains "$root_tasks" "$load_task_id" "管理员导数任务中心应能看到本人任务"
 
 slow_out="$(docker exec obx-lab-prod obx --non-interactive dump aptv4/t_pay_01 \
   -u root -D test_app --engine obdumper --tables t_slow_cancel -o /tmp/pro_slow_dump --bg)"
@@ -1282,7 +1306,7 @@ docker exec obx-lab-prod obpty --timeout 12s \
   -- obx load
 
 docker exec obx-lab-prod obpty --timeout 12s \
-  --step "wait:全局任务中心" \
+  --step "wait:导数任务中心（Admin 视角）" \
   --step "key:esc" \
   --step "wait-exit:0" \
   -- obx task
@@ -1443,7 +1467,27 @@ docker exec obx-lab-prod obpty --timeout 15s \
   --step "key:esc" \
   --step "wait-exit:0" \
   -- obx baseline diff aptv4/t_pay_01
-pass "12.4 真实 PTY 驱动 obx baseline diff 交互界面零 Panic 通过"
+
+# 集群列表的前三项是操作，集群数据行与 cluster list 的顺序一致。
+apt_cluster_choice="$(docker exec obx-lab-prod obx --non-interactive cluster list | awk '$1 == "aptv4" {print NR+2}')"
+[[ "$apt_cluster_choice" =~ ^[0-9]+$ ]] || fail "未找到 aptv4 的菜单编号"
+docker exec obx-lab-prod obpty --timeout 25s --cols 160 \
+  --step 'wait:集群管理 (obx cluster)' --step "sendln:$apt_cluster_choice" \
+  --step 'wait:集群详情 — aptv4' --step 'sendln:5' \
+  --step 'wait:第 2 层: 集群租户缺口 — aptv4' --step 'sendln:0' \
+  --step 'wait:集群详情 — aptv4' --step 'sendln:7' \
+  --step 'wait:基线漂移巡检操作: aptv4' --step 'sendln:0' \
+  --step 'wait:集群详情 — aptv4' --step 'sendln:6' \
+  --step 'wait:已纳管租户 — aptv4' --step 'sendln:/t_pay_01#aptv4' \
+  --step 'wait:当前筛选:' --step 'sendln:1' \
+  --step 'wait:租户操作 — t_pay_01#aptv4' --step 'sendln:8' \
+  --step 'wait:基线漂移巡检操作: t_pay_01#aptv4' --step 'sendln:0' \
+  --step 'wait:租户操作 — t_pay_01#aptv4' --step 'sendln:0' \
+  --step 'wait:已纳管租户 — aptv4' --step 'sendln:0' \
+  --step 'wait:集群详情 — aptv4' --step 'sendln:0' \
+  --step 'wait:集群管理 (obx cluster)' --step 'sendln:0' --step 'wait-exit:0' \
+  -- obx --ui shell cluster
+pass "12.4 真实 PTY 验证基线巡检、集群实时纳管和租户详情下钻"
 
 # 12.7 OB-Oracle 租户零 CGO 透明路由 obclient 全链路验证
 ora_dual="$(docker exec obx-lab-prod obx --non-interactive exec aptv4/t_ora_01 -u RO_ORA -e 'SELECT 1 FROM DUAL')"
@@ -1605,8 +1649,8 @@ assert_contains "$rc_preview" '变更中' "存活的非正常远端状态应出�
 rc_cov="$(docker exec obx-lab-prod obx --non-interactive onboard coverage --cluster aptv4)"
 assert_contains "$rc_cov" 'obx tenant reconcile' "覆盖率应提示台账漂移"
 docker exec obx-lab-prod obpty --timeout 30s \
-  --step 'wait:资产台账与对账' --step 'sleep:100ms' --step 'send:7' \
-  --step 'wait:选择要打开的管理功能' --step 'sleep:100ms' --step 'send:3' \
+  --step 'wait:资产与纳管中心' --step 'sleep:100ms' --step 'send:6' \
+  --step 'wait:选择要打开的管理功能' --step 'sleep:100ms' --step 'send:5' \
   --step 'wait:选择要预览的集群' --step 'sleep:100ms' --step 'key:enter' \
   --step 'wait:租户一致性对账汇总 · 全部集群' \
   --step 'wait:选择要应用的变更' --step 'sleep:100ms' --step 'key:enter' \
@@ -1623,8 +1667,8 @@ pass "13.1 OCP 多页纳管、非 NORMAL 保护、TUI 对账改名及应用后�
 
 change_sim_tenant '{"cluster_name":"aptv4","tenant_name":"zz_reconcile_renamed","new_name":"zz_reconcile_bin","status":"NORMAL","in_recyclebin":true}'
 docker exec obx-lab-prod obpty --timeout 30s \
-  --step 'wait:资产台账与对账' --step 'sendln:7' \
-  --step 'wait:选择要打开的管理功能' --step 'sendln:3' \
+  --step 'wait:资产与纳管中心' --step 'sendln:6' \
+  --step 'wait:选择要打开的管理功能' --step 'sendln:5' \
   --step 'wait:选择要预览的集群' --step 'sendln:/aptv4' \
   --step 'wait:当前筛选:' --step 'sendln:1' \
   --step 'wait:租户一致性对账汇总 · aptv4' \
@@ -1641,15 +1685,15 @@ rc_missing="$(docker exec obx-lab-prod obx --non-interactive tenant list --statu
 assert_contains "$rc_missing" 'zz_reconcile_renamed#aptv4' "回收站租户应保留失效台账"
 assert_contains "$rc_missing" 'recyclebin' "失效原因应标记为回收站"
 docker exec obx-lab-prod obpty --timeout 15s \
-  --step 'wait:资产台账与对账' --step 'sleep:100ms' --step 'send:7' \
-  --step 'wait:选择要打开的管理功能' --step 'sleep:100ms' --step 'send:4' \
+  --step 'wait:资产与纳管中心' --step 'sleep:100ms' --step 'send:6' \
+  --step 'wait:选择要打开的管理功能' --step 'sleep:100ms' --step 'send:6' \
   --step 'wait:失效原因' --step 'sleep:100ms' --step 'key:esc' \
   --step 'wait:选择要打开的管理功能' --step 'sleep:100ms' --step 'key:esc' \
   --step 'wait:轻量运维工作台' --step 'sleep:100ms' --step 'key:q' --step 'wait-exit:0' \
   -- obx
 docker exec obx-lab-prod obpty --timeout 15s \
-  --step 'wait:资产台账与对账' --step 'sendln:7' \
-  --step 'wait:选择要打开的管理功能' --step 'sendln:4' \
+  --step 'wait:资产与纳管中心' --step 'sendln:6' \
+  --step 'wait:选择要打开的管理功能' --step 'sendln:6' \
   --step 'wait:失效原因' --step 'sendln:0' \
   --step 'wait:选择要打开的管理功能' --step 'sendln:0' \
   --step 'wait:轻量运维工作台' --step 'sendln:0' --step 'wait-exit:0' \

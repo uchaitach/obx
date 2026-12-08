@@ -1190,9 +1190,9 @@ func runTaskCenterMenu(ctx context.Context, cli *client.Client, prof *protocol.S
 		if err != nil {
 			return err
 		}
-		title := "我的任务中心"
+		title := "我的导数任务"
 		if prof.Role == auth.RoleAdmin {
-			title = "全局任务中心（Admin 视角）"
+			title = "导数任务中心（Admin 视角）"
 		}
 		sub := fmt.Sprintf("当前筛选: %s | 共 %d 条记录 | Esc 返回主菜单", firstNonEmptyStr(statusFilter, "全部"), len(tasks))
 

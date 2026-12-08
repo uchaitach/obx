@@ -29,25 +29,24 @@ func runProvisionHubMenu(ctx context.Context, cli *client.Client) error {
 	}
 
 	for {
-		jobs, _ := cli.ListProvisionJobs(ctx, 30)
+		jobs, err := cli.ListProvisionJobs(ctx, 30)
+		jobsDetail := "暂时无法读取部署记录数"
 		pendingCnt := 0
-		for _, j := range jobs {
-			if j.CanResume {
-				pendingCnt++
+		if err == nil {
+			jobsDetail = fmt.Sprintf("最近 %d 条部署记录，可查看任务详情和重打交付单", len(jobs))
+			for _, j := range jobs {
+				if j.CanResume {
+					pendingCnt++
+				}
+			}
+			if pendingCnt > 0 {
+				jobsDetail = fmt.Sprintf("可续跑 %d 项 · 最近 %d 条部署记录", pendingCnt, len(jobs))
 			}
 		}
-		resumeDetail := "仅针对 obx 阶段 1 已建租户且 8 小时内未完成的任务（含远端现状预检，绝不误伤已投产租户）"
-		if pendingCnt > 0 {
-			resumeDetail = fmt.Sprintf("当前有 %d 个未完成任务在有效窗口内可安全断点续跑", pendingCnt)
-		}
-
 		opts := []tui.Option{
-			{ID: "create", Label: "新建标准化租户 (OCP API 向导)", Detail: "拉取 OCP 规格/拓扑、双主 Zone 均衡推荐、自动建库建号刷基线与双交付单"},
-			{ID: "clone", Label: "克隆历史部署配置快速新建", Detail: "复用已有部署任务的模式/规格/字符集/运维角色/基线，改名即可发起"},
-			{ID: "resume", Label: "断点续跑未完成部署任务", Detail: resumeDetail},
-			{ID: "jobs", Label: "历史部署记录与重打交付单", Detail: fmt.Sprintf("共 %d 条部署记录，可重新打印安全/研发交付单", len(jobs))},
-			{ID: "roles", Label: "角色模板管理 (含按类预存密码绑定)", Detail: "工具内定制 admin/readonly/sync/monitor/archive 命名、权限与预存密码"},
-			{ID: "baselines", Label: "参数与变量基线管理 (集群 / 租户)", Detail: "按 OB版本 × 模式 / 场景(4.4+)维护基线，支持 Excel/CSV 与 SQL/k=v 批量导入导出"},
+			{ID: "create", Label: "新建标准化租户 (OCP API 向导)", Detail: "拉取 OCP 规格与拓扑，建库、建号、应用基线并生成双交付单"},
+			{ID: "jobs", Label: "部署任务与历史记录", Detail: jobsDetail, IsAction: pendingCnt > 0},
+			{ID: "roles", Label: "角色模板管理", Detail: "维护运维账号的命名、权限与预存密码绑定"},
 		}
 		sel, err := tui.SelectOne("租户标准化部署中心 (obx tenant create)", "基于 OCP 4.x API · 数据库化模板 · 两阶段幂等容错（Esc 返回）", opts, false)
 		if err != nil {
@@ -63,16 +62,6 @@ func runProvisionHubMenu(ctx context.Context, cli *client.Client) error {
 				fmt.Fprintf(os.Stderr, "部署提示: %v\n", err)
 				pauseBeforeMenu()
 			}
-		case "clone":
-			if err := runProvisionCloneMenu(ctx, cli, prof); err != nil {
-				fmt.Fprintf(os.Stderr, "克隆提示: %v\n", err)
-				pauseBeforeMenu()
-			}
-		case "resume":
-			if err := runProvisionResumeMenu(ctx, cli); err != nil {
-				fmt.Fprintf(os.Stderr, "续跑提示: %v\n", err)
-				pauseBeforeMenu()
-			}
 		case "jobs":
 			if err := runProvisionJobsHistoryMenu(ctx, cli, prof); err != nil {
 				fmt.Fprintf(os.Stderr, "查询提示: %v\n", err)
@@ -81,11 +70,6 @@ func runProvisionHubMenu(ctx context.Context, cli *client.Client) error {
 		case "roles":
 			if err := runRoleTemplateManagerMenu(ctx, cli); err != nil {
 				fmt.Fprintf(os.Stderr, "角色模板提示: %v\n", err)
-				pauseBeforeMenu()
-			}
-		case "baselines":
-			if err := runBaselineManagerMenu(ctx, cli); err != nil {
-				fmt.Fprintf(os.Stderr, "基线管理提示: %v\n", err)
 				pauseBeforeMenu()
 			}
 		}
@@ -818,43 +802,6 @@ func runProvisionWizardWithClone(ctx context.Context, cli *client.Client, prof *
 		startStep = pwStepUnitSpec
 	}
 	return runProvisionWizardLoop(ctx, cli, st, startStep)
-}
-
-func runProvisionCloneMenu(ctx context.Context, cli *client.Client, prof *protocol.SessionProfile) error {
-	jobs, err := cli.ListProvisionJobs(ctx, 30)
-	if err != nil {
-		return err
-	}
-	var opts []tui.Option
-	jobMap := make(map[string]protocol.ProvisionJobInfo, len(jobs))
-	for _, j := range jobs {
-		if j.Plan == nil {
-			continue
-		}
-		jobMap[j.ID] = j
-		opts = append(opts, tui.Option{
-			ID: j.ID,
-			Columns: []string{
-				tenantref.Format(j.ClusterName, j.TenantName),
-				j.CompatMode + "/" + firstNonEmptyStr(strings.ToUpper(j.WorkloadType), "-"),
-				j.Plan.UnitSpecName,
-				j.Plan.Charset,
-				firstNonEmptyStr(j.Plan.BaselineName, "(无基线)"),
-				formatLocalTime(j.CreatedAt, "01-02 15:04"),
-			},
-			SearchText: tenantref.Legacy(j.ClusterName, j.TenantName) + " " + j.SystemAlias + " " + j.Plan.UnitSpecName,
-		})
-	}
-	if len(opts) == 0 {
-		fmt.Println("暂无可用于克隆的历史标准化部署记录。")
-		pauseBeforeMenu()
-		return nil
-	}
-	sel, err := tui.SelectTable("克隆历史部署配置 — 选择参考任务", "复用模式、规格、字符集、运维角色与基线，按 Esc 返回", []string{"租户#集群", "模式/场景", "规格", "字符集", "基线", "时间"}, opts, len(opts) > 5)
-	if err != nil || sel == nil {
-		return err
-	}
-	return runProvisionWizardWithClone(ctx, cli, prof, jobMap[sel.ID].Plan)
 }
 
 func runProvisionWizardLoop(ctx context.Context, cli *client.Client, st *provisionWizardState, startStep provWizardStep) error {
@@ -2666,46 +2613,71 @@ func runProvisionResumeMenu(ctx context.Context, cli *client.Client) error {
 }
 
 func runProvisionJobsHistoryMenu(ctx context.Context, cli *client.Client, prof *protocol.SessionProfile) error {
-	jobs, err := cli.ListProvisionJobs(ctx, 30)
-	if err != nil {
-		return err
-	}
-	if len(jobs) == 0 {
-		fmt.Println("暂无租户标准化部署记录。")
-		pauseBeforeMenu()
-		return nil
-	}
-	var opts []tui.Option
-	for _, j := range jobs {
-		opts = append(opts, tui.Option{
-			ID: j.ID,
-			Columns: []string{
-				j.ID,
-				tenantref.Format(j.ClusterName, j.TenantName),
-				j.SystemAlias,
-				j.CompatMode + "/" + firstNonEmptyStr(strings.ToUpper(j.WorkloadType), "-"),
-				j.Stage,
-				formatLocalTime(j.CreatedAt, "01-02 15:04"),
-			},
-			SearchText: j.ID + " " + tenantref.Legacy(j.ClusterName, j.TenantName) + " " + j.SystemAlias + " " + j.Stage,
-		})
-	}
-	sel, err := tui.SelectTable("历史标准化部署记录", "选择一条任务查看详情、重打双交付单、断点续跑或标记关单（Esc 返回）", []string{"任务ID", "租户#集群", "系统名", "模式/场景", "状态", "时间"}, opts, true)
-	if err != nil || sel == nil {
-		return err
-	}
+	const filterID = "action:filter"
+	onlyResumable := false
+	for {
+		jobs, err := cli.ListProvisionJobs(ctx, 30)
+		if err != nil {
+			return err
+		}
+		if len(jobs) == 0 {
+			fmt.Println("暂无租户标准化部署记录。")
+			pauseBeforeMenu()
+			return nil
+		}
 
-	var selectedJob *protocol.ProvisionJobInfo
-	for i := range jobs {
-		if jobs[i].ID == sel.ID {
-			selectedJob = &jobs[i]
-			break
+		filterLabel := "全部任务"
+		if onlyResumable {
+			filterLabel = "仅可续跑"
+		}
+		opts := []tui.Option{
+			{ID: filterID, Label: "[切换筛选（全部 / 仅可续跑）]", Detail: "当前：" + filterLabel, IsAction: true},
+		}
+		byID := make(map[string]protocol.ProvisionJobInfo, len(jobs))
+		for _, j := range jobs {
+			if onlyResumable && !j.CanResume {
+				continue
+			}
+			spec, baseline := "-", "-"
+			if j.Plan != nil {
+				spec = firstNonEmptyStr(j.Plan.UnitSpecName, "-")
+				baseline = firstNonEmptyStr(j.Plan.BaselineName, "-")
+			}
+			opts = append(opts, tui.Option{
+				ID: j.ID,
+				Columns: []string{
+					j.ID,
+					tenantref.Format(j.ClusterName, j.TenantName),
+					j.SystemAlias,
+					j.CompatMode + "/" + firstNonEmptyStr(strings.ToUpper(j.WorkloadType), "-"),
+					spec,
+					baseline,
+					j.Stage,
+					formatLocalTime(j.CreatedAt, "01-02 15:04"),
+				},
+				SearchText: strings.Join([]string{j.ID, tenantref.Legacy(j.ClusterName, j.TenantName), j.SystemAlias, spec, baseline, j.Stage}, " "),
+			})
+			byID[j.ID] = j
+		}
+		sub := fmt.Sprintf("最近 %d 条记录 · %s（%d 条） · 选择任务查看操作，Esc 返回", len(jobs), filterLabel, len(byID))
+		sel, err := tui.SelectTable("部署任务与历史记录", sub,
+			[]string{"任务ID", "租户#集群", "系统名", "模式/场景", "规格", "基线", "状态", "时间"}, opts, true)
+		if err != nil || sel == nil {
+			return err
+		}
+		if sel.ID == filterID {
+			onlyResumable = !onlyResumable
+			continue
+		}
+		job := byID[sel.ID]
+		if err := runProvisionJobDetailMenu(ctx, cli, prof, job); err != nil && !errors.Is(err, tui.ErrCancelled) {
+			fmt.Fprintf(os.Stderr, "任务操作失败: %v\n", err)
+			pauseBeforeMenu()
 		}
 	}
-	if selectedJob == nil {
-		return nil
-	}
+}
 
+func runProvisionJobDetailMenu(ctx context.Context, cli *client.Client, prof *protocol.SessionProfile, selectedJob protocol.ProvisionJobInfo) error {
 	ocpDone := false
 	for _, st := range selectedJob.Steps {
 		if st.StepKey == "ocp:create" && (st.Status == "success" || st.Status == "skipped") {
@@ -2757,7 +2729,7 @@ func runProvisionJobsHistoryMenu(ctx context.Context, cli *client.Client, prof *
 	if selectedJob.ResumeBlockReason != "" {
 		sub += " | " + selectedJob.ResumeBlockReason
 	}
-	act, err := tui.SelectOne("任务操作 — "+sel.ID, sub, actOpts, false)
+	act, err := tui.SelectOne("任务操作 — "+selectedJob.ID, sub, actOpts, false)
 	if err != nil || act == nil {
 		return err
 	}
@@ -2765,9 +2737,9 @@ func runProvisionJobsHistoryMenu(ctx context.Context, cli *client.Client, prof *
 	case "clone":
 		return runProvisionWizardWithClone(ctx, cli, prof, selectedJob.Plan)
 	case "handoff":
-		ho, err := callWithVaultGuard(ctx, "重打任务 "+sel.ID+" 双交付单", func(gctx context.Context) (*protocol.ProvisionHandoffResp, error) {
+		ho, err := callWithVaultGuard(ctx, "重打任务 "+selectedJob.ID+" 双交付单", func(gctx context.Context) (*protocol.ProvisionHandoffResp, error) {
 			pass, _ := client.VaultPassphraseFromContext(gctx)
-			return cli.RenderProvisionHandoff(gctx, sel.ID, protocol.ProvisionHandoffReq{
+			return cli.RenderProvisionHandoff(gctx, selectedJob.ID, protocol.ProvisionHandoffReq{
 				VaultPassphrase: pass,
 				IncludeROPass:   true,
 			})
@@ -2784,8 +2756,8 @@ func runProvisionJobsHistoryMenu(ctx context.Context, cli *client.Client, prof *
 		fmt.Println(ho.DevText)
 		pauseBeforeMenu()
 	case "resume":
-		resp, err := callWithVaultGuard(ctx, "断点续跑部署任务 "+sel.ID, func(gctx context.Context) (*protocol.ProvisionExecResp, error) {
-			return cli.ResumeProvisionJob(gctx, sel.ID)
+		resp, err := callWithVaultGuard(ctx, "断点续跑部署任务 "+selectedJob.ID, func(gctx context.Context) (*protocol.ProvisionExecResp, error) {
+			return cli.ResumeProvisionJob(gctx, selectedJob.ID)
 		})
 		if err != nil {
 			return err
@@ -2801,12 +2773,12 @@ func runProvisionJobsHistoryMenu(ctx context.Context, cli *client.Client, prof *
 		if cerr != nil || cancelled || !yes {
 			return cerr
 		}
-		info, err := cli.CloseProvisionJob(ctx, sel.ID, reason)
+		info, err := cli.CloseProvisionJob(ctx, selectedJob.ID, reason)
 		if err != nil {
 			return err
 		}
 		fmt.Printf("✓ 任务 %s 已标记关闭（当前状态: %s）\n", info.ID, info.Stage)
-		printCLITip("obx tenant close-job " + sel.ID)
+		printCLITip("obx tenant close-job " + selectedJob.ID)
 		pauseBeforeMenu()
 	}
 	return nil
@@ -2957,48 +2929,27 @@ func runRoleTemplateManagerMenu(ctx context.Context, cli *client.Client) error {
 // --- Database-backed Baseline Manager (Cluster & Tenant) ---
 
 func runBaselineManagerMenu(ctx context.Context, cli *client.Client) error {
+	prof, err := cli.SessionProfile(ctx)
+	if err != nil {
+		return err
+	}
+	if prof.Role != auth.RoleAdmin {
+		return fmt.Errorf("权限不足: 基线与漂移巡检仅限 admin 角色")
+	}
+
+	opts := []tui.Option{
+		{ID: "diff_tenant", Label: "单租户基线漂移巡检与修复", Detail: "对比租户参数与全局变量，可导出巡检报告及修复与回滚 SQL"},
+		{ID: "diff_cluster", Label: "集群级参数漂移巡检与修复", Detail: "通过 sys 租户核对集群参数，选择可在线修复的漂移项"},
+		{ID: "diff_batch", Label: "整集群 / 全量批量巡检与导出报告", Detail: "并发巡检并导出 Excel 报告，可进入单目标详情修复"},
+		{ID: "templates", Label: "基线模板维护", Detail: "维护集群与租户基线，支持 Excel/CSV 批量导入导出"},
+	}
 	for {
-		list, err := cli.ListBaselines(ctx, "", "", "", "")
-		if err != nil {
-			return err
-		}
-		opts := []tui.Option{
-			{ID: "action:diff_tenant", Label: "[▶ 单租户基线漂移巡检与受控修复]", Detail: "只读对比 + 复选框多选修复 + 导出修复/回滚 SQL 与 Excel 报告", IsAction: true},
-			{ID: "action:diff_cluster", Label: "[▶ 集群级参数漂移巡检与受控修复]", Detail: "通过 sys 租户核对集群参数基线（含静态/只读参数护栏）", IsAction: true},
-			{ID: "action:diff_batch", Label: "[▶ 整集群 / 全量租户批量巡检与导出报告]", Detail: "并发巡检汇总表 + 一键导出多 Sheet Excel + 钻取单目标修复", IsAction: true},
-			{ID: "action:new", Label: "[+ 新建集群或租户基线模板]", Detail: "按 OB版本 / 作用域(cluster|tenant) / 模式 / 场景(4.4+) 创建", IsAction: true},
-			{ID: "action:import_table", Label: "[↓ 从 Excel/CSV 规范表批量导入基线]", Detail: "支持 .xlsx / .csv 多基线总表；原子校验 + 增量合并/整套替换 + 预览确认", IsAction: true},
-			{ID: "action:export_table", Label: "[↑ 导出全部基线为 Excel/CSV 规范表]", Detail: "支持 .xlsx / .csv，用于评审或跨跳板机迁移", IsAction: true},
-			{ID: "action:gen_template", Label: "[+ 生成 Excel/CSV 多基线空模板]", Detail: "生成标准 9 列模板及填写示例", IsAction: true},
-		}
-		for _, b := range list {
-			modeWL := formatBaselineModeWorkload(b.CompatMode, b.WorkloadType)
-			opts = append(opts, tui.Option{
-				ID:    "bp:" + b.Name,
-				Label: b.Name,
-				Columns: []string{
-					b.Name,
-					b.Scope,
-					"OB " + b.OBVersion,
-					modeWL,
-					firstNonEmptyStr(b.OCPLoadType, "-"),
-					fmt.Sprintf("%d 项", len(b.Items)),
-				},
-				SearchText: b.Name + " " + b.Scope + " " + b.OBVersion + " " + modeWL,
-			})
-		}
-		sel, err := tui.SelectTable("参数与变量基线管理 (obx baseline)", "集群按版本、租户 <4.4 按模式、>=4.4 按 OLTP/HTAP/OLAP 维护；支持 Excel/CSV 与 SQL/k=v 批量导入（Esc 返回）",
-			[]string{"基线名", "作用域", "OB版本", "模式/场景", "loadType", "条目数"}, opts, true)
+		sel, err := tui.SelectOne("基线与漂移巡检", "选择巡检范围或维护基线模板（Esc 返回）", opts, false)
 		if err != nil || sel == nil {
 			return err
 		}
-
-		switch {
-		case sel.ID == "action:diff_tenant":
-			prof, err := cli.SessionProfile(ctx)
-			if err != nil {
-				return err
-			}
+		switch sel.ID {
+		case "diff_tenant":
 			tenants, err := cli.ListTenants(ctx)
 			if err != nil {
 				return err
@@ -3012,11 +2963,7 @@ func runBaselineManagerMenu(ctx context.Context, cli *client.Client) error {
 				pauseBeforeMenu()
 			}
 
-		case sel.ID == "action:diff_cluster":
-			prof, err := cli.SessionProfile(ctx)
-			if err != nil {
-				return err
-			}
+		case "diff_cluster":
 			clusters, err := cli.ListClusters(ctx)
 			if err != nil {
 				return err
@@ -3034,13 +2981,12 @@ func runBaselineManagerMenu(ctx context.Context, cli *client.Client) error {
 				pauseBeforeMenu()
 			}
 
-		case sel.ID == "action:diff_batch":
-			prof, err := cli.SessionProfile(ctx)
+		case "diff_batch":
+			clusters, err := cli.ListClusters(ctx)
 			if err != nil {
 				return err
 			}
-			clusters, _ := cli.ListClusters(ctx)
-			cOpts := []tui.Option{{ID: "__all__", Label: "全部已纳管集群与租户（含集群级参数）"}}
+			cOpts := []tui.Option{{ID: "__all__", Label: "全部已纳管集群与租户（含集群级参数）", IsAction: true}}
 			for _, cl := range clusters {
 				cOpts = append(cOpts, tui.Option{ID: cl.ClusterName, Label: "仅集群: " + cl.ClusterName, Detail: fmt.Sprintf("OB %s · %d 个租户", cl.OBVersion, cl.TenantCount)})
 			}
@@ -3056,7 +3002,48 @@ func runBaselineManagerMenu(ctx context.Context, cli *client.Client) error {
 				fmt.Fprintf(os.Stderr, "批量巡检失败: %v\n", err)
 				pauseBeforeMenu()
 			}
+		case "templates":
+			if err := runBaselineTemplatesMenu(ctx, cli); err != nil {
+				fmt.Fprintf(os.Stderr, "基线模板操作失败: %v\n", err)
+				pauseBeforeMenu()
+			}
+		}
+	}
+}
 
+func runBaselineTemplatesMenu(ctx context.Context, cli *client.Client) error {
+	for {
+		list, err := cli.ListBaselines(ctx, "", "", "", "")
+		if err != nil {
+			return err
+		}
+		opts := []tui.Option{
+			{ID: "action:new", Label: "[+ 新建集群或租户基线模板]", Detail: "按 OceanBase 版本、作用域、兼容模式和负载场景创建", IsAction: true},
+			{ID: "action:table", Label: "[⇅ Excel/CSV 批量导入导出与空模板]", Detail: "批量维护或备份基线，下载带填写示例的空模板", IsAction: true},
+		}
+		for _, b := range list {
+			modeWL := formatBaselineModeWorkload(b.CompatMode, b.WorkloadType)
+			opts = append(opts, tui.Option{
+				ID:    "bp:" + b.Name,
+				Label: b.Name,
+				Columns: []string{
+					b.Name,
+					b.Scope,
+					"OB " + b.OBVersion,
+					modeWL,
+					firstNonEmptyStr(b.OCPLoadType, "-"),
+					fmt.Sprintf("%d 项", len(b.Items)),
+				},
+				SearchText: b.Name + " " + b.Scope + " " + b.OBVersion + " " + modeWL,
+			})
+		}
+		sel, err := tui.SelectTable("基线模板维护", "集群按版本维护，租户按版本、兼容模式和负载场景维护（Esc 返回）",
+			[]string{"基线名", "作用域", "OB版本", "模式/场景", "loadType", "条目数"}, opts, true)
+		if err != nil || sel == nil {
+			return err
+		}
+
+		switch {
 		case sel.ID == "action:new":
 			created, err := interactiveCreateBaselinePanel(ctx, cli)
 			if err != nil {
@@ -3066,36 +3053,11 @@ func runBaselineManagerMenu(ctx context.Context, cli *client.Client) error {
 				pauseBeforeMenu()
 			}
 
-		case sel.ID == "action:import_table":
-			if err := runInteractiveBatchTableImport(ctx, cli, nil); err != nil {
-				fmt.Fprintf(os.Stderr, "导入失败:\n%v\n", err)
+		case sel.ID == "action:table":
+			if err := runBaselineTableActionsMenu(ctx, cli, list); err != nil && !errors.Is(err, tui.ErrCancelled) {
+				fmt.Fprintf(os.Stderr, "批量维护失败: %v\n", err)
 				pauseBeforeMenu()
 			}
-
-		case sel.ID == "action:export_table":
-			outPath, cancelled, oerr := askInput("输入导出文件路径 (.xlsx / .csv)", "导出全部基线为 9 列标准规范表", "例如: obx_baselines.xlsx", "obx_baselines.xlsx", validateNonEmpty("导出文件路径"))
-			if oerr != nil || cancelled {
-				continue
-			}
-			if err := provision.ExportBaselinesTable(outPath, list); err != nil {
-				fmt.Fprintf(os.Stderr, "导出失败: %v\n", err)
-			} else {
-				fmt.Printf("✓ 已导出 %d 套基线至 %s\n", len(list), outPath)
-			}
-			pauseBeforeMenu()
-
-		case sel.ID == "action:gen_template":
-			outPath, cancelled, oerr := askInput("输入空模板保存路径 (.xlsx / .csv)", "生成 9 列多基线标准空模板（含示例与填写说明）", "例如: obx_baseline_template.xlsx", "obx_baseline_template.xlsx", validateNonEmpty("模板文件路径"))
-			if oerr != nil || cancelled {
-				continue
-			}
-			if err := provision.WriteBaselineTemplate(outPath, "multi", ""); err != nil {
-				fmt.Fprintf(os.Stderr, "生成模板失败: %v\n", err)
-			} else {
-				fmt.Printf("✓ 已生成多基线空模板: %s\n", outPath)
-			}
-			pauseBeforeMenu()
-
 		case strings.HasPrefix(sel.ID, "bp:"):
 			bname := strings.TrimPrefix(sel.ID, "bp:")
 			if err := runBaselineDetailMenu(ctx, cli, bname); err != nil {
@@ -3104,6 +3066,45 @@ func runBaselineManagerMenu(ctx context.Context, cli *client.Client) error {
 			}
 		}
 	}
+}
+
+func runBaselineTableActionsMenu(ctx context.Context, cli *client.Client, list []protocol.BaselineProfileInfo) error {
+	opts := []tui.Option{
+		{ID: "import", Label: "从 Excel/CSV 批量导入", Detail: "预览变更后选择合并或替换基线"},
+		{ID: "export", Label: "导出全部基线为 Excel/CSV", Detail: "保存多基线规范表用于评审或迁移"},
+		{ID: "template", Label: "生成 Excel/CSV 多基线空模板", Detail: "生成标准表格及填写示例"},
+	}
+	sel, err := tui.SelectOne("Excel/CSV 批量导入导出与空模板", "", opts, false)
+	if err != nil || sel == nil {
+		return err
+	}
+	switch sel.ID {
+	case "import":
+		if err := runInteractiveBatchTableImport(ctx, cli, nil); err != nil {
+			return fmt.Errorf("导入失败: %w", err)
+		}
+	case "export":
+		outPath, cancelled, err := askInput("输入导出文件路径 (.xlsx / .csv)", "导出全部基线为 9 列标准规范表", "例如: obx_baselines.xlsx", "obx_baselines.xlsx", validateNonEmpty("导出文件路径"))
+		if err != nil || cancelled {
+			return err
+		}
+		if err := provision.ExportBaselinesTable(outPath, list); err != nil {
+			return fmt.Errorf("导出失败: %w", err)
+		}
+		fmt.Printf("✓ 已导出 %d 套基线至 %s\n", len(list), outPath)
+		pauseBeforeMenu()
+	case "template":
+		outPath, cancelled, err := askInput("输入空模板保存路径 (.xlsx / .csv)", "生成 9 列多基线标准空模板（含示例与填写说明）", "例如: obx_baseline_template.xlsx", "obx_baseline_template.xlsx", validateNonEmpty("模板文件路径"))
+		if err != nil || cancelled {
+			return err
+		}
+		if err := provision.WriteBaselineTemplate(outPath, "multi", ""); err != nil {
+			return fmt.Errorf("生成模板失败: %w", err)
+		}
+		fmt.Printf("✓ 已生成多基线空模板: %s\n", outPath)
+		pauseBeforeMenu()
+	}
+	return nil
 }
 
 func interactiveCreateBaselinePanel(ctx context.Context, cli *client.Client) (bool, error) {

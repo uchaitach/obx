@@ -138,7 +138,7 @@ obx upgrade --from /path/to/unpacked-dir
 | `obx exec <tenant#cluster> (-e sql \| -f file) [-o out]` | 免密执行单条 SQL 或脚本，支持导出 `.xlsx`/`.csv`/`.sql`/`.md`/`.json` | 全角色（受账号读写范围约束） |
 | `obx dump [tenant#cluster] [flags]` | 数据/结构导出（轻量所见即所得快导与专业 `obdumper` 双引擎） | 全角色（受配额与弱读约束） |
 | `obx load [tenant#cluster] [flags]` | 安全数据/结构导入（支持 `--remap-table` 与手打目标强确认） | `prod` 默认 `admin`；`test` `admin`/`operator` |
-| `obx task [list \| logs \| cancel]` | 任务中心：查看导数/导入进度、日志及中止运行中任务 | 全角色 |
+| `obx task [list \| logs \| cancel]` | 导数任务中心：查看导数/导入进度、日志及中止运行中任务 | 全角色 |
 
 <details>
 <summary>展开完整 DBA 与平台管理命令（租户、纳管、基线、OCP、凭据、护栏与审计）</summary>

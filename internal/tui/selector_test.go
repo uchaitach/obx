@@ -12,6 +12,19 @@ import (
 	"obtool/internal/protocol"
 )
 
+func TestAdminDashboardNumberShortcuts(t *testing.T) {
+	profile := protocol.SessionProfile{Menus: auth.VisibleMenus(auth.RoleAdmin)}
+	for i, menu := range profile.Menus {
+		key := rune('1' + i)
+		model := NewDashboardModel(profile)
+		next, _ := model.Update(tea.KeyMsg{Type: tea.KeyRunes, Runes: []rune{key}})
+		got := next.(DashboardModel)
+		if got.chosen != menu.ID || !got.quitting {
+			t.Errorf("shortcut %c selected %q, want %q", key, got.chosen, menu.ID)
+		}
+	}
+}
+
 func TestEffectiveUIModeResolution(t *testing.T) {
 	t.Cleanup(func() { SetUIMode(ModeAuto) })
 

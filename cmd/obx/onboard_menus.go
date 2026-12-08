@@ -30,25 +30,14 @@ func runOnboardInteractiveMenu(ctx context.Context, cli *client.Client) error {
 	}
 
 	for {
-		pools, _ := cli.ListProbePools(ctx)
-		poolMap := make(map[string]int)
-		for _, p := range pools {
-			poolMap[p.PoolType] = p.ItemCount
-		}
-		poolHint := fmt.Sprintf("admin:%d / ro:%d / sync:%d / mon:%d / arch:%d（可跨集群一键复用）",
-			poolMap["admin"], poolMap["readonly"], poolMap["sync"], poolMap["monitor"], poolMap["archive"])
-
 		opts := []tui.Option{
 			{ID: "layer1", Label: "OCP -> 集群覆盖缺口 (第 1 层)", Detail: "发现尚未纳管的新集群，支持一键导入或标记忽略 (OCP元库/备库等)"},
 			{ID: "layer2", Label: "集群 -> 租户缺口与并发纳管 (第 2 层)", Detail: "实时比对现网租户，一键并发纳管或单租户补录（不污染正常连库列表）"},
 			{ID: "layer3", Label: "已纳管租户 -> 账号缺口治理 (第 3 层)", Detail: "筛选缺只读/未纳管账号，重扫租户新用户、补密或修正角色归属"},
-			{ID: "pools", Label: "Vault 候选密码池管理", Detail: poolHint},
-			{ID: "add_acc", Label: "单租户按需补录/新增账号", Detail: "直接为指定租户登记业务/只读/管理员账号 (onboard add-account)"},
-			{ID: "filters", Label: "全局过滤与角色分类规则管理", Detail: "定制系统用户/系统库过滤、角色匹配规则与存量台账清理重算 (obx filter)"},
 			{ID: "legacy", Label: "高级: 离线 YAML 清单模式 (scan / apply)", Detail: "需导出 YAML 人工逐条审阅后再执行的传统两步流程"},
 		}
 		sub := fmt.Sprintf("三层零文件资产治理 | 当前环境: %s | 按 Esc 返回", strings.ToUpper(prof.Env))
-		sel, err := tui.SelectOne("资产缺口与老租户纳管中心 (obx onboard)", sub, opts, false)
+		sel, err := tui.SelectOne("老租户纳管 (obx onboard)", sub, opts, false)
 		if err != nil {
 			return err
 		}
@@ -70,24 +59,6 @@ func runOnboardInteractiveMenu(ctx context.Context, cli *client.Client) error {
 		case "layer3":
 			if err := runLayer3AccountGovernanceMenu(ctx, cli, prof); err != nil {
 				fmt.Fprintf(os.Stderr, "第 3 层账号治理提示: %v\n", err)
-				pauseBeforeMenu()
-			}
-		case "pools":
-			if err := runProbePoolManagerMenu(ctx, cli); err != nil {
-				fmt.Fprintf(os.Stderr, "密码池操作提示: %v\n", err)
-				pauseBeforeMenu()
-			}
-		case "add_acc":
-			saved, err := interactiveAddAccount(ctx, cli, "", "")
-			if err != nil {
-				fmt.Fprintf(os.Stderr, "账号登记失败: %v\n", err)
-				pauseBeforeMenu()
-			} else if saved {
-				pauseBeforeMenu()
-			}
-		case "filters":
-			if err := runGovernanceRulesMenu(ctx, cli); err != nil {
-				fmt.Fprintf(os.Stderr, "规则治理操作提示: %v\n", err)
 				pauseBeforeMenu()
 			}
 		case "legacy":

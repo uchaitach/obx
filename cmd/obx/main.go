@@ -247,8 +247,6 @@ func runInteractiveDashboard() error {
 			return true, runBaselineManagerMenu(ctx, cli)
 		case "secret_reveal":
 			return true, doRevealInteractive(ctx, cli, prof)
-		case "onboard":
-			return true, runOnboardInteractiveMenu(ctx, cli)
 		case "assets":
 			return true, runAssetRegistryMenu(ctx, cli, prof)
 		case "admin_center":
@@ -2260,7 +2258,8 @@ func buildKeyCmd() *cobra.Command {
 			if !isInteractiveTTY() {
 				return cmd.Help()
 			}
-			return runKeyRotateInteractive(context.Background(), newClient())
+			_, err := runKeyRotateInteractive(context.Background(), newClient())
+			return err
 		},
 	}
 	rotateCmd := &cobra.Command{

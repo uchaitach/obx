@@ -1,6 +1,7 @@
 package auth
 
 import (
+	"slices"
 	"testing"
 
 	"obtool/internal/config"
@@ -45,14 +46,39 @@ func TestRoleResolutionAndRBAC(t *testing.T) {
 	if !CanAccess(RoleAdmin, ActionKeyRotate) {
 		t.Fatal("admin should access key.rotate")
 	}
+}
 
-	if len(VisibleMenus(RoleViewer)) != 3 {
-		t.Fatalf("expected 3 menus for viewer, got %d", len(VisibleMenus(RoleViewer)))
+func TestVisibleMenusForEnv(t *testing.T) {
+	basic := []string{"connect", "dump", "tasks"}
+	withLoad := []string{"connect", "dump", "load", "tasks"}
+	admin := []string{"connect", "dump", "load", "tasks", "provision", "assets", "baseline", "secret_reveal", "admin_center"}
+
+	tests := []struct {
+		name              string
+		role              Role
+		env               string
+		allowOperatorLoad bool
+		wantIDs           []string
+		wantTaskLabel     string
+	}{
+		{"viewer", RoleViewer, config.EnvTest, true, basic, "我的导数任务"},
+		{"operator test", RoleOperator, config.EnvTest, false, withLoad, "我的导数任务"},
+		{"operator prod", RoleOperator, config.EnvProd, false, basic, "我的导数任务"},
+		{"operator prod with load", RoleOperator, config.EnvProd, true, withLoad, "我的导数任务"},
+		{"admin", RoleAdmin, config.EnvProd, false, admin, "导数任务中心"},
 	}
-	if len(VisibleMenus(RoleOperator)) != 4 {
-		t.Fatalf("expected 4 menus for operator, got %d", len(VisibleMenus(RoleOperator)))
-	}
-	if menus := VisibleMenus(RoleAdmin); len(menus) != 10 || menus[6].ID != "assets" {
-		t.Fatalf("expected 10 menus with assets at position 7, got %+v", menus)
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			var ids []string
+			for _, menu := range VisibleMenusForEnv(tt.role, tt.env, tt.allowOperatorLoad) {
+				ids = append(ids, menu.ID)
+				if menu.ID == "tasks" && menu.Label != tt.wantTaskLabel {
+					t.Errorf("tasks label = %q, want %q", menu.Label, tt.wantTaskLabel)
+				}
+			}
+			if !slices.Equal(ids, tt.wantIDs) {
+				t.Errorf("menu IDs = %v, want %v", ids, tt.wantIDs)
+			}
+		})
 	}
 }

@@ -110,13 +110,15 @@ func printTenantReconcileReport(resp *protocol.TenantReconcileResp, applied bool
 
 func runAssetRegistryMenu(ctx context.Context, cli *client.Client, prof *protocol.SessionProfile) error {
 	opts := []tui.Option{
-		{ID: "tenants", Label: "租户台账管理"},
-		{ID: "clusters", Label: "集群管理"},
-		{ID: "reconcile", Label: "租户一致性对账"},
-		{ID: "purge", Label: "失效租户清理"},
+		{ID: "tenants", Label: "租户台账管理", Detail: "查看租户与账号、补录凭证和纳管缺口"},
+		{ID: "clusters", Label: "集群管理", Detail: "维护集群接入点与 sys 凭证，查看集群下的租户"},
+		{ID: "ocp", Label: "OCP 4.x 数据源", Detail: "维护 OCP 接入、测试连通性和同步集群"},
+		{ID: "onboard", Label: "老租户纳管", Detail: "巡查集群、租户与账号缺口，按需补录纳管"},
+		{ID: "reconcile", Label: "租户一致性对账", Detail: "对比远端租户状态与本地台账，预览并应用变更"},
+		{ID: "purge", Label: "失效租户清理", Detail: "查看历史凭证，清理已失效的本地台账记录"},
 	}
 	for {
-		sel, err := tui.SelectOne("资产台账与对账", "选择要打开的管理功能", opts, false)
+		sel, err := tui.SelectOne("资产与纳管中心", "选择要打开的管理功能", opts, false)
 		if err != nil || sel == nil {
 			return err
 		}
@@ -125,6 +127,10 @@ func runAssetRegistryMenu(ctx context.Context, cli *client.Client, prof *protoco
 			err = runTenantInteractiveMenu(ctx, cli, prof)
 		case "clusters":
 			err = runClusterInteractiveMenu(ctx, cli)
+		case "ocp":
+			err = runOCPInteractiveMenu(ctx, cli)
+		case "onboard":
+			err = runOnboardInteractiveMenu(ctx, cli)
 		case "reconcile":
 			err = pickTenantReconcileCluster(ctx, cli)
 		case "purge":

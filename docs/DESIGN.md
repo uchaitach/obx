@@ -205,13 +205,18 @@ obtool/
 | **1. 免密连库 / SQL 执行** | 可见（`prod` 强制只读与弱读） | 可见（`prod` 选 `readonly` 默认弱读，可切强读） | 可见（`prod` 选 `readonly` 默认弱读，可切强读） | `viewer`: 仅 `readonly`<br>`operator`: `biz` + `readonly`<br>`admin`: 全部（含管理员与4类运维） |
 | **2. 数据导出（轻量快导 + `obdumper`）** | 可见（安全子集 + 配额） | 可见（安全子集 + 配额） | 可见（安全子集） | 同上 |
 | **3. 数据导入（`obloader`）** | **隐藏 & 拦截** | 生产默认隐藏&拦截 / 测试可见（安全子集 + 配额） | 可见（安全子集） | `operator`: `biz`<br>`admin`: `biz` + `admin` |
-| **4. 导数任务列表与日志** | 仅看本人发起任务 | 仅看本人发起任务 | 查看全部用户任务 | — |
-| **5. 租户标准化部署** | **隐藏 & 拦截** | **隐藏 & 拦截** | 可见 | — |
-| **6. 老租户纳管** | **隐藏 & 拦截** | **隐藏 & 拦截** | 可见 | — |
-| **7. 资产台账与对账** | **隐藏 & 拦截** | **隐藏 & 拦截** | 可见（集群管理、租户台账、一致性对账、失效清理） | — |
-| **8. 基线管理与漂移巡检（Diff & 修复）** | **隐藏 & 拦截** | **隐藏 & 拦截** | 可见 | — |
-| **9. 用户密码解密（`secret reveal`）** | **隐藏 & 拦截** | **隐藏 & 拦截** | 可见（单账号 + 可选口令，含已失效租户历史密码） | 全账号（单次仅限 1 个） |
-| **10. 系统配置与审计中心** | **隐藏 & 拦截** | **隐藏 & 拦截** | 可见（OCP 数据源、凭据预设、工具、策略、护栏、模板、密钥轮换、审计） | — |
+| **4. 导数任务中心（非 `admin` 为「我的导数任务」）** | 仅看本人发起任务 | 仅看本人发起任务 | 查看与管控全部用户导数任务 | — |
+| **5. 租户标准化部署** | **隐藏 & 拦截** | **隐藏 & 拦截** | 可见（新建标准化租户、部署任务与历史记录、角色模板管理） | — |
+| **6. 资产与纳管中心** | **隐藏 & 拦截** | **隐藏 & 拦截** | 可见（租户台账、集群管理、OCP 4.x 数据源、老租户纳管、一致性对账、失效租户清理） | — |
+| **7. 基线与漂移巡检** | **隐藏 & 拦截** | **隐藏 & 拦截** | 可见（单租户/集群级/批量漂移巡检与修复、基线模板维护） | — |
+| **8. 用户密码解密（`secret reveal`）** | **隐藏 & 拦截** | **隐藏 & 拦截** | 可见（单账号 + 可选口令，含已失效租户历史密码） | 全账号（单次仅限 1 个） |
+| **9. 系统配置与审计** | **隐藏 & 拦截** | **隐藏 & 拦截** | 可见（凭据与 Vault 安全、多版本工具、导数与磁盘策略、连接护栏、全局过滤与角色规则、审计日志） | — |
+
+> **主菜单单一归属与快捷键约束**：`admin` 一级主菜单固定为 **9 项**，完整匹配 `1-9` 单键直达（`viewer` 3 项、`operator` 3~4 项，非 `admin` 的租户明细与单条 SQL 通过 `obx tenant` / `obx exec` 命令进入）。二级模块按影响面实行单一主归属，避免跨菜单重复：
+> - **租户标准化部署**：`新建标准化租户` / `部署任务与历史记录`（展示最近 30 条记录，标注当前列表总数与可续跑数，支持重打双交付单、克隆新建、断点续跑与关单） / `角色模板管理`（`obx template roles`）。
+> - **资产与纳管中心**：`租户台账管理`（顶栏扫描直达第 2 层实时纳管，非 `sys` 租户详情支持单目标基线 Diff） / `集群管理`（详情支持第 2 层实时纳管、集群级基线 Diff 及下钻租户详情） / `OCP 4.x 数据源` / `老租户纳管`（第 1/2/3 层缺口向导 + 高级离线 YAML `scan`/`apply`） / `租户一致性对账` / `失效租户清理`。
+> - **基线与漂移巡检**：`单租户基线漂移巡检与修复` / `集群级参数漂移巡检与修复` / `批量巡检与导出报告` / `基线模板维护`（顶栏收敛为新建与 Excel/CSV 导入导出/空模板）。
+> - **系统配置与审计**：`凭据与 Vault 安全`（整合预设密码 `vault_preset`、5 类运维候选密码池、Vault 密码与门禁策略、在线轮换主密钥，`obx secret` 无参复用） / `多版本工具管理` / `导数与磁盘保护策略` / `连接护栏与熔断管理` / `全局过滤与角色分类规则`（`obx filter`） / `操作审计日志`。
 
 ### 3.3 双进程隔离与零明文密码暴露
 
@@ -876,7 +881,7 @@ CREATE TABLE IF NOT EXISTS auth_circuit_breakers (
 | `obx exec <tenant#cluster> [-u user] (-e sql \| -f file) [-o out.xlsx\|csv\|sql\|md\|json]` | 免密执行单条 SQL/脚本文件，支持 `-o` 一键另存为所见即所得表格文件 | 全角色（受账号读写范围约束） |
 | `obx dump [tenant#cluster] [flags]` | 数据/结构导出（支持轻量所见即所得快导与专业 `obdumper` 双引擎、Preflight 预检、静默紧凑进度区） | 全角色（受配额与弱读约束） |
 | `obx load [tenant#cluster] [flags]` | 安全数据/结构导入（支持 `obx dump` 目录 / 第三方 CSV / SQL、`--remap-table`、手打目标强确认与防跨租户误导） | 生产默认 `admin`；测试 `admin`/`operator` |
-| `obx task [list \| logs \| cancel]` | 任务中心：查看进度与日志、强杀中止运行中任务（非 admin 仅看本人任务；失败后重新走 `dump`/`load` 完整校验流程） | 全角色 |
+| `obx task [list \| logs \| cancel]` | 导数任务中心：查看进度与日志、强杀中止运行中任务（非 admin 仅看本人任务；失败后重新走 `dump`/`load` 完整校验流程） | 全角色 |
 | `obx tenant [list [--status active\|missing\|all] \| delete <tenant#cluster>]` | 无参进入租户资源列表交互菜单；`list` 默认隐藏已失效记录（`admin` 可筛选 `missing`/`all`）；`delete` 本地安全下线（仅 `admin`，绝不动远端 OB） | 列表/直连全角色；`missing`/`delete` 仅 `admin` |
 | `obx tenant reconcile [--cluster <name> \| --all] [--apply] [--purge-missing] [--allow-empty-remote] [--yes]` | 拉取远端全状态租户执行一致性对账（默认 `dry-run` 预览）；`--apply` 批量应用改名重加密/标记失效/闪回恢复/编号回填；`--purge-missing` 清理本地失效记录 | `admin` |
 | `obx secret reveal --tenant-id <id> -u <username>` | 按本地租户编号查看指定账号的密码，支持已失效租户 | `admin` |
@@ -886,7 +891,7 @@ CREATE TABLE IF NOT EXISTS auth_circuit_breakers (
 | `obx filter [list \| add \| enable \| disable \| delete \| reset \| role \| reconcile]` | 无参进入治理菜单；在线管理全局过滤与角色匹配规则，支持存量台账预览清理与重算 | `admin` |
 | `obx baseline [list \| diff \| import \| export \| template \| delete]` | 工具内管理集群/租户基线、Excel/CSV 与 SQL/k=v 批量导入导出、空模板生成与漂移巡检修复 | `admin` |
 | `obx template [roles \| validate]` | 工具内定制数据库化角色模板（含按类预存密码绑定），与初始化配置文件零明文校验 | `admin` |
-| `obx secret [reveal \| preset set --role ... \| policy \| reset-passphrase]` | 无参进入凭据交互菜单；`reveal` 单账号阅后即焚查密；`preset` 管理按角色隔离的 `vault_preset`；`policy` 在线配置 Vault 门禁分组与改密；`reset-passphrase` 停服离线应急重置 | `admin` |
+| `obx secret [reveal \| preset set --role ... \| policy \| reset-passphrase]` | 无参进入「凭据与 Vault 安全」交互菜单（预设密码、候选密码池、门禁策略、主密钥轮换）；`reveal` 单账号阅后即焚查密；`preset` 管理按角色隔离的 `vault_preset`；`policy` 在线配置 Vault 门禁分组与改密；`reset-passphrase` 停服离线应急重置 | `admin` |
 | `obx key [rotate]` | 主密钥在线重加密轮换 | `admin` |
 | `obx ocp [add \| edit \| test \| sync \| list \| delete]` | 无参进入 OCP 数据源列表交互菜单；支持增量编辑地址/TLS与读写双凭证、双凭证连通性测试及集群勾选同步 | `admin` |
 | `obx cluster [add \| list \| set-endpoint \| set-sys \| probe-sys \| delete]` | 无参进入集群资源列表交互菜单；支持 `sys` 凭证纳管、接入点覆盖与本地安全下线（`--force` 级联清理本地记录，绝不动远端 OB） | `admin` |

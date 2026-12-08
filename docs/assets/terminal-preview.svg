@@ -52,23 +52,23 @@
   <text x="24" y="154" class="mono">  3. 数据导入</text>
   <text x="176" y="154" class="muted">安全导入（防导错手打确认与来源指纹核对）</text>
 
-  <text x="24" y="173" class="mono">  4. 任务中心</text>
+  <text x="24" y="173" class="mono">  4. 导数任务中心</text>
   <text x="176" y="173" class="muted">查看与管控全部用户的导数任务、日志与取消</text>
 
   <text x="24" y="192" class="mono">  5. 租户标准化部署</text>
-  <text x="176" y="192" class="muted">OCP API 建租户、数据库化模板基线与双交付单</text>
+  <text x="176" y="192" class="muted">OCP API 建租户、部署记录、角色模板与双交付单</text>
 
-  <text x="24" y="211" class="mono">  6. 老租户纳管</text>
-  <text x="176" y="211" class="muted">资产缺口发现、账号补录与并发渐进纳管</text>
+  <text x="24" y="211" class="mono">  6. 资产与纳管中心</text>
+  <text x="176" y="211" class="muted">台账、集群、OCP 数据源、老租户纳管、对账与清理</text>
 
-  <text x="24" y="230" class="mono">  7. 基线模板管理</text>
-  <text x="176" y="230" class="muted">集群与租户 (版本×模式×TP/AP) 基线巡检修复</text>
+  <text x="24" y="230" class="mono">  7. 基线与漂移巡检</text>
+  <text x="176" y="230" class="muted">集群与租户参数漂移巡检修复及基线模板维护</text>
 
   <text x="24" y="249" class="mono">  8. 用户密码解密</text>
   <text x="176" y="249" class="muted">单账号明文密码 30s 阅后即焚查看</text>
 
-  <text x="24" y="268" class="mono">  9. 系统配置与审计中心</text>
-  <text x="176" y="268" class="muted">集群 / OCP / 工具版本 / 密钥轮换 / 审计日志</text>
+  <text x="24" y="268" class="mono">  9. 系统配置与审计</text>
+  <text x="176" y="268" class="muted">Vault 安全、工具、策略、护栏、过滤规则与审计</text>
 
   <text x="22" y="289" class="dim">方向键或 1-9 快捷选择 | Enter 进入 | q 退出</text>
 
@@ -94,7 +94,7 @@
   <text x="24" y="388" class="mono">  2. 数据导出</text>
   <text x="148" y="388" class="muted">轻量快导 (Excel/表格) 或专业导出（受配额约束）</text>
 
-  <text x="24" y="408" class="mono">  3. 我的任务</text>
+  <text x="24" y="408" class="mono">  3. 我的导数任务</text>
   <text x="148" y="408" class="muted">查看本人导数任务进度、日志与取消</text>
 
   <rect x="22" y="426" width="536" height="32" rx="6" fill="#020617" stroke="#1E293B" stroke-width="1"/>
