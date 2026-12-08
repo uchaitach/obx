@@ -10,6 +10,7 @@ import (
 	"time"
 
 	"obtool/internal/ob"
+	"obtool/internal/tenantref"
 )
 
 type Options struct {
@@ -112,7 +113,7 @@ func Run(ctx context.Context, opts Options) (*Result, error) {
 		}
 	}
 
-	logf("开始轻量快导: target=%s/%s db=%s format=%s max_rows=%d", opts.ClusterName, opts.TenantName, opts.Database, format, opts.MaxRows)
+	logf("开始轻量快导: target=%s db=%s format=%s max_rows=%d", tenantref.Format(opts.ClusterName, opts.TenantName), opts.Database, format, opts.MaxRows)
 
 	sess, err := ob.OpenSession(ctx, ob.ConnConfig{
 		Host:        opts.Host,

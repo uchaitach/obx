@@ -17,11 +17,11 @@ import (
 
 func TestBuildOBClientPromptAndBanner(t *testing.T) {
 	strongPrompt := buildOBClientPrompt("prod", "aptv4", "t_pay", "root", false)
-	if strongPrompt != "[PROD][aptv4/t_pay][root]> " {
+	if strongPrompt != "[PROD][t_pay#aptv4][root]> " {
 		t.Fatalf("unexpected strong prompt: %q", strongPrompt)
 	}
 	weakPrompt := buildOBClientPrompt("prod", "aptv4", "t_pay", "ro_app", true)
-	if weakPrompt != "[PROD][aptv4/t_pay][ro_app][WEAK]> " {
+	if weakPrompt != "[PROD][t_pay#aptv4][ro_app][WEAK]> " {
 		t.Fatalf("unexpected weak prompt: %q", weakPrompt)
 	}
 
@@ -29,7 +29,7 @@ func TestBuildOBClientPromptAndBanner(t *testing.T) {
 		Env: "prod", ClusterName: "aptv4", TenantName: "t_pay", CompatMode: "mysql",
 		Username: "ro_app", IsViewer: false, WeakRead: true,
 	})
-	if !strings.Contains(opWeakBanner, "[WEAK 弱读]") || !strings.Contains(opWeakBanner, "SET ob_read_consistency = 'STRONG'") {
+	if !strings.Contains(opWeakBanner, "Connected to t_pay#aptv4 as ro_app") || !strings.Contains(opWeakBanner, "[WEAK 弱读]") || !strings.Contains(opWeakBanner, "SET ob_read_consistency = 'STRONG'") {
 		t.Fatalf("expected weak badge and strong switch hint for non-viewer, got: %q", opWeakBanner)
 	}
 

@@ -140,6 +140,22 @@ func TestDisplayWidthAndCJKAlignment(t *testing.T) {
 	}
 }
 
+func TestShellTenantPickerFiltersBothFormats(t *testing.T) {
+	items := []Option{
+		tenantPickerOption(0, protocol.TenantSummary{ClusterName: "prod", TenantName: "pay", Alias: "支付"}),
+		tenantPickerOption(1, protocol.TenantSummary{ClusterName: "test", TenantName: "pay"}),
+	}
+	for _, query := range []string{"prod", "pay prod", "pay#prod", "prod/pay", "支付"} {
+		matches := filterOptions(items, query)
+		if len(matches) != 1 || matches[0].Label != "pay#prod" {
+			t.Errorf("filterOptions(%q) = %+v; want pay#prod", query, matches)
+		}
+	}
+	if matches := filterOptions(items, "pay"); len(matches) != 2 {
+		t.Errorf("tenant name alone should match both clusters; got %+v", matches)
+	}
+}
+
 func TestAllTUIViewsRenderWithoutPanic(t *testing.T) {
 	items := []protocol.TenantSummary{
 		{
@@ -156,15 +172,15 @@ func TestAllTUIViewsRenderWithoutPanic(t *testing.T) {
 	for _, q := range []string{"", "支付核心租户超长中文关键字测试过滤输入"} {
 		pm := NewPickerModel("选择要连接的 OceanBase 租户", items, q)
 		pm.width = 100
-		if out := pm.View(); q == "" && !strings.Contains(out, "ob_prod/sys") {
+		if out := pm.View(); q == "" && !strings.Contains(out, "sys#ob_prod") {
 			t.Fatalf("unexpected PickerModel view at width 100: %s", out)
 		}
 		pm.width = 60
 		_ = pm.View()
 	}
 
-	sm := newSelectorModel("租户台账管理", "副标题", []string{"集群/租户", "模式"}, []Option{
-		{ID: "1", Label: "ob_prod/sys", Columns: []string{"ob_prod/sys", "mysql"}},
+	sm := newSelectorModel("租户台账管理", "副标题", []string{"租户#集群", "模式"}, []Option{
+		{ID: "1", Label: "sys#ob_prod", Columns: []string{"sys#ob_prod", "mysql"}, SearchText: "ob_prod/sys"},
 		{ID: "add", Label: "[+ 扫描集群]", Detail: "自动发现", IsAction: true},
 	}, true)
 	sm.width = 60

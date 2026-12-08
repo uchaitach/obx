@@ -158,6 +158,25 @@ func TestShellInputAndConfirmFallbacks(t *testing.T) {
 	}
 }
 
+func TestShellTypedConfirmAlternative(t *testing.T) {
+	for input, want := range map[string]bool{
+		"pay#prod\n": true,
+		"prod/pay\n": true,
+		"pay#test\n": false,
+		"test/pay\n": false,
+		"PAY#prod\n": false,
+		"pay\n":      false,
+		"<\n":        false,
+		"\n":         false,
+	} {
+		var out strings.Builder
+		ok, err := promptTypedConfirmShell(strings.NewReader(input), &out, "导入确认", "", "pay#prod", "prod/pay")
+		if err != nil || ok != want || !strings.Contains(out.String(), "pay#prod") {
+			t.Errorf("confirm %q = %v, %v; want %v and the new target in the prompt", input, ok, err, want)
+		}
+	}
+}
+
 func TestMultilineModelPasteCtrlDAndEsc(t *testing.T) {
 	m := newMultilineModel("粘贴 SQL", "支持多行", "中文占位提示不越界", func(v string) error {
 		if v == "" {

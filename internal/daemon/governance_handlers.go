@@ -13,6 +13,7 @@ import (
 	"obtool/internal/ob"
 	"obtool/internal/protocol"
 	"obtool/internal/store"
+	"obtool/internal/tenantref"
 	"obtool/internal/vault"
 )
 
@@ -280,7 +281,7 @@ func (s *Server) handleGovernanceReconcile(w http.ResponseWriter, r *http.Reques
 					liveUsers[strings.ToLower(du.Username)] = du
 				}
 			} else {
-				resp.Warnings = append(resp.Warnings, fmt.Sprintf("%s/%s 无法连库拉权（已降级按命名规则重算）: %v", ts.ClusterName, ts.TenantName, lerr))
+				resp.Warnings = append(resp.Warnings, fmt.Sprintf("%s 无法连库拉权（已降级按命名规则重算）: %v", tenantref.Format(ts.ClusterName, ts.TenantName), lerr))
 			}
 			break
 		}

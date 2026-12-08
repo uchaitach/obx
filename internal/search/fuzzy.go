@@ -8,6 +8,7 @@ import (
 	"unicode"
 
 	"obtool/internal/protocol"
+	"obtool/internal/tenantref"
 )
 
 type Match struct {
@@ -31,10 +32,16 @@ func MatchTenants(items []protocol.TenantSummary, query string, now time.Time) [
 	var out []Match
 	for _, item := range items {
 		hay := buildSearchField(item)
+		qualified := strings.ToLower(tenantref.Format(item.ClusterName, item.TenantName))
 		totalScore := 0.0
 		matchedAll := true
 		for _, tok := range tokens {
 			s, ok := fuzzyScore(tok, hay)
+			if strings.ContainsRune(tok, '#') {
+				if qualifiedScore, matches := fuzzyScore(tok, qualified); matches && (!ok || qualifiedScore > s) {
+					s, ok = qualifiedScore, true
+				}
+			}
 			if !ok {
 				matchedAll = false
 				break
@@ -44,9 +51,8 @@ func MatchTenants(items []protocol.TenantSummary, query string, now time.Time) [
 		if !matchedAll {
 			continue
 		}
-		// Exact cluster/tenant boost
-		fullKey := strings.ToLower(item.ClusterName + "/" + item.TenantName)
-		if fullKey == q || strings.ToLower(item.TenantName) == q {
+		legacy := strings.ToLower(tenantref.Legacy(item.ClusterName, item.TenantName))
+		if qualified == q || legacy == q || strings.ToLower(item.TenantName) == q {
 			totalScore += 500
 		}
 		totalScore += frecencyScore(item, now) * 10
@@ -61,15 +67,15 @@ func sortMatches(matches []Match) {
 		if math.Abs(matches[i].Score-matches[j].Score) > 1e-6 {
 			return matches[i].Score > matches[j].Score
 		}
-		ki := matches[i].Tenant.ClusterName + "/" + matches[i].Tenant.TenantName
-		kj := matches[j].Tenant.ClusterName + "/" + matches[j].Tenant.TenantName
+		ki := tenantref.Legacy(matches[i].Tenant.ClusterName, matches[i].Tenant.TenantName)
+		kj := tenantref.Legacy(matches[j].Tenant.ClusterName, matches[j].Tenant.TenantName)
 		return ki < kj
 	})
 }
 
 func buildSearchField(t protocol.TenantSummary) string {
 	return strings.ToLower(strings.Join([]string{
-		t.ClusterName + "/" + t.TenantName,
+		tenantref.Legacy(t.ClusterName, t.TenantName),
 		t.Alias,
 		t.Tags,
 		t.CompatMode,
@@ -124,7 +130,7 @@ func fuzzyScore(pattern, text string) (float64, bool) {
 }
 
 func isWordBoundary(r rune) bool {
-	return unicode.IsSpace(r) || r == '/' || r == '_' || r == '-' || r == '.'
+	return unicode.IsSpace(r) || r == '#' || r == '/' || r == '_' || r == '-' || r == '.'
 }
 
 type ResolveKind int
@@ -135,7 +141,7 @@ const (
 	ResolveAmbiguous
 )
 
-// ResolveTarget resolves a user target string (`cluster/tenant`, `tenant`, or fuzzy query).
+// ResolveTarget resolves a qualified tenant reference, tenant name, or fuzzy query.
 // Duplicate tenant names across clusters return ResolveAmbiguous rather than silently picking one.
 func ResolveTarget(items []protocol.TenantSummary, query string) (ResolveKind, *protocol.TenantSummary, []protocol.TenantSummary) {
 	q := strings.TrimSpace(query)
@@ -143,13 +149,21 @@ func ResolveTarget(items []protocol.TenantSummary, query string) (ResolveKind, *
 		return ResolveNone, nil, nil
 	}
 
-	// 1. Exact cluster/tenant match
-	if strings.Contains(q, "/") {
-		for i := range items {
-			key := items[i].ClusterName + "/" + items[i].TenantName
-			if strings.EqualFold(key, q) {
-				return ResolveSingle, &items[i], nil
+	// 1. Exact qualified target in either format
+	if strings.ContainsAny(q, "#/") {
+		var qualified []protocol.TenantSummary
+		for _, it := range items {
+			if strings.EqualFold(tenantref.Format(it.ClusterName, it.TenantName), q) ||
+				strings.EqualFold(tenantref.Legacy(it.ClusterName, it.TenantName), q) {
+				qualified = append(qualified, it)
 			}
+		}
+		switch len(qualified) {
+		case 0:
+		case 1:
+			return ResolveSingle, &qualified[0], nil
+		default:
+			return ResolveAmbiguous, nil, qualified
 		}
 	}
 
@@ -165,6 +179,11 @@ func ResolveTarget(items []protocol.TenantSummary, query string) (ResolveKind, *
 	}
 	if len(exactTenants) > 1 {
 		return ResolveAmbiguous, nil, exactTenants
+	}
+
+	// A new-style qualified CLI target must name the intended cluster exactly.
+	if strings.Contains(q, "#") && !strings.Contains(q, "/") {
+		return ResolveNone, nil, nil
 	}
 
 	// 3. Fuzzy match fallback

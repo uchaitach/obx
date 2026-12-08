@@ -14,6 +14,7 @@ import (
 	"obtool/internal/protocol"
 	"obtool/internal/provision"
 	"obtool/internal/store"
+	"obtool/internal/tenantref"
 	"obtool/internal/tui"
 )
 
@@ -834,14 +835,14 @@ func runProvisionCloneMenu(ctx context.Context, cli *client.Client, prof *protoc
 		opts = append(opts, tui.Option{
 			ID: j.ID,
 			Columns: []string{
-				j.ClusterName + "/" + j.TenantName,
+				tenantref.Format(j.ClusterName, j.TenantName),
 				j.CompatMode + "/" + firstNonEmptyStr(strings.ToUpper(j.WorkloadType), "-"),
 				j.Plan.UnitSpecName,
 				j.Plan.Charset,
 				firstNonEmptyStr(j.Plan.BaselineName, "(无基线)"),
 				formatLocalTime(j.CreatedAt, "01-02 15:04"),
 			},
-			SearchText: j.ClusterName + " " + j.TenantName + " " + j.SystemAlias + " " + j.Plan.UnitSpecName,
+			SearchText: tenantref.Legacy(j.ClusterName, j.TenantName) + " " + j.SystemAlias + " " + j.Plan.UnitSpecName,
 		})
 	}
 	if len(opts) == 0 {
@@ -849,7 +850,7 @@ func runProvisionCloneMenu(ctx context.Context, cli *client.Client, prof *protoc
 		pauseBeforeMenu()
 		return nil
 	}
-	sel, err := tui.SelectTable("克隆历史部署配置 — 选择参考任务", "复用模式、规格、字符集、运维角色与基线，按 Esc 返回", []string{"集群/租户", "模式/场景", "规格", "字符集", "基线", "时间"}, opts, len(opts) > 5)
+	sel, err := tui.SelectTable("克隆历史部署配置 — 选择参考任务", "复用模式、规格、字符集、运维角色与基线，按 Esc 返回", []string{"租户#集群", "模式/场景", "规格", "字符集", "基线", "时间"}, opts, len(opts) > 5)
 	if err != nil || sel == nil {
 		return err
 	}
@@ -2002,10 +2003,10 @@ func runProvisionDryRunLoop(ctx context.Context, cli *client.Client, st *provisi
 				return pwStepDryRun, true, nil
 			}
 			st.req.Verbose = verbose
-			resp, execErr := callWithVaultGuard(ctx, "标准化创建租户 "+st.req.ClusterName+"/"+st.req.TenantName, func(gctx context.Context) (*protocol.ProvisionExecResp, error) {
+			resp, execErr := callWithVaultGuard(ctx, "标准化创建租户 "+tenantref.Format(st.req.ClusterName, st.req.TenantName), func(gctx context.Context) (*protocol.ProvisionExecResp, error) {
 				var out *protocol.ProvisionExecResp
 				sErr := runWithElapsedSpinner(
-					fmt.Sprintf("正在通过 OCP 创建租户 %s/%s 并执行初始化", st.req.ClusterName, st.req.TenantName),
+					fmt.Sprintf("正在通过 OCP 创建租户 %s 并执行初始化", tenantref.Format(st.req.ClusterName, st.req.TenantName)),
 					func() error {
 						var callErr error
 						out, callErr = cli.ExecuteProvision(gctx, st.req)
@@ -2249,10 +2250,10 @@ func printProvisionExecSummary(ctx context.Context, cli *client.Client, resp *pr
 		if plan.OCPLoadType != "" {
 			ltInfo = ", loadType=" + plan.OCPLoadType
 		}
-		fmt.Printf("  ✓ OCP 任务 #%d 完成 (%s/%s, %s, PrimaryZone=%s%s, 耗时 %s)\n",
-			job.OCPTaskID, job.ClusterName, job.TenantName, plan.UnitSpecName, plan.PrimaryZone, ltInfo, resp.OCPDuration)
+		fmt.Printf("  ✓ OCP 任务 #%d 完成 (%s, %s, PrimaryZone=%s%s, 耗时 %s)\n",
+			job.OCPTaskID, tenantref.Format(job.ClusterName, job.TenantName), plan.UnitSpecName, plan.PrimaryZone, ltInfo, resp.OCPDuration)
 	} else {
-		fmt.Printf("  ✓ OCP 任务 #%d 完成 (%s/%s)\n", job.OCPTaskID, job.ClusterName, job.TenantName)
+		fmt.Printf("  ✓ OCP 任务 #%d 完成 (%s)\n", job.OCPTaskID, tenantref.Format(job.ClusterName, job.TenantName))
 	}
 	fmt.Println("  ✓ 租户元数据与管理员凭证已加密落库")
 
@@ -2523,7 +2524,7 @@ func printBatchProvisionDryRunSummary(meta *protocol.ProvisionMetaResp, plans []
 func printBatchDryRunSQLPreview(plans []*protocol.ProvisionPlanResp) {
 	fmt.Println("\n---------------- 批量 Dry-Run 脱敏 SQL 预览 ----------------")
 	for i, p := range plans {
-		fmt.Printf("\n[%d/%d] 租户 %s/%s (PrimaryZone=%s):\n", i+1, len(plans), p.ClusterName, p.TenantName, p.PrimaryZone)
+		fmt.Printf("\n[%d/%d] 租户 %s (PrimaryZone=%s):\n", i+1, len(plans), tenantref.Format(p.ClusterName, p.TenantName), p.PrimaryZone)
 		for j, line := range p.DryRunSQLPreview {
 			fmt.Printf("  %2d. %s\n", j+1, line)
 		}
@@ -2538,7 +2539,7 @@ func executeBatchProvision(ctx context.Context, cli *client.Client, reqs []proto
 
 	for i, req := range reqs {
 		req.Verbose = verbose
-		label := fmt.Sprintf("[%d/%d] 标准化创建租户 %s/%s (PrimaryZone=%s)", i+1, total, req.ClusterName, req.TenantName, req.PrimaryZone)
+		label := fmt.Sprintf("[%d/%d] 标准化创建租户 %s (PrimaryZone=%s)", i+1, total, tenantref.Format(req.ClusterName, req.TenantName), req.PrimaryZone)
 		resp, err := callWithVaultGuard(ctx, label, func(gctx context.Context) (*protocol.ProvisionExecResp, error) {
 			var out *protocol.ProvisionExecResp
 			sErr := runWithElapsedSpinner(label, func() error {
@@ -2550,9 +2551,9 @@ func executeBatchProvision(ctx context.Context, cli *client.Client, reqs []proto
 		})
 		if err != nil {
 			failedCount++
-			fmt.Fprintf(os.Stderr, "\n  ✗ [%d/%d] %s/%s 部署失败: %v\n", i+1, total, req.ClusterName, req.TenantName, err)
+			fmt.Fprintf(os.Stderr, "\n  ✗ [%d/%d] %s 部署失败: %v\n", i+1, total, tenantref.Format(req.ClusterName, req.TenantName), err)
 		} else {
-			fmt.Fprintf(os.Stderr, "  ✓ [%d/%d] %s/%s 部署完成 (Job=%s)\n", i+1, total, req.ClusterName, req.TenantName, resp.Job.ID)
+			fmt.Fprintf(os.Stderr, "  ✓ [%d/%d] %s 部署完成 (Job=%s)\n", i+1, total, tenantref.Format(req.ClusterName, req.TenantName), resp.Job.ID)
 		}
 		results = append(results, batchExecResult{
 			TenantName:  req.TenantName,
@@ -2638,7 +2639,7 @@ func runProvisionResumeMenu(ctx context.Context, cli *client.Client) error {
 		}
 		opts = append(opts, tui.Option{
 			ID:     j.ID,
-			Label:  fmt.Sprintf("%s/%s (%s) [%s]", j.ClusterName, j.TenantName, j.CompatMode, j.Stage),
+			Label:  fmt.Sprintf("%s (%s) [%s]", tenantref.Format(j.ClusterName, j.TenantName), j.CompatMode, j.Stage),
 			Detail: fmt.Sprintf("Job=%s | 创建于 %s | %s", j.ID, formatLocalTime(j.CreatedAt, "01-02 15:04"), j.ErrorMessage),
 		})
 	}
@@ -2680,16 +2681,16 @@ func runProvisionJobsHistoryMenu(ctx context.Context, cli *client.Client, prof *
 			ID: j.ID,
 			Columns: []string{
 				j.ID,
-				j.ClusterName + "/" + j.TenantName,
+				tenantref.Format(j.ClusterName, j.TenantName),
 				j.SystemAlias,
 				j.CompatMode + "/" + firstNonEmptyStr(strings.ToUpper(j.WorkloadType), "-"),
 				j.Stage,
 				formatLocalTime(j.CreatedAt, "01-02 15:04"),
 			},
-			SearchText: j.ID + " " + j.ClusterName + " " + j.TenantName + " " + j.SystemAlias + " " + j.Stage,
+			SearchText: j.ID + " " + tenantref.Legacy(j.ClusterName, j.TenantName) + " " + j.SystemAlias + " " + j.Stage,
 		})
 	}
-	sel, err := tui.SelectTable("历史标准化部署记录", "选择一条任务查看详情、重打双交付单、断点续跑或标记关单（Esc 返回）", []string{"任务ID", "集群/租户", "系统名", "模式/场景", "状态", "时间"}, opts, true)
+	sel, err := tui.SelectTable("历史标准化部署记录", "选择一条任务查看详情、重打双交付单、断点续跑或标记关单（Esc 返回）", []string{"任务ID", "租户#集群", "系统名", "模式/场景", "状态", "时间"}, opts, true)
 	if err != nil || sel == nil {
 		return err
 	}

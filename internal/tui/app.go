@@ -10,6 +10,7 @@ import (
 
 	"obtool/internal/auth"
 	"obtool/internal/protocol"
+	"obtool/internal/tenantref"
 )
 
 type ActionResult struct {
@@ -186,7 +187,7 @@ func PickAccountInteractive(tenant protocol.TenantSummary, allowedRoles []string
 		}
 	}
 	if len(valid) == 0 {
-		return nil, fmt.Errorf("租户 %s/%s 下没有当前角色可用的账号", tenant.ClusterName, tenant.TenantName)
+		return nil, fmt.Errorf("租户 %s 下没有当前角色可用的账号", tenantref.Format(tenant.ClusterName, tenant.TenantName))
 	}
 	if len(valid) == 1 {
 		return &valid[0], nil
@@ -209,7 +210,7 @@ func PickAccountInteractive(tenant protocol.TenantSummary, allowedRoles []string
 		})
 	}
 	sel, err := SelectTable(
-		fmt.Sprintf("选择 %s/%s 的连接账号", tenant.ClusterName, tenant.TenantName),
+		fmt.Sprintf("选择 %s 的连接账号", tenantref.Format(tenant.ClusterName, tenant.TenantName)),
 		"",
 		[]string{"用户名", "角色", "凭证状态", "标记"},
 		opts,

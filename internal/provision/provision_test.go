@@ -274,7 +274,7 @@ func TestExecuteFailResumeAndDualHandoff(t *testing.T) {
 
 	// 2) Dev handoff contains biz users (NO password, with reminder) + readonly user (with FixedRO#2026) + obx conn
 	dev := resumeResp.Handoff.DevText
-	if !strings.Contains(dev, "密码请提交安全服务流程申请") || !strings.Contains(dev, "obx conn apv4/t_pay -u order_rw") || !strings.Contains(dev, "FixedRO#2026") {
+	if !strings.Contains(dev, "密码请提交安全服务流程申请") || !strings.Contains(dev, "obx conn 't_pay#apv4' -u order_rw") || !strings.Contains(dev, "FixedRO#2026") {
 		t.Fatalf("dev handoff missing expected fields:\n%s", dev)
 	}
 	// Extract biz password from security handoff and assert it does NOT appear in dev handoff!

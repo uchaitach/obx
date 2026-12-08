@@ -17,6 +17,7 @@ import (
 	"obtool/internal/client"
 	"obtool/internal/config"
 	"obtool/internal/protocol"
+	"obtool/internal/tenantref"
 	"obtool/internal/tui"
 )
 
@@ -556,7 +557,7 @@ func interactiveSetClusterSys(ctx context.Context, cli *client.Client, clusterNa
 				sysUser = v
 			}
 		case "sys_pwd":
-			p, cancelled, err := askPassword(fmt.Sprintf("输入 %s/%s@sys 密码", clusterName, sysUser), "直接回车清空（跳过更新），按 Esc 取消")
+			p, cancelled, err := askPassword(fmt.Sprintf("输入 %s@%s 密码", sysUser, tenantref.Format(clusterName, "sys")), "直接回车清空（跳过更新），按 Esc 取消")
 			if err != nil {
 				sysPwd, roPwd = "", ""
 				return false, err
@@ -578,7 +579,7 @@ func interactiveSetClusterSys(ctx context.Context, cli *client.Client, clusterNa
 				notice = "请先填写 sys 只读账号名"
 				continue
 			}
-			p, cancelled, err := askPassword(fmt.Sprintf("输入 %s/%s@sys 密码", clusterName, roUser), "直接回车清空（跳过更新），按 Esc 取消")
+			p, cancelled, err := askPassword(fmt.Sprintf("输入 %s@%s 密码", roUser, tenantref.Format(clusterName, "sys")), "直接回车清空（跳过更新），按 Esc 取消")
 			if err != nil {
 				sysPwd, roPwd = "", ""
 				return false, err
@@ -644,7 +645,7 @@ func runTenantInteractiveMenu(ctx context.Context, cli *client.Client, prof *pro
 			)
 		}
 		for i, t := range tenants {
-			nameCol := t.ClusterName + "/" + t.TenantName
+			nameCol := tenantref.Format(t.ClusterName, t.TenantName)
 			if t.IsSystem {
 				nameCol = "系统租户 " + nameCol
 			}
@@ -675,7 +676,7 @@ func runTenantInteractiveMenu(ctx context.Context, cli *client.Client, prof *pro
 					alias,
 					accSummary,
 				},
-				SearchText: t.ClusterName + " " + t.TenantName + " " + t.Alias + " " + t.CompatMode + " " + t.Tags,
+				SearchText: tenantref.Legacy(t.ClusterName, t.TenantName) + " " + t.Alias + " " + t.CompatMode + " " + t.Tags,
 			})
 		}
 		if len(opts) == 0 {
@@ -684,7 +685,7 @@ func runTenantInteractiveMenu(ctx context.Context, cli *client.Client, prof *pro
 		}
 
 		subtitle := fmt.Sprintf("可见 %d 个租户（当前身份: %s / %s）- 输入关键字过滤，Enter 查看操作，Esc 返回", len(tenants), prof.OSUser, prof.Role)
-		headers := []string{"集群/租户", "模式", "状态", "版本", "别名", "可用账号"}
+		headers := []string{"租户#集群", "模式", "状态", "版本", "别名", "可用账号"}
 		sel, err := tui.SelectTable("租户台账管理 (obx tenant)", subtitle, headers, opts, true)
 		if err != nil {
 			return err
@@ -720,7 +721,8 @@ func runTenantInteractiveMenu(ctx context.Context, cli *client.Client, prof *pro
 }
 
 func runTenantDetailMenu(ctx context.Context, cli *client.Client, prof *protocol.SessionProfile, t protocol.TenantSummary) error {
-	targetKey := t.ClusterName + "/" + t.TenantName
+	targetKey := tenantref.Format(t.ClusterName, t.TenantName)
+	targetArg := tenantref.ShellArg(t.ClusterName, t.TenantName)
 	for {
 		subtitle := fmt.Sprintf("模式: %s | OB版本: %s | 别名: %s | 可用账号: %d", t.CompatMode, t.OBVersion, t.Alias, len(t.Accounts))
 		opts := []tui.Option{
@@ -750,7 +752,7 @@ func runTenantDetailMenu(ctx context.Context, cli *client.Client, prof *protocol
 
 		switch sel.ID {
 		case "connect":
-			printCLITip("obx conn " + targetKey)
+			printCLITip("obx conn " + targetArg)
 			if err := doConnectInteractive(ctx, cli, prof, targetKey, ""); err != nil && !errors.Is(err, tui.ErrCancelled) {
 				fmt.Fprintf(os.Stderr, "连接结束: %v\n", err)
 				pauseBeforeMenu()
@@ -786,7 +788,7 @@ func runTenantDetailMenu(ctx context.Context, cli *client.Client, prof *protocol
 				fmt.Fprintf(os.Stderr, "执行失败: %v\n", err)
 			} else {
 				printExecResp(resp)
-				printCLITip(fmt.Sprintf("obx exec %s -e %q", targetKey, sqlText))
+				printCLITip(fmt.Sprintf("obx exec %s -e %q", targetArg, sqlText))
 			}
 			pauseBeforeMenu()
 		case "accounts":
@@ -904,8 +906,8 @@ func runTenantDetailMenu(ctx context.Context, cli *client.Client, prof *protocol
 					fmt.Fprintf(os.Stderr, "删除失败: %v\n", err)
 					pauseBeforeMenu()
 				} else {
-					fmt.Printf("✓ 已从本地下线租户 %s/%s（清理账号 %d 个）\n", resp.ClusterName, resp.TenantName, resp.DeletedAccounts)
-					printCLITip(fmt.Sprintf("obx tenant delete %s --yes", targetKey))
+					fmt.Printf("✓ 已从本地下线租户 %s（清理账号 %d 个）\n", tenantref.Format(resp.ClusterName, resp.TenantName), resp.DeletedAccounts)
+					printCLITip(fmt.Sprintf("obx tenant delete %s --yes", targetArg))
 					pauseBeforeMenu()
 					return nil
 				}
@@ -1497,11 +1499,11 @@ func interactiveAddAccount(ctx context.Context, cli *client.Client, clusterName,
 		if req.Password != "" {
 			opts = append(opts, tui.Option{ID: "verify", Label: "保存前连库校验密码: " + verifyLabel, Detail: "按 Enter 原地切换 是 / 否"})
 		}
-		opts = append(opts, tui.Option{ID: "save", Label: "[✓ 确认登记账号]", Detail: fmt.Sprintf("目标: %s/%s", clusterName, firstNonEmptyStr(req.TenantName, "?")), IsAction: true})
+		opts = append(opts, tui.Option{ID: "save", Label: "[✓ 确认登记账号]", Detail: fmt.Sprintf("目标: %s", tenantref.Format(clusterName, firstNonEmptyStr(req.TenantName, "?"))), IsAction: true})
 
 		sub := fmt.Sprintf("目标集群: %s（点选字段修改，Esc 放弃返回）", clusterName)
 		if tenantName != "" {
-			sub = fmt.Sprintf("目标租户: %s/%s（点选字段修改，Esc 放弃返回）", clusterName, tenantName)
+			sub = fmt.Sprintf("目标租户: %s（点选字段修改，Esc 放弃返回）", tenantref.Format(clusterName, tenantName))
 		}
 		if notice != "" {
 			sub = "[!] " + notice + "\n" + sub
@@ -1562,7 +1564,7 @@ func interactiveAddAccount(ctx context.Context, cli *client.Client, clusterName,
 		case "pwd":
 			targetT := firstNonEmptyStr(req.TenantName, "<待填租户>")
 			targetU := firstNonEmptyStr(req.Username, "<待填用户>")
-			p, cancelled, err := askPassword(fmt.Sprintf("输入 %s/%s 用户 %s 密码", clusterName, targetT, targetU), "直接回车清空（标记为 unmanaged），按 Esc 取消")
+			p, cancelled, err := askPassword(fmt.Sprintf("输入 %s 用户 %s 密码", tenantref.Format(clusterName, targetT), targetU), "直接回车清空（标记为 unmanaged），按 Esc 取消")
 			if err != nil {
 				req.Password = ""
 				return false, err
@@ -1586,7 +1588,7 @@ func interactiveAddAccount(ctx context.Context, cli *client.Client, clusterName,
 			if req.Password == "" {
 				req.SkipVerify = false
 			}
-			err = execWithVaultGuard(ctx, "更新账号 "+clusterName+"/"+req.TenantName+"/"+req.Username+" 凭证", func(gctx context.Context) error {
+			err = execWithVaultGuard(ctx, "更新账号 "+req.Username+"@"+tenantref.Format(clusterName, req.TenantName)+" 凭证", func(gctx context.Context) error {
 				return cli.AddAccount(gctx, req)
 			})
 			savedUser := req.Username
@@ -1595,8 +1597,8 @@ func interactiveAddAccount(ctx context.Context, cli *client.Client, clusterName,
 			if err != nil {
 				return false, err
 			}
-			fmt.Printf("✓ 账号 %s (%s) 已登记至 %s/%s\n", savedUser, req.RoleType, clusterName, savedTenant)
-			printCLITip(fmt.Sprintf("obx onboard add-account %s/%s --role %s -u %s", clusterName, savedTenant, req.RoleType, savedUser))
+			fmt.Printf("✓ 账号 %s (%s) 已登记至 %s\n", savedUser, req.RoleType, tenantref.Format(clusterName, savedTenant))
+			printCLITip(fmt.Sprintf("obx onboard add-account %s --role %s -u %s", tenantref.ShellArg(clusterName, savedTenant), req.RoleType, savedUser))
 			return true, nil
 		}
 	}
@@ -1844,7 +1846,7 @@ func doRevealForTenant(ctx context.Context, cli *client.Client, prof *protocol.S
 	if err != nil || acc == nil {
 		return err
 	}
-	resp, err := callWithVaultGuard(ctx, "解密账号 "+t.ClusterName+"/"+t.TenantName+"/"+acc.Username+" 明文密码", func(gctx context.Context) (*protocol.SecretRevealResp, error) {
+	resp, err := callWithVaultGuard(ctx, "解密账号 "+acc.Username+"@"+tenantref.Format(t.ClusterName, t.TenantName)+" 明文密码", func(gctx context.Context) (*protocol.SecretRevealResp, error) {
 		pass, _ := client.VaultPassphraseFromContext(gctx)
 		return cli.RevealSecret(gctx, protocol.SecretRevealReq{
 			TenantID: t.ID, ClusterName: t.ClusterName, TenantName: t.TenantName,
@@ -2065,7 +2067,7 @@ func printTenantsTable(list []protocol.TenantSummary) {
 		for _, a := range t.Accounts {
 			accs = append(accs, fmt.Sprintf("%s(%s:%s)", a.Username, a.RoleType, a.CredentialStatus))
 		}
-		fmt.Fprintf(w, "%s/%s\t%s\t%s\t%s\t%s\t%d\t%s\t%s\t%s\n", t.ClusterName, t.TenantName, t.CompatMode, t.OBVersion, t.Alias, strings.Join(accs, ", "), t.ID, t.Status, tenantMissingTime(t), t.MissingReason)
+		fmt.Fprintf(w, "%s\t%s\t%s\t%s\t%s\t%d\t%s\t%s\t%s\n", tenantref.Format(t.ClusterName, t.TenantName), t.CompatMode, t.OBVersion, t.Alias, strings.Join(accs, ", "), t.ID, t.Status, tenantMissingTime(t), t.MissingReason)
 	}
 	_ = w.Flush()
 }

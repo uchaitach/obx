@@ -24,10 +24,25 @@ func TestDuplicateTenantDisambiguationAndFrecency(t *testing.T) {
 		t.Fatalf("expected ResolveAmbiguous with 2 candidates, got kind=%v len=%d", kind, len(cands))
 	}
 
-	// Explicit cluster/tenant resolves unambiguously
-	kind, single, _ = ResolveTarget(items, "ob_test_01/t_pay")
-	if kind != ResolveSingle || single == nil || single.ID != 1 {
-		t.Fatalf("expected ResolveSingle ID=1, got kind=%v single=%+v", kind, single)
+	for _, query := range []string{"ob_test_01/t_pay", "t_pay#ob_test_01", "T_PAY#OB_TEST_01"} {
+		kind, single, _ = ResolveTarget(items, query)
+		if kind != ResolveSingle || single == nil || single.ID != 1 {
+			t.Fatalf("ResolveTarget(%q) = %v, %+v; want a single match for ID=1", query, kind, single)
+		}
+	}
+	if kind, _, _ := ResolveTarget(items, "t_pay#ob_test_0"); kind != ResolveNone {
+		t.Fatalf("an inexact qualified CLI target must not select a tenant, got %v", kind)
+	}
+
+	for _, query := range []string{"ob_test_01/t_pay", "t_pay#ob_test_01", "t_pay#ob_test_0", "pay 01", "支付测试一"} {
+		matches := MatchTenants(items, query, now)
+		found := false
+		for _, match := range matches {
+			found = found || match.Tenant.ID == 1
+		}
+		if !found {
+			t.Fatalf("MatchTenants(%q) did not find ID=1: %+v", query, matches)
+		}
 	}
 
 	// Frecency ranking puts ob_test_02/t_pay above ob_test_01/t_pay

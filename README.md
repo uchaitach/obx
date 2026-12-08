@@ -129,13 +129,15 @@ obx upgrade --from /path/to/unpacked-dir
 
 交互终端下**推荐直接运行 `obx` 或子命令组**（如 `obx tenant`、`obx dump`）以选代填完成操作；以下命令行形式适用于快捷直达与非交互脚本（`--non-interactive`）：
 
+租户显示为 `租户#集群`，例如 `obx conn 't_pay#ob_test_02'`。租户目标参数与二次确认也兼容旧写法 `ob_test_02/t_pay`。
+
 | 高频命令 | 说明 | 允许角色 |
 | :--- | :--- | :--- |
 | `obx [--ui auto\|tui\|shell]` | 启动角色专属交互式工作台（支持 Inline TUI 与纯 Shell 切换） | 全角色 |
-| `obx conn [cluster/tenant] [-u role_or_user]` | 免密交互连库（重名租户自动弹窗确认，支持模糊搜索） | 全角色 |
-| `obx exec <cluster/tenant> (-e sql \| -f file) [-o out]` | 免密执行单条 SQL 或脚本，支持导出 `.xlsx`/`.csv`/`.sql`/`.md`/`.json` | 全角色（受账号读写范围约束） |
-| `obx dump [cluster/tenant] [flags]` | 数据/结构导出（轻量所见即所得快导与专业 `obdumper` 双引擎） | 全角色（受配额与弱读约束） |
-| `obx load [cluster/tenant] [flags]` | 安全数据/结构导入（支持 `--remap-table` 与手打目标强确认） | `prod` 默认 `admin`；`test` `admin`/`operator` |
+| `obx conn [tenant#cluster] [-u role_or_user]` | 免密交互连库（重名租户自动弹窗确认，支持模糊搜索） | 全角色 |
+| `obx exec <tenant#cluster> (-e sql \| -f file) [-o out]` | 免密执行单条 SQL 或脚本，支持导出 `.xlsx`/`.csv`/`.sql`/`.md`/`.json` | 全角色（受账号读写范围约束） |
+| `obx dump [tenant#cluster] [flags]` | 数据/结构导出（轻量所见即所得快导与专业 `obdumper` 双引擎） | 全角色（受配额与弱读约束） |
+| `obx load [tenant#cluster] [flags]` | 安全数据/结构导入（支持 `--remap-table` 与手打目标强确认） | `prod` 默认 `admin`；`test` `admin`/`operator` |
 | `obx task [list \| logs \| cancel]` | 任务中心：查看导数/导入进度、日志及中止运行中任务 | 全角色 |
 
 <details>

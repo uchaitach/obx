@@ -10,6 +10,7 @@ import (
 
 	"obtool/internal/client"
 	"obtool/internal/protocol"
+	"obtool/internal/tenantref"
 	"obtool/internal/tui"
 )
 
@@ -151,7 +152,7 @@ func runTenantPurgeMenu(ctx context.Context, cli *client.Client, prof *protocol.
 		byID := make(map[string]protocol.TenantSummary, len(tenants))
 		for _, t := range tenants {
 			id := strconv.FormatInt(t.ID, 10)
-			name := t.ClusterName + "/" + t.TenantName
+			name := tenantref.Format(t.ClusterName, t.TenantName)
 			reason, since := tenantMissingReason(t.MissingReason), tenantMissingTime(t)
 			opts = append(opts, tui.Option{ID: id, Label: name, Columns: []string{name, id, reason, since}})
 			choices = append(choices, tui.Option{ID: id, Label: name, Detail: "编号 " + id + " · " + reason + " · " + since})
@@ -177,7 +178,7 @@ func runTenantPurgeMenu(ctx context.Context, cli *client.Client, prof *protocol.
 		}
 		if len(chosen) == 1 {
 			t := byID[chosen[0].ID]
-			if !confirmTypedName("即将清理 "+t.ClusterName+"/"+t.TenantName+" 的本地记录及关联凭据。", t.TenantName) {
+			if !confirmTypedName("即将清理 "+tenantref.Format(t.ClusterName, t.TenantName)+" 的本地记录及关联凭据。", t.TenantName) {
 				continue
 			}
 		} else {

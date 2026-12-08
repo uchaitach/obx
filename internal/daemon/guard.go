@@ -13,6 +13,7 @@ import (
 	"obtool/internal/ob"
 	"obtool/internal/protocol"
 	"obtool/internal/store"
+	"obtool/internal/tenantref"
 )
 
 // GuardManager 负责全守护进程级连接并发闸门、认证失败熔断冷却、导数槽位管控与活跃会话观测。
@@ -251,7 +252,7 @@ func (g *GuardManager) BeforeOpen(ctx context.Context, meta ob.SessionMeta) (fun
 			activeVal = g.clusterActive[cluster]
 		} else if tenant != "" && g.tenantActive[tKey] >= pol.TenantMaxConcurrency {
 			canAcquire = false
-			limitScope = fmt.Sprintf("租户 %s/%s", cluster, tenant)
+			limitScope = fmt.Sprintf("租户 %s", tenantref.Format(cluster, tenant))
 			limitVal = pol.TenantMaxConcurrency
 			activeVal = g.tenantActive[tKey]
 		}
@@ -401,8 +402,8 @@ func (g *GuardManager) AcquireTransferSlot(taskID, cluster, tenant, user, osUser
 			g.transferTotal, pol.TransferGlobalMax, g.describeActiveTransfersLocked(""))
 	}
 	if g.transferTenants[tKey] >= pol.TransferTenantMax {
-		return nil, fmt.Errorf("租户 %s/%s 导数/导入并发已达上限 (%d/%d)，请等待当前任务完成后重试: %s",
-			cluster, tenant, g.transferTenants[tKey], pol.TransferTenantMax, g.describeActiveTransfersLocked(tKey))
+		return nil, fmt.Errorf("租户 %s 导数/导入并发已达上限 (%d/%d)，请等待当前任务完成后重试: %s",
+			tenantref.Format(cluster, tenant), g.transferTenants[tKey], pol.TransferTenantMax, g.describeActiveTransfersLocked(tKey))
 	}
 
 	g.transferTotal++
@@ -446,7 +447,7 @@ func (g *GuardManager) describeActiveTransfersLocked(filterTenantKey string) str
 		if filterTenantKey != "" && tenantKey(it.ClusterName, it.TenantName) != filterTenantKey {
 			continue
 		}
-		parts = append(parts, fmt.Sprintf("%s(%s/%s by %s)", it.ID, it.ClusterName, it.TenantName, it.OSUser))
+		parts = append(parts, fmt.Sprintf("%s(%s by %s)", it.ID, tenantref.Format(it.ClusterName, it.TenantName), it.OSUser))
 	}
 	sort.Strings(parts)
 	if len(parts) == 0 {

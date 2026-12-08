@@ -13,6 +13,7 @@ import (
 	"obtool/internal/ob"
 	"obtool/internal/protocol"
 	"obtool/internal/store"
+	"obtool/internal/tenantref"
 	"obtool/internal/vault"
 )
 
@@ -262,7 +263,7 @@ func diffTenantBaseline(ctx context.Context, st *store.Store, v *vault.Vault, re
 		return nil, err
 	}
 	if t == nil || c == nil {
-		return nil, fmt.Errorf("租户 %s/%s 不存在", req.ClusterName, req.TenantName)
+		return nil, fmt.Errorf("租户 %s 不存在", tenantref.Format(req.ClusterName, req.TenantName))
 	}
 
 	effectiveWL := strings.ToLower(strings.TrimSpace(req.WorkloadType))
@@ -294,12 +295,12 @@ func diffTenantBaseline(ctx context.Context, st *store.Store, v *vault.Vault, re
 		}
 		if needsWL {
 			resp.NeedsWorkloadPrompt = true
-			resp.ErrorMessage = fmt.Sprintf("租户 %s/%s 为 OB %s (>= 4.4) 融合版本，尚未标定独立的业务场景 (oltp/htap/olap)，请先为该租户标定 workload_type 或显式指定 --baseline", c.ClusterName, t.TenantName, c.OBVersion)
+			resp.ErrorMessage = fmt.Sprintf("租户 %s 为 OB %s (>= 4.4) 融合版本，尚未标定独立的业务场景 (oltp/htap/olap)，请先为该租户标定 workload_type 或显式指定 --baseline", tenantref.Format(c.ClusterName, t.TenantName), c.OBVersion)
 			return resp, nil
 		}
 	}
 	if bp == nil {
-		return nil, fmt.Errorf("未找到适用于租户 %s/%s (OB %s / %s) 的基线模板", c.ClusterName, t.TenantName, c.OBVersion, t.CompatMode)
+		return nil, fmt.Errorf("未找到适用于租户 %s (OB %s / %s) 的基线模板", tenantref.Format(c.ClusterName, t.TenantName), c.OBVersion, t.CompatMode)
 	}
 	resp.BaselineName = bp.Name
 
@@ -318,7 +319,7 @@ func diffTenantBaseline(ctx context.Context, st *store.Store, v *vault.Vault, re
 	})
 	pwd = ""
 	if err != nil {
-		return nil, fmt.Errorf("连接租户 %s/%s (%s) 失败: %w", c.ClusterName, t.TenantName, user, err)
+		return nil, fmt.Errorf("连接租户 %s (%s) 失败: %w", tenantref.Format(c.ClusterName, t.TenantName), user, err)
 	}
 	defer sess.Close()
 
@@ -455,13 +456,15 @@ func ExecuteBaselineFix(ctx context.Context, cfg *config.Config, st *store.Store
 	}
 
 	expectedConfirm := req.ClusterName
+	confirmed := strings.TrimSpace(req.ConfirmTarget) == expectedConfirm
 	if scope == "tenant" {
 		if req.TenantName == "" {
 			return nil, fmt.Errorf("租户级修复必须指定 tenant_name")
 		}
-		expectedConfirm = fmt.Sprintf("%s/%s", req.ClusterName, req.TenantName)
+		expectedConfirm = tenantref.Format(req.ClusterName, req.TenantName)
+		confirmed = tenantref.Confirms(req.ConfirmTarget, req.ClusterName, req.TenantName)
 	}
-	if cfg.Env == config.EnvProd && strings.TrimSpace(req.ConfirmTarget) != expectedConfirm {
+	if cfg.Env == config.EnvProd && !confirmed {
 		return nil, fmt.Errorf("生产环境安全拦截：执行在线修复必须精确输入确认目标 %q", expectedConfirm)
 	}
 
@@ -494,7 +497,7 @@ func ExecuteBaselineFix(ctx context.Context, cfg *config.Config, st *store.Store
 	} else {
 		t, c, err := st.GetTenantByKey(req.ClusterName, req.TenantName)
 		if err != nil || t == nil || c == nil {
-			return nil, fmt.Errorf("租户 %s/%s 不存在", req.ClusterName, req.TenantName)
+			return nil, fmt.Errorf("租户 %s 不存在", tenantref.Format(req.ClusterName, req.TenantName))
 		}
 		compatMode = t.CompatMode
 		adminUser, adminPwd, err := decryptTenantUserForBaseline(st, v, c, t, true)
@@ -512,7 +515,7 @@ func ExecuteBaselineFix(ctx context.Context, cfg *config.Config, st *store.Store
 		})
 		adminPwd = ""
 		if err != nil {
-			return nil, fmt.Errorf("连接租户 %s/%s 管理员失败: %w", c.ClusterName, t.TenantName, err)
+			return nil, fmt.Errorf("连接租户 %s 管理员失败: %w", tenantref.Format(c.ClusterName, t.TenantName), err)
 		}
 		obMajor = ob.ParseMajorVersion(c.OBVersion)
 	}
@@ -753,7 +756,7 @@ func formatSQLScript(title, cluster, tenant, baseline string, lines []string) st
 	}
 	target := cluster
 	if tenant != "" {
-		target = cluster + "/" + tenant
+		target = tenantref.Format(cluster, tenant)
 	}
 	var sb strings.Builder
 	fmt.Fprintf(&sb, "-- %s\n-- Target: %s | Baseline: %s\n\n", title, target, baseline)
@@ -961,9 +964,9 @@ func decryptTenantUserForBaseline(st *store.Store, v *vault.Vault, c *store.Clus
 	}
 	if acc == nil || acc.CredentialStatus != "managed" {
 		if requireAdmin {
-			return "", "", fmt.Errorf("租户 %s/%s 缺少已纳管的管理员(admin)账号，无法执行在线修复", c.ClusterName, t.TenantName)
+			return "", "", fmt.Errorf("租户 %s 缺少已纳管的管理员(admin)账号，无法执行在线修复", tenantref.Format(c.ClusterName, t.TenantName))
 		}
-		return "", "", fmt.Errorf("租户 %s/%s 缺少已纳管的管理员或只读账号，无法巡检", c.ClusterName, t.TenantName)
+		return "", "", fmt.Errorf("租户 %s 缺少已纳管的管理员或只读账号，无法巡检", tenantref.Format(c.ClusterName, t.TenantName))
 	}
 	pt, err := v.Decrypt(acc.PwdCiphertext, acc.PwdNonce, vault.AccountAAD(c.ClusterName, t.TenantName, acc.Username))
 	if err != nil {

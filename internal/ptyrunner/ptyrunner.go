@@ -23,6 +23,7 @@ import (
 
 	"obtool/internal/ob"
 	"obtool/internal/protocol"
+	"obtool/internal/tenantref"
 )
 
 const (
@@ -106,7 +107,7 @@ func supportsSandboxFlag(bin string) bool {
 }
 
 func buildOBClientPrompt(env, clusterName, tenantName, username string, weakRead bool) string {
-	tag := fmt.Sprintf("[%s][%s/%s][%s]", strings.ToUpper(env), clusterName, tenantName, username)
+	tag := fmt.Sprintf("[%s][%s][%s]", strings.ToUpper(env), tenantref.Format(clusterName, tenantName), username)
 	if weakRead {
 		tag += "[WEAK]"
 	}
@@ -165,8 +166,8 @@ func buildConnectBanner(p ConnectParams) string {
 			weakHint = "（如需强一致读请执行: SET ob_read_consistency = 'STRONG'）"
 		}
 	}
-	return fmt.Sprintf("%s[obx %s]\x1b[0m%s Connected to %s/%s as %s (%s)%s\r\n",
-		color, strings.ToUpper(p.Env), weakBadge, p.ClusterName, p.TenantName, p.Username, p.CompatMode, weakHint)
+	return fmt.Sprintf("%s[obx %s]\x1b[0m%s Connected to %s as %s (%s)%s\r\n",
+		color, strings.ToUpper(p.Env), weakBadge, tenantref.Format(p.ClusterName, p.TenantName), p.Username, p.CompatMode, weakHint)
 }
 
 func shouldWipeAuthOutput(output, promptTag string) bool {

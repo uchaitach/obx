@@ -16,6 +16,7 @@ import (
 	"obtool/internal/client"
 	"obtool/internal/protocol"
 	"obtool/internal/search"
+	"obtool/internal/tenantref"
 	"obtool/internal/transfer"
 	"obtool/internal/transfer/quickexport"
 	"obtool/internal/tui"
@@ -100,7 +101,7 @@ func runDumpWizard(ctx context.Context, cli *client.Client, prof *protocol.Sessi
 			parts = append(parts, "模式: 专业obdumper")
 		}
 		if req.ClusterName != "" {
-			parts = append(parts, fmt.Sprintf("目标: %s/%s", req.ClusterName, req.TenantName))
+			parts = append(parts, fmt.Sprintf("目标: %s", tenantref.Format(req.ClusterName, req.TenantName)))
 		}
 		if req.AccountTarget != "" {
 			parts = append(parts, "账号: "+req.AccountTarget)
@@ -822,8 +823,8 @@ func runLoadWizard(ctx context.Context, cli *client.Client, prof *protocol.Sessi
 			req.InputPath = p
 			if req.SourceType == "dump_dir" {
 				if meta, err := transfer.ReadDumpSourceMeta(p); err == nil {
-					fmt.Fprintf(os.Stderr, "\n[来源指纹] 该目录导出自 %s/%s (库: %s, 格式: %s, 导出人: %s)\n",
-						meta.ClusterName, meta.TenantName, meta.Database, meta.Format, meta.ExportedBy)
+					fmt.Fprintf(os.Stderr, "\n[来源指纹] 该目录导出自 %s (库: %s, 格式: %s, 导出人: %s)\n",
+						tenantref.Format(meta.ClusterName, meta.TenantName), meta.Database, meta.Format, meta.ExportedBy)
 					if meta.Format != "" {
 						req.Format = meta.Format
 					}
@@ -865,7 +866,7 @@ func runLoadWizard(ctx context.Context, cli *client.Client, prof *protocol.Sessi
 			pickedDB, back, err := pickDatabaseInteractive(
 				ctx, cli,
 				"数据导入向导 — 选择目标库/Schema",
-				"[2/4] 目标: "+req.ClusterName+"/"+req.TenantName,
+				"[2/4] 目标: "+tenantref.Format(req.ClusterName, req.TenantName),
 				req.ClusterName, req.TenantName, req.AccountTarget, req.Database,
 			)
 			if err != nil {
@@ -947,7 +948,7 @@ func runLoadWizard(ctx context.Context, cli *client.Client, prof *protocol.Sessi
 			}
 			printPreflightSummary("导入", pf, req.ClusterName, req.TenantName, req.Database, req.InputPath)
 			fmt.Fprintf(os.Stderr, "\n\033[1;31m══════════════════════════════════════════════════════════\033[0m\n")
-			fmt.Fprintf(os.Stderr, "\033[1;31m  [写入目标核对] 集群/租户: %s/%s | 库: %s | 账号: %s\033[0m\n", req.ClusterName, req.TenantName, req.Database, req.AccountTarget)
+			fmt.Fprintf(os.Stderr, "\033[1;31m  [写入目标核对] 租户#集群: %s | 库: %s | 账号: %s\033[0m\n", tenantref.Format(req.ClusterName, req.TenantName), req.Database, req.AccountTarget)
 			if selectedTenant != nil && selectedTenant.Alias != "" {
 				fmt.Fprintf(os.Stderr, "\033[1;31m  [业务系统别名] %s\033[0m\n", selectedTenant.Alias)
 			}
@@ -968,7 +969,7 @@ func runLoadWizard(ctx context.Context, cli *client.Client, prof *protocol.Sessi
 				tui.Option{ID: "edit_opts", Label: "原地修改：内容模式 / 表名 / 高级项"},
 				tui.Option{ID: "cancel", Label: "取消导入"},
 			)
-			sel, err := tui.SelectOne("导入最终确认", "执行前必须手工输入目标 <cluster/tenant> 二次核验", opts, false)
+			sel, err := tui.SelectOne("导入最终确认", "执行前必须手工输入目标 <tenant#cluster> 二次核验", opts, false)
 			if err != nil {
 				return err
 			}
@@ -983,8 +984,9 @@ func runLoadWizard(ctx context.Context, cli *client.Client, prof *protocol.Sessi
 				step = 2
 				continue
 			case "run_fg", "run_bg":
-				expected := fmt.Sprintf("%s/%s", req.ClusterName, req.TenantName)
-				ok, cerr := tui.PromptTypedConfirm("数据导入最终确认", "即将向目标租户写入数据，请核对上方预检结论。", expected)
+				expected := tenantref.Format(req.ClusterName, req.TenantName)
+				ok, cerr := tui.PromptTypedConfirm("数据导入最终确认", "即将向目标租户写入数据，请核对上方预检结论。",
+					expected, tenantref.Legacy(req.ClusterName, req.TenantName))
 				if cerr != nil || !ok {
 					fmt.Fprintln(os.Stderr, "已取消导入。")
 					pauseBeforeMenu()
@@ -1018,7 +1020,7 @@ func runLoadWizard(ctx context.Context, cli *client.Client, prof *protocol.Sessi
 }
 
 func printPreflightSummary(opLabel string, pf *protocol.TransferPreflightResp, cluster, tenant, db, path string) {
-	fmt.Fprintf(os.Stderr, "\n── %s前置预检报告 (%s/%s · %s) ─────────────────────\n", opLabel, cluster, tenant, db)
+	fmt.Fprintf(os.Stderr, "\n── %s前置预检报告 (%s · %s) ─────────────────────\n", opLabel, tenantref.Format(cluster, tenant), db)
 	for _, c := range pf.Checks {
 		icon := "\033[32m✓\033[0m"
 		if c.Status == "warn" {
@@ -1107,7 +1109,7 @@ func watchTransferTask(ctx context.Context, cli *client.Client, taskID string, v
 				fmt.Fprint(os.Stderr, "\r\033[4A\033[J")
 			}
 			firstDraw = false
-			fmt.Fprintf(os.Stderr, "任务 [%s] (%s/%s · %s) 状态: %s\r\n", info.ID, info.ClusterName, info.TenantName, info.Engine, info.Status)
+			fmt.Fprintf(os.Stderr, "任务 [%s] (%s · %s) 状态: %s\r\n", info.ID, tenantref.Format(info.ClusterName, info.TenantName), info.Engine, info.Status)
 			fmt.Fprintf(os.Stderr, "路径: %s | 已耗时: %s\r\n", info.OutputOrInput, elapsed)
 			fmt.Fprintf(os.Stderr, "进度: %s\r\n", prog)
 			fmt.Fprintf(os.Stderr, "\033[2m快捷键: [b] 无损转后台继续跑  |  [Ctrl-C] 退出/中止选项\033[0m\r\n")
@@ -1203,7 +1205,7 @@ func runTaskCenterMenu(ctx context.Context, cli *client.Client, prof *protocol.S
 			if prof.Role == auth.RoleAdmin {
 				ownerTag = t.OSUser + " · "
 			}
-			label := fmt.Sprintf("[%s] %s (%s/%s)", strings.ToUpper(t.Status), t.ID, t.ClusterName, t.TenantName)
+			label := fmt.Sprintf("[%s] %s (%s)", strings.ToUpper(t.Status), t.ID, tenantref.Format(t.ClusterName, t.TenantName))
 			detail := fmt.Sprintf("%s%s · %s · %s", ownerTag, t.Engine, formatLocalTime(t.StartedAt, "01-02 15:04"), t.OutputOrInput)
 			opts = append(opts, tui.Option{ID: t.ID, Label: label, Detail: detail})
 		}
@@ -1287,11 +1289,11 @@ func printTransferTasksTable(tasks []protocol.TransferTaskInfo, showOwner bool) 
 	for _, t := range tasks {
 		ts := formatLocalTime(t.StartedAt, "2006-01-02 15:04:05")
 		if showOwner {
-			fmt.Fprintf(w, "%s\t%s\t%s\t%s\t%s/%s\t%s\t%s\t%s\n",
-				t.ID, t.TaskType, t.Engine, t.OSUser, t.ClusterName, t.TenantName, t.Status, ts, t.OutputOrInput)
+			fmt.Fprintf(w, "%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\n",
+				t.ID, t.TaskType, t.Engine, t.OSUser, tenantref.Format(t.ClusterName, t.TenantName), t.Status, ts, t.OutputOrInput)
 		} else {
-			fmt.Fprintf(w, "%s\t%s\t%s\t%s/%s\t%s\t%s\t%s\n",
-				t.ID, t.TaskType, t.Engine, t.ClusterName, t.TenantName, t.Status, ts, t.OutputOrInput)
+			fmt.Fprintf(w, "%s\t%s\t%s\t%s\t%s\t%s\t%s\n",
+				t.ID, t.TaskType, t.Engine, tenantref.Format(t.ClusterName, t.TenantName), t.Status, ts, t.OutputOrInput)
 		}
 	}
 	_ = w.Flush()
@@ -1450,7 +1452,7 @@ func inferQuickFormatOrError(outPath, explicitFormat string) (string, error) {
 func pickDatabaseInteractive(ctx context.Context, cli *client.Client, title, subtitle, clusterName, tenantName, accountTarget, currentDB string) (string, bool, error) {
 	includeFiltered := false
 	for {
-		tui.InlineStatus(fmt.Sprintf("正在连库检索 %s/%s (%s) 可见数据库...", clusterName, tenantName, accountTarget))
+		tui.InlineStatus(fmt.Sprintf("正在连库检索 %s (%s) 可见数据库...", tenantref.Format(clusterName, tenantName), accountTarget))
 		dbResp, err := cli.InspectDatabases(ctx, protocol.InspectDatabasesReq{
 			ClusterName:     clusterName,
 			TenantName:      tenantName,

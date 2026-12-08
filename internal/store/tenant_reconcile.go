@@ -8,6 +8,7 @@ import (
 	"strings"
 
 	"obtool/internal/protocol"
+	"obtool/internal/tenantref"
 	"obtool/internal/vault"
 )
 
@@ -208,7 +209,7 @@ func (s *Store) ApplyTenantChanges(ctx context.Context, v *vault.Vault, changes 
 			WHERE id = ?
 		`, ch.Name, ch.Status, ch.OBTenantID, ch.OCPTenantID, ch.Status, ch.MissingReason, t.ID)
 		if err != nil {
-			return fmt.Errorf("更新租户 %s/%s: %w", t.ClusterName, t.TenantName, err)
+			return fmt.Errorf("更新租户 %s: %w", tenantref.Format(t.ClusterName, t.TenantName), err)
 		}
 	}
 	return tx.Commit()
@@ -237,7 +238,7 @@ func reencryptTenantAccounts(tx *sql.Tx, v *vault.Vault, t TenantIdentity, newNa
 		}
 		plain, err := v.Decrypt(a.ciphertext, a.nonce, vault.AccountAAD(t.ClusterName, t.TenantName, user))
 		if err != nil {
-			return fmt.Errorf("解密租户 %s/%s 的账号 %s: %w", t.ClusterName, t.TenantName, user, err)
+			return fmt.Errorf("解密租户 %s 的账号 %s: %w", tenantref.Format(t.ClusterName, t.TenantName), user, err)
 		}
 		a.ciphertext, a.nonce, err = v.Encrypt(plain, vault.AccountAAD(t.ClusterName, newName, user))
 		vault.ZeroBytes(plain)
@@ -314,14 +315,14 @@ func (s *Store) PurgeMissingTenants(ctx context.Context, ids []int64) (protocol.
 			return protocol.TenantPurgeResp{}, err
 		}
 		if t.Status != "missing" || strings.EqualFold(t.TenantName, "sys") {
-			return protocol.TenantPurgeResp{}, fmt.Errorf("%w: %s/%s", ErrTenantPurgeIneligible, t.ClusterName, t.TenantName)
+			return protocol.TenantPurgeResp{}, fmt.Errorf("%w: %s", ErrTenantPurgeIneligible, tenantref.Format(t.ClusterName, t.TenantName))
 		}
 		var running bool
 		if err := tx.QueryRow(`SELECT EXISTS(SELECT 1 FROM transfer_tasks WHERE tenant_id = ? AND status = 'running')`, id).Scan(&running); err != nil {
 			return protocol.TenantPurgeResp{}, err
 		}
 		if running {
-			return protocol.TenantPurgeResp{}, fmt.Errorf("%w: %s/%s", ErrTenantHasRunningTransfers, t.ClusterName, t.TenantName)
+			return protocol.TenantPurgeResp{}, fmt.Errorf("%w: %s", ErrTenantHasRunningTransfers, tenantref.Format(t.ClusterName, t.TenantName))
 		}
 		accounts, tasks, err := deleteTenantTx(tx, id, t.ClusterName, t.TenantName, true)
 		if err != nil {

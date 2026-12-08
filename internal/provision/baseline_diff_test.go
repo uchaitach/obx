@@ -6,10 +6,37 @@ import (
 	"strings"
 	"testing"
 
+	"obtool/internal/config"
 	"obtool/internal/ob"
 	"obtool/internal/protocol"
 	"obtool/internal/store"
 )
+
+func TestProductionBaselineFixRequiresExactTargetConfirmation(t *testing.T) {
+	st, err := store.Open(filepath.Join(t.TempDir(), "baseline.db"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = st.Close() })
+	cfg, _ := config.DefaultConfig(config.EnvProd)
+	for _, tc := range []struct{ scope, input, want string }{
+		{"tenant", "pay#prod", "租户 pay#prod 不存在"},
+		{"tenant", "prod/pay", "租户 pay#prod 不存在"},
+		{"tenant", "pay#test", "生产环境安全拦截"},
+		{"tenant", "test/pay", "生产环境安全拦截"},
+		{"tenant", "", "生产环境安全拦截"},
+		{"cluster", "prod", "集群 \"prod\" 不存在"},
+		{"cluster", "pay#prod", "生产环境安全拦截"},
+	} {
+		_, err := ExecuteBaselineFix(context.Background(), cfg, st, nil, protocol.BaselineFixReq{
+			Scope: tc.scope, ClusterName: "prod", TenantName: "pay", ConfirmTarget: tc.input,
+			Items: []protocol.BaselineFixSelection{{ParamName: "undo_retention"}},
+		})
+		if err == nil || !strings.Contains(err.Error(), tc.want) {
+			t.Errorf("ExecuteBaselineFix %s confirm %q: got %v, want %q", tc.scope, tc.input, err, tc.want)
+		}
+	}
+}
 
 func TestValuesEquivalentSemanticNormalization(t *testing.T) {
 	cases := []struct {

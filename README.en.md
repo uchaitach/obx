@@ -132,13 +132,15 @@ The system follows a six-layer horizontal architecture flanked by two cross-cutt
 
 Interactive mode (`obx` or bare subcommand groups like `obx tenant` / `obx dump`) is recommended for daily work; full flags and `--non-interactive` mode are available below for direct shortcuts and automation:
 
+Tenants are displayed as `tenant#cluster`, for example `obx conn 't_pay#ob_test_02'`. Tenant target arguments and typed confirmations also accept `ob_test_02/t_pay`.
+
 | Frequent Command | Description | Allowed Roles |
 | :--- | :--- | :--- |
 | `obx [--ui auto\|tui\|shell]` | Launch the role-tailored interactive workbench (Inline TUI or pure Shell mode) | All roles |
-| `obx conn [cluster/tenant] [-u role_or_user]` | Passwordless interactive DB session with fuzzy search and duplicate-name prompt | All roles |
-| `obx exec <cluster/tenant> (-e sql \| -f file) [-o out]` | Run ad-hoc SQL or script files with `.xlsx`/`.csv`/`.sql`/`.md`/`.json` export | All roles (scoped by DB account) |
-| `obx dump [cluster/tenant] [flags]` | Safe data/DDL export via pure Go quick export or `obdumper` | All roles (quota & weak-read enforced) |
-| `obx load [cluster/tenant] [flags]` | Safe data/DDL import with `--remap-table` and typed target confirmation | `prod`: `admin`; `test`: `admin`/`operator` |
+| `obx conn [tenant#cluster] [-u role_or_user]` | Passwordless interactive DB session with fuzzy search and duplicate-name prompt | All roles |
+| `obx exec <tenant#cluster> (-e sql \| -f file) [-o out]` | Run ad-hoc SQL or script files with `.xlsx`/`.csv`/`.sql`/`.md`/`.json` export | All roles (scoped by DB account) |
+| `obx dump [tenant#cluster] [flags]` | Safe data/DDL export via pure Go quick export or `obdumper` | All roles (quota & weak-read enforced) |
+| `obx load [tenant#cluster] [flags]` | Safe data/DDL import with `--remap-table` and typed target confirmation | `prod`: `admin`; `test`: `admin`/`operator` |
 | `obx task [list \| logs \| cancel]` | Inspect transfer task progress/logs and cancel active jobs | All roles |
 
 <details>

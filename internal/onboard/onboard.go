@@ -13,6 +13,7 @@ import (
 	"obtool/internal/ocp"
 	"obtool/internal/protocol"
 	"obtool/internal/store"
+	"obtool/internal/tenantref"
 	"obtool/internal/vault"
 )
 
@@ -680,7 +681,7 @@ func RescanManagedTenant(
 		return nil, err
 	}
 	if t == nil || c == nil {
-		return nil, fmt.Errorf("tenant %s/%s not found", in.ClusterName, in.TenantName)
+		return nil, fmt.Errorf("tenant %s not found", tenantref.Format(in.ClusterName, in.TenantName))
 	}
 	if in.MaxProbeAttempts <= 0 {
 		in.MaxProbeAttempts = 3
@@ -738,7 +739,7 @@ func RescanManagedTenant(
 			}
 		}
 		if safeCap <= 0 {
-			return nil, fmt.Errorf("租户 %s/%s 锁定阈值过低，为防锁号已中止自动补探", c.ClusterName, t.TenantName)
+			return nil, fmt.Errorf("租户 %s 锁定阈值过低，为防锁号已中止自动补探", tenantref.Format(c.ClusterName, t.TenantName))
 		}
 
 		skippedCooldown := 0
@@ -769,7 +770,7 @@ func RescanManagedTenant(
 			}
 		}
 		if shortCircuitErr != nil {
-			return nil, fmt.Errorf("租户 %s/%s 补探连接异常已短路中止（本次已纳管 %d 个）: %w", c.ClusterName, t.TenantName, resp.NewlyManaged, shortCircuitErr)
+			return nil, fmt.Errorf("租户 %s 补探连接异常已短路中止（本次已纳管 %d 个）: %w", tenantref.Format(c.ClusterName, t.TenantName), resp.NewlyManaged, shortCircuitErr)
 		}
 		resp.Message = fmt.Sprintf("补探完成：扫描 %d 个未纳管账号，新纳管凭证 %d 个，剩余未纳管 %d 个", len(pending), resp.NewlyManaged, resp.RemainingUnmanaged)
 		if skippedCooldown > 0 {
@@ -783,7 +784,7 @@ func RescanManagedTenant(
 		return nil, err
 	}
 	if adminAcc == nil || adminAcc.CredentialStatus != "managed" || len(adminAcc.PwdCiphertext) == 0 {
-		return nil, fmt.Errorf("租户 %s/%s 尚未纳管可用管理员凭证，无法重扫内部用户", in.ClusterName, in.TenantName)
+		return nil, fmt.Errorf("租户 %s 尚未纳管可用管理员凭证，无法重扫内部用户", tenantref.Format(in.ClusterName, in.TenantName))
 	}
 	pt, err := v.Decrypt(adminAcc.PwdCiphertext, adminAcc.PwdNonce, vault.AccountAAD(c.ClusterName, t.TenantName, adminAcc.Username))
 	if err != nil {
@@ -856,7 +857,7 @@ func RescanManagedTenant(
 		}
 	}
 	if shortCircuitErr != nil {
-		return nil, fmt.Errorf("租户 %s/%s 重扫探测连接异常已短路中止（新发现 %d，已纳管 %d）: %w", c.ClusterName, t.TenantName, resp.NewAccounts, resp.NewlyManaged, shortCircuitErr)
+		return nil, fmt.Errorf("租户 %s 重扫探测连接异常已短路中止（新发现 %d，已纳管 %d）: %w", tenantref.Format(c.ClusterName, t.TenantName), resp.NewAccounts, resp.NewlyManaged, shortCircuitErr)
 	}
 	resp.Message = fmt.Sprintf("重扫完成：新发现 %d 个账号，本次新纳管凭证 %d 个，总账号 %d 个", resp.NewAccounts, resp.NewlyManaged, resp.TotalAccounts)
 	if skippedCooldown > 0 {

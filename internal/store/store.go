@@ -13,6 +13,7 @@ import (
 	_ "modernc.org/sqlite"
 
 	"obtool/internal/protocol"
+	"obtool/internal/tenantref"
 	"obtool/internal/vault"
 )
 
@@ -1155,7 +1156,7 @@ func (s *Store) DeleteTenant(clusterName, tenantName string) (deletedAccounts, d
 		WHERE c.cluster_name = ? AND t.tenant_name = ? AND t.status != 'missing'
 	`, clusterName, tenantName).Scan(&tenantID)
 	if errors.Is(err, sql.ErrNoRows) {
-		return 0, 0, fmt.Errorf("tenant %s/%s %w", clusterName, tenantName, ErrNotFound)
+		return 0, 0, fmt.Errorf("tenant %s %w", tenantref.Format(clusterName, tenantName), ErrNotFound)
 	}
 	if err != nil {
 		return 0, 0, err
@@ -1268,7 +1269,7 @@ func (s *Store) UpdateTenantWorkloadType(clusterName, tenantName, workloadType s
 	}
 	n, _ := res.RowsAffected()
 	if n == 0 {
-		return fmt.Errorf("tenant %s/%s not found", clusterName, tenantName)
+		return fmt.Errorf("tenant %s not found", tenantref.Format(clusterName, tenantName))
 	}
 	return nil
 }
@@ -1825,7 +1826,7 @@ func (s *Store) RotateMasterKey(oldVault, newVault *vault.Vault) (int, error) {
 		aad := vault.AccountAAD(ar.cluster, ar.tenant, ar.user)
 		pt, err := oldVault.Decrypt(ar.ct, ar.nonce, aad)
 		if err != nil {
-			return 0, fmt.Errorf("decrypt account %s/%s/%s: %w", ar.cluster, ar.tenant, ar.user, err)
+			return 0, fmt.Errorf("decrypt account %s@%s: %w", ar.user, tenantref.Format(ar.cluster, ar.tenant), err)
 		}
 		newCT, newNonce, err := newVault.Encrypt(pt, aad)
 		vault.ZeroBytes(pt)
@@ -2072,7 +2073,7 @@ func (s *Store) RemoveIgnoredAsset(assetType, clusterName, tenantName string) er
 	}
 	n, _ := res.RowsAffected()
 	if n == 0 {
-		return fmt.Errorf("ignored asset %s %s/%s %w", assetType, clusterName, tenantName, ErrNotFound)
+		return fmt.Errorf("ignored asset %s %s %w", assetType, tenantref.Format(clusterName, tenantName), ErrNotFound)
 	}
 	return nil
 }
@@ -2189,14 +2190,14 @@ func (s *Store) UpdateTenantAccountMeta(clusterName, tenantName, username, roleT
 		return err
 	}
 	if t == nil {
-		return fmt.Errorf("tenant %s/%s %w", clusterName, tenantName, ErrNotFound)
+		return fmt.Errorf("tenant %s %w", tenantref.Format(clusterName, tenantName), ErrNotFound)
 	}
 	acc, err := s.GetAccount(t.ID, username)
 	if err != nil {
 		return err
 	}
 	if acc == nil || acc.Username != username {
-		return fmt.Errorf("account %s in %s/%s %w", username, clusterName, tenantName, ErrNotFound)
+		return fmt.Errorf("account %s in %s %w", username, tenantref.Format(clusterName, tenantName), ErrNotFound)
 	}
 	if roleType == "" {
 		roleType = acc.RoleType

@@ -11,6 +11,7 @@ import (
 
 	"obtool/internal/protocol"
 	"obtool/internal/search"
+	"obtool/internal/tenantref"
 )
 
 type PickerModel struct {
@@ -29,7 +30,7 @@ type PickerModel struct {
 
 func NewPickerModel(title string, items []protocol.TenantSummary, initialQuery string) PickerModel {
 	ti := textinput.New()
-	ti.Placeholder = "输入集群/租户/别名/模式过滤 (如: pay test)..."
+	ti.Placeholder = "按租户、集群、别名或模式搜索（如 pay test 或 pay#test）"
 	ti.Focus()
 	ti.SetValue(initialQuery)
 	// Leave ti.Width = 0 to avoid bubbles v0.20.0 placeholderView slice panic with multi-cell CJK placeholders.
@@ -141,7 +142,7 @@ func (m PickerModel) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 }
 
 func tenantRowCells(t protocol.TenantSummary) []string {
-	nameCol := t.ClusterName + "/" + t.TenantName
+	nameCol := tenantref.Format(t.ClusterName, t.TenantName)
 	if t.IsSystem {
 		nameCol = "[SYS] " + nameCol
 	}
@@ -177,7 +178,7 @@ func (m PickerModel) View() string {
 	selStyle := lipgloss.NewStyle().Bold(true).Foreground(lipgloss.Color("229")).Background(lipgloss.Color("57"))
 	dimStyle := lipgloss.NewStyle().Foreground(lipgloss.Color("244"))
 
-	headers := []string{"集群/租户", "模式", "版本", "别名", "可用账号"}
+	headers := []string{"租户#集群", "模式", "版本", "别名", "可用账号"}
 	allRows := make([][]string, len(m.items))
 	for i, it := range m.items {
 		allRows[i] = tenantRowCells(it)
@@ -231,19 +232,23 @@ func formatAccountBadges(accs []protocol.AccountSummary) string {
 	return strings.Join(parts, ", ")
 }
 
+func tenantPickerOption(i int, t protocol.TenantSummary) Option {
+	cells := tenantRowCells(t)
+	return Option{
+		ID:         fmt.Sprintf("%d", i),
+		Label:      cells[0],
+		Columns:    cells,
+		SearchText: tenantref.Legacy(t.ClusterName, t.TenantName) + " " + t.Alias + " " + t.CompatMode + " " + t.Tags,
+	}
+}
+
 func PickTenantInteractive(title string, items []protocol.TenantSummary, initialQuery string) (*protocol.TenantSummary, error) {
 	if IsShellMode() {
 		opts := make([]Option, 0, len(items))
 		for i, t := range items {
-			cells := tenantRowCells(t)
-			opts = append(opts, Option{
-				ID:         fmt.Sprintf("%d", i),
-				Label:      cells[0],
-				Columns:    cells,
-				SearchText: t.ClusterName + " " + t.TenantName + " " + t.Alias + " " + t.CompatMode + " " + t.Tags,
-			})
+			opts = append(opts, tenantPickerOption(i, t))
 		}
-		sel, err := SelectTable(title, "", []string{"集群/租户", "模式", "版本", "别名", "可用账号"}, opts, true)
+		sel, err := SelectTable(title, "", []string{"租户#集群", "模式", "版本", "别名", "可用账号"}, opts, true)
 		if err != nil || sel == nil {
 			return nil, err
 		}

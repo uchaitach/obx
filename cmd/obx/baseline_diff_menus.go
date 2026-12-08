@@ -14,6 +14,7 @@ import (
 	"obtool/internal/client"
 	"obtool/internal/config"
 	"obtool/internal/protocol"
+	"obtool/internal/tenantref"
 	"obtool/internal/transfer/quickexport"
 	"obtool/internal/tui"
 )
@@ -28,7 +29,7 @@ func runSingleBaselineDiffFlow(ctx context.Context, cli *client.Client, prof *pr
 	for {
 		targetLabel := clusterName
 		if scope == "tenant" {
-			targetLabel = clusterName + "/" + tenantName
+			targetLabel = tenantref.Format(clusterName, tenantName)
 		}
 		tui.InlineStatus(fmt.Sprintf("正在连库巡检 %s (%s) 参数与全局变量...", targetLabel, scope))
 		resp, err := cli.DiffBaseline(ctx, protocol.BaselineDiffReq{
@@ -208,7 +209,7 @@ func runInteractiveBaselineFix(ctx context.Context, cli *client.Client, prof *pr
 	fmt.Fprintf(os.Stderr, "\n\033[1;33m════════════════════ 对齐修复变更确认单 ════════════════════\033[0m\n")
 	target := resp.ClusterName
 	if resp.Scope == "tenant" {
-		target = resp.ClusterName + "/" + resp.TenantName
+		target = tenantref.Format(resp.ClusterName, resp.TenantName)
 	}
 	fmt.Fprintf(os.Stderr, "  目标   : %s (%s)\n", target, resp.Scope)
 	fmt.Fprintf(os.Stderr, "  基线   : %s\n", resp.BaselineName)
@@ -244,8 +245,12 @@ func runInteractiveBaselineFix(ctx context.Context, cli *client.Client, prof *pr
 
 	confirmTarget := target
 	if prof.Env == config.EnvProd {
+		var alternatives []string
+		if resp.Scope == "tenant" {
+			alternatives = append(alternatives, tenantref.Legacy(resp.ClusterName, resp.TenantName))
+		}
 		ok, cerr := tui.PromptTypedConfirm("[生产环境强确认] 在线执行参数修复",
-			"将对生产环境在线变更参数/变量（上方已展示对应回滚 SQL）。", target)
+			"将对生产环境在线变更参数/变量（上方已展示对应回滚 SQL）。", target, alternatives...)
 		if cerr != nil || !ok {
 			fmt.Fprintln(os.Stderr, "已取消在线修复。")
 			pauseBeforeMenu()
@@ -297,7 +302,7 @@ func runBatchBaselineDiffFlow(ctx context.Context, cli *client.Client, prof *pro
 		for i, r := range batch.Results {
 			target := r.ClusterName
 			if r.Scope == "tenant" {
-				target = r.ClusterName + "/" + r.TenantName
+				target = tenantref.Format(r.ClusterName, r.TenantName)
 			}
 			status := "CLEAN"
 			if r.ErrorMessage != "" || r.NeedsWorkloadPrompt {
@@ -360,7 +365,7 @@ func runBatchBaselineDiffFlow(ctx context.Context, cli *client.Client, prof *pro
 func printBaselineDiffReport(resp *protocol.BaselineDiffResp) {
 	target := resp.ClusterName
 	if resp.Scope == "tenant" {
-		target = resp.ClusterName + "/" + resp.TenantName
+		target = tenantref.Format(resp.ClusterName, resp.TenantName)
 	}
 	fmt.Printf("\n── 基线漂移巡检报告: %s (%s) ─────────────────────────\n", target, resp.Scope)
 	fmt.Printf("  OB版本: %s | 兼容模式: %s | 租户场景: %s | 对比基线: %s\n",
@@ -389,7 +394,7 @@ func printBatchBaselineSummary(batch *protocol.BaselineBatchDiffResp) {
 	for _, r := range batch.Results {
 		target := r.ClusterName
 		if r.Scope == "tenant" {
-			target = r.ClusterName + "/" + r.TenantName
+			target = tenantref.Format(r.ClusterName, r.TenantName)
 		}
 		st := "OK"
 		if r.NeedsWorkloadPrompt {
@@ -409,7 +414,7 @@ func printBatchBaselineSummary(batch *protocol.BaselineBatchDiffResp) {
 func printBaselineFixResult(res *protocol.BaselineFixResp) {
 	target := res.ClusterName
 	if res.Scope == "tenant" {
-		target = res.ClusterName + "/" + res.TenantName
+		target = tenantref.Format(res.ClusterName, res.TenantName)
 	}
 	fmt.Printf("\n── 受控对齐修复结果: %s (成功 %d / 拦截 %d / 失败 %d) ──\n\n", target, res.Succeeded, res.Blocked, res.Failed)
 	w := tabwriter.NewWriter(os.Stdout, 0, 2, 2, ' ', 0)
@@ -468,7 +473,7 @@ func exportBaselineDiffReport(outPath string, results []protocol.BaselineDiffRes
 	for _, r := range results {
 		target := r.ClusterName
 		if r.Scope == "tenant" {
-			target = r.ClusterName + "/" + r.TenantName
+			target = tenantref.Format(r.ClusterName, r.TenantName)
 		}
 		st := "OK"
 		if r.ErrorMessage != "" {
@@ -508,7 +513,7 @@ func buildBaselineDiffCLI(scope, cluster, tenant, baseline string) string {
 	if scope == "cluster" {
 		parts = []string{"obx baseline diff --scope cluster", cluster}
 	} else {
-		parts = []string{"obx baseline diff", cluster + "/" + tenant}
+		parts = []string{"obx baseline diff", tenantref.ShellArg(cluster, tenant)}
 	}
 	if baseline != "" {
 		parts = append(parts, "--baseline", baseline)

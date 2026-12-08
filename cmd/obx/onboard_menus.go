@@ -15,6 +15,7 @@ import (
 	"obtool/internal/config"
 	"obtool/internal/protocol"
 	"obtool/internal/store"
+	"obtool/internal/tenantref"
 	"obtool/internal/tui"
 )
 
@@ -508,7 +509,7 @@ func runLayer2ClusterTenantGapMenu(ctx context.Context, cli *client.Client, prof
 
 		case strings.HasPrefix(sel.ID, "gap:"):
 			tname := strings.TrimPrefix(sel.ID, "gap:")
-			act, err := tui.SelectOne("未纳管租户 -> "+clusterName+"/"+tname, "选择操作（无密码租户可在此单独补录或忽略）", []tui.Option{
+			act, err := tui.SelectOne("未纳管租户 -> "+tenantref.Format(clusterName, tname), "选择操作（无密码租户可在此单独补录或忽略）", []tui.Option{
 				{ID: "onboard_one", Label: "输入/探测密码并纳管该租户", Detail: "使用候选池或手工输入的管理员密码验证纳管并扫描用户"},
 				{ID: "ignore", Label: "标记为「忽略」", Detail: "备租户或临时租户，巡检默认隐藏"},
 			}, false)
@@ -534,7 +535,7 @@ func runLayer2ClusterTenantGapMenu(ctx context.Context, cli *client.Client, prof
 				}); err != nil {
 					fmt.Fprintf(os.Stderr, "标记失败: %v\n", err)
 				} else {
-					fmt.Printf("✓ 已忽略租户 %s/%s\n", clusterName, tname)
+					fmt.Printf("✓ 已忽略租户 %s\n", tenantref.Format(clusterName, tname))
 				}
 				pauseBeforeMenu()
 			}
@@ -582,7 +583,7 @@ func runIgnoredTenantsSubMenu(ctx context.Context, cli *client.Client, clusterNa
 		if err != nil || sel == nil {
 			return err
 		}
-		ok, cancelled, cerr := askConfirm(fmt.Sprintf("确定恢复租户 %s/%s?", clusterName, sel.ID), "恢复后将在租户缺口列表中重新显示", true)
+		ok, cancelled, cerr := askConfirm(fmt.Sprintf("确定恢复租户 %s?", tenantref.Format(clusterName, sel.ID)), "恢复后将在租户缺口列表中重新显示", true)
 		if cerr != nil {
 			return cerr
 		}
@@ -590,7 +591,7 @@ func runIgnoredTenantsSubMenu(ctx context.Context, cli *client.Client, clusterNa
 			if err := cli.UnignoreAsset(ctx, "tenant", clusterName, sel.ID); err != nil {
 				fmt.Fprintf(os.Stderr, "操作失败: %v\n", err)
 			} else {
-				fmt.Printf("✓ 已恢复显示租户 %s/%s\n", clusterName, sel.ID)
+				fmt.Printf("✓ 已恢复显示租户 %s\n", tenantref.Format(clusterName, sel.ID))
 			}
 			pauseBeforeMenu()
 		}
@@ -884,12 +885,12 @@ func runLayer3AccountGovernanceMenu(ctx context.Context, cli *client.Client, pro
 			}
 
 			filteredTenants = append(filteredTenants, t)
-			key := t.ClusterName + "/" + t.TenantName
+			label := tenantref.Format(t.ClusterName, t.TenantName)
 			rowOpts = append(rowOpts, tui.Option{
-				ID:         "tenant:" + key,
-				Label:      key,
-				Columns:    []string{key, t.CompatMode, "v" + t.OBVersion, sum.OpsGapLabel, fmt.Sprintf("共%d账号 / 未纳管%d", len(t.Accounts), sum.UnmanagedCnt)},
-				SearchText: key + " " + t.Alias + " " + sum.OpsGapLabel,
+				ID:         "tenant:" + strconv.FormatInt(t.ID, 10),
+				Label:      label,
+				Columns:    []string{label, t.CompatMode, "v" + t.OBVersion, sum.OpsGapLabel, fmt.Sprintf("共%d账号 / 未纳管%d", len(t.Accounts), sum.UnmanagedCnt)},
+				SearchText: tenantref.Legacy(t.ClusterName, t.TenantName) + " " + t.Alias + " " + sum.OpsGapLabel,
 			})
 		}
 
@@ -908,7 +909,7 @@ func runLayer3AccountGovernanceMenu(ctx context.Context, cli *client.Client, pro
 		opts = append(opts, rowOpts...)
 
 		sub := fmt.Sprintf("已纳管业务租户 %d 个（总缺口 %d / 运维缺口 %d）| 选中租户进入单租户治理（Esc 返回）", len(businessTenants), gapCount, opsGapCount)
-		headers := []string{"集群/租户", "模式", "版本", "运维缺口", "账号明细"}
+		headers := []string{"租户#集群", "模式", "版本", "运维缺口", "账号明细"}
 		sel, err := tui.SelectTable("第 3 层: 已纳管租户账号缺口治理", sub, headers, opts, len(businessTenants) > 6)
 		if err != nil {
 			return err
@@ -962,9 +963,9 @@ func runLayer3AccountGovernanceMenu(ctx context.Context, cli *client.Client, pro
 				filterMode = fSel.ID
 			}
 		case strings.HasPrefix(sel.ID, "tenant:"):
-			targetKey := strings.TrimPrefix(sel.ID, "tenant:")
+			targetID := strings.TrimPrefix(sel.ID, "tenant:")
 			for _, t := range businessTenants {
-				if t.ClusterName+"/"+t.TenantName == targetKey {
+				if strconv.FormatInt(t.ID, 10) == targetID {
 					if err := runLayer3SingleTenantGovMenu(ctx, cli, prof, t); err != nil {
 						fmt.Fprintf(os.Stderr, "操作失败: %v\n", err)
 						pauseBeforeMenu()
@@ -1075,13 +1076,16 @@ func runLayer3BatchGovWizard(
 		}
 	case "pick_multi":
 		var mOpts []tui.Option
+		targetByID := make(map[string]protocol.TenantKeyTarget, len(allTenants))
 		for _, t := range allTenants {
 			sum := summarizeTenantOpsGap(t)
-			key := t.ClusterName + "/" + t.TenantName
+			id := strconv.FormatInt(t.ID, 10)
+			targetByID[id] = protocol.TenantKeyTarget{ClusterName: t.ClusterName, TenantName: t.TenantName}
+			label := tenantref.Format(t.ClusterName, t.TenantName)
 			mOpts = append(mOpts, tui.Option{
-				ID:      key,
-				Label:   key,
-				Columns: []string{key, t.CompatMode, sum.OpsGapLabel, fmt.Sprintf("未纳管:%d", sum.UnmanagedCnt)},
+				ID:      id,
+				Label:   label,
+				Columns: []string{label, t.CompatMode, sum.OpsGapLabel, fmt.Sprintf("未纳管:%d", sum.UnmanagedCnt)},
 			})
 		}
 		picked, cancelled, merr := tui.SelectMultiRequired("勾选要批量治理的租户（空格勾选，回车确认）", "", mOpts, nil)
@@ -1092,9 +1096,8 @@ func runLayer3BatchGovWizard(
 			return tui.ErrCancelled
 		}
 		for _, p := range picked {
-			parts := strings.SplitN(p.ID, "/", 2)
-			if len(parts) == 2 {
-				targets = append(targets, protocol.TenantKeyTarget{ClusterName: parts[0], TenantName: parts[1]})
+			if target, ok := targetByID[p.ID]; ok {
+				targets = append(targets, target)
 			}
 		}
 	}
@@ -1222,8 +1225,8 @@ func printBatchRescanReport(resp *protocol.BatchRescanResp) {
 	w := tabwriter.NewWriter(os.Stdout, 0, 2, 2, ' ', 0)
 	fmt.Fprintln(w, "TENANT\tSTATUS\tNEW_ACC\tNEWLY_MANAGED\tREMAIN_UNMANAGED\tDETAIL")
 	for _, r := range resp.Results {
-		fmt.Fprintf(w, "%s/%s\t%s\t%d\t%d\t%d\t%s\n",
-			r.ClusterName, r.TenantName, r.Status, r.NewAccounts, r.NewlyManaged, r.RemainingUnmanaged, r.Message)
+		fmt.Fprintf(w, "%s\t%s\t%d\t%d\t%d\t%s\n",
+			tenantref.Format(r.ClusterName, r.TenantName), r.Status, r.NewAccounts, r.NewlyManaged, r.RemainingUnmanaged, r.Message)
 	}
 	_ = w.Flush()
 }
@@ -1236,7 +1239,7 @@ func nonEmptyOr(v, fallback string) string {
 }
 
 func runLayer3SingleTenantGovMenu(ctx context.Context, cli *client.Client, prof *protocol.SessionProfile, t protocol.TenantSummary) error {
-	key := t.ClusterName + "/" + t.TenantName
+	key := tenantref.Format(t.ClusterName, t.TenantName)
 	for {
 		// Refresh latest accounts for this tenant
 		if all, err := cli.ListTenants(ctx); err == nil {

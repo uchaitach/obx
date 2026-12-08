@@ -19,6 +19,7 @@ import (
 	"obtool/internal/ob"
 	"obtool/internal/protocol"
 	"obtool/internal/store"
+	"obtool/internal/tenantref"
 	"obtool/internal/transfer/quickexport"
 )
 
@@ -284,9 +285,8 @@ func (m *Manager) StartLoad(sc StartContext, req protocol.TransferLoadReq) (*pro
 	if !auth.CanLoadInEnv(sc.Role, m.cfg.Env, m.cfg.Security.AllowOperatorLoadInProd) {
 		return nil, fmt.Errorf("FORBIDDEN: 当前环境 (%s) 禁止角色 %s 执行数据导入", m.cfg.Env, sc.Role)
 	}
-	expectedConfirm := fmt.Sprintf("%s/%s", sc.Cluster.ClusterName, sc.Tenant.TenantName)
-	if strings.TrimSpace(req.ConfirmTarget) != expectedConfirm {
-		return nil, fmt.Errorf("导入二次确认不匹配：必须精确输入目标 %q", expectedConfirm)
+	if !tenantref.Confirms(req.ConfirmTarget, sc.Cluster.ClusterName, sc.Tenant.TenantName) {
+		return nil, fmt.Errorf("导入二次确认不匹配：必须精确输入目标 %q", tenantref.Format(sc.Cluster.ClusterName, sc.Tenant.TenantName))
 	}
 	if err := validateSafePath(req.InputPath); err != nil {
 		return nil, err

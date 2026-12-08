@@ -12,6 +12,7 @@ import (
 	"obtool/internal/ob"
 	"obtool/internal/protocol"
 	"obtool/internal/store"
+	"obtool/internal/tenantref"
 	"obtool/internal/transfer/quickexport"
 )
 
@@ -293,12 +294,12 @@ func RunLoadPreflight(ctx context.Context, pc PreflightContext, req protocol.Tra
 				if meta, err := ReadDumpSourceMeta(req.InputPath); err == nil {
 					resp.SourceMeta = meta
 					if meta.ClusterName != pc.Cluster.ClusterName || meta.TenantName != pc.Tenant.TenantName {
-						warn := fmt.Sprintf("跨租户导入告警：该目录导出自 [%s/%s] (%s)，即将导入至 [%s/%s]！请务必二次确认目标无误",
-							meta.ClusterName, meta.TenantName, meta.Database, pc.Cluster.ClusterName, pc.Tenant.TenantName)
+						warn := fmt.Sprintf("跨租户导入告警：该目录导出自 [%s] (%s)，即将导入至 [%s]！请务必二次确认目标无误",
+							tenantref.Format(meta.ClusterName, meta.TenantName), meta.Database, tenantref.Format(pc.Cluster.ClusterName, pc.Tenant.TenantName))
 						resp.CrossTenantWarning = warn
 						addCheck("来源指纹比对", "warn", warn)
 					} else {
-						addCheck("来源指纹比对", "ok", fmt.Sprintf("导出目录来源指纹匹配 [%s/%s]（导出人: %s）", meta.ClusterName, meta.TenantName, meta.ExportedBy))
+						addCheck("来源指纹比对", "ok", fmt.Sprintf("导出目录来源指纹匹配 [%s]（导出人: %s）", tenantref.Format(meta.ClusterName, meta.TenantName), meta.ExportedBy))
 					}
 				}
 			}

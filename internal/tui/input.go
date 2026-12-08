@@ -409,9 +409,9 @@ func promptConfirmShell(r io.Reader, w io.Writer, title, subtitle string, defaul
 
 // PromptTypedConfirm enforces typing an exact target string to confirm a destructive action.
 // Empty Enter or Esc cancels cleanly and returns (false, nil).
-func PromptTypedConfirm(title, warning, expected string) (bool, error) {
+func PromptTypedConfirm(title, warning, expected string, alternatives ...string) (bool, error) {
 	if IsShellMode() || !term.IsTerminal(int(os.Stdin.Fd())) {
-		return promptTypedConfirmShell(os.Stdin, os.Stderr, title, warning, expected)
+		return promptTypedConfirmShell(os.Stdin, os.Stderr, title, warning, expected, alternatives...)
 	}
 	subtitle := warning
 	if subtitle != "" {
@@ -419,7 +419,7 @@ func PromptTypedConfirm(title, warning, expected string) (bool, error) {
 	}
 	subtitle += fmt.Sprintf("请输入 %q 确认（直接回车或按 Esc 取消）", expected)
 	val, cancelled, err := PromptInput(title, subtitle, fmt.Sprintf("输入 %s 确认，或 Esc 取消", expected), "", func(v string) error {
-		if v == "" || v == expected {
+		if v == "" || typedConfirmMatches(v, expected, alternatives) {
 			return nil
 		}
 		return fmt.Errorf("输入不匹配，请准确输入 %q 或按 Esc 取消", expected)
@@ -427,13 +427,13 @@ func PromptTypedConfirm(title, warning, expected string) (bool, error) {
 	if err != nil {
 		return false, err
 	}
-	if cancelled || val != expected {
+	if cancelled || !typedConfirmMatches(val, expected, alternatives) {
 		return false, nil
 	}
 	return true, nil
 }
 
-func promptTypedConfirmShell(r io.Reader, w io.Writer, title, warning, expected string) (bool, error) {
+func promptTypedConfirmShell(r io.Reader, w io.Writer, title, warning, expected string, alternatives ...string) (bool, error) {
 	fmt.Fprintf(w, "\n[!] %s\n", title)
 	if warning != "" {
 		for _, line := range strings.Split(warning, "\n") {
@@ -446,10 +446,25 @@ func promptTypedConfirmShell(r io.Reader, w io.Writer, title, warning, expected 
 		return false, nil
 	}
 	val := strings.TrimSpace(line)
-	if val == "<" || val != expected {
+	if val == "<" || !typedConfirmMatches(val, expected, alternatives) {
 		return false, nil
 	}
 	return true, nil
+}
+
+func typedConfirmMatches(input, expected string, alternatives []string) bool {
+	if input == "" {
+		return false
+	}
+	if input == expected {
+		return true
+	}
+	for _, alternative := range alternatives {
+		if input == alternative {
+			return true
+		}
+	}
+	return false
 }
 
 type multilineModel struct {

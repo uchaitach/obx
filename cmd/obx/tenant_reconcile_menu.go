@@ -11,6 +11,7 @@ import (
 
 	"obtool/internal/client"
 	"obtool/internal/protocol"
+	"obtool/internal/tenantref"
 	"obtool/internal/tui"
 )
 
@@ -117,7 +118,7 @@ func (m *tenantReconcileMenu) apply(ctx context.Context, cli *client.Client) err
 				continue
 			}
 			id := strconv.FormatInt(item.TenantID, 10)
-			name := cluster.report.ClusterName + "/" + reconcileItemName(item)
+			name := tenantref.Format(cluster.report.ClusterName, reconcileItemName(item))
 			detail := "编号 " + id + " · " + reconcileItemDetail(item)
 			opts = append(opts, tui.Option{ID: id, Label: name, Detail: detail})
 			items[id] = item

@@ -11,6 +11,7 @@ import (
 	"obtool/internal/auth"
 	"obtool/internal/client"
 	"obtool/internal/protocol"
+	"obtool/internal/tenantref"
 	"obtool/internal/tui"
 )
 
@@ -226,8 +227,8 @@ func printGuardStatus(st *protocol.GuardStatusResp) {
 		fmt.Println("  当前无活跃数据库连接或导数任务")
 	} else {
 		for _, it := range st.ActiveItems {
-			fmt.Printf("  - [%s] %s | %s/%s (%s) | os=%s op=%s | 开始=%s\n",
-				it.Kind, it.ID, it.ClusterName, it.TenantName, it.Username, it.OSUser, it.Op, formatLocalTimestampStr(it.StartedAt, "2006-01-02 15:04:05"))
+			fmt.Printf("  - [%s] %s | %s (%s) | os=%s op=%s | 开始=%s\n",
+				it.Kind, it.ID, tenantref.Format(it.ClusterName, it.TenantName), it.Username, it.OSUser, it.Op, formatLocalTimestampStr(it.StartedAt, "2006-01-02 15:04:05"))
 		}
 	}
 	fmt.Printf("\n=== 认证失败熔断记录 (%d 条) ===\n", len(st.Breakers))

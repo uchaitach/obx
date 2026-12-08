@@ -22,6 +22,7 @@ import (
 	"obtool/internal/provision"
 	"obtool/internal/search"
 	"obtool/internal/store"
+	"obtool/internal/tenantref"
 	"obtool/internal/transfer/quickexport"
 	"obtool/internal/tui"
 	"obtool/internal/version"
@@ -268,7 +269,7 @@ func waitEnter() {
 func buildConnCmd() *cobra.Command {
 	var accountTarget string
 	cmd := &cobra.Command{
-		Use:   "conn [cluster/tenant | query]",
+		Use:   "conn [tenant#cluster | query]",
 		Short: "免密连接 OceanBase 租户（支持模糊检索与同名防误连）",
 		Args:  cobra.MaximumNArgs(1),
 		RunE: func(cmd *cobra.Command, args []string) error {
@@ -301,7 +302,7 @@ func doConnectInteractive(ctx context.Context, cli *client.Client, prof *protoco
 	var target *protocol.TenantSummary
 	if query == "" {
 		if flagNonInteractive || !term.IsTerminal(int(os.Stdin.Fd())) {
-			return fmt.Errorf("非交互模式下必须显式指定 <cluster/tenant>")
+			return fmt.Errorf("非交互模式下必须显式指定 <tenant#cluster>")
 		}
 		target, err = tui.PickTenantInteractive("选择要连接的 OceanBase 租户", tenants, "")
 		if err != nil || target == nil {
@@ -318,9 +319,9 @@ func doConnectInteractive(ctx context.Context, cli *client.Client, prof *protoco
 			if flagNonInteractive || !term.IsTerminal(int(os.Stdin.Fd())) {
 				var names []string
 				for _, c := range cands {
-					names = append(names, c.ClusterName+"/"+c.TenantName)
+					names = append(names, tenantref.Format(c.ClusterName, c.TenantName))
 				}
-				return fmt.Errorf("匹配到多个租户 (%s)，请使用 <cluster/tenant> 精确指定", strings.Join(names, ", "))
+				return fmt.Errorf("匹配到多个租户 (%s)，请使用 <tenant#cluster> 精确指定", strings.Join(names, ", "))
 			}
 			target, err = tui.PickTenantInteractive(fmt.Sprintf("命中多个同名/相似租户 (%q)，请确认:", query), cands, "")
 			if err != nil || target == nil {
@@ -373,7 +374,7 @@ func buildExecCmd() *cobra.Command {
 	var userFlag, dbFlag, sqlFlag, fileFlag, outFlag string
 	var strongReadFlag bool
 	cmd := &cobra.Command{
-		Use:   "exec <cluster/tenant>",
+		Use:   "exec <tenant#cluster>",
 		Short: "免密执行单条 SQL 或 SQL 文件（支持 -o 直出 Excel/CSV/SQL/MD/TXT/JSON）",
 		Args:  cobra.ExactArgs(1),
 		RunE: func(cmd *cobra.Command, args []string) error {
@@ -399,9 +400,9 @@ func buildExecCmd() *cobra.Command {
 				if kind == search.ResolveAmbiguous {
 					var names []string
 					for _, c := range cands {
-						names = append(names, c.ClusterName+"/"+c.TenantName)
+						names = append(names, tenantref.Format(c.ClusterName, c.TenantName))
 					}
-					return fmt.Errorf("命中多个租户 (%s)，请使用 <cluster/tenant> 精确指定", strings.Join(names, ", "))
+					return fmt.Errorf("命中多个租户 (%s)，请使用 <tenant#cluster> 精确指定", strings.Join(names, ", "))
 				}
 				return fmt.Errorf("未找到租户 %q", args[0])
 			}
@@ -476,7 +477,7 @@ func buildDumpCmd() *cobra.Command {
 	var allFlag, skipHeaderFlag, compressFlag, weakReadFlag, includeDDLFlag, bgFlag, verboseFlag, skipPreflightFlag bool
 
 	cmd := &cobra.Command{
-		Use:   "dump [cluster/tenant]",
+		Use:   "dump [tenant#cluster]",
 		Short: "安全数据导出（双引擎：轻量所见即所得 Excel/表格 + 专业多版本 obdumper）",
 		Args:  cobra.MaximumNArgs(1),
 		RunE: func(cmd *cobra.Command, args []string) error {
@@ -494,7 +495,7 @@ func buildDumpCmd() *cobra.Command {
 				return runDumpWizard(ctx, cli, prof, preTarget)
 			}
 			if preTarget == "" || outFlag == "" {
-				return fmt.Errorf("非交互导出必须指定 <cluster/tenant> 与 -o/--out 输出路径（或无参进入交互向导）")
+				return fmt.Errorf("非交互导出必须指定 <tenant#cluster> 与 -o/--out 输出路径（或无参进入交互向导）")
 			}
 			tenants, err := cli.ListTenants(ctx)
 			if err != nil {
@@ -502,7 +503,7 @@ func buildDumpCmd() *cobra.Command {
 			}
 			kind, target, _ := search.ResolveTarget(tenants, preTarget)
 			if kind != search.ResolveSingle || target == nil {
-				return fmt.Errorf("未能唯一匹配租户 %q，请使用 <cluster/tenant>", preTarget)
+				return fmt.Errorf("未能唯一匹配租户 %q，请使用 <tenant#cluster>", preTarget)
 			}
 			absOut, err := filepath.Abs(outFlag)
 			if err != nil {
@@ -623,7 +624,7 @@ func buildLoadCmd() *cobra.Command {
 	var bgFlag, verboseFlag, skipPreflightFlag bool
 
 	cmd := &cobra.Command{
-		Use:   "load [cluster/tenant]",
+		Use:   "load [tenant#cluster]",
 		Short: "安全受控数据导入（生产默认仅 admin，永久禁绝 7 类清表高危参数）",
 		Args:  cobra.MaximumNArgs(1),
 		RunE: func(cmd *cobra.Command, args []string) error {
@@ -644,7 +645,7 @@ func buildLoadCmd() *cobra.Command {
 				return runLoadWizard(ctx, cli, prof, preTarget)
 			}
 			if preTarget == "" || inputFlag == "" || dbFlag == "" {
-				return fmt.Errorf("非交互导入必须指定 <cluster/tenant>、-D <db> 与 -f <input>（或无参进入交互向导）")
+				return fmt.Errorf("非交互导入必须指定 <tenant#cluster>、-D <db> 与 -f <input>（或无参进入交互向导）")
 			}
 			tenants, err := cli.ListTenants(ctx)
 			if err != nil {
@@ -652,15 +653,14 @@ func buildLoadCmd() *cobra.Command {
 			}
 			kind, target, _ := search.ResolveTarget(tenants, preTarget)
 			if kind != search.ResolveSingle || target == nil {
-				return fmt.Errorf("未能唯一匹配租户 %q，请使用 <cluster/tenant>", preTarget)
+				return fmt.Errorf("未能唯一匹配租户 %q，请使用 <tenant#cluster>", preTarget)
 			}
 			absIn, err := filepath.Abs(inputFlag)
 			if err != nil {
 				return err
 			}
-			expectedConfirm := fmt.Sprintf("%s/%s", target.ClusterName, target.TenantName)
-			if strings.TrimSpace(confirmTargetFlag) != expectedConfirm {
-				return fmt.Errorf("防误导安全拦截：非交互导入必须显式传入 --confirm-target %q", expectedConfirm)
+			if !tenantref.Confirms(confirmTargetFlag, target.ClusterName, target.TenantName) {
+				return fmt.Errorf("防误导安全拦截：非交互导入必须显式传入 --confirm-target %s", tenantref.ShellArg(target.ClusterName, target.TenantName))
 			}
 			req := protocol.TransferLoadReq{
 				ClusterName:    target.ClusterName,
@@ -732,7 +732,7 @@ func buildLoadCmd() *cobra.Command {
 	cmd.Flags().IntVar(&threadFlag, "thread", 0, "并发线程数")
 	cmd.Flags().StringVar(&memFlag, "mem", "", "JVM 内存上限")
 	cmd.Flags().StringVar(&toolVerFlag, "tool-version", "", "显式指定 obloader 版本标签（仅 admin）")
-	cmd.Flags().StringVar(&confirmTargetFlag, "confirm-target", "", "强制二次确认目标（必须精确等于 <cluster/tenant>）")
+	cmd.Flags().StringVar(&confirmTargetFlag, "confirm-target", "", "强制二次确认目标（精确输入 tenant#cluster，兼容 cluster/tenant）")
 	cmd.Flags().BoolVar(&bgFlag, "bg", false, "后台静默执行并立即返回任务 ID")
 	cmd.Flags().BoolVar(&verboseFlag, "verbose", false, "完成后输出详细任务日志")
 	cmd.Flags().BoolVar(&skipPreflightFlag, "skip-preflight", false, "跳过 CLI 侧预检直接提交")
@@ -862,31 +862,32 @@ func buildTenantCmd() *cobra.Command {
 
 	var delYes bool
 	delCmd := &cobra.Command{
-		Use:   "delete <cluster/tenant>",
+		Use:   "delete <tenant#cluster>",
 		Short: "从跳板机本地台账下线/删除租户及密文（仅 admin，绝不动远端 OB）",
 		Args:  cobra.ExactArgs(1),
 		RunE: func(cmd *cobra.Command, args []string) error {
-			parts := strings.SplitN(args[0], "/", 2)
-			if len(parts) != 2 || parts[0] == "" || parts[1] == "" {
-				return fmt.Errorf("目标格式必须为 <cluster/tenant>")
+			cluster, tenant, ok := tenantref.Parse(args[0])
+			if !ok {
+				return fmt.Errorf("目标格式必须为 <tenant#cluster>")
 			}
+			target := tenantref.Format(cluster, tenant)
 			ctx := context.Background()
 			cli := newClient()
 			if !delYes {
 				if !isInteractiveTTY() {
 					return fmt.Errorf("非交互模式执行删除必须显式传入 --yes")
 				}
-				if !confirmTypedName(fmt.Sprintf("即将从本地台账下线租户 %q 及关联账号密文。", args[0]), parts[1]) {
+				if !confirmTypedName(fmt.Sprintf("即将从本地台账下线租户 %q 及关联账号密文。", target), tenant) {
 					return nil
 				}
 			}
-			resp, err := callWithVaultGuard(ctx, "从本地下线租户 "+args[0], func(gctx context.Context) (*protocol.TenantDeleteResp, error) {
-				return cli.DeleteTenant(gctx, parts[0], parts[1])
+			resp, err := callWithVaultGuard(ctx, "从本地下线租户 "+target, func(gctx context.Context) (*protocol.TenantDeleteResp, error) {
+				return cli.DeleteTenant(gctx, cluster, tenant)
 			})
 			if err != nil {
 				return err
 			}
-			fmt.Printf("✓ 已从本地下线租户 %s/%s（清理账号 %d 个，历史任务记录 %d 条）\n", resp.ClusterName, resp.TenantName, resp.DeletedAccounts, resp.DeletedTasks)
+			fmt.Printf("✓ 已从本地下线租户 %s（清理账号 %d 个，历史任务记录 %d 条）\n", tenantref.Format(resp.ClusterName, resp.TenantName), resp.DeletedAccounts, resp.DeletedTasks)
 			return nil
 		},
 	}
@@ -1029,7 +1030,7 @@ func buildTenantCmd() *cobra.Command {
 				printProvisionDryRunCard(plan)
 				return nil
 			}
-			resp, err := callWithVaultGuard(ctx, "标准化创建租户 "+baseReq.ClusterName+"/"+baseReq.TenantName, func(gctx context.Context) (*protocol.ProvisionExecResp, error) {
+			resp, err := callWithVaultGuard(ctx, "标准化创建租户 "+tenantref.Format(baseReq.ClusterName, baseReq.TenantName), func(gctx context.Context) (*protocol.ProvisionExecResp, error) {
 				return cli.ExecuteProvision(gctx, baseReq)
 			})
 			if err != nil {
@@ -1101,8 +1102,8 @@ func buildTenantCmd() *cobra.Command {
 				if j.CanResume {
 					resState = "yes"
 				}
-				fmt.Fprintf(w, "%s\t%s/%s\t%s\t%s/%s\t%s\t%s\t%d\t%s\n",
-					j.ID, j.ClusterName, j.TenantName, j.SystemAlias, j.CompatMode, strings.ToUpper(j.WorkloadType), j.Stage, resState, j.OCPTaskID, formatLocalTime(j.UpdatedAt, "2006-01-02 15:04:05"))
+				fmt.Fprintf(w, "%s\t%s\t%s\t%s/%s\t%s\t%s\t%d\t%s\n",
+					j.ID, tenantref.Format(j.ClusterName, j.TenantName), j.SystemAlias, j.CompatMode, strings.ToUpper(j.WorkloadType), j.Stage, resState, j.OCPTaskID, formatLocalTime(j.UpdatedAt, "2006-01-02 15:04:05"))
 			}
 			return w.Flush()
 		},
@@ -1118,29 +1119,29 @@ func buildTenantCmd() *cobra.Command {
 			if err != nil {
 				return err
 			}
-			fmt.Printf("✓ 已关闭部署任务 %s (%s/%s)，当前状态: %s\n", info.ID, info.ClusterName, info.TenantName, info.Stage)
+			fmt.Printf("✓ 已关闭部署任务 %s (%s)，当前状态: %s\n", info.ID, tenantref.Format(info.ClusterName, info.TenantName), info.Stage)
 			return nil
 		},
 	}
 	closeJobCmd.Flags().StringVar(&closeReason, "reason", "", "关闭/作废原因（可选，记入审计日志）")
 
 	setWLCmd := &cobra.Command{
-		Use:   "set-workload <cluster/tenant> <oltp|htap|olap>",
+		Use:   "set-workload <tenant#cluster> <oltp|htap|olap>",
 		Short: "设置租户独立的业务负载场景（用于 OB 4.4+ 基线巡检精确匹配，仅 admin）",
 		Args:  cobra.ExactArgs(2),
 		RunE: func(cmd *cobra.Command, args []string) error {
-			parts := strings.SplitN(args[0], "/", 2)
-			if len(parts) != 2 || parts[0] == "" || parts[1] == "" {
-				return fmt.Errorf("目标格式必须为 <cluster/tenant>")
+			cluster, tenant, ok := tenantref.Parse(args[0])
+			if !ok {
+				return fmt.Errorf("目标格式必须为 <tenant#cluster>")
 			}
 			if err := newClient().UpdateTenantWorkload(context.Background(), protocol.UpdateTenantWorkloadReq{
-				ClusterName:  parts[0],
-				TenantName:   parts[1],
+				ClusterName:  cluster,
+				TenantName:   tenant,
 				WorkloadType: args[1],
 			}); err != nil {
 				return err
 			}
-			fmt.Printf("✓ 已更新租户 %s 负载场景为 %s\n", args[0], strings.ToUpper(args[1]))
+			fmt.Printf("✓ 已更新租户 %s 负载场景为 %s\n", tenantref.Format(cluster, tenant), strings.ToUpper(args[1]))
 			return nil
 		},
 	}
@@ -1771,28 +1772,29 @@ func buildOnboardCmd() *cobra.Command {
 	var accRole, accUser, accPwd, accMode, accAlias string
 	var accDefault, accSkipVerify bool
 	addAccountCmd := &cobra.Command{
-		Use:   "add-account <cluster/tenant>",
+		Use:   "add-account <tenant#cluster>",
 		Short: "为租户按需补充或登记账号凭证",
 		Args:  cobra.ExactArgs(1),
 		RunE: func(cmd *cobra.Command, args []string) error {
-			parts := strings.SplitN(args[0], "/", 2)
-			if len(parts) != 2 {
-				return fmt.Errorf("目标格式必须为 <cluster/tenant>")
+			cluster, tenant, ok := tenantref.Parse(args[0])
+			if !ok {
+				return fmt.Errorf("目标格式必须为 <tenant#cluster>")
 			}
+			target := tenantref.Format(cluster, tenant)
 			if accUser == "" || accRole == "" {
 				return fmt.Errorf("--role 与 --username 必填")
 			}
 			if accPwd == "" && term.IsTerminal(int(os.Stdin.Fd())) && !flagNonInteractive {
-				p, err := promptHidden(fmt.Sprintf("输入 %s/%s 用户 %s 的密码 (回车标为 unmanaged): ", parts[0], parts[1], accUser))
+				p, err := promptHidden(fmt.Sprintf("输入 %s 用户 %s 的密码 (回车标为 unmanaged): ", target, accUser))
 				if err != nil {
 					return err
 				}
 				accPwd = p
 			}
-			err := execWithVaultGuard(context.Background(), "更新账号 "+args[0]+"/"+accUser+" 凭证", func(gctx context.Context) error {
+			err := execWithVaultGuard(context.Background(), "更新账号 "+accUser+"@"+target+" 凭证", func(gctx context.Context) error {
 				return newClient().AddAccount(gctx, protocol.AddAccountReq{
-					ClusterName: parts[0],
-					TenantName:  parts[1],
+					ClusterName: cluster,
+					TenantName:  tenant,
 					CompatMode:  accMode,
 					Alias:       accAlias,
 					RoleType:    accRole,
@@ -1806,7 +1808,7 @@ func buildOnboardCmd() *cobra.Command {
 			if err != nil {
 				return err
 			}
-			fmt.Printf("账号 %s 已登记至 %s\n", accUser, args[0])
+			fmt.Printf("账号 %s 已登记至 %s\n", accUser, target)
 			return nil
 		},
 	}
@@ -2103,20 +2105,18 @@ func buildSecretCmd() *cobra.Command {
 	var plain bool
 	var tenantID int64
 	revealCmd := &cobra.Command{
-		Use:   "reveal [cluster/tenant]",
+		Use:   "reveal [tenant#cluster]",
 		Short: "DBA 单账号密码解密（默认 30s 阅后即焚弹窗）",
 		Args:  cobra.MaximumNArgs(1),
 		RunE: func(cmd *cobra.Command, args []string) error {
 			var cluster, tenant string
 			target := fmt.Sprintf("租户编号 %d", tenantID)
 			if len(args) == 1 {
-				parts := strings.SplitN(args[0], "/", 2)
-				if len(parts) == 2 {
-					cluster, tenant, target = parts[0], parts[1], args[0]
-				}
+				cluster, tenant, _ = tenantref.Parse(args[0])
+				target = tenantref.Format(cluster, tenant)
 			}
 			if tenantID < 0 || revealUser == "" || (len(args) == 1 && (cluster == "" || tenant == "")) || (tenantID == 0 && len(args) == 0) {
-				return fmt.Errorf("用法为 obx secret reveal <cluster/tenant> -u <username> 或 obx secret reveal --tenant-id <id> -u <username>")
+				return fmt.Errorf("用法为 obx secret reveal <tenant#cluster> -u <username> 或 obx secret reveal --tenant-id <id> -u <username>")
 			}
 			ctx := context.Background()
 			cli := newClient()
@@ -2124,7 +2124,7 @@ func buildSecretCmd() *cobra.Command {
 			if plain {
 				mode = "plain"
 			}
-			resp, err := callWithVaultGuard(ctx, "解密账号 "+target+"/"+revealUser+" 明文密码", func(gctx context.Context) (*protocol.SecretRevealResp, error) {
+			resp, err := callWithVaultGuard(ctx, "解密账号 "+revealUser+"@"+target+" 明文密码", func(gctx context.Context) (*protocol.SecretRevealResp, error) {
 				pass, _ := client.VaultPassphraseFromContext(gctx)
 				return cli.RevealSecret(gctx, protocol.SecretRevealReq{
 					TenantID:        tenantID,
@@ -2141,7 +2141,7 @@ func buildSecretCmd() *cobra.Command {
 				return err
 			}
 			if plain {
-				fmt.Printf("%s/%s %s password: %s\n", resp.ClusterName, resp.TenantName, resp.Username, resp.Password)
+				fmt.Printf("%s %s password: %s\n", tenantref.Format(resp.ClusterName, resp.TenantName), resp.Username, resp.Password)
 				return nil
 			}
 			return tui.ShowBurnAfterReadModal(*resp)
@@ -2236,7 +2236,7 @@ func doRevealInteractive(ctx context.Context, cli *client.Client, prof *protocol
 	if err != nil || acc == nil {
 		return err
 	}
-	resp, err := callWithVaultGuard(ctx, "解密账号 "+t.ClusterName+"/"+t.TenantName+"/"+acc.Username+" 明文密码", func(gctx context.Context) (*protocol.SecretRevealResp, error) {
+	resp, err := callWithVaultGuard(ctx, "解密账号 "+acc.Username+"@"+tenantref.Format(t.ClusterName, t.TenantName)+" 明文密码", func(gctx context.Context) (*protocol.SecretRevealResp, error) {
 		pass, _ := client.VaultPassphraseFromContext(gctx)
 		return cli.RevealSecret(gctx, protocol.SecretRevealReq{
 			ClusterName:     t.ClusterName,
@@ -2316,7 +2316,20 @@ func printAuditLogs(logs []protocol.AuditLogEntry) {
 	w := tabwriter.NewWriter(os.Stdout, 0, 2, 2, ' ', 0)
 	fmt.Fprintln(w, "ID\tTIME\tUSER(ROLE)\tACTION\tTARGET\tRESULT\tREASON/TICKET")
 	for _, l := range logs {
-		target := strings.Trim(fmt.Sprintf("%s/%s:%s", l.TargetCluster, l.TargetTenant, l.TargetUser), "/:")
+		target := l.TargetCluster
+		if l.TargetTenant != "" {
+			target = l.TargetTenant
+			if l.TargetCluster != "" {
+				target = tenantref.Format(l.TargetCluster, l.TargetTenant)
+			}
+		}
+		if l.TargetUser != "" {
+			if target == "" {
+				target = l.TargetUser
+			} else {
+				target = l.TargetUser + "@" + target
+			}
+		}
 		rt := strings.Trim(l.Reason+" "+l.Ticket, " ")
 		fmt.Fprintf(w, "%d\t%s\t%s(%s)\t%s\t%s\t%s\t%s\n",
 			l.ID, formatLocalTime(l.CreatedAt, "2006-01-02 15:04:05"), l.OSUser, l.Role, l.Action, target, l.Result, rt)
@@ -2596,7 +2609,7 @@ func buildBaselineCmd() *cobra.Command {
 	var diffScope, diffCluster, diffBaseline, diffWorkload, diffOut, diffExportSQL, diffFixParams, diffConfirm string
 	var diffAll, diffIncludeCluster, diffJSON bool
 	diffCmd := &cobra.Command{
-		Use:   "diff [cluster/tenant | cluster]",
+		Use:   "diff [tenant#cluster | cluster]",
 		Short: "基线漂移巡检（单租户/集群级/批量汇总、报告与SQL导出、多选受控修复）",
 		Args:  cobra.MaximumNArgs(1),
 		RunE: func(cmd *cobra.Command, args []string) error {
@@ -2636,7 +2649,7 @@ func buildBaselineCmd() *cobra.Command {
 			// Interactive wizard when no target given on TTY
 			if len(args) == 0 {
 				if !isInteractiveTTY() {
-					return fmt.Errorf("非交互模式请指定 <cluster/tenant>、--scope cluster <cluster> 或 --all")
+					return fmt.Errorf("非交互模式请指定 <tenant#cluster>、--scope cluster <cluster> 或 --all")
 				}
 				if diffScope == "cluster" {
 					clusters, err := cli.ListClusters(ctx)
@@ -2668,7 +2681,20 @@ func buildBaselineCmd() *cobra.Command {
 			target := strings.TrimSpace(args[0])
 			scope := strings.ToLower(strings.TrimSpace(diffScope))
 			var clName, tnName string
-			if scope == "cluster" || (!strings.Contains(target, "/") && scope == "") {
+			if scope == "" && strings.Contains(target, "#") && !strings.Contains(target, "/") {
+				// Preserve cluster names containing # when no scope was specified.
+				clusters, err := cli.ListClusters(ctx)
+				if err != nil {
+					return err
+				}
+				for _, cluster := range clusters {
+					if cluster.ClusterName == target {
+						scope = "cluster"
+						break
+					}
+				}
+			}
+			if scope == "cluster" || (!strings.ContainsAny(target, "#/") && scope == "") {
 				if strings.Contains(target, "/") {
 					return fmt.Errorf("集群级巡检目标应为 <cluster>，当前为 %q", target)
 				}
@@ -2676,11 +2702,11 @@ func buildBaselineCmd() *cobra.Command {
 				clName = target
 			} else {
 				scope = "tenant"
-				parts := strings.SplitN(target, "/", 2)
-				if len(parts) != 2 || parts[0] == "" || parts[1] == "" {
-					return fmt.Errorf("租户级巡检目标格式必须为 <cluster/tenant>")
+				var ok bool
+				clName, tnName, ok = tenantref.Parse(target)
+				if !ok {
+					return fmt.Errorf("租户级巡检目标格式必须为 <tenant#cluster>")
 				}
-				clName, tnName = parts[0], parts[1]
 			}
 
 			if isInteractiveTTY() && !diffJSON && diffOut == "" && diffExportSQL == "" && diffFixParams == "" {
@@ -2769,7 +2795,7 @@ func buildBaselineCmd() *cobra.Command {
 	diffCmd.Flags().StringVarP(&diffOut, "out", "o", "", "导出巡检报告文件 (.xlsx | .csv)")
 	diffCmd.Flags().StringVar(&diffExportSQL, "export-sql", "", "导出「修复 SQL + 回滚 SQL」变更脚本")
 	diffCmd.Flags().StringVar(&diffFixParams, "fix-params", "", "非交互指定要对齐修复的参数名列表（逗号分隔，自动受静态/只读护栏约束）")
-	diffCmd.Flags().StringVar(&diffConfirm, "confirm-target", "", "生产环境在线修复必填目标确认 (<cluster/tenant> 或 <cluster>)")
+	diffCmd.Flags().StringVar(&diffConfirm, "confirm-target", "", "生产环境在线修复必填目标确认（tenant#cluster、cluster/tenant 或集群名）")
 
 	baseCmd.AddCommand(listCmd, diffCmd, importCmd, exportCmd, tplOutCmd, delCmd)
 	return baseCmd

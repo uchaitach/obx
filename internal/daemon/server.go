@@ -26,6 +26,7 @@ import (
 	"obtool/internal/protocol"
 	"obtool/internal/ptyrunner"
 	"obtool/internal/store"
+	"obtool/internal/tenantref"
 	"obtool/internal/transfer"
 	"obtool/internal/vault"
 )
@@ -799,7 +800,7 @@ func (s *Server) resolveSessionCredential(pc peerContext, clusterName, tenantNam
 		return nil, nil, nil, "", err
 	}
 	if t == nil || c == nil {
-		return nil, nil, nil, "", fmt.Errorf("tenant %s/%s not found", clusterName, tenantName)
+		return nil, nil, nil, "", fmt.Errorf("tenant %s not found", tenantref.Format(clusterName, tenantName))
 	}
 	if accountTarget == "" {
 		if pc.Role == auth.RoleViewer {
@@ -819,7 +820,7 @@ func (s *Server) resolveSessionCredential(pc peerContext, clusterName, tenantNam
 		}
 	}
 	if acc == nil {
-		return nil, nil, nil, "", fmt.Errorf("no matching account %q in %s/%s", accountTarget, clusterName, tenantName)
+		return nil, nil, nil, "", fmt.Errorf("no matching account %q in %s", accountTarget, tenantref.Format(clusterName, tenantName))
 	}
 	if !auth.IsAccountRoleAllowed(pc.Role, acc.RoleType) {
 		return nil, nil, nil, "", fmt.Errorf("FORBIDDEN: role %q cannot use account %q (role_type=%s)", pc.Role, acc.Username, acc.RoleType)
@@ -829,7 +830,7 @@ func (s *Server) resolveSessionCredential(pc peerContext, clusterName, tenantNam
 		if s.cfg.Env == config.EnvTest && s.cfg.Security.AllowManualPwdForUnmanagedTest && manualPwd != "" {
 			return t, c, acc, manualPwd, nil
 		}
-		return nil, nil, nil, "", fmt.Errorf("account %s in %s/%s is unmanaged; contact DBA to onboard credentials", acc.Username, clusterName, tenantName)
+		return nil, nil, nil, "", fmt.Errorf("account %s in %s is unmanaged; contact DBA to onboard credentials", acc.Username, tenantref.Format(clusterName, tenantName))
 	}
 
 	pt, err := s.vault.Decrypt(acc.PwdCiphertext, acc.PwdNonce, vault.AccountAAD(c.ClusterName, t.TenantName, acc.Username))
@@ -1127,12 +1128,12 @@ func (s *Server) handleSecretReveal(w http.ResponseWriter, r *http.Request) {
 		t, c, err = s.st.GetTenantByKey(req.ClusterName, req.TenantName)
 	}
 	if err != nil || t == nil || c == nil {
-		writeError(w, http.StatusNotFound, fmt.Sprintf("tenant %s/%s not found", req.ClusterName, req.TenantName))
+		writeError(w, http.StatusNotFound, fmt.Sprintf("tenant %s not found", tenantref.Format(req.ClusterName, req.TenantName)))
 		return
 	}
 	acc, err := s.st.GetAccount(t.ID, req.Username)
 	if err != nil || acc == nil || acc.Username != req.Username {
-		writeError(w, http.StatusNotFound, fmt.Sprintf("exact user %q not found in %s/%s", req.Username, req.ClusterName, req.TenantName))
+		writeError(w, http.StatusNotFound, fmt.Sprintf("exact user %q not found in %s", req.Username, tenantref.Format(req.ClusterName, req.TenantName)))
 		return
 	}
 	if acc.CredentialStatus != "managed" || len(acc.PwdCiphertext) == 0 {

@@ -14,6 +14,7 @@ import (
 	"obtool/internal/config"
 	"obtool/internal/ob"
 	"obtool/internal/protocol"
+	"obtool/internal/tenantref"
 )
 
 // ForbiddenTransferFlags are permanently disallowed across ALL environments (test & prod)
@@ -534,7 +535,7 @@ func objectTypeFlag(ot string) string {
 }
 
 func BuildEquivalentDumpCLI(req protocol.TransferDumpReq, q EffectiveQuota) string {
-	parts := []string{"obx dump", fmt.Sprintf("%s/%s", req.ClusterName, req.TenantName)}
+	parts := []string{"obx dump", tenantref.ShellArg(req.ClusterName, req.TenantName)}
 	if req.Engine != "" {
 		parts = append(parts, "--engine", req.Engine)
 	}
@@ -574,7 +575,7 @@ func BuildEquivalentDumpCLI(req protocol.TransferDumpReq, q EffectiveQuota) stri
 }
 
 func BuildEquivalentLoadCLI(req protocol.TransferLoadReq, q EffectiveQuota) string {
-	parts := []string{"obx load", fmt.Sprintf("%s/%s", req.ClusterName, req.TenantName)}
+	parts := []string{"obx load", tenantref.ShellArg(req.ClusterName, req.TenantName)}
 	if req.AccountTarget != "" {
 		parts = append(parts, "-u", req.AccountTarget)
 	}

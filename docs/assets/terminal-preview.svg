@@ -122,12 +122,12 @@
 
   <rect x="602" y="109" width="536" height="26" rx="5" fill="#0C4A6E" stroke="#38BDF8" stroke-width="1"/>
   <text x="612" y="126" class="cyan">▸</text>
-  <text x="628" y="126" class="mono" font-weight="700">prod-ob4 / order_db</text>
+  <text x="628" y="126" class="mono" font-weight="700">order_db#prod-ob4</text>
   <text x="802" y="126" class="prompt">MySQL 4.3 · ob_ro</text>
   <rect x="1046" y="113" width="82" height="18" rx="4" fill="#064E3B" stroke="#10B981" stroke-width="1"/>
   <text x="1087" y="126" text-anchor="middle" class="tag-text" fill="#A7F3D0">WEAK READ</text>
 
-  <text x="628" y="153" class="muted">prod-ob3 / order_ora    Oracle 4.2 · OB_READONLY (透明路由 obclient)</text>
+  <text x="628" y="153" class="muted">order_ora#prod-ob3    Oracle 4.2 · OB_READONLY (透明路由 obclient)</text>
 
   <line x1="602" y1="166" x2="1138" y2="166" stroke="#1E293B" stroke-width="1.5"/>
 
@@ -135,10 +135,10 @@
   <text x="618" y="186" class="mono">凭据经匿名 unlink fd (/dev/fd/3) 传入，首包返回后立即覆写清零</text>
 
   <text x="602" y="206" class="red">[PROD]</text>
-  <text x="650" y="206" class="prompt">[prod-ob4/order_db][ob_ro][WEAK]&gt;</text>
+  <text x="650" y="206" class="prompt">[order_db#prod-ob4][ob_ro][WEAK]&gt;</text>
   <text x="892" y="206" class="mono">SELECT ... (保留滚屏便于复制)</text>
 
-  <text x="602" y="226" class="dim">&gt; 等效 CLI: obx conn prod-ob4/order_db -u ob_ro</text>
+  <text x="602" y="226" class="dim">&gt; 等效 CLI: obx conn 'order_db#prod-ob4' -u ob_ro</text>
   <text x="954" y="226" class="cyan">← 交互操作完自动教命令行</text>
 
   <!-- 下半区：按 8 进入用户密码解密 30s 阅后即焚弹窗 -->
@@ -149,8 +149,8 @@
   <text x="620" y="298" class="red">🔒 敏感凭据阅后即焚窗口（不写入终端滚屏历史）</text>
   <line x1="620" y1="308" x2="1120" y2="308" stroke="#7F1D1D" stroke-width="1"/>
 
-  <text x="624" y="332" class="muted">集群/租户 :</text>
-  <text x="712" y="332" class="mono">prod-ob4 / order_db (MySQL)</text>
+  <text x="624" y="332" class="muted">租户#集群 :</text>
+  <text x="712" y="332" class="mono">order_db#prod-ob4 (MySQL)</text>
 
   <text x="624" y="354" class="muted">接入地址  :</text>
   <text x="712" y="354" class="mono">10.0.0.10:2883</text>

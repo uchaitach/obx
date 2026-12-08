@@ -13,6 +13,7 @@ import (
 	"obtool/internal/auth"
 	"obtool/internal/client"
 	"obtool/internal/protocol"
+	"obtool/internal/tenantref"
 	"obtool/internal/tui"
 )
 
@@ -335,7 +336,7 @@ func printReconcileReport(resp *protocol.ReconcileAccountsResp) {
 		w := tabwriter.NewWriter(os.Stdout, 0, 4, 2, ' ', 0)
 		fmt.Fprintln(w, "TENANT\tMODE\tUSERNAME\tOLD_ROLE\tMATCHED_FILTER")
 		for _, p := range resp.PruneItems {
-			fmt.Fprintf(w, "%s/%s\t%s\t%s\t%s\t%s\n", p.ClusterName, p.TenantName, p.CompatMode, p.Username, p.OldRole, p.MatchedPattern)
+			fmt.Fprintf(w, "%s\t%s\t%s\t%s\t%s\n", tenantref.Format(p.ClusterName, p.TenantName), p.CompatMode, p.Username, p.OldRole, p.MatchedPattern)
 		}
 		_ = w.Flush()
 	}
@@ -345,7 +346,7 @@ func printReconcileReport(resp *protocol.ReconcileAccountsResp) {
 		w := tabwriter.NewWriter(os.Stdout, 0, 4, 2, ' ', 0)
 		fmt.Fprintln(w, "TENANT\tUSERNAME\tCRED_STATUS\tOLD_ROLE\tNEW_ROLE\tREASON")
 		for _, c := range resp.RoleChanges {
-			fmt.Fprintf(w, "%s/%s\t%s\t%s\t%s\t%s\t%s\n", c.ClusterName, c.TenantName, c.Username, c.CredentialStatus, c.OldRole, c.NewRole, c.Reason)
+			fmt.Fprintf(w, "%s\t%s\t%s\t%s\t%s\t%s\n", tenantref.Format(c.ClusterName, c.TenantName), c.Username, c.CredentialStatus, c.OldRole, c.NewRole, c.Reason)
 		}
 		_ = w.Flush()
 	}

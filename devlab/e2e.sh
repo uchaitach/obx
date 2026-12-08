@@ -216,7 +216,7 @@ fi
 
 docker exec obx-lab-prod obx --non-interactive cluster set-sys aptv4 \
   --user root --password 'SysRoot#2026' --ro-user view --ro-password 'SysView#2026' >/dev/null
-sys_ver="$(docker exec obx-lab-prod obx --non-interactive exec aptv4/sys -u view -e 'SELECT VERSION()')"
+sys_ver="$(docker exec obx-lab-prod obx --non-interactive exec 'sys#aptv4' -u view -e 'SELECT VERSION()')"
 assert_contains "$sys_ver" "4.2.5.3" "自定义只读 view@sys 执行 SQL 应返回 4.2.5.3"
 pass "3.1 cluster add 注册、错密拒收与 set-sys / exec 验证通过"
 
@@ -239,13 +239,13 @@ docker exec obx-lab-test obx --non-interactive cluster set-sys aptv4 \
 
 # PTY 直连 [SYS] 租户后 \q 退出
 sys_pty="$(docker exec obx-lab-prod obpty --timeout 15s --dump \
-  --step "wait:Connected to aptv4/sys as view" \
+  --step "wait:Connected to sys#aptv4 as view" \
   --step "sendln:SELECT VERSION();" \
   --step "wait:4.2.5.3" \
   --step "sendln:\\q" \
   --step "wait-exit:0" \
-  -- obx conn aptv4/sys -u view)"
-assert_contains "$sys_pty" "Connected to aptv4/sys as view" "管理员应可 PTY 免密直连 sys 租户"
+  -- obx conn 'sys#aptv4' -u view)"
+assert_contains "$sys_pty" "Connected to sys#aptv4 as view" "管理员应可 PTY 免密直连 sys 租户"
 pass "3.2 cluster probe-sys 候选池批量纳管与 PTY 直连 sys 租户通过"
 
 # ==============================================================================
@@ -263,7 +263,7 @@ assert_contains "$prod_ob" "新纳管租户 19 个 | 未匹配管理员(留第2�
 # 验证 t_pay_14 (threshold=4) 的 ro_strict 未锁号：用纯净只读池重扫一次即可立刻纳管成功（不调 reset-locks）
 docker exec obx-lab-prod obuds POST /v1/onboard/pools '{"pool_type":"readonly","passwords":["RoPool#1"]}' >/dev/null
 rescan_14="$(docker exec obx-lab-prod obuds POST /v1/onboard/rescan-tenant '{"cluster_name":"aptv4","tenant_name":"t_pay_14","use_saved_readonly_pool":true}')"
-t14_line="$(docker exec obx-lab-prod obx --non-interactive tenant list | grep 'aptv4/t_pay_14')"
+t14_line="$(docker exec obx-lab-prod obx --non-interactive tenant list | grep 't_pay_14#aptv4')"
 assert_contains "$t14_line" "ro_strict(readonly:managed)" "防锁号截断后 ro_strict 未锁且补探成功"
 pass "4.1 低阈值租户防锁号自动安全截断验证通过 (t_pay_14)"
 
@@ -275,9 +275,9 @@ assert_contains "$test_ob" "新纳管租户 19 个 | 未匹配管理员(留第2�
 
 prod_tenants="$(docker exec obx-lab-prod obx --non-interactive tenant list)"
 assert_not_contains "$prod_tenants" "t_noadm_01" "未匹配管理员租户绝不能污染 tenant list"
-assert_contains "$(printf '%s' "$prod_tenants" | grep 'aptv4/t_pay_01')" "app_rw(biz:unmanaged)" "prod 业务账号即使传参也绝不盲探同名密码"
+assert_contains "$(printf '%s' "$prod_tenants" | grep 't_pay_01#aptv4')" "app_rw(biz:unmanaged)" "prod 业务账号即使传参也绝不盲探同名密码"
 test_tenants="$(docker exec obx-lab-test obx --non-interactive tenant list)"
-assert_contains "$(printf '%s' "$test_tenants" | grep 'aptv4/t_pay_01')" "app_rw(biz:managed)" "test 同名密码业务账号应自动纳管"
+assert_contains "$(printf '%s' "$test_tenants" | grep 't_pay_01#aptv4')" "app_rw(biz:managed)" "test 同名密码业务账号应自动纳管"
 pass "4.2 准入拦截与 prod/test 环境安全分流策略验证通过"
 
 # 多版本/多模式一键纳管: Oracle (aptv4/t_ora_01), OB 2.x (cs_dev), OB 3.x (cs_dev_v3), apv4 (含 t_shared)
@@ -309,10 +309,10 @@ assert_contains "$rescan_out" '"new_accounts":1' "rescan 应发现租户内新�
 assert_contains "$rescan_out" '"newly_managed":1' "rescan 应复用 Vault 只读池自动纳管"
 
 docker exec obx-lab-prod obuds POST /v1/tenants/account-meta '{"cluster_name":"aptv4","tenant_name":"t_pay_01","username":"svc_check","role_type":"monitor"}' >/dev/null
-t_check_role="$(docker exec obx-lab-prod obx --non-interactive tenant list | grep 'aptv4/t_pay_01')"
+t_check_role="$(docker exec obx-lab-prod obx --non-interactive tenant list | grep 't_pay_01#aptv4')"
 assert_contains "$t_check_role" "svc_check(monitor:unmanaged)" "account-meta 角色修正应立即反映在租户台账"
 
-docker exec obx-lab-prod obx --non-interactive onboard add-account aptv4/t_pay_09 \
+docker exec obx-lab-prod obx --non-interactive onboard add-account 't_pay_09#aptv4' \
   --role biz -u biz_core --password 'ProdBizPwd#88' >/dev/null
 biz_exec="$(docker exec obx-lab-prod obx --non-interactive exec aptv4/t_pay_09 -u biz_core -e 'SELECT VERSION()')"
 assert_contains "$biz_exec" "4.2.5.3" "add-account 手工补录业务账号应验证可正常连接执行"
@@ -471,8 +471,8 @@ if amb_conn="$(docker exec obx-lab-prod obx --non-interactive conn t_shared 2>&1
   fail "同名租户 t_shared 在非交互下绝不能模糊直连成功"
 fi
 assert_contains "$amb_conn" "匹配到多个租户" "同名租户应触发防误连提示"
-assert_contains "$amb_conn" "aptv4/t_shared" "应列出候选 aptv4/t_shared"
-assert_contains "$amb_conn" "apv4/t_shared" "应列出候选 apv4/t_shared"
+assert_contains "$amb_conn" "t_shared#aptv4" "应列出候选 t_shared#aptv4"
+assert_contains "$amb_conn" "t_shared#apv4" "应列出候选 t_shared#apv4"
 
 if docker exec obx-lab-prod obx --non-interactive exec t_shared -e 'SELECT 1' >/dev/null 2>&1; then
   fail "非交互 exec t_shared 同名模糊必须报错拒绝"
@@ -504,7 +504,7 @@ pass "6.2 obx exec -f SQL 脚本文件执行验证通过"
 
 # 6.3 真实 PTY 连库期间实时扫描 /proc/*/cmdline 确认无 -p 或明文密码且运行身份为 _obxrunner
 sec_pty="$(docker exec -u obuser obx-lab-prod obpty --timeout 20s --dump \
-  --step "wait:Connected to aptv4/t_pay_01 as ro_app" \
+  --step "wait:Connected to t_pay_01#aptv4 as ro_app" \
   --step "wait:Welcome to OceanBase Lab client" \
   --step "check-proc-has:obclient" \
   --step "check-proc-no-flag:-pRoPool#1" \
@@ -531,14 +531,14 @@ pass "6.3 实时 /proc 零明文参数检查与 _obxrunner 降权防提权验证
 test_unmanaged_pty="$(docker exec -u obtest obx-lab-test obpty --timeout 20s --dump \
   --step "wait:临时密码" \
   --step "sendln:ProdBizPwd#88" \
-  --step "wait:Connected to aptv4/t_pay_09 as biz_core" \
+  --step "wait:Connected to t_pay_09#aptv4 as biz_core" \
   --step "sendln:SELECT 1;" \
   --step "wait:1" \
   --step "sendln:\\q" \
   --step "wait-exit:0" \
   -- obx conn aptv4/t_pay_09 -u biz_core)"
-assert_contains "$test_unmanaged_pty" "Connected to aptv4/t_pay_09 as biz_core" "test 环境 unmanaged 账号临时输入密码应能正常连库"
-t09_test_line="$(docker exec obx-lab-test obx --non-interactive tenant list | grep 'aptv4/t_pay_09')"
+assert_contains "$test_unmanaged_pty" "Connected to t_pay_09#aptv4 as biz_core" "test 环境 unmanaged 账号临时输入密码应能正常连库"
+t09_test_line="$(docker exec obx-lab-test obx --non-interactive tenant list | grep 't_pay_09#aptv4')"
 assert_contains "$t09_test_line" "biz_core(biz:unmanaged)" "临时输入的密码绝不能落盘改变 unmanaged 状态"
 pass "6.4 test 环境未纳管账号临时输密连库且不落盘验证通过"
 
@@ -567,7 +567,7 @@ if docker exec -u view obx-lab-prod obx --non-interactive exec aptv4/t_pay_01 -u
 fi
 # viewer 通过 PTY 连库时，服务端强制注入 transaction_read_only = 1，写 SQL 应被 obsim 只读拦截
 view_pty_ro="$(docker exec -u view obx-lab-prod obpty --timeout 15s --dump \
-  --step "wait:Connected to aptv4/t_pay_01 as ro_app" \
+  --step "wait:Connected to t_pay_01#aptv4 as ro_app" \
   --step "sendln:INSERT INTO t_ro_test VALUES (1);" \
   --step "wait:READ ONLY" \
   --step "sendln:\\q" \
@@ -578,7 +578,7 @@ assert_contains "$view_pty_ro" "[WEAK]>" "prod viewer PTY 连库必须显示 [WE
 
 # admin 使用管理员账号连库默认强读（无 [WEAK]>），使用 readonly 账号默认带 [WEAK]> 与切强读提示，exec 支持 --strong-read
 admin_strong_pty="$(docker exec obx-lab-prod obpty --timeout 15s --dump \
-  --step "wait:Connected to aptv4/t_pay_01 as root" \
+  --step "wait:Connected to t_pay_01#aptv4 as root" \
   --step "sendln:SELECT 1;" \
   --step "wait:1" \
   --step "sendln:\\q" \
@@ -587,7 +587,7 @@ admin_strong_pty="$(docker exec obx-lab-prod obpty --timeout 15s --dump \
 assert_not_contains "$admin_strong_pty" "[WEAK]>" "admin 使用管理账号连库不应显示 [WEAK]>"
 
 admin_ro_pty="$(docker exec obx-lab-prod obpty --timeout 15s --dump \
-  --step "wait:Connected to aptv4/t_pay_01 as ro_app" \
+  --step "wait:Connected to t_pay_01#aptv4 as ro_app" \
   --step "sendln:SELECT 1;" \
   --step "wait:1" \
   --step "sendln:\\q" \
@@ -708,7 +708,7 @@ new_key_hex="$(docker exec obx-lab-prod od -An -tx1 /etc/obx/master.key | tr -d 
 # (1)(2) clusters sys_pwd & sys_ro_pwd
 sys_after_rot="$(docker exec obx-lab-prod obx --non-interactive exec aptv4/sys -u view -e 'SELECT VERSION()')"
 assert_contains "$sys_after_rot" "4.2.5.3" "轮换后 clusters.sys_ro_pwd 仍可用"
-rev_sys_rot="$(docker exec obx-lab-prod obx --non-interactive secret reveal aptv4/sys -u root --plain)"
+rev_sys_rot="$(docker exec obx-lab-prod obx --non-interactive secret reveal 'sys#aptv4' -u root --plain)"
 assert_contains "$rev_sys_rot" "SysRoot#2026" "轮换后 clusters.sys_pwd 仍可解密"
 # (3) ocp_sources sk
 ocp_rot="$(docker exec obx-lab-prod obx --non-interactive ocp sync lab-ocp --all)"
@@ -890,7 +890,7 @@ assert_not_contains "$sec_block" "sync_t_std_42" "安全交付单绝不能包含
 assert_not_contains "$sec_block" "FixedAdm#2026" "安全交付单绝不能泄露管理员预存密码"
 
 assert_contains "$dev_block" "密码请提交安全服务流程申请" "研发交付单应附带安全流程申请密码提示"
-assert_contains "$dev_block" "obx conn aptv4/t_std_42 -u clear_rw" "研发交付单应附带业务用户免密连库命令"
+assert_contains "$dev_block" "obx conn 't_std_42#aptv4' -u clear_rw" "研发交付单应附带业务用户免密连库命令"
 assert_contains "$dev_block" "ro_t_std_42@t_std_42#aptv4" "研发交付单应包含只读用户"
 assert_contains "$dev_block" "FixedRO#2026" "研发交付单应附带只读用户密码"
 clear_pwd="$(printf '%s\n' "$sec_block" | awk '/^clear_rw@t_std_42#aptv4/{print $2}')"
@@ -918,9 +918,9 @@ fail_43_out="$(docker exec obx-lab-prod obx --non-interactive tenant create \
 assert_contains "$fail_43_out" "obx tenant resume" "阶段二失败报错应直接包含续跑命令与任务号"
 
 jobs_list="$(docker exec obx-lab-prod obx --non-interactive tenant jobs)"
-assert_contains "$jobs_list" "apv4/t_ora_ap" "失败任务应记录在 provision_jobs 列表"
+assert_contains "$jobs_list" "t_ora_ap#apv4" "失败任务应记录在 provision_jobs 列表"
 assert_contains "$jobs_list" "failed" "任务状态应为 failed"
-fail_job_id="$(printf '%s\n' "$jobs_list" | awk '!found && /apv4\/t_ora_ap/{print $1; found=1}')"
+fail_job_id="$(printf '%s\n' "$jobs_list" | awk '!found && $2 == "t_ora_ap#apv4"{print $1; found=1}')"
 [ -n "$fail_job_id" ] || fail "未能提取待续跑任务 ID"
 assert_contains "$fail_43_out" "$fail_job_id" "阶段二失败报错应包含真实任务编号 $fail_job_id"
 
@@ -1056,8 +1056,8 @@ pass "9.2 YAML 模板零明文安全校验正反验证通过"
 if docker exec obx-lab-prod obx --non-interactive cluster delete aptv4 --yes >/dev/null 2>&1; then
   fail "存在本地租户时未加 --force 不应允许删除集群"
 fi
-del_t_out="$(docker exec obx-lab-prod obx --non-interactive tenant delete aptv4/t_after_rot --yes)"
-assert_contains "$del_t_out" "已从本地下线租户 aptv4/t_after_rot" "单租户下线应成功"
+del_t_out="$(docker exec obx-lab-prod obx --non-interactive tenant delete 't_after_rot#aptv4' --yes)"
+assert_contains "$del_t_out" "已从本地下线租户 t_after_rot#aptv4" "单租户下线应成功"
 del_man_out="$(docker exec obx-lab-prod obx --non-interactive cluster delete manual_ob --yes)"
 assert_contains "$del_man_out" "已从本地下线集群 manual_ob" "空集群 manual_ob 无需 --force 即可安全下线"
 del_c_out="$(docker exec obx-lab-prod obx --non-interactive cluster delete cs_dev --force --yes)"
@@ -1215,12 +1215,12 @@ assert_contains "$remap_old_err" "V4.3.7" "应明确提示 V4.3.7 版本要求"
 pf_cross="$(docker exec obx-lab-prod obuds POST /v1/transfer/preflight '{"task_type":"load","load":{"cluster_name":"apv4","tenant_name":"t_shared","account_target":"root","database":"test_app","source_type":"dump_dir","input_path":"/tmp/pro_view_dump","content_mode":"ddl_data","format":"csv","table_names":["t_orders"],"remap_tables":{"t_orders":"t_orders_new"}}}')"
 assert_contains "$pf_cross" "跨租户导入告警" "跨租户导入必须触发来源指纹跨租户告警"
 
-if docker exec obx-lab-prod obx --non-interactive load apv4/t_shared -u root -D test_app --mode ddl_data --tables t_orders -f /tmp/pro_view_dump --confirm-target wrong/target >/dev/null 2>&1; then
+if docker exec obx-lab-prod obx --non-interactive load apv4/t_shared -u root -D test_app --mode ddl_data --tables t_orders -f /tmp/pro_view_dump --confirm-target 't_shared#aptv4' >/dev/null 2>&1; then
   fail "confirm-target 不匹配时必须拒绝导入"
 fi
-docker exec obx-lab-prod obx --non-interactive load apv4/t_shared \
+docker exec obx-lab-prod obx --non-interactive load 't_shared#apv4' \
   -u root -D test_app --mode ddl_data --tables t_orders --remap-table t_orders:t_orders_new \
-  -f /tmp/pro_view_dump --confirm-target apv4/t_shared >/dev/null
+  -f /tmp/pro_view_dump --confirm-target 't_shared#apv4' >/dev/null
 load_task_id="$(docker exec obx-lab-prod obx --non-interactive task list | awk '!found && /load-/{print $1; found=1}')"
 load_log="$(docker exec obx-lab-prod obx --non-interactive task logs "$load_task_id")"
 assert_contains "$load_log" "--skip-existing-object" "DDL 导入必须强制附加 --skip-existing-object"
@@ -1230,7 +1230,7 @@ assert_contains "$load_log" "--remap-table t_orders:t_orders_new" "v5.0.0 导入
 docker exec obx-lab-test obx --non-interactive tool register \
   --kind ob-loader-dumper --tag v5.0.0 --dir /opt/ob-loader-dumper-5.0.0 \
   --java-home /opt/jdk8 --ob-range "4.x" --default >/dev/null
-docker exec -u obtest obx-lab-test obx --non-interactive dump aptv4/t_pay_01 \
+docker exec -u obtest obx-lab-test obx --non-interactive dump 't_pay_01#aptv4' \
   -u ro_app -D test_app --engine obdumper --tables t_orders -o /tmp/test_dump_dir >/dev/null
 docker exec -u obtest obx-lab-test obx --non-interactive load aptv4/t_pay_01 \
   -u app_rw -D test_app --mode data --tables t_orders -f /tmp/test_dump_dir --confirm-target aptv4/t_pay_01 >/dev/null
@@ -1384,12 +1384,12 @@ docker exec obx-lab-prod sh -c 'unzip -l /tmp/t_pay_01_diff.xlsx | grep -q "xl/w
 pass "12.1 单租户基线漂移巡检 (OB<4.4 common匹配 / 语义归一 / SQL与Excel导出) 验证通过"
 
 # 12.2 受控对齐修复：生产手打确认拦截 + 静态参数(STATIC_EFFECTIVE)在线禁止 + 动态参数与全局变量修复后自动复查验证
-if docker exec obx-lab-prod obx --non-interactive baseline diff aptv4/t_pay_01 --fix-params undo_retention --confirm-target wrong/target >/dev/null 2>&1; then
+if docker exec obx-lab-prod obx --non-interactive baseline diff aptv4/t_pay_01 --fix-params undo_retention --confirm-target 't_pay_01#apv4' >/dev/null 2>&1; then
   fail "生产环境在线修复 confirm-target 不匹配时必须拒绝执行"
 fi
-fix_out="$(docker exec obx-lab-prod obx --non-interactive baseline diff aptv4/t_pay_01 \
+fix_out="$(docker exec obx-lab-prod obx --non-interactive baseline diff 't_pay_01#aptv4' \
   --fix-params undo_retention,ob_query_timeout,default_progressive_merge_num \
-  --confirm-target aptv4/t_pay_01)"
+  --confirm-target 't_pay_01#aptv4')"
 assert_contains "$fix_out" "成功 2 / 拦截 1 / 失败 0" "应成功修复 2 项动态项并安全拦截 1 项 STATIC_EFFECTIVE 静态项"
 assert_contains "$fix_out" "回滚 SQL 快照" "修复结果应输出完整回滚 SQL 快照"
 assert_contains "$fix_out" "true" "修复后应自动复查验证 Verified=true"
@@ -1406,7 +1406,7 @@ assert_contains "$cl_fix" "成功 1 / 拦截 1 / 失败 0" "集群级修复应�
 # 12.4 批量巡检总览（整集群含集群级 + 多 Sheet Excel 报告）+ 非 admin 403 权限拦截 + 审计留痕
 batch_out="$(docker exec obx-lab-prod obx --non-interactive baseline diff --cluster aptv4 --include-cluster -o /tmp/batch_diff.xlsx)"
 assert_contains "$batch_out" "批量基线巡检总览" "应输出整集群批量巡检总览"
-assert_contains "$batch_out" "aptv4/t_pay_01" "批量总览应包含目标租户"
+assert_contains "$batch_out" "t_pay_01#aptv4" "批量总览应包含目标租户"
 docker exec obx-lab-prod sh -c 'unzip -p /tmp/batch_diff.xlsx xl/worksheets/sheet1.xml | grep -q "t_pay_01"' \
   || fail "批量巡检报告 .xlsx 校验失败"
 
@@ -1414,7 +1414,7 @@ if docker exec -u obuser obx-lab-prod obx --non-interactive baseline diff aptv4/
   fail "operator 角色严禁访问 baseline diff"
 fi
 fix_audit="$(docker exec obx-lab-prod obx --non-interactive audit list --action baseline.fix --limit 10)"
-assert_contains "$fix_audit" "aptv4/t_pay_01" "audit list 应记录租户 baseline.fix 操作"
+assert_contains "$fix_audit" "t_pay_01#aptv4" "audit list 应记录租户 baseline.fix 操作"
 fix_audit_json="$(docker exec obx-lab-prod obuds GET '/v1/audit?action=baseline.fix&limit=10')"
 assert_contains "$fix_audit_json" "undo_retention:900→1800" "baseline.fix 变更前后快照必须写入操作审计 detail_json"
 assert_contains "$fix_audit_json" "syslog_level:INFO→WDIAG" "集群级 baseline.fix 变更前后快照必须写入操作审计 detail_json"
@@ -1484,7 +1484,7 @@ docker exec obx-lab-prod obx --non-interactive exec aptv4/t_pay_02 -u root -e "C
 docker exec obx-lab-prod obx --non-interactive exec aptv4/t_pay_02 -u root -e "GRANT SELECT ON *.* TO 'u_view'@'%'" >/dev/null
 
 docker exec obx-lab-prod obuds POST /v1/onboard/rescan-tenant '{"cluster_name":"aptv4","tenant_name":"t_pay_02"}' >/dev/null
-t02_acc="$(docker exec obx-lab-prod obx --non-interactive tenant list | grep 'aptv4/t_pay_02')"
+t02_acc="$(docker exec obx-lab-prod obx --non-interactive tenant list | grep 't_pay_02#aptv4')"
 assert_not_contains "$t02_acc" "ORAAUDITOR" "内置 system_user 过滤应自动排除 MySQL 租户中的 ORAAUDITOR"
 assert_contains "$t02_acc" "abs(biz:" "单库 ALL PRIVILEGES 的应用账号 abs 必须归为 biz 而非 admin"
 assert_contains "$t02_acc" "dbmon(monitor:" "dbmon 应按默认角色规则归为 monitor"
@@ -1500,7 +1500,7 @@ assert_contains "$rec_dry" "ORAAUDITOR" "reconcile dry-run 预览应列出待清
 assert_contains "$rec_dry" "dbmon" "reconcile dry-run 预览应列出待修正的 dbmon"
 rec_apply="$(docker exec obx-lab-prod obx --non-interactive filter reconcile --cluster aptv4 --tenant t_pay_03 --apply)"
 assert_contains "$rec_apply" "已清理 1 个未纳管系统账号，已修正 1 个账号角色归属" "reconcile --apply 应精准清理 1 项并修正 1 项"
-t03_acc="$(docker exec obx-lab-prod obx --non-interactive tenant list | grep 'aptv4/t_pay_03')"
+t03_acc="$(docker exec obx-lab-prod obx --non-interactive tenant list | grep 't_pay_03#aptv4')"
 assert_not_contains "$t03_acc" "ORAAUDITOR" "清理后 t_pay_03 台账不应再含 ORAAUDITOR"
 assert_contains "$t03_acc" "dbmon(monitor:" "修正后 t_pay_03 中 dbmon 应更新为 monitor"
 assert_contains "$t03_acc" "root(admin:managed)" "reconcile 绝不能破坏已纳管的 root 管理员"
@@ -1588,7 +1588,7 @@ curl -sf -X POST http://127.0.0.1:18080/_sim/add-tenant \
   -d '{"cluster_name":"aptv4","tenant_name":"zz_reconcile","compat_mode":"mysql","admin_password":"AdmPool#1"}' >/dev/null
 rc_onboard="$(docker exec obx-lab-prod obuds POST /v1/onboard/cluster '{"cluster_name":"aptv4","tenant_names":["zz_reconcile"],"admin_passwords":["AdmPool#1"]}')"
 assert_contains "$rc_onboard" '"onboarded_tenants":1' "OCP 末页租户应能正常纳管"
-rc_old_id="$(docker exec obx-lab-prod obx --non-interactive tenant list | awk '$1 == "aptv4/zz_reconcile" && !seen {print $(NF-2); seen=1}')"
+rc_old_id="$(docker exec obx-lab-prod obx --non-interactive tenant list | awk '$1 == "zz_reconcile#aptv4" && !seen {print $(NF-2); seen=1}')"
 [[ "$rc_old_id" =~ ^[0-9]+$ ]] || fail "未找到新纳管租户的本地编号"
 change_sim_tenant '{"cluster_name":"aptv4","tenant_name":"zz_reconcile","new_name":"zz_reconcile_renamed","status":"MODIFYING"}'
 if rc_exec="$(docker exec obx-lab-prod obx --non-interactive exec aptv4/zz_reconcile -u root -e 'SELECT 1' 2>&1)"; then
@@ -1638,7 +1638,7 @@ docker exec obx-lab-prod obpty --timeout 30s \
   --step 'wait:轻量运维工作台' --step 'sendln:0' --step 'wait-exit:0' \
   -- obx --ui shell
 rc_missing="$(docker exec obx-lab-prod obx --non-interactive tenant list --status missing)"
-assert_contains "$rc_missing" 'aptv4/zz_reconcile_renamed' "回收站租户应保留失效台账"
+assert_contains "$rc_missing" 'zz_reconcile_renamed#aptv4' "回收站租户应保留失效台账"
 assert_contains "$rc_missing" 'recyclebin' "失效原因应标记为回收站"
 docker exec obx-lab-prod obpty --timeout 15s \
   --step 'wait:资产台账与对账' --step 'sleep:100ms' --step 'send:7' \
@@ -1655,7 +1655,7 @@ docker exec obx-lab-prod obpty --timeout 15s \
   --step 'wait:轻量运维工作台' --step 'sendln:0' --step 'wait-exit:0' \
   -- obx --ui shell
 rc_default="$(docker exec obx-lab-prod obx --non-interactive tenant list)"
-assert_not_contains "$rc_default" 'aptv4/zz_reconcile_renamed' "默认台账应隐藏失效租户"
+assert_not_contains "$rc_default" 'zz_reconcile_renamed#aptv4' "默认台账应隐藏失效租户"
 for role in obuser view; do
   if docker exec -u "$role" obx-lab-prod obx --non-interactive tenant list --status missing >/dev/null 2>&1; then
     fail "非管理员读取失效台账应被拦截"

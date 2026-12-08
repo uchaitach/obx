@@ -13,6 +13,29 @@ import (
 	"obtool/internal/store"
 )
 
+func TestLoadRequiresExactTargetConfirmation(t *testing.T) {
+	cfg, _ := config.DefaultConfig(config.EnvProd)
+	m := NewManager(cfg, nil)
+	sc := StartContext{
+		Role:    auth.RoleAdmin,
+		Cluster: &store.ClusterRecord{ClusterName: "prod"},
+		Tenant:  &store.TenantRecord{TenantName: "pay"},
+	}
+	for input, want := range map[string]string{
+		"pay#prod": "路径无效",
+		"prod/pay": "路径无效",
+		"pay#test": "导入二次确认不匹配",
+		"test/pay": "导入二次确认不匹配",
+		"":         "导入二次确认不匹配",
+	} {
+		// Use an invalid path to stop after the confirmation check.
+		_, err := m.StartLoad(sc, protocol.TransferLoadReq{ConfirmTarget: input, InputPath: "/"})
+		if err == nil || !strings.Contains(err.Error(), want) {
+			t.Errorf("StartLoad confirm %q: got %v, want %q", input, err, want)
+		}
+	}
+}
+
 func TestCompilerVersionAdaptationAndQuotas(t *testing.T) {
 	cfg, _ := config.DefaultConfig(config.EnvProd)
 

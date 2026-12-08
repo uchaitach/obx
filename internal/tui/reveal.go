@@ -9,6 +9,7 @@ import (
 	"github.com/charmbracelet/lipgloss"
 
 	"obtool/internal/protocol"
+	"obtool/internal/tenantref"
 )
 
 type tickMsg time.Time
@@ -78,13 +79,13 @@ func (m RevealModel) View() string {
 	}
 	body := fmt.Sprintf(
 		"%s\n\n"+
-			"  集群/租户 : %s / %s (%s)\n"+
+			"  租户#集群 : %s (%s)\n"+
 			"  账号名称  : %s [%s]\n"+
 			"  明文密码  : %s\n"+
 			"%s\n"+
 			"  ⏳ 将在 %d 秒后自动清屏销毁 · 按 [m] 切换掩码 · 按任意其他键立即关闭",
 		title,
-		m.resp.ClusterName, m.resp.TenantName, m.resp.CompatMode,
+		tenantref.Format(m.resp.ClusterName, m.resp.TenantName), m.resp.CompatMode,
 		m.resp.Username, m.resp.RoleType,
 		lipgloss.NewStyle().Bold(true).Foreground(lipgloss.Color("226")).Render(pwdDisplay),
 		connection,

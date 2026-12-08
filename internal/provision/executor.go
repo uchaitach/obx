@@ -14,6 +14,7 @@ import (
 	"obtool/internal/ocp"
 	"obtool/internal/protocol"
 	"obtool/internal/store"
+	"obtool/internal/tenantref"
 	"obtool/internal/vault"
 )
 
@@ -128,7 +129,7 @@ func Execute(ctx context.Context, in ExecuteInput) (*protocol.ProvisionExecResp,
 		return nil, err
 	}
 	if existing != nil {
-		return nil, fmt.Errorf("租户 %s/%s 已登记，请先通过 obx tenant reconcile 核对台账", in.Cluster.ClusterName, plan.TenantName)
+		return nil, fmt.Errorf("租户 %s 已登记，请先通过 obx tenant reconcile 核对台账", tenantref.Format(in.Cluster.ClusterName, plan.TenantName))
 	}
 
 	// Pre-resolve all passwords BEFORE calling OCP so missing vault_preset fails fast without creating a tenant!
@@ -297,13 +298,13 @@ func Resume(ctx context.Context, st *store.Store, v *vault.Vault, opener SQLOpen
 	}
 	tenant, _, err := st.GetTenantByKey(rec.ClusterName, rec.TenantName)
 	if err != nil || tenant == nil {
-		return nil, fmt.Errorf("本地租户 %s/%s 记录缺失，无法安全续跑", rec.ClusterName, rec.TenantName)
+		return nil, fmt.Errorf("本地租户 %s 记录缺失，无法安全续跑", tenantref.Format(rec.ClusterName, rec.TenantName))
 	}
 
 	adminAcc := findPlannedAdmin(&plan)
 	accRec, err := st.GetAccount(tenant.ID, adminAcc.Username)
 	if err != nil || accRec == nil || len(accRec.PwdCiphertext) == 0 {
-		return nil, fmt.Errorf("租户 %s/%s 管理员凭证未入库，无法续跑", rec.ClusterName, rec.TenantName)
+		return nil, fmt.Errorf("租户 %s 管理员凭证未入库，无法续跑", tenantref.Format(rec.ClusterName, rec.TenantName))
 	}
 	adminPT, err := v.Decrypt(accRec.PwdCiphertext, accRec.PwdNonce, vault.AccountAAD(rec.ClusterName, rec.TenantName, adminAcc.Username))
 	if err != nil {

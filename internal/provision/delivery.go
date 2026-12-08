@@ -8,6 +8,7 @@ import (
 	"obtool/internal/ob"
 	"obtool/internal/protocol"
 	"obtool/internal/store"
+	"obtool/internal/tenantref"
 	"obtool/internal/vault"
 )
 
@@ -23,7 +24,7 @@ func RenderHandoff(st *store.Store, v *vault.Vault, rec *store.ProvisionJobRecor
 
 	tenant, cluster, err := st.GetTenantByKey(rec.ClusterName, rec.TenantName)
 	if err != nil || tenant == nil || cluster == nil {
-		return nil, fmt.Errorf("租户 %s/%s 未在本地台账找到", rec.ClusterName, rec.TenantName)
+		return nil, fmt.Errorf("租户 %s 未在本地台账找到", tenantref.Format(rec.ClusterName, rec.TenantName))
 	}
 	accounts, err := st.ListAccountsByTenant(tenant.ID)
 	if err != nil {
@@ -60,7 +61,7 @@ func RenderHandoff(st *store.Store, v *vault.Vault, rec *store.ProvisionJobRecor
 			}
 			secLines = append(secLines, fmt.Sprintf("%-28s %s", threePart, pwd))
 			// Dev handoff NEVER includes business user password
-			devBizLines = append(devBizLines, fmt.Sprintf("  %-28s | 免密连库: obx conn %s/%s -u %s", threePart, rec.ClusterName, rec.TenantName, acc.Username))
+			devBizLines = append(devBizLines, fmt.Sprintf("  %-28s | 免密连库: obx conn %s -u %s", threePart, tenantref.ShellArg(rec.ClusterName, rec.TenantName), acc.Username))
 
 		case "readonly":
 			if includeROPass && acc.CredentialStatus == "managed" && len(acc.PwdCiphertext) > 0 {
@@ -68,17 +69,17 @@ func RenderHandoff(st *store.Store, v *vault.Vault, rec *store.ProvisionJobRecor
 				if derr == nil {
 					roPwd := string(pt)
 					vault.ZeroBytes(pt)
-					devROLines = append(devROLines, fmt.Sprintf("  %-28s | 密码: %s | 免密连库: obx conn %s/%s -u %s", threePart, roPwd, rec.ClusterName, rec.TenantName, acc.Username))
+					devROLines = append(devROLines, fmt.Sprintf("  %-28s | 密码: %s | 免密连库: obx conn %s -u %s", threePart, roPwd, tenantref.ShellArg(rec.ClusterName, rec.TenantName), acc.Username))
 					continue
 				}
 			}
-			devROLines = append(devROLines, fmt.Sprintf("  %-28s | 免密连库: obx conn %s/%s -u %s", threePart, rec.ClusterName, rec.TenantName, acc.Username))
+			devROLines = append(devROLines, fmt.Sprintf("  %-28s | 免密连库: obx conn %s -u %s", threePart, tenantref.ShellArg(rec.ClusterName, rec.TenantName), acc.Username))
 		}
 	}
 
 	var devLines []string
 	devLines = append(devLines, "================ 【交付信息 · 给研发人员】 ================")
-	devLines = append(devLines, fmt.Sprintf("集群/租户: %s / %s (%s)", rec.ClusterName, rec.TenantName, rec.CompatMode))
+	devLines = append(devLines, fmt.Sprintf("租户#集群: %s (%s)", tenantref.Format(rec.ClusterName, rec.TenantName), rec.CompatMode))
 	devLines = append(devLines, fmt.Sprintf("接入地址 : %s:%d", cluster.OBProxyHost, cluster.OBProxyPort))
 	if rec.CompatMode == "mysql" && len(plan.BizDatabases) > 0 {
 		devLines = append(devLines, fmt.Sprintf("业务库   : %s", strings.Join(plan.BizDatabases, ", ")))
