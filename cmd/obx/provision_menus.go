@@ -2210,16 +2210,20 @@ func printProvisionExecSummary(ctx context.Context, cli *client.Client, resp *pr
 	catOK := make(map[string]int)
 	catNames := make(map[string][]string)
 	var failedSteps []protocol.ProvisionStepStatus
+	var warningSteps []protocol.ProvisionStepStatus
 
 	for _, st := range job.Steps {
 		if st.Category == "ocp" {
 			continue
 		}
 		catTotal[st.Category]++
-		if st.Status == "success" || st.Status == "skipped" {
+		switch st.Status {
+		case "success", "skipped":
 			catOK[st.Category]++
 			catNames[st.Category] = append(catNames[st.Category], st.Target)
-		} else if st.Status == "failed" {
+		case "warning":
+			warningSteps = append(warningSteps, st)
+		case "failed":
 			failedSteps = append(failedSteps, st)
 		}
 	}
@@ -2241,14 +2245,26 @@ func printProvisionExecSummary(ctx context.Context, cli *client.Client, resp *pr
 		if plan != nil && plan.BaselineName != "" {
 			bName = " [" + plan.BaselineName + "]"
 		}
-		fmt.Printf("  ✓ 基线参数下发 (%d/%d) · 全局变量下发 (%d/%d)%s\n",
-			catOK["tenant_param"], catTotal["tenant_param"], catOK["global_var"], catTotal["global_var"], bName)
+		if catOK["tenant_param"] == catTotal["tenant_param"] && catOK["global_var"] == catTotal["global_var"] {
+			fmt.Printf("  ✓ 基线参数下发 (%d/%d) · 全局变量下发 (%d/%d)%s\n",
+				catOK["tenant_param"], catTotal["tenant_param"], catOK["global_var"], catTotal["global_var"], bName)
+		} else {
+			fmt.Printf("  ⚠ 基线参数下发 (%d/%d) · 全局变量下发 (%d/%d)%s（存在未生效项，不影响租户交付）\n",
+				catOK["tenant_param"], catTotal["tenant_param"], catOK["global_var"], catTotal["global_var"], bName)
+		}
 	}
 
 	if verbose && plan != nil && len(plan.DryRunSQLPreview) > 0 {
 		fmt.Println("\n[Verbose 脱敏执行语句清单]")
 		for _, sqlLine := range plan.DryRunSQLPreview {
 			fmt.Println("  " + sqlLine)
+		}
+	}
+
+	if len(warningSteps) > 0 {
+		fmt.Println("\n[!] 以下基线参数/全局变量未生效（不影响租户交付，后续可通过 obx baseline diff / fix 巡检修复）:")
+		for _, ws := range warningSteps {
+			fmt.Printf("  ⚠ [%s] %s: %s\n", ws.Category, ws.Target, ws.Detail)
 		}
 	}
 
@@ -2276,7 +2292,7 @@ func printProvisionExecSummary(ctx context.Context, cli *client.Client, resp *pr
 			fmt.Println(resp.Handoff.DevText)
 		}
 	}
-	fmt.Printf("\n任务编号: %s | 状态: %s\n", job.ID, job.Stage)
+	fmt.Printf("\n任务编号: %s | 状态: %s\n", job.ID, job.DisplayStage())
 }
 
 type batchExecResult struct {
@@ -2501,6 +2517,8 @@ func executeBatchProvision(ctx context.Context, cli *client.Client, reqs []proto
 		if err != nil {
 			failedCount++
 			fmt.Fprintf(os.Stderr, "\n  ✗ [%d/%d] %s 部署失败: %v\n", i+1, total, tenantref.Format(req.ClusterName, req.TenantName), err)
+		} else if warnCount := len(resp.Job.WarningSteps()); warnCount > 0 {
+			fmt.Fprintf(os.Stderr, "  ⚠ [%d/%d] %s 部署完成，但有 %d 项基线参数/变量未生效 (Job=%s)\n", i+1, total, tenantref.Format(req.ClusterName, req.TenantName), warnCount, resp.Job.ID)
 		} else {
 			fmt.Fprintf(os.Stderr, "  ✓ [%d/%d] %s 部署完成 (Job=%s)\n", i+1, total, tenantref.Format(req.ClusterName, req.TenantName), resp.Job.ID)
 		}
@@ -2523,7 +2541,7 @@ func printBatchExecSummaryAndHandoffs(ctx context.Context, cli *client.Client, r
 	fmt.Printf("\n==================== 批量部署结果汇总 (共 %d 个) ====================\n", len(results))
 	w := tabwriter.NewWriter(os.Stdout, 0, 2, 2, ' ', 0)
 	fmt.Fprintln(w, "  TENANT\tPRIMARY_ZONE\tSTATUS\tJOB_ID\tNOTE")
-	var secBlocks, devBlocks []string
+	var secBlocks, devBlocks, warnLines []string
 	for _, r := range results {
 		status := "✓ completed"
 		jobID := "-"
@@ -2533,6 +2551,14 @@ func printBatchExecSummaryAndHandoffs(ctx context.Context, cli *client.Client, r
 			note = r.Err.Error()
 		} else if r.Resp != nil {
 			jobID = r.Resp.Job.ID
+			warnSteps := r.Resp.Job.WarningSteps()
+			if len(warnSteps) > 0 {
+				status = fmt.Sprintf("⚠ completed (%d告警)", len(warnSteps))
+				targetRef := tenantref.Format(r.Resp.Job.ClusterName, r.Resp.Job.TenantName)
+				for _, ws := range warnSteps {
+					warnLines = append(warnLines, fmt.Sprintf("  ⚠ %s [%s] %s: %s", targetRef, ws.Category, ws.Target, ws.Detail))
+				}
+			}
 			note = fmt.Sprintf("OCP:%s Init:%s", firstNonEmptyStr(r.Resp.OCPDuration, "-"), firstNonEmptyStr(r.Resp.InitDuration, "-"))
 			if verbose && r.Resp.Job.Plan != nil && len(r.Resp.Job.Plan.DryRunSQLPreview) > 0 {
 				fmt.Printf("\n[Verbose 脱敏执行语句: %s]\n", r.TenantName)
@@ -2555,6 +2581,13 @@ func printBatchExecSummaryAndHandoffs(ctx context.Context, cli *client.Client, r
 	}
 	_ = w.Flush()
 	fmt.Println("======================================================================")
+
+	if len(warnLines) > 0 {
+		fmt.Println("\n[!] 以下租户存在未生效的基线参数/全局变量（不影响租户交付，后续可通过 obx baseline diff / fix 巡检修复）:")
+		for _, line := range warnLines {
+			fmt.Println(line)
+		}
+	}
 
 	if len(secBlocks) > 0 {
 		fmt.Println("\n==================== 【批量汇总 · 给安全部门】 ====================")
@@ -2644,6 +2677,7 @@ func runProvisionJobsHistoryMenu(ctx context.Context, cli *client.Client, prof *
 				spec = firstNonEmptyStr(j.Plan.UnitSpecName, "-")
 				baseline = firstNonEmptyStr(j.Plan.BaselineName, "-")
 			}
+			stageLabel := j.DisplayStage()
 			opts = append(opts, tui.Option{
 				ID: j.ID,
 				Columns: []string{
@@ -2653,10 +2687,10 @@ func runProvisionJobsHistoryMenu(ctx context.Context, cli *client.Client, prof *
 					j.CompatMode + "/" + firstNonEmptyStr(strings.ToUpper(j.WorkloadType), "-"),
 					spec,
 					baseline,
-					j.Stage,
+					stageLabel,
 					formatLocalTime(j.CreatedAt, "01-02 15:04"),
 				},
-				SearchText: strings.Join([]string{j.ID, tenantref.Legacy(j.ClusterName, j.TenantName), j.SystemAlias, spec, baseline, j.Stage}, " "),
+				SearchText: strings.Join([]string{j.ID, tenantref.Legacy(j.ClusterName, j.TenantName), j.SystemAlias, spec, baseline, j.Stage, stageLabel}, " "),
 			})
 			byID[j.ID] = j
 		}
@@ -2687,7 +2721,17 @@ func runProvisionJobDetailMenu(ctx context.Context, cli *client.Client, prof *pr
 		}
 	}
 
+	warnSteps := selectedJob.WarningSteps()
+	failSteps := selectedJob.FailedSteps()
+
 	var actOpts []tui.Option
+	if len(warnSteps) > 0 || len(failSteps) > 0 || strings.TrimSpace(selectedJob.ErrorMessage) != "" {
+		actOpts = append(actOpts, tui.Option{
+			ID:     "steps",
+			Label:  "查看步骤与告警/失败明细",
+			Detail: fmt.Sprintf("共 %d 步（告警 %d · 失败 %d）", len(selectedJob.Steps), len(warnSteps), len(failSteps)),
+		})
+	}
 	if ocpDone {
 		actOpts = append(actOpts, tui.Option{
 			ID:     "handoff",
@@ -2717,7 +2761,7 @@ func runProvisionJobDetailMenu(ctx context.Context, cli *client.Client, prof *pr
 		})
 	}
 	if len(actOpts) == 0 {
-		msg := fmt.Sprintf("任务 %s 当前状态: %s", selectedJob.ID, selectedJob.Stage)
+		msg := fmt.Sprintf("任务 %s 当前状态: %s", selectedJob.ID, selectedJob.DisplayStage())
 		if selectedJob.ResumeBlockReason != "" {
 			msg += "（" + selectedJob.ResumeBlockReason + "）"
 		}
@@ -2726,7 +2770,7 @@ func runProvisionJobDetailMenu(ctx context.Context, cli *client.Client, prof *pr
 		return nil
 	}
 
-	sub := fmt.Sprintf("状态: %s | OCP任务: #%d", selectedJob.Stage, selectedJob.OCPTaskID)
+	sub := fmt.Sprintf("状态: %s | OCP任务: #%d", selectedJob.DisplayStage(), selectedJob.OCPTaskID)
 	if selectedJob.ResumeBlockReason != "" {
 		sub += " | " + selectedJob.ResumeBlockReason
 	}
@@ -2735,6 +2779,9 @@ func runProvisionJobDetailMenu(ctx context.Context, cli *client.Client, prof *pr
 		return err
 	}
 	switch act.ID {
+	case "steps":
+		printProvisionJobStepDetails(selectedJob)
+		pauseBeforeMenu()
 	case "clone":
 		return runProvisionWizardWithClone(ctx, cli, prof, selectedJob.Plan)
 	case "handoff":
@@ -2782,6 +2829,53 @@ func runProvisionJobDetailMenu(ctx context.Context, cli *client.Client, prof *pr
 		pauseBeforeMenu()
 	}
 	return nil
+}
+
+func printProvisionJobStepDetails(job protocol.ProvisionJobInfo) {
+	okCount, warnCount, failCount, pendingCount := 0, 0, 0, 0
+	var warnSteps, failSteps, pendingSteps []protocol.ProvisionStepStatus
+	for _, st := range job.Steps {
+		switch st.Status {
+		case "success", "skipped":
+			okCount++
+		case "warning":
+			warnCount++
+			warnSteps = append(warnSteps, st)
+		case "failed":
+			failCount++
+			failSteps = append(failSteps, st)
+		default:
+			pendingCount++
+			pendingSteps = append(pendingSteps, st)
+		}
+	}
+
+	fmt.Printf("\n================ 部署步骤明细 (%s) ================\n", job.ID)
+	fmt.Printf("目标租户: %s (%s) | 状态: %s | 步骤统计: 成功 %d · 告警 %d · 失败 %d · 未执行 %d\n",
+		tenantref.Format(job.ClusterName, job.TenantName), job.CompatMode, job.DisplayStage(), okCount, warnCount, failCount, pendingCount)
+	if strings.TrimSpace(job.ErrorMessage) != "" {
+		fmt.Printf("摘要信息: %s\n", job.ErrorMessage)
+	}
+	if len(failSteps) > 0 {
+		fmt.Println("\n[失败步骤]")
+		for _, fs := range failSteps {
+			fmt.Printf("  ✗ [%s] %s: %s\n", fs.Category, fs.Target, fs.Detail)
+		}
+	}
+	if len(warnSteps) > 0 {
+		fmt.Println("\n[基线告警项（未生效，不影响租户交付）]")
+		for _, ws := range warnSteps {
+			fmt.Printf("  ⚠ [%s] %s: %s\n", ws.Category, ws.Target, ws.Detail)
+		}
+		fmt.Println("  提示: 后续可通过「基线管理与巡检」或 obx baseline diff / fix 复查修复。")
+	}
+	if len(pendingSteps) > 0 {
+		fmt.Println("\n[未执行步骤]")
+		for _, ps := range pendingSteps {
+			fmt.Printf("  - [%s] %s\n", ps.Category, ps.Target)
+		}
+	}
+	fmt.Println("=========================================================")
 }
 
 // --- Database-backed Role Template Manager ---

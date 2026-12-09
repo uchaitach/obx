@@ -508,7 +508,7 @@ func runInitSteps(
 		_ = saveJobState(st, jobID, ocpTaskID, "initializing", steps, "")
 	}
 
-	// 4. Apply Tenant Parameters
+	// 4. Apply Tenant Parameters (non-blocking: failures are recorded as warnings)
 	for _, p := range plan.TenantParams {
 		key := "param:" + p.ParamName
 		if isStepDone(steps, key) {
@@ -516,13 +516,13 @@ func runInitSteps(
 		}
 		q := strings.TrimSuffix(buildParamFixSQL(plan.CompatMode, "tenant_param", p.ParamName, p.ParamValue), ";")
 		if _, err := conn.ExecContext(ctx, q); err != nil {
-			recordFail(key, err)
+			markStep(steps, key, "warning", err.Error())
 			continue
 		}
 		markStep(steps, key, "success", p.ParamValue)
 	}
 
-	// 5. Apply Global Variables
+	// 5. Apply Global Variables (non-blocking: failures are recorded as warnings)
 	for _, gv := range plan.GlobalVars {
 		key := "var:" + gv.ParamName
 		if isStepDone(steps, key) {
@@ -530,7 +530,7 @@ func runInitSteps(
 		}
 		q := strings.TrimSuffix(buildParamFixSQL(plan.CompatMode, "global_var", gv.ParamName, gv.ParamValue), ";")
 		if _, err := conn.ExecContext(ctx, q); err != nil {
-			recordFail(key, err)
+			markStep(steps, key, "warning", err.Error())
 			continue
 		}
 		markStep(steps, key, "success", gv.ParamValue)
@@ -541,8 +541,22 @@ func runInitSteps(
 		return fmt.Errorf("租户内初始化存在失败项（已创建对象与管理员密码均已安全落库，可执行 obx tenant resume %s 断点续跑）: %w", jobID, firstErr)
 	}
 
-	_ = saveJobState(st, jobID, ocpTaskID, "completed", steps, "")
+	warnSummary := formatStepWarningSummary(steps)
+	_ = saveJobState(st, jobID, ocpTaskID, "completed", steps, warnSummary)
 	return nil
+}
+
+func formatStepWarningSummary(steps []protocol.ProvisionStepStatus) string {
+	warnCount := 0
+	for _, s := range steps {
+		if s.Status == "warning" {
+			warnCount++
+		}
+	}
+	if warnCount == 0 {
+		return ""
+	}
+	return fmt.Sprintf("基线参数/全局变量存在 %d 项未生效（不影响租户交付，请通过 obx baseline diff/fix 巡检修复）", warnCount)
 }
 
 func persistTenantAndAdmin(st *store.Store, v *vault.Vault, cluster store.ClusterRecord, plan *protocol.ProvisionPlanResp, adminUser, adminPwd string, identity ocp.TenantItem) (int64, error) {

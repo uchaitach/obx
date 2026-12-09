@@ -1,6 +1,7 @@
 package protocol
 
 import (
+	"fmt"
 	"time"
 
 	"obtool/internal/auth"
@@ -770,9 +771,41 @@ type ProvisionStepStatus struct {
 	StepKey   string `json:"step_key"`
 	Category  string `json:"category"` // ocp | route | database | biz_user | ops_user | tenant_param | global_var
 	Target    string `json:"target"`
-	Status    string `json:"status"` // pending | success | skipped | failed
+	Status    string `json:"status"` // pending | success | skipped | warning | failed
 	Detail    string `json:"detail,omitempty"`
 	SQLMasked string `json:"sql_masked,omitempty"`
+}
+
+// WarningSteps returns non-blocking warning steps (e.g., tenant_param / global_var failures).
+func (j ProvisionJobInfo) WarningSteps() []ProvisionStepStatus {
+	var out []ProvisionStepStatus
+	for _, st := range j.Steps {
+		if st.Status == "warning" {
+			out = append(out, st)
+		}
+	}
+	return out
+}
+
+// FailedSteps returns blocking failed steps.
+func (j ProvisionJobInfo) FailedSteps() []ProvisionStepStatus {
+	var out []ProvisionStepStatus
+	for _, st := range j.Steps {
+		if st.Status == "failed" {
+			out = append(out, st)
+		}
+	}
+	return out
+}
+
+// DisplayStage returns a concise stage label that surfaces warning counts on completed jobs.
+func (j ProvisionJobInfo) DisplayStage() string {
+	if j.Stage == "completed" {
+		if n := len(j.WarningSteps()); n > 0 {
+			return fmt.Sprintf("completed (⚠%d)", n)
+		}
+	}
+	return j.Stage
 }
 
 type ProvisionJobInfo struct {

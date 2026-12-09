@@ -35,6 +35,7 @@ type fakeSQLConn struct {
 	execed         []string
 	failOnSub      string
 	failOnceHit    bool
+	alwaysFailSubs []string
 	existingTables [][2]string // [schema, table]
 	existingUsers  []string
 	queryErr       error
@@ -42,9 +43,14 @@ type fakeSQLConn struct {
 
 func (c *fakeSQLConn) ExecContext(_ context.Context, query string, _ ...any) (sql.Result, error) {
 	c.execed = append(c.execed, query)
+	for _, sub := range c.alwaysFailSubs {
+		if sub != "" && strings.Contains(query, sub) {
+			return nil, errors.New("injected persistent error: " + sub)
+		}
+	}
 	if c.failOnSub != "" && !c.failOnceHit && strings.Contains(query, c.failOnSub) {
 		c.failOnceHit = true
-		return nil, errors.New("injected transient parameter error")
+		return nil, errors.New("injected transient core error")
 	}
 	return nil, nil
 }
@@ -185,7 +191,7 @@ func TestExecuteFailResumeAndDualHandoff(t *testing.T) {
 
 	// Fail fast before calling OCP if requested vault_preset does not exist
 	fOCP := &fakeOCP{}
-	fConn := &fakeSQLConn{failOnSub: "undo_retention"}
+	fConn := &fakeSQLConn{failOnSub: "CREATE USER IF NOT EXISTS 'sync_"}
 	_, err = Execute(context.Background(), ExecuteInput{
 		Store: st, Vault: v, OCPClient: fOCP, SQLOpener: &fakeSQLOpener{conn: fConn},
 		Cluster: *cl, Zones: []string{"zone1", "zone2", "zone3"},
@@ -200,7 +206,7 @@ func TestExecuteFailResumeAndDualHandoff(t *testing.T) {
 		t.Fatalf("expected fail-fast before OCP call on missing preset, err=%v ocpCalls=%d", err, fOCP.calls)
 	}
 
-	// Full Execute with injected transient error on tenant_param undo_retention
+	// Full Execute with injected transient error on ops account creation (blocking core step)
 	req := protocol.ProvisionReq{
 		ClusterName:      "apv4",
 		TenantName:       "t_pay",
@@ -734,6 +740,126 @@ func TestSameAsUsernameLowercaseAndBatchHelpers(t *testing.T) {
 	}
 	if resp.Handoff == nil || !strings.Contains(resp.Handoff.SecurityText, "ifrs_dev") {
 		t.Fatalf("expected handoff to contain lowercase password ifrs_dev, got %+v", resp.Handoff)
+	}
+}
+
+func TestExecuteBaselineFailuresNonBlockingAndMixedResume(t *testing.T) {
+	dir := t.TempDir()
+	st, err := store.Open(filepath.Join(dir, "obx.db"))
+	if err != nil {
+		t.Fatalf("open store: %v", err)
+	}
+	defer st.Close()
+
+	key, err := vault.GenerateMasterKey(filepath.Join(dir, "master.key"))
+	if err != nil {
+		t.Fatalf("gen key: %v", err)
+	}
+	v, err := vault.New(key)
+	if err != nil {
+		t.Fatalf("new vault: %v", err)
+	}
+	defer v.Close()
+
+	if _, err := st.UpsertCluster(store.ClusterRecord{
+		ClusterName: "apv4", SourceType: "ocp", OCPClusterID: 102, OBVersion: "4.3.5.3",
+		OBProxyHost: "170.130.99.171", OBProxyPort: 2883, SysUser: "root",
+	}); err != nil {
+		t.Fatalf("upsert cluster: %v", err)
+	}
+	cl, _ := st.GetClusterByName("apv4")
+
+	// 场景 A：仅租户参数与全局变量设置失败 -> 不阻塞部署，completed + 告警明细 + 正常输出双交付单
+	warnConn := &fakeSQLConn{alwaysFailSubs: []string{"undo_retention", "ob_query_timeout"}}
+	reqA := protocol.ProvisionReq{
+		ClusterName:      "apv4",
+		TenantName:       "t_warn_only",
+		SystemAlias:      "告警测试系统",
+		CompatMode:       "mysql",
+		UnitSpecName:     "4C16G",
+		PrimaryZone:      "zone1;zone2",
+		BizDatabases:     []string{"db_warn"},
+		AdminPwdStrategy: "random",
+		BizUsers: []protocol.ProvisionBizUserSpec{
+			{Username: "warn_rw", Databases: []string{"db_warn"}, PasswordStrategy: "random"},
+		},
+	}
+	respA, err := Execute(context.Background(), ExecuteInput{
+		Store: st, Vault: v, OCPClient: &fakeOCP{}, SQLOpener: &fakeSQLOpener{conn: warnConn},
+		Cluster: *cl, Zones: []string{"zone1", "zone2"},
+		Request: reqA, OSUser: "root", Env: "prod",
+		PollInterval: time.Millisecond, RouteWaitStep: time.Millisecond,
+	})
+	if err != nil {
+		t.Fatalf("expected non-blocking completion when only baseline params/vars fail, got err=%v", err)
+	}
+	if respA == nil || respA.Job.Stage != "completed" || respA.Job.CanResume {
+		t.Fatalf("expected completed non-resumable job, got %+v", respA)
+	}
+	if respA.Job.DisplayStage() != "completed (⚠2)" {
+		t.Fatalf("expected display stage 'completed (⚠2)', got %q", respA.Job.DisplayStage())
+	}
+	warnSteps := respA.Job.WarningSteps()
+	if len(warnSteps) != 2 || len(respA.Job.FailedSteps()) != 0 {
+		t.Fatalf("expected 2 warning steps and 0 failed steps, got warn=%+v fail=%+v", warnSteps, respA.Job.FailedSteps())
+	}
+	if !strings.Contains(respA.Job.ErrorMessage, "2 项未生效") {
+		t.Fatalf("expected warning summary in ErrorMessage, got %q", respA.Job.ErrorMessage)
+	}
+	if respA.Handoff == nil || !strings.Contains(respA.Handoff.SecurityText, "warn_rw@t_warn_only#apv4") || !strings.Contains(respA.Handoff.DevText, "db_warn") {
+		t.Fatalf("expected full dual handoff on baseline warning completion, got %+v", respA.Handoff)
+	}
+	// 其余正常基线项应继续执行成功（不因单条失败短路）
+	okBaseline := 0
+	for _, s := range respA.Job.Steps {
+		if (s.Category == "tenant_param" || s.Category == "global_var") && s.Status == "success" {
+			okBaseline++
+		}
+	}
+	if okBaseline == 0 {
+		t.Fatalf("expected remaining baseline items to still succeed, steps=%+v", respA.Job.Steps)
+	}
+
+	// 场景 B：核心账号创建失败 + 基线参数持续失败 -> 首次失败可续跑；续跑补齐账号后按带告警完成并出双交付单
+	mixConn := &fakeSQLConn{
+		failOnSub:      "CREATE USER IF NOT EXISTS 'mix_rw'",
+		alwaysFailSubs: []string{"undo_retention"},
+	}
+	reqB := protocol.ProvisionReq{
+		ClusterName:      "apv4",
+		TenantName:       "t_mix_resume",
+		SystemAlias:      "混合续跑系统",
+		CompatMode:       "mysql",
+		UnitSpecName:     "4C16G",
+		PrimaryZone:      "zone1;zone2",
+		BizDatabases:     []string{"db_mix"},
+		AdminPwdStrategy: "random",
+		BizUsers: []protocol.ProvisionBizUserSpec{
+			{Username: "mix_rw", Databases: []string{"db_mix"}, PasswordStrategy: "random"},
+		},
+	}
+	respB, err := Execute(context.Background(), ExecuteInput{
+		Store: st, Vault: v, OCPClient: &fakeOCP{}, SQLOpener: &fakeSQLOpener{conn: mixConn},
+		Cluster: *cl, Zones: []string{"zone1", "zone2"},
+		Request: reqB, OSUser: "root", Env: "prod",
+		PollInterval: time.Millisecond, RouteWaitStep: time.Millisecond,
+	})
+	if err == nil || respB == nil || respB.Job.Stage != "failed" || !respB.Job.CanResume {
+		t.Fatalf("expected blocking failed resumable job on core account error, resp=%+v err=%v", respB, err)
+	}
+	if len(respB.Job.FailedSteps()) != 1 || len(respB.Job.WarningSteps()) != 1 {
+		t.Fatalf("expected 1 failed core step and 1 baseline warning step, fail=%+v warn=%+v", respB.Job.FailedSteps(), respB.Job.WarningSteps())
+	}
+
+	resumedB, err := Resume(context.Background(), st, v, &fakeSQLOpener{conn: mixConn}, respB.Job.ID, "prod", 3, time.Millisecond)
+	if err != nil {
+		t.Fatalf("expected Resume to complete with baseline warning once core account succeeds, got err=%v", err)
+	}
+	if resumedB.Job.Stage != "completed" || resumedB.Job.CanResume || resumedB.Job.DisplayStage() != "completed (⚠1)" {
+		t.Fatalf("unexpected resumed job state: %+v", resumedB.Job)
+	}
+	if resumedB.Handoff == nil || !strings.Contains(resumedB.Handoff.SecurityText, "mix_rw@t_mix_resume#apv4") {
+		t.Fatalf("expected dual handoff after mixed resume completion, got %+v", resumedB.Handoff)
 	}
 }
 

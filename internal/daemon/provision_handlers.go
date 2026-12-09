@@ -585,11 +585,13 @@ func (s *Server) handleProvisionExecute(w http.ResponseWriter, r *http.Request) 
 	}
 
 	s.applyProvisionHandoffGuard(resp, vaultVerified)
+	warnCount := len(resp.Job.WarningSteps())
 	_ = s.st.InsertAuditLog(protocol.AuditLogEntry{
 		OSUID: pc.Identity.UID, OSUser: pc.Identity.Username, Role: string(pc.Role),
 		Action: "tenant.create", TargetCluster: req.ClusterName, TargetTenant: req.TenantName,
-		DetailJSON: fmt.Sprintf(`{"job_id":%q,"mode":%q,"workload":%q,"primary_zone":%q,"unit_spec":%q,"ocp_task":%d}`, resp.Job.ID, req.CompatMode, req.WorkloadType, req.PrimaryZone, req.UnitSpecName, resp.Job.OCPTaskID),
-		Result:     "success",
+		DetailJSON:   fmt.Sprintf(`{"job_id":%q,"mode":%q,"workload":%q,"primary_zone":%q,"unit_spec":%q,"ocp_task":%d,"warning_count":%d}`, resp.Job.ID, req.CompatMode, req.WorkloadType, req.PrimaryZone, req.UnitSpecName, resp.Job.OCPTaskID, warnCount),
+		Result:       "success",
+		ErrorMessage: resp.Job.ErrorMessage,
 	})
 	writeJSON(w, http.StatusOK, resp)
 }
@@ -601,20 +603,27 @@ func formatProvisionFailureMessage(resp *protocol.ProvisionExecResp, execErr err
 	var b strings.Builder
 	b.WriteString(execErr.Error())
 	b.WriteString(fmt.Sprintf(" (任务编号: %s", resp.Job.ID))
-	var failedParts []string
+	var failedParts, warnParts []string
 	for _, st := range resp.Job.Steps {
-		if st.Status == "failed" {
-			detail := strings.TrimSpace(st.Detail)
-			if detail != "" {
-				failedParts = append(failedParts, fmt.Sprintf("%s: %s", st.StepKey, detail))
-			} else {
-				failedParts = append(failedParts, st.StepKey)
-			}
+		detail := strings.TrimSpace(st.Detail)
+		label := st.StepKey
+		if detail != "" {
+			label = fmt.Sprintf("%s: %s", st.StepKey, detail)
+		}
+		switch st.Status {
+		case "failed":
+			failedParts = append(failedParts, label)
+		case "warning":
+			warnParts = append(warnParts, label)
 		}
 	}
 	if len(failedParts) > 0 {
 		b.WriteString(" | 失败步骤: ")
 		b.WriteString(strings.Join(failedParts, "; "))
+	}
+	if len(warnParts) > 0 {
+		b.WriteString(" | 基线告警: ")
+		b.WriteString(strings.Join(warnParts, "; "))
 	}
 	if resp.Job.CanResume {
 		b.WriteString(fmt.Sprintf(" | 可执行续跑: obx tenant resume %s", resp.Job.ID))
@@ -705,10 +714,13 @@ func (s *Server) handleProvisionJobAction(w http.ResponseWriter, r *http.Request
 			return
 		}
 		s.applyProvisionHandoffGuard(resp, vaultVerified)
+		warnCount := len(resp.Job.WarningSteps())
 		_ = s.st.InsertAuditLog(protocol.AuditLogEntry{
 			OSUID: pc.Identity.UID, OSUser: pc.Identity.Username, Role: string(pc.Role),
 			Action: "tenant.resume", TargetCluster: resp.Job.ClusterName, TargetTenant: resp.Job.TenantName,
-			DetailJSON: fmt.Sprintf(`{"job_id":%q}`, jobID), Result: "success",
+			DetailJSON:   fmt.Sprintf(`{"job_id":%q,"warning_count":%d}`, jobID, warnCount),
+			Result:       "success",
+			ErrorMessage: resp.Job.ErrorMessage,
 		})
 		writeJSON(w, http.StatusOK, resp)
 

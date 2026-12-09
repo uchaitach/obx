@@ -1101,7 +1101,7 @@ func buildTenantCmd() *cobra.Command {
 					resState = "yes"
 				}
 				fmt.Fprintf(w, "%s\t%s\t%s\t%s/%s\t%s\t%s\t%d\t%s\n",
-					j.ID, tenantref.Format(j.ClusterName, j.TenantName), j.SystemAlias, j.CompatMode, strings.ToUpper(j.WorkloadType), j.Stage, resState, j.OCPTaskID, formatLocalTime(j.UpdatedAt, "2006-01-02 15:04:05"))
+					j.ID, tenantref.Format(j.ClusterName, j.TenantName), j.SystemAlias, j.CompatMode, strings.ToUpper(j.WorkloadType), j.DisplayStage(), resState, j.OCPTaskID, formatLocalTime(j.UpdatedAt, "2006-01-02 15:04:05"))
 			}
 			return w.Flush()
 		},
