@@ -142,7 +142,7 @@ func pickOBVersionRange(current string) (string, bool, error) {
 		{ID: "2.x", Label: "2.x", Detail: "仅 OceanBase 2.x 系列"},
 		{ID: "custom", Label: "自定义版本规则...", Detail: "输入英文逗号分隔的通配/前缀（例如 4.2,4.3 或 2.x,3.x）", IsAction: true},
 	}
-	sel, err := tui.SelectOne("选择适用 OB 版本区间", fmt.Sprintf("当前规则: %s（Esc 返回配置面板）", firstNonEmptyStr(current, "*")), opts, false)
+	sel, err := tui.SelectOne("选择适用 OB 版本区间", fmt.Sprintf("当前规则: %s", firstNonEmptyStr(current, "*")), opts, false)
 	if err != nil {
 		return current, false, err
 	}
@@ -175,7 +175,7 @@ func runToolFormPanel(ctx context.Context, cli *client.Client, initial *protocol
 		}
 		tv.Enabled = true
 	} else {
-		kindOpt, err := tui.SelectOne("注册多版本工具 — 选择工具类型", "请选择需要注册的客户端或导数工具（Esc 返回）", []tui.Option{
+		kindOpt, err := tui.SelectOne("注册多版本工具 — 选择工具类型", "请选择需要注册的客户端或导数工具", []tui.Option{
 			{ID: "ob-loader-dumper", Label: "ob-loader-dumper", Detail: "导数工具（含 obdumper / obloader，支持 V5.0.0 与历史版本）"},
 			{ID: "obclient", Label: "obclient", Detail: "OceanBase 命令行客户端"},
 		}, false)
@@ -189,7 +189,7 @@ func runToolFormPanel(ctx context.Context, cli *client.Client, initial *protocol
 		}
 	}
 
-	notice := ""
+	lastID := ""
 	for {
 		dirDetail := "请先输入安装根目录"
 		if tv.ToolKind == "ob-loader-dumper" {
@@ -246,30 +246,33 @@ func runToolFormPanel(ctx context.Context, cli *client.Client, initial *protocol
 			},
 			tui.Option{
 				ID:       "action:save",
-				Label:    "[✓ 确认保存工具配置]",
+				Label:    "✓ 确认保存工具配置",
 				Detail:   saveDetail,
 				IsAction: true,
 			},
 		)
 
 		title := fmt.Sprintf("注册 %s 工具", tv.ToolKind)
-		sub := "上下选择字段修改；填写安装根目录后将自动探测版本标签（Esc 放弃返回）"
+		sub := "点选字段逐项修改；填写安装根目录后将自动探测版本标签"
 		if editMode {
 			title = fmt.Sprintf("编辑 %s (%s)", tv.ToolKind, tv.VersionTag)
-			sub = "主键 (工具类型 + 版本标签) 已锁定，可修改路径与适用区间（Esc 放弃返回）"
-		}
-		if notice != "" {
-			sub = "[!] " + notice + "\n" + sub
+			sub = "主键 (工具类型 + 版本标签) 已锁定，可修改路径与适用区间"
 		}
 
-		sel, err := tui.SelectOne(title, sub, opts, false)
+		sel, err := tui.Select(tui.SelectConfig{
+			Title:    title,
+			Subtitle: sub,
+			Options:  opts,
+			CursorID: lastID,
+			Paged:    true,
+		})
 		if err != nil {
 			return false, err
 		}
 		if sel == nil {
 			return false, nil
 		}
-		notice = ""
+		lastID = sel.ID
 
 		switch sel.ID {
 		case "install_dir":
@@ -288,7 +291,7 @@ func runToolFormPanel(ctx context.Context, cli *client.Client, initial *protocol
 			if !editMode && strings.TrimSpace(tv.VersionTag) == "" {
 				if detected := detectToolVersionFromDir(tv.ToolKind, val); detected != "" {
 					tv.VersionTag = detected
-					notice = fmt.Sprintf("已从安装目录自动探测并预填版本标签: %s", detected)
+					notifyInfo("已从安装目录自动探测并预填版本标签: %s", detected)
 				}
 			}
 		case "version_tag":
@@ -308,7 +311,7 @@ func runToolFormPanel(ctx context.Context, cli *client.Client, initial *protocol
 		case "java_home":
 			val, cancelled, err := askInput(
 				"输入专用 JAVA_HOME",
-				"若需使用系统默认 JDK 请清空后回车（或 Ctrl+U 清空）",
+				"若需使用系统默认 JDK 请"+tui.PromptHint("按 Ctrl+U 清空后回车", "输入 - 回车清空"),
 				"如 /usr/lib/jvm/java-8-openjdk，可留空",
 				tv.JavaHome,
 				nil,
@@ -331,15 +334,18 @@ func runToolFormPanel(ctx context.Context, cli *client.Client, initial *protocol
 			tv.IsDefault = !tv.IsDefault
 		case "action:save":
 			if strings.TrimSpace(tv.InstallDir) == "" {
-				notice = "请先填写安装根目录"
+				notifyWarn("请先填写安装根目录", "")
+				lastID = "install_dir"
 				continue
 			}
 			if err := validateToolVersionTag(tv.ToolKind, tv.VersionTag); err != nil {
-				notice = err.Error()
+				notifyWarn(err.Error(), "")
+				lastID = "version_tag"
 				continue
 			}
 			if err := validateOBVersionRange(tv.OBVersionRange); err != nil {
-				notice = err.Error()
+				notifyWarn(err.Error(), "")
+				lastID = "ob_range"
 				continue
 			}
 			if len(warns) > 0 {
@@ -349,14 +355,14 @@ func runToolFormPanel(ctx context.Context, cli *client.Client, initial *protocol
 					return false, err
 				}
 				if cancelled || !ok {
-					notice = "已取消保存，请修正路径后再提交"
+					notifyInfo("已取消保存，请修正路径后再提交")
 					continue
 				}
 			}
 			if err := cli.RegisterTool(ctx, tv); err != nil {
 				return false, err
 			}
-			fmt.Printf("✓ 工具 %s (%s) 配置已保存\n", tv.ToolKind, tv.VersionTag)
+			notifyOK("工具 %s (%s) 配置已保存", tv.ToolKind, tv.VersionTag)
 			return true, nil
 		}
 	}

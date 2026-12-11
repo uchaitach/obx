@@ -399,27 +399,27 @@ assert_contains "$tui_shell" "obx [PROD]" "--ui shell 编号菜单应显示当�
 
 # 租户台账的顶栏操作直达第 2 层，并可直接返回。
 docker exec obx-lab-prod obpty --timeout 12s \
-  --step 'wait:租户台账管理 (obx tenant)' --step 'sendln:1' \
-  --step 'wait:第 2 层: 选择要检查租户缺口的集群' --step 'sendln:0' \
-  --step 'wait:租户台账管理 (obx tenant)' --step 'sendln:0' --step 'wait-exit:0' \
+  --step 'wait:租户台账管理' --step 'sendln:1' \
+  --step 'wait:第 2 层 · 选择要检查租户缺口的集群' --step 'sendln:0' \
+  --step 'wait:租户台账管理' --step 'sendln:0' --step 'wait-exit:0' \
   -- obx --ui shell tenant
 
 # 遍历 admin 交互菜单: onboard / cluster / tenant / ocp / secret / tool / audit
 docker exec obx-lab-prod obpty --timeout 12s \
-  --step "wait:老租户纳管 (obx onboard)" \
+  --step "wait:老租户纳管" \
   --step "key:down" \
   --step "key:esc" \
   --step "wait-exit:0" \
   -- obx onboard
 
 docker exec obx-lab-prod obpty --timeout 12s \
-  --step "wait:集群管理 (obx cluster)" \
+  --step "wait:集群管理" \
   --step "key:esc" \
   --step "wait-exit:0" \
   -- obx cluster
 
 docker exec obx-lab-prod obpty --timeout 12s \
-  --step "wait:租户台账管理 (obx tenant)" \
+  --step "wait:租户台账管理" \
   --step "key:esc" \
   --step "wait-exit:0" \
   -- obx tenant
@@ -431,7 +431,7 @@ docker exec obx-lab-prod obpty --timeout 12s \
   -- obx ocp
 
 docker exec obx-lab-prod obpty --timeout 12s \
-  --step "wait:凭据与 Vault 安全 (obx secret)" \
+  --step "wait:凭据与 Vault 安全" \
   --step "key:esc" \
   --step "wait-exit:0" \
   -- obx secret
@@ -463,9 +463,9 @@ ob_sub_tui="$(docker exec obx-lab-prod obpty --timeout 20s --dump \
 assert_contains "$ob_sub_tui" "支持 5 类运维角色独立建池" "凭据与 Vault 安全应能打开候选密码池"
 assert_not_contains "$ob_sub_tui" "按 Enter 返回菜单" "取消轮换主密钥后应直接返回凭据与 Vault 安全"
 docker exec obx-lab-prod obpty --timeout 12s \
-  --step 'wait:凭据与 Vault 安全 (obx secret)' --step 'sendln:2' \
+  --step 'wait:凭据与 Vault 安全' --step 'sendln:2' \
   --step 'wait:支持 5 类运维角色独立建池' --step 'sendln:0' \
-  --step 'wait:凭据与 Vault 安全 (obx secret)' --step 'sendln:0' --step 'wait-exit:0' \
+  --step 'wait:凭据与 Vault 安全' --step 'sendln:0' --step 'wait-exit:0' \
   -- obx --ui shell secret
 pass "5.1 真实 PTY 驱动 TUI、编号菜单和 Vault 子菜单"
 
@@ -916,11 +916,11 @@ dry_43_nolt="$(docker exec obx-lab-prod obx --non-interactive tenant create \
 assert_contains "$dry_43_nolt" "OCP loadType : (不传)" "OB 4.3 传 --no-load-type 时 Dry-Run 应显示 (不传)"
 assert_contains "$dry_43_nolt" "(OCP默认)" "Oracle 模式 Dry-Run 应标识字符序为 (OCP默认)"
 
-curl -sf -X POST http://127.0.0.1:18080/_sim/inject-param-fail -d '{"match":"undo_retention"}' >/dev/null
+curl -sf -X POST http://127.0.0.1:18080/_sim/inject-param-fail -d '{"match":"RPT_APP"}' >/dev/null
 fail_43_out="$(docker exec obx-lab-prod obx --non-interactive tenant create \
   --cluster apv4 --name t_ora_ap --system 报表分析系统 --mode oracle --load-type OLAP \
   --unit-spec 8C32G --biz-users RPT_APP \
-  --admin-pwd-strategy vault_preset --admin-pwd-preset admin_default 2>&1)" && fail "注入阶段二参数失败时，建租户应返回错误并保留失败任务供续跑"
+  --admin-pwd-strategy vault_preset --admin-pwd-preset admin_default 2>&1)" && fail "注入阶段二核心账号创建失败时，建租户应返回错误并保留失败任务供续跑"
 assert_contains "$fail_43_out" "obx tenant resume" "阶段二失败报错应直接包含续跑命令与任务号"
 
 jobs_list="$(docker exec obx-lab-prod obx --non-interactive tenant jobs)"
@@ -964,7 +964,7 @@ docker exec obx-lab-prod obpty --timeout 15s \
   -- obx --ui shell baseline
 
 docker exec obx-lab-prod obpty --timeout 12s \
-  --step "wait:数据库化角色模板管理" \
+  --step "wait:角色模板管理" \
   --step "key:esc" \
   --step "wait-exit:0" \
   -- obx template
@@ -1323,7 +1323,7 @@ docker exec obx-lab-prod obpty --timeout 12s \
   -- obx load
 
 docker exec obx-lab-prod obpty --timeout 12s \
-  --step "wait:导数任务中心（Admin 视角）" \
+  --step "wait:导数任务中心" \
   --step "key:esc" \
   --step "wait-exit:0" \
   -- obx task
@@ -1397,7 +1397,7 @@ assert_contains "$pol_reset_out" "30 天" "transfer-policy reset 后应恢复默
 assert_not_contains "$pol_reset_out" "在线热配置" "reset 后不应再标为在线热配置"
 
 docker exec obx-lab-prod obpty --timeout 12s \
-  --step "wait:导数与磁盘保护策略配置" \
+  --step "wait:导数与磁盘保护策略" \
   --step "key:esc" \
   --step "wait-exit:0" \
   -- obx transfer-policy
@@ -1480,7 +1480,7 @@ pass "12.3 OB 4.4+ 租户独立 workload_type 匹配护栏与 set-workload 持�
 
 # 12.6 真实 PTY 驱动 obx baseline diff 交互界面零 Panic
 docker exec obx-lab-prod obpty --timeout 15s \
-  --step "wait:基线漂移巡检操作" \
+  --step "wait:基线漂移巡检 · " \
   --step "key:esc" \
   --step "wait-exit:0" \
   -- obx baseline diff aptv4/t_pay_01
@@ -1489,20 +1489,20 @@ docker exec obx-lab-prod obpty --timeout 15s \
 apt_cluster_choice="$(docker exec obx-lab-prod obx --non-interactive cluster list | awk '$1 == "aptv4" {print NR+2}')"
 [[ "$apt_cluster_choice" =~ ^[0-9]+$ ]] || fail "未找到 aptv4 的菜单编号"
 docker exec obx-lab-prod obpty --timeout 25s --cols 160 \
-  --step 'wait:集群管理 (obx cluster)' --step "sendln:$apt_cluster_choice" \
-  --step 'wait:集群详情 — aptv4' --step 'sendln:5' \
-  --step 'wait:第 2 层: 集群租户缺口 — aptv4' --step 'sendln:0' \
-  --step 'wait:集群详情 — aptv4' --step 'sendln:7' \
-  --step 'wait:基线漂移巡检操作: aptv4' --step 'sendln:0' \
-  --step 'wait:集群详情 — aptv4' --step 'sendln:6' \
-  --step 'wait:已纳管租户 — aptv4' --step 'sendln:/t_pay_01#aptv4' \
+  --step 'wait:集群管理' --step "sendln:$apt_cluster_choice" \
+  --step 'wait:集群详情 · aptv4' --step 'sendln:5' \
+  --step 'wait:第 2 层 · 集群租户缺口 · aptv4' --step 'sendln:0' \
+  --step 'wait:集群详情 · aptv4' --step 'sendln:7' \
+  --step 'wait:基线漂移巡检 · aptv4' --step 'sendln:0' \
+  --step 'wait:集群详情 · aptv4' --step 'sendln:6' \
+  --step 'wait:已纳管租户 · aptv4' --step 'sendln:/t_pay_01#aptv4' \
   --step 'wait:当前筛选:' --step 'sendln:1' \
-  --step 'wait:租户操作 — t_pay_01#aptv4' --step 'sendln:8' \
-  --step 'wait:基线漂移巡检操作: t_pay_01#aptv4' --step 'sendln:0' \
-  --step 'wait:租户操作 — t_pay_01#aptv4' --step 'sendln:0' \
-  --step 'wait:已纳管租户 — aptv4' --step 'sendln:0' \
-  --step 'wait:集群详情 — aptv4' --step 'sendln:0' \
-  --step 'wait:集群管理 (obx cluster)' --step 'sendln:0' --step 'wait-exit:0' \
+  --step 'wait:租户操作 · t_pay_01#aptv4' --step 'sendln:8' \
+  --step 'wait:基线漂移巡检 · t_pay_01#aptv4' --step 'sendln:0' \
+  --step 'wait:租户操作 · t_pay_01#aptv4' --step 'sendln:0' \
+  --step 'wait:已纳管租户 · aptv4' --step 'sendln:0' \
+  --step 'wait:集群详情 · aptv4' --step 'sendln:0' \
+  --step 'wait:集群管理' --step 'sendln:0' --step 'wait-exit:0' \
   -- obx --ui shell cluster
 pass "12.4 真实 PTY 验证基线巡检、集群实时纳管和租户详情下钻"
 

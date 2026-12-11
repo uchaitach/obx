@@ -196,7 +196,7 @@ func runInitWizard() error {
 	}
 
 	// Step 1: Environment selection
-	envSel, err := tui.SelectOne("[1/8] 选择跳板机所属环境", "prod 禁用测试便捷策略；按 Esc 取消初始化", []tui.Option{
+	envSel, err := tui.SelectOne("[1/8] 选择跳板机所属环境", "prod 禁用测试便捷策略", []tui.Option{
 		{ID: config.EnvTest, Label: "test — 测试环境", Detail: "默认 OS 映射: root->admin, obtest->operator"},
 		{ID: config.EnvProd, Label: "prod — 生产环境", Detail: "默认 OS 映射: root->admin, obuser->operator, view->viewer"},
 	}, false)
@@ -323,7 +323,7 @@ func runInitWizard() error {
 	}
 	if enableReveal {
 		for {
-			p1, cancelled, err := askPassword("设置 Vault 密码", "按 Esc 取消初始化")
+			p1, cancelled, err := askPassword("设置 Vault 密码", "")
 			if err != nil {
 				return err
 			}
@@ -331,7 +331,7 @@ func runInitWizard() error {
 				fmt.Println("已取消初始化。")
 				return nil
 			}
-			p2, cancelled, err := askPassword("再次确认 Vault 密码", "请保持两次输入一致；Esc 取消")
+			p2, cancelled, err := askPassword("再次确认 Vault 密码", "请保持两次输入一致")
 			if err != nil {
 				return err
 			}
@@ -499,14 +499,14 @@ func interactiveOCPSetupAndSync(ctx context.Context, cli *client.Client) error {
 		akTitle = "输入 OCP 用户名"
 		skTitle = "输入 OCP 密码"
 	}
-	akOrUser, cancelled, err := askInput(akTitle, "", "必填，Esc 取消", "", validateNonEmpty("账号/AK"))
+	akOrUser, cancelled, err := askInput(akTitle, "", "必填", "", validateNonEmpty("账号/AK"))
 	if err != nil {
 		return err
 	}
 	if cancelled {
 		return tui.ErrCancelled
 	}
-	skOrPass, cancelled, err := askPassword(skTitle, "必填，Esc 取消")
+	skOrPass, cancelled, err := askPassword(skTitle, "必填")
 	if err != nil {
 		return err
 	}

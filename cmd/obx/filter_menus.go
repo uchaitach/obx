@@ -363,64 +363,80 @@ func printReconcileReport(resp *protocol.ReconcileAccountsResp) {
 }
 
 func runGovernanceRulesMenu(ctx context.Context, cli *client.Client) error {
+	pop := tui.PushBreadcrumb("全局过滤与角色分类规则")
+	defer pop()
+
+	lastID := ""
 	for {
 		opts := []tui.Option{
-			{ID: "filter_user", Label: "系统用户全局过滤规则 (system_user)", Detail: "过滤 ORAAUDITOR/proxyro 等非业务账号（Oracle 选 Schema 自动叠加）"},
-			{ID: "filter_db", Label: "系统库 / Schema 过滤规则 (system_db)", Detail: "导数/浏览时默认隐藏系统库及 test 库，支持启用/禁用与通配符 *"},
-			{ID: "role_rules", Label: "账号角色匹配规则 (account_role_rules)", Detail: "定制 sync/monitor/archive/readonly 通配符规则（如 oms*/dlm*/*dbmon*）"},
+			{ID: "filter_user", Label: "系统用户全局过滤规则", Detail: "过滤 ORAAUDITOR/proxyro 等非业务账号（Oracle 选 Schema 自动叠加）"},
+			{ID: "filter_db", Label: "系统库 / Schema 过滤规则", Detail: "导数与浏览时默认隐藏系统库及 test 库，支持启停与通配符 *"},
+			{ID: "role_rules", Label: "账号角色匹配规则", Detail: "定制 sync/monitor/archive/readonly 通配符规则（如 oms*/dlm*/*dbmon*）"},
 			{ID: "reconcile", Label: "预览并清理/重算存量账号台账", Detail: "先预览，确认后清理命中过滤的未纳管系统账号并按新规则重算角色"},
 		}
-		sel, err := tui.SelectOne("全局过滤与角色分类规则管理 (obx filter)", "规则修改即时生效并记录审计日志 | 按 Esc 返回", opts, false)
+		sel, err := tui.Select(tui.SelectConfig{
+			Title:    "全局过滤与角色分类规则",
+			Subtitle: "规则修改即时生效并记录审计日志",
+			Options:  opts,
+			CursorID: lastID,
+			Paged:    true,
+		})
 		if err != nil {
 			return err
 		}
 		if sel == nil {
 			return nil
 		}
+		lastID = sel.ID
 		switch sel.ID {
 		case "filter_user":
 			if err := runFilterKindMenu(ctx, cli, "system_user"); err != nil {
-				fmt.Fprintf(os.Stderr, "操作失败: %v\n", err)
-				pauseBeforeMenu()
+				notifyErr(err)
 			}
 		case "filter_db":
 			if err := runFilterKindMenu(ctx, cli, "system_db"); err != nil {
-				fmt.Fprintf(os.Stderr, "操作失败: %v\n", err)
-				pauseBeforeMenu()
+				notifyErr(err)
 			}
 		case "role_rules":
 			if err := runRoleRulesMenu(ctx, cli); err != nil {
-				fmt.Fprintf(os.Stderr, "操作失败: %v\n", err)
-				pauseBeforeMenu()
+				notifyErr(err)
 			}
 		case "reconcile":
 			if err := runInteractiveReconcile(ctx, cli); err != nil {
-				fmt.Fprintf(os.Stderr, "存量重算失败: %v\n", err)
+				notifyErrPrefix("存量重算失败", err)
 			}
-			pauseBeforeMenu()
 		}
 	}
 }
 
 func runFilterKindMenu(ctx context.Context, cli *client.Client, kind string) error {
-	title := "系统用户过滤规则 (system_user)"
+	title := "系统用户过滤规则"
 	if kind == "system_db" {
-		title = "系统库/Schema 过滤规则 (system_db)"
+		title = "系统库 / Schema 过滤规则"
 	}
+	pop := tui.PushBreadcrumb(title)
+	defer pop()
+
+	lastID := ""
 	for {
 		items, err := cli.ListGlobalFilterRules(ctx, kind)
 		if err != nil {
 			return err
 		}
 		opts := []tui.Option{
-			{ID: "__add__", Label: "+ 新增自定义过滤规则", Detail: "支持大小写不敏感通配符 *（如 oms_mon* / tmp_*）"},
-			{ID: "__reset__", Label: "↻ 恢复本类系统内置规则为默认启用"},
+			{ID: "__add__", Label: "+ 新增自定义过滤规则", Detail: "支持大小写不敏感通配符 *（如 oms_mon* / tmp_*）", IsAction: true},
+			{ID: "__reset__", Label: "▶ 恢复内置过滤规则为默认启用", Detail: "重新启用全部系统内置规则", IsAction: true},
 		}
 		byID := make(map[string]protocol.GlobalFilterRuleInfo, len(items))
+		enabledCnt := 0
 		for _, it := range items {
-			state := "✓ 启用"
+			state := "启用"
+			tone := tui.ToneSuccess
 			if !it.Enabled {
-				state = "✗ 禁用"
+				state = "禁用"
+				tone = tui.ToneMuted
+			} else {
+				enabledCnt++
 			}
 			src := "自定义"
 			if it.IsBuiltin {
@@ -429,18 +445,34 @@ func runFilterKindMenu(ctx context.Context, cli *client.Client, kind string) err
 			key := strconv.FormatInt(it.ID, 10)
 			byID[key] = it
 			opts = append(opts, tui.Option{
-				ID:     key,
-				Label:  fmt.Sprintf("[%s] %s (%s)", state, it.Pattern, it.CompatMode),
-				Detail: fmt.Sprintf("#%d | %s | %s", it.ID, src, it.Remark),
+				ID:          key,
+				Label:       it.Pattern,
+				Columns:     []string{state, it.Pattern, it.CompatMode, src, firstNonEmptyStr(it.Remark, "-")},
+				ColumnTones: []tui.CellTone{tone, tui.ToneDefault, tui.ToneMuted, tui.ToneMuted, tui.ToneMuted},
+				SearchText:  fmt.Sprintf("#%d %s %s %s %s", it.ID, it.Pattern, it.CompatMode, src, it.Remark),
 			})
 		}
-		sel, err := tui.SelectOne(title, "启用规则靠前，禁用自动沉底；内置规则仅可禁用，自定义规则可删除 | Esc 返回", opts, true)
+		sel, err := tui.Select(tui.SelectConfig{
+			Title:        title,
+			Subtitle:     fmt.Sprintf("共 %d 条 · 启用 %d 条 · 禁用 %d 条（内置规则仅可禁用，自定义规则可删除）", len(items), enabledCnt, len(items)-enabledCnt),
+			Headers:      []string{"状态", "匹配模式", "模式", "来源", "备注"},
+			Options:      opts,
+			SearchMode:   tui.SearchOnDemand,
+			CursorID:     lastID,
+			AllowRefresh: true,
+			Paged:        true,
+		})
 		if err != nil {
 			return err
 		}
 		if sel == nil {
 			return nil
 		}
+		if sel.ID == tui.RefreshActionID {
+			notifyInfo("已刷新过滤规则列表")
+			continue
+		}
+		lastID = sel.ID
 		switch sel.ID {
 		case "__add__":
 			pat, back := promptLineDefault("匹配模式 (支持 * 通配符，如 tmp_*)", "")
@@ -455,13 +487,16 @@ func runFilterKindMenu(ctx context.Context, cli *client.Client, kind string) err
 			if _, err := cli.AddGlobalFilterRule(ctx, protocol.UpsertFilterRuleReq{
 				RuleKind: kind, CompatMode: mode, Pattern: pat, Remark: remark,
 			}); err != nil {
-				fmt.Fprintf(os.Stderr, "新增失败: %v\n", err)
-				pauseBeforeMenu()
+				notifyErrPrefix("新增过滤规则失败", err)
+			} else {
+				notifyOK("已新增过滤规则 %s", pat)
 			}
 		case "__reset__":
-			if err := cli.ResetGlobalFilterRules(ctx); err != nil {
-				fmt.Fprintf(os.Stderr, "恢复失败: %v\n", err)
-				pauseBeforeMenu()
+			done, err := confirmAndRunGlobalFilterReset(ctx, cli.ResetGlobalFilterRules)
+			if err != nil {
+				notifyErrPrefix("恢复内置过滤规则失败", err)
+			} else if done {
+				notifyOK("已恢复系统内置过滤规则为默认启用")
 			}
 		default:
 			it, ok := byID[sel.ID]
@@ -477,7 +512,7 @@ func runFilterKindMenu(ctx context.Context, cli *client.Client, kind string) err
 			if !it.IsBuiltin {
 				actOpts = append(actOpts, tui.Option{ID: "delete", Label: "删除此自定义规则"})
 			}
-			act, err := tui.SelectOne(fmt.Sprintf("规则 #%d: %s", it.ID, it.Pattern), ruleActionSubtitle(it.IsBuiltin), actOpts, false)
+			act, err := tui.SelectOne(fmt.Sprintf("规则 #%d · %s", it.ID, it.Pattern), ruleActionSubtitle(it.IsBuiltin), actOpts, false)
 			if err != nil || act == nil {
 				continue
 			}
@@ -491,28 +526,38 @@ func runFilterKindMenu(ctx context.Context, cli *client.Client, kind string) err
 				opErr = cli.DeleteGlobalFilterRule(ctx, it.ID)
 			}
 			if opErr != nil {
-				fmt.Fprintf(os.Stderr, "操作失败: %v\n", opErr)
-				pauseBeforeMenu()
+				notifyErr(opErr)
+			} else {
+				notifyOK("规则 #%d 操作已完成", it.ID)
 			}
 		}
 	}
 }
 
 func runRoleRulesMenu(ctx context.Context, cli *client.Client) error {
+	pop := tui.PushBreadcrumb("账号角色匹配规则")
+	defer pop()
+
+	lastID := ""
 	for {
 		items, err := cli.ListAccountRoleRules(ctx)
 		if err != nil {
 			return err
 		}
 		opts := []tui.Option{
-			{ID: "__add__", Label: "+ 新增账号角色匹配规则", Detail: "按 priority 升序优先匹配，支持通配符 *"},
-			{ID: "__reset__", Label: "↻ 恢复内置角色规则为默认启用"},
+			{ID: "__add__", Label: "+ 新增账号角色匹配规则", Detail: "按优先级升序优先匹配，支持通配符 *", IsAction: true},
+			{ID: "__reset__", Label: "▶ 恢复内置角色规则为默认启用", Detail: "重新启用全部系统内置角色规则", IsAction: true},
 		}
 		byID := make(map[string]protocol.AccountRoleRuleInfo, len(items))
+		enabledCnt := 0
 		for _, it := range items {
-			state := "✓ 启用"
+			state := "启用"
+			tone := tui.ToneSuccess
 			if !it.Enabled {
-				state = "✗ 禁用"
+				state = "禁用"
+				tone = tui.ToneMuted
+			} else {
+				enabledCnt++
 			}
 			src := "自定义"
 			if it.IsBuiltin {
@@ -521,18 +566,34 @@ func runRoleRulesMenu(ctx context.Context, cli *client.Client) error {
 			key := strconv.FormatInt(it.ID, 10)
 			byID[key] = it
 			opts = append(opts, tui.Option{
-				ID:     key,
-				Label:  fmt.Sprintf("[%s] [P%d] %s  ==>  %s", state, it.Priority, it.Pattern, it.RoleType),
-				Detail: fmt.Sprintf("#%d | %s | %s", it.ID, src, it.Remark),
+				ID:          key,
+				Label:       it.Pattern,
+				Columns:     []string{state, fmt.Sprintf("P%d", it.Priority), it.Pattern, it.RoleType, src, firstNonEmptyStr(it.Remark, "-")},
+				ColumnTones: []tui.CellTone{tone, tui.ToneInfo, tui.ToneDefault, tui.ToneInfo, tui.ToneMuted, tui.ToneMuted},
+				SearchText:  fmt.Sprintf("#%d P%d %s %s %s %s", it.ID, it.Priority, it.Pattern, it.RoleType, src, it.Remark),
 			})
 		}
-		sel, err := tui.SelectOne("账号角色分类规则 (account_role_rules)", "启用规则靠前，禁用自动沉底；内置规则仅可禁用，自定义规则可删除 | Esc 返回", opts, true)
+		sel, err := tui.Select(tui.SelectConfig{
+			Title:        "账号角色分类规则",
+			Subtitle:     fmt.Sprintf("共 %d 条 · 启用 %d 条 · 禁用 %d 条（内置规则仅可禁用，自定义规则可删除）", len(items), enabledCnt, len(items)-enabledCnt),
+			Headers:      []string{"状态", "优先级", "匹配模式", "目标角色", "来源", "备注"},
+			Options:      opts,
+			SearchMode:   tui.SearchOnDemand,
+			CursorID:     lastID,
+			AllowRefresh: true,
+			Paged:        true,
+		})
 		if err != nil {
 			return err
 		}
 		if sel == nil {
 			return nil
 		}
+		if sel.ID == tui.RefreshActionID {
+			notifyInfo("已刷新角色匹配规则列表")
+			continue
+		}
+		lastID = sel.ID
 		switch sel.ID {
 		case "__add__":
 			role, back := promptLineDefault("目标角色 (sync / monitor / archive / readonly / biz)", "monitor")
@@ -552,13 +613,16 @@ func runRoleRulesMenu(ctx context.Context, cli *client.Client) error {
 			if _, err := cli.AddAccountRoleRule(ctx, protocol.UpsertRoleRuleReq{
 				RoleType: role, Pattern: pat, Priority: prio, Remark: remark,
 			}); err != nil {
-				fmt.Fprintf(os.Stderr, "新增失败: %v\n", err)
-				pauseBeforeMenu()
+				notifyErrPrefix("新增角色规则失败", err)
+			} else {
+				notifyOK("已新增角色匹配规则 %s -> %s", pat, role)
 			}
 		case "__reset__":
-			if err := cli.ResetAccountRoleRules(ctx); err != nil {
-				fmt.Fprintf(os.Stderr, "恢复失败: %v\n", err)
-				pauseBeforeMenu()
+			done, err := confirmAndRunRoleRulesReset(ctx, cli.ResetAccountRoleRules)
+			if err != nil {
+				notifyErrPrefix("恢复内置角色规则失败", err)
+			} else if done {
+				notifyOK("已恢复内置账号角色规则为默认启用")
 			}
 		default:
 			it, ok := byID[sel.ID]
@@ -574,7 +638,7 @@ func runRoleRulesMenu(ctx context.Context, cli *client.Client) error {
 			if !it.IsBuiltin {
 				actOpts = append(actOpts, tui.Option{ID: "delete", Label: "删除此自定义规则"})
 			}
-			act, err := tui.SelectOne(fmt.Sprintf("角色规则 #%d: %s -> %s", it.ID, it.Pattern, it.RoleType), ruleActionSubtitle(it.IsBuiltin), actOpts, false)
+			act, err := tui.SelectOne(fmt.Sprintf("角色规则 #%d · %s → %s", it.ID, it.Pattern, it.RoleType), ruleActionSubtitle(it.IsBuiltin), actOpts, false)
 			if err != nil || act == nil {
 				continue
 			}
@@ -588,8 +652,9 @@ func runRoleRulesMenu(ctx context.Context, cli *client.Client) error {
 				opErr = cli.DeleteAccountRoleRule(ctx, it.ID)
 			}
 			if opErr != nil {
-				fmt.Fprintf(os.Stderr, "操作失败: %v\n", opErr)
-				pauseBeforeMenu()
+				notifyErr(opErr)
+			} else {
+				notifyOK("角色规则 #%d 操作已完成", it.ID)
 			}
 		}
 	}
@@ -597,9 +662,9 @@ func runRoleRulesMenu(ctx context.Context, cli *client.Client) error {
 
 func ruleActionSubtitle(isBuiltin bool) string {
 	if isBuiltin {
-		return "内置规则不可删除，禁用即不生效 | Esc 返回"
+		return "内置规则不可删除，禁用即不生效"
 	}
-	return "自定义规则支持启停或删除 | Esc 返回"
+	return "自定义规则支持启停或删除"
 }
 
 func runInteractiveReconcile(ctx context.Context, cli *client.Client) error {
@@ -614,34 +679,42 @@ func runInteractiveReconcile(ctx context.Context, cli *client.Client) error {
 			return nil
 		}
 	}
-	fmt.Fprintln(os.Stderr, "\n正在按最新规则生成存量台账变更预览...")
-	dryResp, err := cli.ReconcileAccounts(ctx, protocol.ReconcileAccountsReq{
-		ClusterName: strings.TrimSpace(cluster),
-		TenantName:  strings.TrimSpace(tenant),
-		DryRun:      true,
-	})
-	if err != nil {
+	var dryResp *protocol.ReconcileAccountsResp
+	if err := tui.RunWithSpinner(ctx, "正在按最新规则生成存量台账变更预览", func(sctx context.Context) error {
+		var rerr error
+		dryResp, rerr = cli.ReconcileAccounts(sctx, protocol.ReconcileAccountsReq{
+			ClusterName: strings.TrimSpace(cluster),
+			TenantName:  strings.TrimSpace(tenant),
+			DryRun:      true,
+		})
+		return rerr
+	}); err != nil {
 		return err
 	}
-	printReconcileReport(dryResp)
 	if len(dryResp.PruneItems) == 0 && len(dryResp.RoleChanges) == 0 {
+		notifyOK("存量台账完全符合当前过滤与角色分类规则，无需调整")
 		return nil
 	}
+	printReconcileReport(dryResp)
 
 	ok, err := tui.PromptTypedConfirm("存量台账清理与重算确认", "将按上方预览结果清理与重算本地台账记录（绝不操作远端 OB）。", "yes")
 	if err != nil || !ok {
-		fmt.Println("已取消执行。")
+		notifyInfo("已取消存量台账重算")
 		return nil
 	}
 
-	applied, err := cli.ReconcileAccounts(ctx, protocol.ReconcileAccountsReq{
-		ClusterName: strings.TrimSpace(cluster),
-		TenantName:  strings.TrimSpace(tenant),
-		DryRun:      false,
-	})
-	if err != nil {
+	var applied *protocol.ReconcileAccountsResp
+	if err := tui.RunWithSpinner(ctx, "正在执行存量台账清理与角色重算", func(sctx context.Context) error {
+		var rerr error
+		applied, rerr = cli.ReconcileAccounts(sctx, protocol.ReconcileAccountsReq{
+			ClusterName: strings.TrimSpace(cluster),
+			TenantName:  strings.TrimSpace(tenant),
+			DryRun:      false,
+		})
+		return rerr
+	}); err != nil {
 		return err
 	}
-	printReconcileReport(applied)
+	notifyOK("存量重算完成: 清理 %d 个未纳管系统账号，修正 %d 个账号角色归属", applied.PrunedCount, applied.UpdatedCount)
 	return nil
 }

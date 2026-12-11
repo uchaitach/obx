@@ -129,24 +129,26 @@ func (m inputModel) View() string {
 		termW = 100
 	}
 
-	titleStyle := lipgloss.NewStyle().Bold(true).Foreground(lipgloss.Color("39"))
-	subStyle := lipgloss.NewStyle().Foreground(lipgloss.Color("244"))
-	errStyle := lipgloss.NewStyle().Foreground(lipgloss.Color("196"))
-	dimStyle := lipgloss.NewStyle().Foreground(lipgloss.Color("244"))
+	th := currentTheme()
 
 	var sb strings.Builder
-	sb.WriteString("\n" + titleStyle.Render(TruncateWidth(m.title, termW-2)) + "\n")
+	if ctxBar := RenderContextBar(termW); ctxBar != "" {
+		sb.WriteString("\n" + ctxBar + "\n")
+	} else {
+		sb.WriteString("\n")
+	}
+	sb.WriteString(th.title.Render(TruncateWidth(m.title, termW-2)) + "\n")
 	if m.subtitle != "" {
 		for _, line := range strings.Split(m.subtitle, "\n") {
-			sb.WriteString(subStyle.Render(TruncateWidth(line, termW-2)) + "\n")
+			sb.WriteString(th.dim.Render(TruncateWidth(line, termW-2)) + "\n")
 		}
 	}
-	sb.WriteString(dimStyle.Render(FormatDivider(termW)) + "\n")
+	sb.WriteString(th.dim.Render(FormatDivider(termW)) + "\n")
 	sb.WriteString("> " + m.input.View() + "\n")
 	if m.errMsg != "" {
-		sb.WriteString(errStyle.Render("✗ "+TruncateWidth(m.errMsg, termW-4)) + "\n")
+		sb.WriteString(th.err.Render("✗ "+TruncateWidth(m.errMsg, termW-4)) + "\n")
 	}
-	sb.WriteString("\n" + dimStyle.Render("Enter 确认 | Ctrl+U 清空内容 | Esc 返回上一步") + "\n")
+	sb.WriteString("\n" + th.dim.Render("Enter 确认 | Ctrl+U 清空内容 | Esc 返回上一步") + "\n")
 	return sb.String()
 }
 
@@ -338,20 +340,27 @@ func (m confirmModel) View() string {
 		termW = 100
 	}
 
-	titleStyle := lipgloss.NewStyle().Bold(true).Foreground(lipgloss.Color("39"))
-	subStyle := lipgloss.NewStyle().Foreground(lipgloss.Color("244"))
-	dimStyle := lipgloss.NewStyle().Foreground(lipgloss.Color("244"))
-	selectedStyle := lipgloss.NewStyle().Bold(true).Foreground(lipgloss.Color("229")).Background(lipgloss.Color("27")).Padding(0, 1)
-	normalStyle := lipgloss.NewStyle().Foreground(lipgloss.Color("252")).Padding(0, 1)
+	th := currentTheme()
+	selectedStyle := lipgloss.NewStyle().Padding(0, 1)
+	normalStyle := lipgloss.NewStyle().Padding(0, 1)
+	if ColorsEnabled() {
+		selectedStyle = lipgloss.NewStyle().Bold(true).Foreground(lipgloss.Color("229")).Background(lipgloss.Color("27")).Padding(0, 1)
+		normalStyle = lipgloss.NewStyle().Foreground(lipgloss.Color("252")).Padding(0, 1)
+	}
 
 	var sb strings.Builder
-	sb.WriteString("\n" + titleStyle.Render(TruncateWidth(m.title, termW-2)) + "\n")
+	if ctxBar := RenderContextBar(termW); ctxBar != "" {
+		sb.WriteString("\n" + ctxBar + "\n")
+	} else {
+		sb.WriteString("\n")
+	}
+	sb.WriteString(th.title.Render(TruncateWidth(m.title, termW-2)) + "\n")
 	if m.subtitle != "" {
 		for _, line := range strings.Split(m.subtitle, "\n") {
-			sb.WriteString(subStyle.Render(TruncateWidth(line, termW-2)) + "\n")
+			sb.WriteString(th.dim.Render(TruncateWidth(line, termW-2)) + "\n")
 		}
 	}
-	sb.WriteString(dimStyle.Render(FormatDivider(termW)) + "\n")
+	sb.WriteString(th.dim.Render(FormatDivider(termW)) + "\n")
 
 	yesLabel := "是 (y)"
 	noLabel := "否 (n)"
@@ -362,7 +371,7 @@ func (m confirmModel) View() string {
 		sb.WriteString("  " + normalStyle.Render("  "+yesLabel) + "\n")
 		sb.WriteString("  " + selectedStyle.Render("▸ "+noLabel) + "\n")
 	}
-	sb.WriteString("\n" + dimStyle.Render("方向键/Tab 切换 | y/n 快捷确认 | Enter 确认 | Esc 取消") + "\n")
+	sb.WriteString("\n" + th.dim.Render("方向键/Tab 切换 | y/n 快捷确认 | Enter 确认 | Esc 取消") + "\n")
 	return sb.String()
 }
 
@@ -568,24 +577,26 @@ func (m multilineModel) View() string {
 	if termW <= 0 {
 		termW = 100
 	}
-	titleStyle := lipgloss.NewStyle().Bold(true).Foreground(lipgloss.Color("39"))
-	subStyle := lipgloss.NewStyle().Foreground(lipgloss.Color("244"))
-	errStyle := lipgloss.NewStyle().Foreground(lipgloss.Color("196"))
-	dimStyle := lipgloss.NewStyle().Foreground(lipgloss.Color("244"))
+	th := currentTheme()
 
 	var sb strings.Builder
-	sb.WriteString("\n" + titleStyle.Render(TruncateWidth(m.title, termW-2)) + "\n")
+	if ctxBar := RenderContextBar(termW); ctxBar != "" {
+		sb.WriteString("\n" + ctxBar + "\n")
+	} else {
+		sb.WriteString("\n")
+	}
+	sb.WriteString(th.title.Render(TruncateWidth(m.title, termW-2)) + "\n")
 	if m.subtitle != "" {
 		for _, line := range strings.Split(m.subtitle, "\n") {
-			sb.WriteString(subStyle.Render(TruncateWidth(line, termW-2)) + "\n")
+			sb.WriteString(th.dim.Render(TruncateWidth(line, termW-2)) + "\n")
 		}
 	}
-	sb.WriteString(dimStyle.Render(FormatDivider(termW)) + "\n")
+	sb.WriteString(th.dim.Render(FormatDivider(termW)) + "\n")
 	sb.WriteString(m.area.View() + "\n")
 	if m.errMsg != "" {
-		sb.WriteString(errStyle.Render("✗ "+TruncateWidth(m.errMsg, termW-4)) + "\n")
+		sb.WriteString(th.err.Render("✗ "+TruncateWidth(m.errMsg, termW-4)) + "\n")
 	}
-	sb.WriteString("\n" + dimStyle.Render("Enter 换行 | Ctrl+D / Ctrl+S 提交 | Ctrl+U 清空 | Esc 取消返回") + "\n")
+	sb.WriteString("\n" + th.dim.Render("Enter 换行 | Ctrl+D / Ctrl+S 提交 | Ctrl+U 清空 | Esc 取消返回") + "\n")
 	return sb.String()
 }
 

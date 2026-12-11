@@ -26,9 +26,9 @@ func askPasswordConfirmed(title, subtitle string) (string, bool, error) {
 		if err != nil || cancelled {
 			return "", true, err
 		}
-		second, cancelled, err := askPasswordValidated("再次输入确认密码", "需与上次输入一致（按 Esc 重新输入密码）", func(s string) error {
+		second, cancelled, err := askPasswordValidated("再次输入确认密码", tui.PromptHint("需与上次输入一致（按 Esc 重新输入密码）", "需与上次输入一致"), func(s string) error {
 			if s != first {
-				return fmt.Errorf("两次输入的密码不一致，请重试或按 Esc 重输首遍密码")
+				return fmt.Errorf("两次输入的密码不一致，%s", tui.PromptHint("请重试或按 Esc 重输首遍密码", "请重试"))
 			}
 			return nil
 		})

@@ -2,7 +2,9 @@ package main
 
 import (
 	"context"
+	"errors"
 	"fmt"
+	"io"
 	"os"
 	"path/filepath"
 	"strconv"
@@ -10,6 +12,8 @@ import (
 	"text/tabwriter"
 	"time"
 
+	tea "github.com/charmbracelet/bubbletea"
+	"golang.org/x/sys/unix"
 	"golang.org/x/term"
 
 	"obtool/internal/auth"
@@ -45,7 +49,7 @@ func validateOptionalInt(minVal int, label string) func(string) error {
 		}
 		n, err := strconv.Atoi(s)
 		if err != nil || n < minVal {
-			return fmt.Errorf("%s 需为 >= %d 的整数（或 Ctrl+U 清空恢复默认）", label, minVal)
+			return fmt.Errorf("%s 需为 >= %d 的整数（或%s恢复默认）", label, minVal, tui.PromptHint(" Ctrl+U 清空", "输入 - 清空"))
 		}
 		return nil
 	}
@@ -57,7 +61,7 @@ func validateOptionalMem(s string) error {
 	}
 	u := strings.ToUpper(strings.TrimSpace(s))
 	if len(u) < 2 || (u[len(u)-1] != 'G' && u[len(u)-1] != 'M') {
-		return fmt.Errorf("格式应类似 2G 或 512M（Ctrl+U 清空可恢复默认）")
+		return fmt.Errorf("格式应类似 2G 或 512M（%s可恢复默认）", tui.PromptHint("Ctrl+U 清空", "输入 - 清空"))
 	}
 	n, err := strconv.Atoi(u[:len(u)-1])
 	if err != nil || n <= 0 {
@@ -129,7 +133,7 @@ func runDumpWizard(ctx context.Context, cli *client.Client, prof *protocol.Sessi
 				{ID: "quick", Label: "轻量所见即所得快导（推荐日常备份/拉数）", Detail: fmt.Sprintf("Excel(.xlsx)/CSV/SQL/MD/TXT/JSON，零JVM，上限 %d 行", maxRows)},
 				{ID: "obdumper", Label: "专业大导数引擎（obdumper）", Detail: "百万级流式分片、DDL结构、整库/视图/存储过程"},
 			}
-			sel, err := tui.SelectOne("数据导出向导 — 选择导出模式", "[1/5] 按 Enter 下一步，Esc 退出", opts, false)
+			sel, err := tui.SelectOne("数据导出向导 — 选择导出模式", "[1/5] 按 Enter 进入下一步", opts, false)
 			if err != nil {
 				return err
 			}
@@ -191,7 +195,7 @@ func runDumpWizard(ctx context.Context, cli *client.Client, prof *protocol.Sessi
 			pickedDB, back, err := pickDatabaseInteractive(
 				ctx, cli,
 				"数据导出向导 — 选择目标库/Schema",
-				breadcrumb(3, 5)+" | Esc 返回上一步",
+				breadcrumb(3, 5),
 				req.ClusterName, req.TenantName, req.AccountTarget, req.Database,
 			)
 			if err != nil {
@@ -330,7 +334,7 @@ func wizardDumpStepContentAndObjects(ctx context.Context, cli *client.Client, re
 			{ID: "query", Label: "自定义 --query-sql 查询结果导出"},
 		}
 	}
-	selMode, err := tui.SelectOne("数据导出向导 — 选择导出内容类型", crumb+" | Esc 返回上一步", modeOpts, false)
+	selMode, err := tui.SelectOne("数据导出向导 — 选择导出内容类型", crumb, modeOpts, false)
 	if err != nil {
 		return false, err
 	}
@@ -363,7 +367,7 @@ func wizardDumpStepContentAndObjects(ctx context.Context, cli *client.Client, re
 	if req.Engine != "quick" {
 		pickOpts = append(pickOpts, tui.Option{ID: "all", Label: "导出整库全部对象 (--all)"})
 	}
-	selPick, err := tui.SelectOne("数据导出向导 — 选择对象方式", crumb+" | Esc 返回上一步", pickOpts, false)
+	selPick, err := tui.SelectOne("数据导出向导 — 选择对象方式", crumb, pickOpts, false)
 	if err != nil {
 		return false, err
 	}
@@ -508,7 +512,7 @@ func wizardDumpStepFormatAndPath(req *protocol.TransferDumpReq, prof *protocol.S
 			{ID: "txt", Label: "等宽对齐文本 (.txt)", Detail: "ASCII 边框表格，所见即所得"},
 			{ID: "json", Label: "JSON 数组 (.json)", Detail: "结构化数据，方便脚本二次消费"},
 		}
-		selFmt, err := tui.SelectOne("数据导出向导 — 选择轻量导出格式", crumb+" | Esc 返回上一步", fmtOpts, false)
+		selFmt, err := tui.SelectOne("数据导出向导 — 选择轻量导出格式", crumb, fmtOpts, false)
 		if err != nil {
 			return false, err
 		}
@@ -536,7 +540,7 @@ func wizardDumpStepFormatAndPath(req *protocol.TransferDumpReq, prof *protocol.S
 			{ID: "sql", Label: "SQL 语句 (--sql)", Detail: "标准 INSERT SQL 文件"},
 			{ID: "cut", Label: "自定义分隔符 (--cut)", Detail: "支持多字符分隔符"},
 		}
-		selFmt, err := tui.SelectOne("数据导出向导 — 选择专业导出格式", crumb+" | Esc 返回上一步", fmtOpts, false)
+		selFmt, err := tui.SelectOne("数据导出向导 — 选择专业导出格式", crumb, fmtOpts, false)
 		if err != nil {
 			return false, err
 		}
@@ -578,7 +582,7 @@ func wizardDumpStepFormatAndPath(req *protocol.TransferDumpReq, prof *protocol.S
 				{ID: "default", Label: "使用当前安全参数直接进入预检 [推荐]", Detail: dumpAdvancedSummary(*req, prof.Role)},
 				{ID: "advanced", Label: "展开高级参数配置面板", Detail: advDetail},
 			}
-			selAdv, err := tui.SelectOne("高级参数配置（默认折叠）", crumb+" | Esc 返回上一步", advOpts, false)
+			selAdv, err := tui.SelectOne("高级参数配置（默认折叠）", crumb, advOpts, false)
 			if err != nil {
 				return false, err
 			}
@@ -647,15 +651,17 @@ func onOffLabel(b bool) string {
 }
 
 func editDumpAdvancedOptions(req *protocol.TransferDumpReq, prof *protocol.SessionProfile, crumb string) (bool, error) {
+	clearHint := tui.PromptHint("Ctrl+U 可清空", "输入 - 可清空")
+	lastID := ""
 	for {
 		var opts []tui.Option
-		opts = append(opts, tui.Option{ID: "__done__", Label: "[✓ 完成高级配置，进入预检]", IsAction: true})
+		opts = append(opts, tui.Option{ID: "__done__", Label: "✓ 完成高级配置，进入预检", IsAction: true})
 
 		if req.ContentMode == "data" || req.ContentMode == "ddl_data" {
 			opts = append(opts, tui.Option{
 				ID:     "where",
 				Label:  "WHERE 过滤条件",
-				Detail: displayValOrDefault(req.Where, "(未设置，Ctrl+U 可清空)"),
+				Detail: displayValOrDefault(req.Where, "(未设置，"+clearHint+")"),
 			})
 		}
 		if prof.Role != auth.RoleViewer {
@@ -680,18 +686,25 @@ func editDumpAdvancedOptions(req *protocol.TransferDumpReq, prof *protocol.Sessi
 			}
 		}
 
-		sel, err := tui.SelectOne("导出高级参数配置", crumb+" | 选择参数修改/切换，Esc 返回", opts, false)
+		sel, err := tui.Select(tui.SelectConfig{
+			Title:    "导出高级参数配置",
+			Subtitle: crumb + " · 选择参数修改或切换",
+			Options:  opts,
+			CursorID: lastID,
+			Paged:    true,
+		})
 		if err != nil {
 			return false, err
 		}
 		if sel == nil {
 			return false, nil
 		}
+		lastID = sel.ID
 		switch sel.ID {
 		case "__done__":
 			return true, nil
 		case "where":
-			if w, b := promptLineValidated("WHERE 过滤条件", "不带 WHERE 关键字；Ctrl+U 清空后回车可取消过滤", "如: created_at >= '2026-01-01'", req.Where, nil); !b {
+			if w, b := promptLineValidated("WHERE 过滤条件", "不带 WHERE 关键字；"+clearHint+"后回车取消过滤", "如: created_at >= '2026-01-01'", req.Where, nil); !b {
 				req.Where = w
 			}
 		case "weak_read":
@@ -699,7 +712,7 @@ func editDumpAdvancedOptions(req *protocol.TransferDumpReq, prof *protocol.Sessi
 			v := req.WeakRead
 			req.WeakReadOverride = &v
 		case "thread":
-			if tStr, b := promptLineValidated("并发线程数 --thread", "Ctrl+U 清空恢复角色安全默认配额", "输入正整数，如 4", intStrOrEmpty(req.Thread), validateOptionalInt(1, "并发线程数")); !b {
+			if tStr, b := promptLineValidated("并发线程数 --thread", clearHint+"恢复角色安全默认配额", "输入正整数，如 4", intStrOrEmpty(req.Thread), validateOptionalInt(1, "并发线程数")); !b {
 				if tStr == "" {
 					req.Thread = 0
 				} else if n, err := strconv.Atoi(tStr); err == nil {
@@ -707,7 +720,7 @@ func editDumpAdvancedOptions(req *protocol.TransferDumpReq, prof *protocol.Sessi
 				}
 			}
 		case "mem":
-			if mStr, b := promptLineValidated("JVM 内存上限 --mem", "如 2G / 4G / 512M；Ctrl+U 清空恢复默认", "如: 2G", req.Mem, validateOptionalMem); !b {
+			if mStr, b := promptLineValidated("JVM 内存上限 --mem", "如 2G / 4G / 512M；"+clearHint+"恢复默认", "如: 2G", req.Mem, validateOptionalMem); !b {
 				req.Mem = strings.ToUpper(mStr)
 			}
 		case "encoding":
@@ -719,11 +732,11 @@ func editDumpAdvancedOptions(req *protocol.TransferDumpReq, prof *protocol.Sessi
 		case "compress":
 			req.Compress = !req.Compress
 		case "splitter":
-			if sp, b := promptLineValidated("列分隔符 --column-splitter", "Ctrl+U 清空恢复默认", "如: , 或 |", req.ColumnSplitter, nil); !b {
+			if sp, b := promptLineValidated("列分隔符 --column-splitter", clearHint+"恢复默认", "如: , 或 |", req.ColumnSplitter, nil); !b {
 				req.ColumnSplitter = sp
 			}
 		case "quote":
-			if qt, b := promptLineValidated("列包围符 --column-quote", "Ctrl+U 清空恢复默认", `如: " 或 '`, req.ColumnQuote, nil); !b {
+			if qt, b := promptLineValidated("列包围符 --column-quote", clearHint+"恢复默认", `如: " 或 '`, req.ColumnQuote, nil); !b {
 				req.ColumnQuote = qt
 			}
 		}
@@ -793,7 +806,7 @@ func runLoadWizard(ctx context.Context, cli *client.Client, prof *protocol.Sessi
 				{ID: "external_csv", Label: "第三方外部 CSV / CUT 文件", Detail: "支持指定目标表、--remap-table、编码、跳表头与容错限流"},
 				{ID: "sql_file", Label: "单/多 .sql 脚本文件", Detail: "安全追加导入 SQL 数据或结构"},
 			}
-			selSrc, err := tui.SelectOne("数据导入向导 — 选择导入源类型", "[1/4] 永久禁止 7 类清表覆盖参数 | Esc 退出", srcOpts, false)
+			selSrc, err := tui.SelectOne("数据导入向导 — 选择导入源类型", "[1/4] 永久禁止 7 类清表覆盖参数", srcOpts, false)
 			if err != nil {
 				return err
 			}
@@ -883,7 +896,7 @@ func runLoadWizard(ctx context.Context, cli *client.Client, prof *protocol.Sessi
 				{ID: "ddl", Label: "仅导入结构 DDL（V4.3.7+ 强制 --skip-existing-object）"},
 				{ID: "ddl_data", Label: "导入结构 DDL + 数据（V4.3.7+ 强制 --skip-existing-object）"},
 			}
-			selMode, err := tui.SelectOne("数据导入向导 — 选择导入内容模式", "[3/4] Esc 返回上一步", modeOpts, false)
+			selMode, err := tui.SelectOne("数据导入向导 — 选择导入内容模式", "[3/4] 选择导入结构或数据", modeOpts, false)
 			if err != nil {
 				return err
 			}
@@ -906,7 +919,7 @@ func runLoadWizard(ctx context.Context, cli *client.Client, prof *protocol.Sessi
 					{ID: "default", Label: "使用当前安全参数直接进入预检 [推荐]", Detail: loadAdvancedSummary(req)},
 					{ID: "advanced", Label: "展开高级导入参数配置面板", Detail: "表名映射 --remap-table / 跳表头 / 编码 / 容错与限流 / 并发"},
 				}
-				selAdv, err := tui.SelectOne("高级导入参数（默认折叠）", "[3/4] | Esc 返回上一步", advOpts, false)
+				selAdv, err := tui.SelectOne("高级导入参数（默认折叠）", "[3/4] 可按需调整表映射与限流参数", advOpts, false)
 				if err != nil {
 					return err
 				}
@@ -1035,196 +1048,516 @@ func printPreflightSummary(opLabel string, pf *protocol.TransferPreflightResp, c
 	}
 }
 
-// watchTransferTask shows a clean 4-6 line in-place progress panel.
-// Supports pressing 'b' to detach losslessly to background, and Ctrl-C for a 3-way confirmation.
-func watchTransferTask(ctx context.Context, cli *client.Client, taskID string, verbose bool) error {
-	start := time.Now()
-	fd := int(os.Stdin.Fd())
-	isTTY := term.IsTerminal(fd) && !flagNonInteractive
+type watchExitReason int
 
-	keyCh := make(chan byte, 4)
-	stopKey := make(chan struct{})
-	var oldState *term.State
-	if isTTY {
-		if st, err := term.MakeRaw(fd); err == nil {
-			oldState = st
-			go func() {
-				buf := make([]byte, 1)
-				for {
-					select {
-					case <-stopKey:
-						return
-					default:
-					}
-					n, err := os.Stdin.Read(buf)
-					if err != nil || n == 0 {
-						return
-					}
-					select {
-					case keyCh <- buf[0]:
-					default:
-					}
-				}
-			}()
+const (
+	watchExitCompleted watchExitReason = iota
+	watchExitDetach
+	watchExitCtrlC
+	watchExitErr
+)
+
+type watchPollMsg struct {
+	info *protocol.TransferTaskInfo
+	err  error
+}
+
+type transferWatchModel struct {
+	ctx      context.Context
+	pollFn   func(context.Context) (*protocol.TransferTaskInfo, error)
+	info     *protocol.TransferTaskInfo
+	start    time.Time
+	reason   watchExitReason
+	err      error
+	quitting bool
+}
+
+func newTransferWatchModel(ctx context.Context, pollFn func(context.Context) (*protocol.TransferTaskInfo, error), initial *protocol.TransferTaskInfo, start time.Time) transferWatchModel {
+	return transferWatchModel{
+		ctx:    ctx,
+		pollFn: pollFn,
+		info:   initial,
+		start:  start,
+	}
+}
+
+func (m transferWatchModel) pollCmd() tea.Cmd {
+	return tea.Tick(400*time.Millisecond, func(time.Time) tea.Msg {
+		info, err := m.pollFn(m.ctx)
+		return watchPollMsg{info: info, err: err}
+	})
+}
+
+func (m transferWatchModel) Init() tea.Cmd {
+	return m.pollCmd()
+}
+
+func (m transferWatchModel) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
+	switch msg := msg.(type) {
+	case watchPollMsg:
+		if msg.err != nil {
+			m.err = msg.err
+			m.reason = watchExitErr
+			m.quitting = true
+			return m, tea.Quit
+		}
+		m.info = msg.info
+		if m.info != nil && m.info.Status != "running" {
+			m.reason = watchExitCompleted
+			m.quitting = true
+			return m, tea.Quit
+		}
+		return m, m.pollCmd()
+	case tea.KeyMsg:
+		switch msg.String() {
+		case "b", "B":
+			m.reason = watchExitDetach
+			m.quitting = true
+			return m, tea.Quit
+		case "ctrl+c":
+			m.reason = watchExitCtrlC
+			m.quitting = true
+			return m, tea.Quit
 		}
 	}
+	return m, nil
+}
+
+func (m transferWatchModel) View() string {
+	if m.quitting || m.info == nil {
+		return ""
+	}
+	elapsed := time.Since(m.start).Round(time.Second)
+	prog := m.info.ProgressLine
+	if prog == "" {
+		prog = "执行中..."
+	}
+	prog = tui.TruncateWidth(prog, 90)
+	statusText, tone := transferStatusLabelAndTone(m.info.Status)
+	var sb strings.Builder
+	sb.WriteString(fmt.Sprintf("\n任务 [%s] (%s · %s) 状态: %s\n",
+		m.info.ID, tenantref.Format(m.info.ClusterName, m.info.TenantName), m.info.Engine, tui.RenderTone(tone, statusText)))
+	sb.WriteString(fmt.Sprintf("路径: %s · 已耗时: %s\n", m.info.OutputOrInput, elapsed))
+	sb.WriteString(fmt.Sprintf("进度: %s\n", prog))
+	sb.WriteString(tui.RenderTone(tui.ToneMuted, "快捷键: [b] 无损转后台继续运行  |  [Ctrl-C] 退出或中止选项") + "\n")
+	return sb.String()
+}
+
+func printTransferTaskResultCard(ctx context.Context, cli *client.Client, info *protocol.TransferTaskInfo, elapsed time.Duration, verbose bool) error {
+	var getLogsFn func(context.Context, string, int) (*protocol.TransferTaskLogsResp, error)
+	if cli != nil {
+		getLogsFn = cli.GetTransferTaskLogs
+	}
+	return printTransferTaskResultCardWithOps(ctx, getLogsFn, info, elapsed, verbose, os.Stderr)
+}
+
+func printTransferTaskResultCardWithOps(
+	ctx context.Context,
+	getLogsFn func(context.Context, string, int) (*protocol.TransferTaskLogsResp, error),
+	info *protocol.TransferTaskInfo,
+	elapsed time.Duration,
+	verbose bool,
+	w io.Writer,
+) error {
+	if w == nil {
+		w = os.Stderr
+	}
+	fmt.Fprintln(w)
+	switch info.Status {
+	case "success":
+		tui.PrintNotice(w, tui.Notice{Level: tui.NoticeSuccess, Text: fmt.Sprintf("任务 %s 已完成（耗时 %s）", info.ID, elapsed)})
+		fmt.Fprintf(w, "  产物路径 : %s\n", info.OutputOrInput)
+		fmt.Fprintf(w, "  完整日志 : obx task logs %s\n", info.ID)
+	case "canceled":
+		tui.PrintNotice(w, tui.Notice{Level: tui.NoticeWarn, Text: fmt.Sprintf("任务 %s 已中止（耗时 %s）", info.ID, elapsed)})
+	default:
+		tui.PrintNotice(w, tui.Notice{Level: tui.NoticeError, Text: fmt.Sprintf("任务 %s 执行失败（耗时 %s）", info.ID, elapsed), Hint: "可查看下方错误日志或执行 obx task logs " + info.ID})
+		verbose = true
+	}
+	if verbose && getLogsFn != nil {
+		if logs, lerr := getLogsFn(ctx, info.ID, 60); lerr == nil && strings.TrimSpace(logs.Content) != "" {
+			fmt.Fprintf(w, "\n── 任务日志尾部 ──────────────────────────────────────\n%s\n", strings.TrimRight(logs.Content, "\n"))
+		}
+	}
+	if info.Status == "failed" {
+		return fmt.Errorf("导数任务 %s 执行失败（请先排查日志后重新发起导出/导入）", info.ID)
+	}
+	return nil
+}
+
+// handleWatchCtrlCMenu handles the interactive 3-way choice after the foreground watcher has fully released stdin.
+// Returns (doneWatching, err).
+func handleWatchCtrlCMenu(ctx context.Context, taskID string, cancelFn func(context.Context, string) error) (bool, error) {
+	choiceOpts := []tui.Option{
+		{ID: "bg", Label: "仅断开前台观察，让任务留在后台继续运行（推荐）"},
+		{ID: "cancel", Label: "中止并立即清理后台导数进程"},
+		{ID: "resume", Label: "继续留在本页观察进度"},
+	}
+	sel, err := selectMenuFn(tui.SelectConfig{
+		Title:    "检测到 Ctrl-C，请选择任务处理方式",
+		Subtitle: "任务 " + taskID,
+		Options:  choiceOpts,
+		Paged:    true,
+	})
+	if err != nil {
+		return false, err
+	}
+	if sel == nil || sel.ID == "resume" {
+		return false, nil
+	}
+	if sel.ID == "bg" {
+		printStderrNotice(tui.NoticeInfo, fmt.Sprintf("任务 %s 已留在后台继续运行", taskID), "随时执行 obx task logs "+taskID+" 查看进度")
+		return true, nil
+	}
+	if sel.ID == "cancel" {
+		canceled, cerr := confirmAndRunTransferCancel(ctx, taskID, cancelFn)
+		if cerr != nil {
+			printStderrNotice(tui.NoticeError, fmt.Sprintf("取消任务失败: %v", cerr), "")
+			return false, nil
+		}
+		if !canceled {
+			printStderrNotice(tui.NoticeInfo, "已放弃中止，继续留在本页观察进度", "")
+			return false, nil
+		}
+		printStderrNotice(tui.NoticeWarn, fmt.Sprintf("已发送中止信号并清理任务 %s 进程树", taskID), "")
+		return true, nil
+	}
+	return false, nil
+}
+
+// pollSingleKey polls stdin fd synchronously without spawning any background reader goroutine.
+func pollSingleKey(stdinFile *os.File, timeoutMs int) (byte, bool, error) {
+	fd := int(stdinFile.Fd())
+	fds := []unix.PollFd{{Fd: int32(fd), Events: unix.POLLIN}}
+	n, err := unix.Poll(fds, timeoutMs)
+	if err != nil {
+		if errors.Is(err, unix.EINTR) {
+			return 0, false, nil
+		}
+		return 0, false, err
+	}
+	if n <= 0 || fds[0].Revents&(unix.POLLIN|unix.POLLHUP) == 0 {
+		return 0, false, nil
+	}
+	var buf [1]byte
+	rn, rerr := stdinFile.Read(buf[:])
+	if rerr != nil {
+		if errors.Is(rerr, io.EOF) {
+			return 0, false, io.EOF
+		}
+		return 0, false, rerr
+	}
+	if rn == 0 {
+		return 0, false, nil
+	}
+	return buf[0], true, nil
+}
+
+// watchTransferTaskShellTTY runs a synchronous, zero-goroutine foreground watcher for Shell TTY mode.
+// Terminal raw mode is strictly restored before any Ctrl-C menu or cancel confirmation reads stdin.
+func watchTransferTaskShellTTY(
+	ctx context.Context,
+	taskID string,
+	verbose bool,
+	start time.Time,
+	pollFn func(context.Context) (*protocol.TransferTaskInfo, error),
+	cancelFn func(context.Context, string) error,
+	getLogsFn func(context.Context, string, int) (*protocol.TransferTaskLogsResp, error),
+	stdinFile *os.File,
+	stderrWriter io.Writer,
+) error {
+	fd := int(stdinFile.Fd())
+	var oldState *term.State
 	restoreTerm := func() {
 		if oldState != nil {
 			_ = term.Restore(fd, oldState)
 			oldState = nil
 		}
 	}
-	defer func() {
-		close(stopKey)
-		restoreTerm()
-	}()
-
-	ticker := time.NewTicker(400 * time.Millisecond)
-	defer ticker.Stop()
-
-	firstDraw := true
-	for {
-		info, err := cli.GetTransferTask(ctx, taskID)
+	enterRaw := func() error {
+		if oldState != nil {
+			return nil
+		}
+		st, err := term.MakeRaw(fd)
 		if err != nil {
+			return err
+		}
+		oldState = st
+		return nil
+	}
+	defer restoreTerm()
+
+	lastPoll := time.Time{}
+	lastRender := time.Time{}
+	lastProg := ""
+	lastStatus := ""
+	needHeader := true
+	var info *protocol.TransferTaskInfo
+
+	for {
+		if err := ctx.Err(); err != nil {
 			restoreTerm()
 			return err
 		}
-
-		elapsed := time.Since(start).Round(time.Second)
-		prog := info.ProgressLine
-		if prog == "" {
-			prog = "执行中..."
-		}
-		if len(prog) > 90 {
-			prog = prog[:87] + "..."
-		}
-
-		if isTTY && oldState != nil {
-			if !firstDraw {
-				// Move cursor up 4 lines and clear to end of screen
-				fmt.Fprint(os.Stderr, "\r\033[4A\033[J")
-			}
-			firstDraw = false
-			fmt.Fprintf(os.Stderr, "任务 [%s] (%s · %s) 状态: %s\r\n", info.ID, tenantref.Format(info.ClusterName, info.TenantName), info.Engine, info.Status)
-			fmt.Fprintf(os.Stderr, "路径: %s | 已耗时: %s\r\n", info.OutputOrInput, elapsed)
-			fmt.Fprintf(os.Stderr, "进度: %s\r\n", prog)
-			fmt.Fprintf(os.Stderr, "\033[2m快捷键: [b] 无损转后台继续跑  |  [Ctrl-C] 退出/中止选项\033[0m\r\n")
-		}
-
-		if info.Status != "running" {
-			restoreTerm()
-			fmt.Fprintln(os.Stderr)
-			switch info.Status {
-			case "success":
-				fmt.Fprintf(os.Stderr, "\033[32m✓ 任务 %s 已完成\033[0m（耗时 %s）\n", info.ID, elapsed)
-				fmt.Fprintf(os.Stderr, "  产物路径 : %s\n", info.OutputOrInput)
-				fmt.Fprintf(os.Stderr, "  完整日志 : obx task logs %s\n", info.ID)
-			case "canceled":
-				fmt.Fprintf(os.Stderr, "\033[33m! 任务 %s 已中止\033[0m（耗时 %s）\n", info.ID, elapsed)
-			default:
-				fmt.Fprintf(os.Stderr, "\033[31m✗ 任务 %s 执行失败\033[0m（耗时 %s）\n", info.ID, elapsed)
-				verbose = true
-			}
-			if verbose {
-				if logs, lerr := cli.GetTransferTaskLogs(ctx, info.ID, 60); lerr == nil && strings.TrimSpace(logs.Content) != "" {
-					fmt.Fprintf(os.Stderr, "\n── 任务日志尾部 ──────────────────────────────────────\n%s\n", strings.TrimRight(logs.Content, "\n"))
-				}
-			}
-			if info.Status == "failed" {
-				return fmt.Errorf("导数任务 %s 执行失败（请先排查日志后重新发起导出/导入）", info.ID)
-			}
-			return nil
-		}
-
-		select {
-		case k := <-keyCh:
-			if k == 'b' || k == 'B' {
+		if info == nil || time.Since(lastPoll) >= 400*time.Millisecond {
+			fetched, err := pollFn(ctx)
+			if err != nil {
 				restoreTerm()
-				fmt.Fprintf(os.Stderr, "\n\033[36m✓ 任务 %s 已无损转入后台继续运行。\033[0m\n", info.ID)
-				fmt.Fprintf(os.Stderr, "  随时查看进度: obx task logs %s\n", info.ID)
+				return err
+			}
+			info = fetched
+			lastPoll = time.Now()
+			if info.Status != "running" {
+				restoreTerm()
+				return printTransferTaskResultCardWithOps(ctx, getLogsFn, info, time.Since(start).Round(time.Second), verbose, stderrWriter)
+			}
+
+			elapsed := time.Since(start).Round(time.Second)
+			prog := info.ProgressLine
+			if prog == "" {
+				prog = "执行中..."
+			}
+			prog = tui.TruncateWidth(prog, 90)
+			stText, _ := transferStatusLabelAndTone(info.Status)
+
+			if needHeader {
+				if err := enterRaw(); err != nil {
+					return err
+				}
+				fmt.Fprintf(stderrWriter, "\r\n任务 [%s] (%s · %s) 状态: %s | 已耗时: %s\r\n",
+					info.ID, tenantref.Format(info.ClusterName, info.TenantName), info.Engine, stText, elapsed)
+				fmt.Fprintf(stderrWriter, "路径: %s\r\n", info.OutputOrInput)
+				fmt.Fprintf(stderrWriter, "进度: %s\r\n", prog)
+				fmt.Fprintf(stderrWriter, "快捷键: [b] 无损转后台继续运行  |  [Ctrl-C] 退出或中止选项\r\n")
+				needHeader = false
+				lastProg = prog
+				lastStatus = info.Status
+				lastRender = time.Now()
+			} else if prog != lastProg || info.Status != lastStatus || time.Since(lastRender) >= 2*time.Second {
+				fmt.Fprintf(stderrWriter, "[%s] 状态: %s | 已耗时: %s | 进度: %s\r\n", info.ID, stText, elapsed, prog)
+				lastProg = prog
+				lastStatus = info.Status
+				lastRender = time.Now()
+			}
+		}
+
+		if err := enterRaw(); err != nil {
+			return err
+		}
+		key, ok, kerr := pollSingleKey(stdinFile, 120)
+		if kerr != nil {
+			restoreTerm()
+			if errors.Is(kerr, io.EOF) {
 				return nil
 			}
-			if k == 3 { // Ctrl-C
-				restoreTerm()
-				choiceOpts := []tui.Option{
-					{ID: "bg", Label: "仅断开前台观察，让任务留在后台继续运行（推荐）"},
-					{ID: "cancel", Label: "中止并立即杀掉后台导数进程"},
-					{ID: "resume", Label: "继续留在本页观察进度"},
-				}
-				sel, _ := tui.SelectOne("检测到 Ctrl-C，请选择对运行中任务的处理方式", "任务 ID: "+info.ID, choiceOpts, false)
-				if sel == nil || sel.ID == "resume" {
-					if st, err := term.MakeRaw(fd); err == nil {
-						oldState = st
-						firstDraw = true
-					}
-					continue
-				}
-				if sel.ID == "bg" {
-					fmt.Fprintf(os.Stderr, "\n✓ 任务 %s 已留在后台继续运行，可随时执行 obx task logs %s 查看。\n", info.ID, info.ID)
-					return nil
-				}
-				if sel.ID == "cancel" {
-					if cerr := cli.CancelTransferTask(ctx, info.ID); cerr != nil {
-						fmt.Fprintf(os.Stderr, "[!] 取消任务失败: %v\n", cerr)
-					} else {
-						fmt.Fprintf(os.Stderr, "\n! 已发送中止信号并清理任务 %s 进程树。\n", info.ID)
-					}
-					return nil
-				}
+			return kerr
+		}
+		if !ok {
+			continue
+		}
+		switch key {
+		case 'b', 'B':
+			restoreTerm()
+			tui.PrintNotice(stderrWriter, tui.Notice{
+				Level: tui.NoticeInfo,
+				Text:  fmt.Sprintf("任务 %s 已无损转入后台继续运行", taskID),
+				Hint:  "随时执行 obx task logs " + taskID + " 查看进度",
+			})
+			return nil
+		case 3: // Ctrl-C
+			// Fully restore cooked mode before opening the Shell Ctrl-C menu & confirmation;
+			// zero background goroutines remain on stdin.
+			restoreTerm()
+			done, herr := handleWatchCtrlCMenu(ctx, taskID, cancelFn)
+			if herr != nil {
+				return herr
 			}
-		case <-ticker.C:
-		case <-ctx.Done():
-			return ctx.Err()
+			if done {
+				return nil
+			}
+			needHeader = true
+			lastPoll = time.Time{}
+		}
+	}
+}
+
+// watchTransferTask shows a clean in-place progress panel in TUI mode (Bubble Tea) and a synchronous
+// single-threaded raw-key progress watcher in Shell TTY mode so stdin ownership is always strictly
+// released before any Ctrl-C menu or cancel confirmation runs.
+func watchTransferTask(ctx context.Context, cli *client.Client, taskID string, verbose bool) error {
+	return watchTransferTaskWithOps(
+		ctx,
+		taskID,
+		verbose,
+		func(pctx context.Context) (*protocol.TransferTaskInfo, error) {
+			return cli.GetTransferTask(pctx, taskID)
+		},
+		cli.CancelTransferTask,
+		cli.GetTransferTaskLogs,
+		os.Stdin,
+		os.Stderr,
+	)
+}
+
+func watchTransferTaskWithOps(
+	ctx context.Context,
+	taskID string,
+	verbose bool,
+	pollFn func(context.Context) (*protocol.TransferTaskInfo, error),
+	cancelFn func(context.Context, string) error,
+	getLogsFn func(context.Context, string, int) (*protocol.TransferTaskLogsResp, error),
+	stdinFile *os.File,
+	stderrWriter io.Writer,
+) error {
+	start := time.Now()
+	if stderrWriter == nil {
+		stderrWriter = os.Stderr
+	}
+	isTTY := stdinFile != nil && term.IsTerminal(int(stdinFile.Fd())) && !flagNonInteractive
+
+	if !isTTY {
+		ticker := time.NewTicker(400 * time.Millisecond)
+		defer ticker.Stop()
+		for {
+			info, err := pollFn(ctx)
+			if err != nil {
+				return err
+			}
+			if info.Status != "running" {
+				return printTransferTaskResultCardWithOps(ctx, getLogsFn, info, time.Since(start).Round(time.Second), verbose, stderrWriter)
+			}
+			select {
+			case <-ticker.C:
+			case <-ctx.Done():
+				return ctx.Err()
+			}
+		}
+	}
+
+	if tui.IsShellMode() {
+		return watchTransferTaskShellTTY(ctx, taskID, verbose, start, pollFn, cancelFn, getLogsFn, stdinFile, stderrWriter)
+	}
+
+	for {
+		info, err := pollFn(ctx)
+		if err != nil {
+			return err
+		}
+		if info.Status != "running" {
+			return printTransferTaskResultCardWithOps(ctx, getLogsFn, info, time.Since(start).Round(time.Second), verbose, stderrWriter)
+		}
+
+		// Bubble Tea owns stdin exclusively for the duration of Run() and completely stops its
+		// reader + restores terminal state before returning.
+		fm, err := tea.NewProgram(newTransferWatchModel(ctx, pollFn, info, start)).Run()
+		if err != nil {
+			return err
+		}
+		res := fm.(transferWatchModel)
+		switch res.reason {
+		case watchExitErr:
+			return res.err
+		case watchExitCompleted:
+			return printTransferTaskResultCardWithOps(ctx, getLogsFn, res.info, time.Since(start).Round(time.Second), verbose, stderrWriter)
+		case watchExitDetach:
+			tui.PrintNotice(stderrWriter, tui.Notice{
+				Level: tui.NoticeInfo,
+				Text:  fmt.Sprintf("任务 %s 已无损转入后台继续运行", taskID),
+				Hint:  "随时执行 obx task logs " + taskID + " 查看进度",
+			})
+			return nil
+		case watchExitCtrlC:
+			done, herr := handleWatchCtrlCMenu(ctx, taskID, cancelFn)
+			if herr != nil {
+				return herr
+			}
+			if done {
+				return nil
+			}
 		}
 	}
 }
 
 func runTaskCenterMenu(ctx context.Context, cli *client.Client, prof *protocol.SessionProfile) error {
+	title := "我的导数任务"
+	if prof.Role == auth.RoleAdmin {
+		title = "导数任务中心"
+	}
+	pop := tui.PushBreadcrumb(title)
+	defer pop()
+
 	statusFilter := ""
+	lastID := ""
 	for {
 		tasks, err := cli.ListTransferTasks(ctx, statusFilter, 50)
 		if err != nil {
 			return err
 		}
-		title := "我的导数任务"
-		if prof.Role == auth.RoleAdmin {
-			title = "导数任务中心（Admin 视角）"
+		filterLabel := "全部"
+		if statusFilter != "" {
+			filterLabel, _ = transferStatusLabelAndTone(statusFilter)
 		}
-		sub := fmt.Sprintf("当前筛选: %s | 共 %d 条记录 | Esc 返回主菜单", firstNonEmptyStr(statusFilter, "全部"), len(tasks))
+		sub := fmt.Sprintf("筛选 %s · 共 %d 条任务", filterLabel, len(tasks))
 
 		opts := []tui.Option{
-			{ID: "__filter__", Label: "切换状态筛选 (全部 / running / failed / success)"},
-			{ID: "__refresh__", Label: "刷新任务列表"},
+			{ID: "__filter__", Label: "▶ 切换状态筛选", Detail: "当前: " + filterLabel + "（全部 / 运行中 / 已失败 / 已完成 / 已取消）", IsAction: true},
 		}
 		for _, t := range tasks {
-			ownerTag := ""
-			if prof.Role == auth.RoleAdmin {
-				ownerTag = t.OSUser + " · "
+			stLabel, stTone := transferStatusLabelAndTone(t.Status)
+			ownerCol := t.OSUser
+			if prof.Role != auth.RoleAdmin {
+				ownerCol = ""
 			}
-			label := fmt.Sprintf("[%s] %s (%s)", strings.ToUpper(t.Status), t.ID, tenantref.Format(t.ClusterName, t.TenantName))
-			detail := fmt.Sprintf("%s%s · %s · %s", ownerTag, t.Engine, formatLocalTime(t.StartedAt, "01-02 15:04"), t.OutputOrInput)
-			opts = append(opts, tui.Option{ID: t.ID, Label: label, Detail: detail})
+			target := tenantref.Format(t.ClusterName, t.TenantName)
+			cols := []string{stLabel, t.ID, target, t.Engine, formatLocalTime(t.StartedAt, "01-02 15:04"), t.OutputOrInput}
+			tones := []tui.CellTone{stTone, tui.ToneDefault, tui.ToneDefault, tui.ToneMuted, tui.ToneMuted, tui.ToneMuted}
+			if ownerCol != "" {
+				cols = []string{stLabel, t.ID, ownerCol, target, t.Engine, formatLocalTime(t.StartedAt, "01-02 15:04"), t.OutputOrInput}
+				tones = []tui.CellTone{stTone, tui.ToneDefault, tui.ToneInfo, tui.ToneDefault, tui.ToneMuted, tui.ToneMuted, tui.ToneMuted}
+			}
+			opts = append(opts, tui.Option{
+				ID:          t.ID,
+				Label:       t.ID,
+				Columns:     cols,
+				ColumnTones: tones,
+				SearchText:  t.ID + " " + t.Status + " " + stLabel + " " + target + " " + t.OSUser + " " + t.Engine + " " + t.OutputOrInput,
+			})
 		}
 
-		sel, err := tui.SelectOne(title, sub, opts, true)
+		headers := []string{"状态", "任务 ID", "租户#集群", "引擎", "开始时间", "路径"}
+		if prof.Role == auth.RoleAdmin {
+			headers = []string{"状态", "任务 ID", "用户", "租户#集群", "引擎", "开始时间", "路径"}
+		}
+		sel, err := tui.Select(tui.SelectConfig{
+			Title:        title,
+			Subtitle:     sub,
+			Headers:      headers,
+			Options:      opts,
+			SearchMode:   tui.SearchOnDemand,
+			CursorID:     lastID,
+			AllowRefresh: true,
+			Paged:        true,
+		})
 		if err != nil {
 			return err
 		}
 		if sel == nil {
 			return nil
 		}
-		if sel.ID == "__refresh__" {
+		if sel.ID == tui.RefreshActionID {
+			notifyInfo("已刷新任务列表")
 			continue
 		}
+		lastID = sel.ID
 		if sel.ID == "__filter__" {
 			fOpts := []tui.Option{
 				{ID: "", Label: "全部状态"},
-				{ID: "running", Label: "仅运行中 (running)"},
-				{ID: "failed", Label: "仅失败 (failed)"},
-				{ID: "success", Label: "仅已完成 (success)"},
-				{ID: "canceled", Label: "仅已取消 (canceled)"},
+				{ID: "running", Label: "仅运行中"},
+				{ID: "failed", Label: "仅已失败"},
+				{ID: "success", Label: "仅已完成"},
+				{ID: "canceled", Label: "仅已取消"},
 			}
-			fs, _ := tui.SelectOne("按状态筛选任务", "", fOpts, false)
+			fs, _ := tui.Select(tui.SelectConfig{Title: "按状态筛选任务", Options: fOpts, DefaultID: statusFilter, Paged: true})
 			if fs != nil {
 				statusFilter = fs.ID
 			}
@@ -1234,43 +1567,48 @@ func runTaskCenterMenu(ctx context.Context, cli *client.Client, prof *protocol.S
 		// Task detail action menu
 		task, err := cli.GetTransferTask(ctx, sel.ID)
 		if err != nil {
-			fmt.Fprintf(os.Stderr, "读取任务详情失败: %v\n", err)
-			pauseBeforeMenu()
+			notifyErrPrefix("读取任务详情失败", err)
 			continue
 		}
+		stLabel, _ := transferStatusLabelAndTone(task.Status)
 		actOpts := []tui.Option{
-			{ID: "logs", Label: "查看任务日志 (tail 120)"},
+			{ID: "logs", Label: "查看任务日志 (最近 120 行)", Detail: "支持滚动、页内搜索与按 p 打印复制"},
 		}
 		if task.Status == "running" {
 			actOpts = append(actOpts,
-				tui.Option{ID: "watch", Label: "接入前台实时进度观察"},
-				tui.Option{ID: "cancel", Label: "中止并清理该运行中任务"},
+				tui.Option{ID: "watch", Label: "接入前台实时进度观察", Detail: "原地查看进度，可随时按 b 转后台"},
+				tui.Option{ID: "cancel", Label: "中止并清理该运行中任务", Detail: "强杀关联进程树（需二次确认）"},
 			)
 		}
-		actOpts = append(actOpts, tui.Option{ID: "back", Label: "返回任务列表"})
-		act, _ := tui.SelectOne("任务详情: "+task.ID, fmt.Sprintf("状态: %s | 引擎: %s | 路径: %s", task.Status, task.Engine, task.OutputOrInput), actOpts, false)
-		if act == nil || act.ID == "back" {
+		act, _ := tui.Select(tui.SelectConfig{
+			Title:    "任务详情 · " + task.ID,
+			Subtitle: fmt.Sprintf("状态 %s · 引擎 %s · 路径 %s", stLabel, task.Engine, task.OutputOrInput),
+			Options:  actOpts,
+			Paged:    true,
+		})
+		if act == nil {
 			continue
 		}
 		switch act.ID {
 		case "logs":
 			logs, err := cli.GetTransferTaskLogs(ctx, task.ID, 120)
 			if err != nil {
-				fmt.Fprintf(os.Stderr, "读取日志失败: %v\n", err)
+				notifyErrPrefix("读取日志失败", err)
 			} else {
-				fmt.Fprintf(os.Stderr, "\n── 任务 %s 日志 (状态: %s) ─────────────────────\n%s\n", task.ID, logs.Status, logs.Content)
+				logSt, _ := transferStatusLabelAndTone(logs.Status)
+				_ = tui.ShowDetail("任务日志 · "+task.ID, fmt.Sprintf("状态 %s · 路径 %s", logSt, task.OutputOrInput), logs.Content)
 			}
-			pauseBeforeMenu()
 		case "watch":
-			_ = watchTransferTask(ctx, cli, task.ID, false)
-			pauseBeforeMenu()
-		case "cancel":
-			if err := cli.CancelTransferTask(ctx, task.ID); err != nil {
-				fmt.Fprintf(os.Stderr, "取消失败: %v\n", err)
-			} else {
-				fmt.Fprintf(os.Stderr, "✓ 已发送取消信号给任务 %s\n", task.ID)
+			if err := watchTransferTask(ctx, cli, task.ID, false); err != nil {
+				notifyErr(err)
 			}
-			pauseBeforeMenu()
+		case "cancel":
+			canceled, err := confirmAndRunTransferCancel(ctx, task.ID, cli.CancelTransferTask)
+			if err != nil {
+				notifyErrPrefix("中止任务失败", err)
+			} else if canceled {
+				notifyOK("已发送中止信号给任务 %s", task.ID)
+			}
 		}
 	}
 }
@@ -1358,9 +1696,11 @@ func loadAdvancedSummary(req protocol.TransferLoadReq) string {
 }
 
 func editLoadAdvancedOptions(req *protocol.TransferLoadReq) (bool, error) {
+	clearHint := tui.PromptHint("Ctrl+U 清空", "输入 - 清空")
+	lastID := ""
 	for {
 		opts := []tui.Option{
-			{ID: "__done__", Label: "[✓ 完成高级配置，进入预检]", IsAction: true},
+			{ID: "__done__", Label: "✓ 完成高级配置，进入预检", IsAction: true},
 			{ID: "remap", Label: "表名映射 (--remap-table)", Detail: displayValOrDefault(formatRemapPairs(req.RemapTables), "(未设置，需 V4.3.7+)")},
 			{ID: "skip_header", Label: "跳过表头行数 (--skip-header)", Detail: displayValOrDefault(intStrOrEmpty(req.SkipHeader), "0（< V5.0.0 仅支持 1）")},
 			{ID: "encoding", Label: "文件编码 (--file-encoding)", Detail: displayValOrDefault(req.FileEncoding, "UTF-8") + " (按 Enter 切换 UTF-8 / GBK)"},
@@ -1370,22 +1710,29 @@ func editLoadAdvancedOptions(req *protocol.TransferLoadReq) (bool, error) {
 			{ID: "splitter", Label: "列分隔符 (--column-splitter)", Detail: displayValOrDefault(req.ColumnSplitter, "工具默认")},
 			{ID: "quote", Label: "列包围符 (--column-quote)", Detail: displayValOrDefault(req.ColumnQuote, "工具默认")},
 		}
-		sel, err := tui.SelectOne("导入高级参数配置", "[3/4] 选择参数修改/切换，Esc 返回", opts, false)
+		sel, err := tui.Select(tui.SelectConfig{
+			Title:    "导入高级参数配置",
+			Subtitle: "[3/4] 选择参数修改或切换",
+			Options:  opts,
+			CursorID: lastID,
+			Paged:    true,
+		})
 		if err != nil {
 			return false, err
 		}
 		if sel == nil {
 			return false, nil
 		}
+		lastID = sel.ID
 		switch sel.ID {
 		case "__done__":
 			return true, nil
 		case "remap":
-			if rm, b := promptLineValidated("表名映射 --remap-table", "格式 old1:new1,old2:new2（需 V4.3.7+）；Ctrl+U 清空", "old_tbl:new_tbl", formatRemapPairs(req.RemapTables), nil); !b {
+			if rm, b := promptLineValidated("表名映射 --remap-table", "格式 old1:new1,old2:new2（需 V4.3.7+）；"+clearHint, "old_tbl:new_tbl", formatRemapPairs(req.RemapTables), nil); !b {
 				req.RemapTables = parseRemapPairs(rm)
 			}
 		case "skip_header":
-			if sh, b := promptLineValidated("跳过表头行数 --skip-header", "低于 V5.0.0 仅支持 1（自动转为布尔开关）；Ctrl+U 清空恢复 0", "输入 >= 0 整数", intStrOrEmpty(req.SkipHeader), validateOptionalInt(0, "跳过表头行数")); !b {
+			if sh, b := promptLineValidated("跳过表头行数 --skip-header", "低于 V5.0.0 仅支持 1（自动转为布尔开关）；"+clearHint+"恢复 0", "输入 >= 0 整数", intStrOrEmpty(req.SkipHeader), validateOptionalInt(0, "跳过表头行数")); !b {
 				if sh == "" {
 					req.SkipHeader = 0
 				} else if n, err := strconv.Atoi(sh); err == nil {
@@ -1399,7 +1746,7 @@ func editLoadAdvancedOptions(req *protocol.TransferLoadReq) (bool, error) {
 				req.FileEncoding = "GBK"
 			}
 		case "max_errors":
-			if me, b := promptLineValidated("最大允许错误行 --max-errors", "Ctrl+U 清空恢复默认", "输入 >= 0 整数", intStrOrEmpty(req.MaxErrors), validateOptionalInt(0, "最大允许错误行")); !b {
+			if me, b := promptLineValidated("最大允许错误行 --max-errors", clearHint+"恢复默认", "输入 >= 0 整数", intStrOrEmpty(req.MaxErrors), validateOptionalInt(0, "最大允许错误行")); !b {
 				if me == "" {
 					req.MaxErrors = 0
 				} else if n, err := strconv.Atoi(me); err == nil {
@@ -1407,7 +1754,7 @@ func editLoadAdvancedOptions(req *protocol.TransferLoadReq) (bool, error) {
 				}
 			}
 		case "max_tps":
-			if tps, b := promptLineValidated("写入限流 --max-tps", "Ctrl+U 清空不限制", "输入正整数", intStrOrEmpty(req.MaxTPS), validateOptionalInt(1, "写入限流")); !b {
+			if tps, b := promptLineValidated("写入限流 --max-tps", clearHint+"不限制", "输入正整数", intStrOrEmpty(req.MaxTPS), validateOptionalInt(1, "写入限流")); !b {
 				if tps == "" {
 					req.MaxTPS = 0
 				} else if n, err := strconv.Atoi(tps); err == nil {
@@ -1415,7 +1762,7 @@ func editLoadAdvancedOptions(req *protocol.TransferLoadReq) (bool, error) {
 				}
 			}
 		case "thread":
-			if tStr, b := promptLineValidated("并发线程数 --thread", "Ctrl+U 清空恢复角色安全默认", "输入正整数，如 4", intStrOrEmpty(req.Thread), validateOptionalInt(1, "并发线程数")); !b {
+			if tStr, b := promptLineValidated("并发线程数 --thread", clearHint+"恢复角色安全默认", "输入正整数，如 4", intStrOrEmpty(req.Thread), validateOptionalInt(1, "并发线程数")); !b {
 				if tStr == "" {
 					req.Thread = 0
 				} else if n, err := strconv.Atoi(tStr); err == nil {
@@ -1423,11 +1770,11 @@ func editLoadAdvancedOptions(req *protocol.TransferLoadReq) (bool, error) {
 				}
 			}
 		case "splitter":
-			if sp, b := promptLineValidated("列分隔符 --column-splitter", "Ctrl+U 清空恢复默认", "如: , 或 |", req.ColumnSplitter, nil); !b {
+			if sp, b := promptLineValidated("列分隔符 --column-splitter", clearHint+"恢复默认", "如: , 或 |", req.ColumnSplitter, nil); !b {
 				req.ColumnSplitter = sp
 			}
 		case "quote":
-			if qt, b := promptLineValidated("列包围符 --column-quote", "Ctrl+U 清空恢复默认", `如: " 或 '`, req.ColumnQuote, nil); !b {
+			if qt, b := promptLineValidated("列包围符 --column-quote", clearHint+"恢复默认", `如: " 或 '`, req.ColumnQuote, nil); !b {
 				req.ColumnQuote = qt
 			}
 		}

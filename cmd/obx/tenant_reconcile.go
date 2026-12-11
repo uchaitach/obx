@@ -117,11 +117,21 @@ func runAssetRegistryMenu(ctx context.Context, cli *client.Client, prof *protoco
 		{ID: "reconcile", Label: "租户一致性对账", Detail: "对比远端租户状态与本地台账，预览并应用变更"},
 		{ID: "purge", Label: "失效租户清理", Detail: "查看历史凭证，清理已失效的本地台账记录"},
 	}
+	pop := tui.PushBreadcrumb("资产与纳管中心")
+	defer pop()
+	lastID := ""
 	for {
-		sel, err := tui.SelectOne("资产与纳管中心", "选择要打开的管理功能", opts, false)
+		sel, err := tui.Select(tui.SelectConfig{
+			Title:    "资产与纳管中心",
+			Subtitle: "选择要打开的管理功能",
+			Options:  opts,
+			CursorID: lastID,
+			Paged:    true,
+		})
 		if err != nil || sel == nil {
 			return err
 		}
+		lastID = sel.ID
 		switch sel.ID {
 		case "tenants":
 			err = runTenantInteractiveMenu(ctx, cli, prof)
@@ -137,41 +147,73 @@ func runAssetRegistryMenu(ctx context.Context, cli *client.Client, prof *protoco
 			err = runTenantPurgeMenu(ctx, cli, prof)
 		}
 		if err != nil {
-			fmt.Fprintln(os.Stderr, err)
-			pauseBeforeMenu()
+			notifyErr(err)
 		}
 	}
 }
 
 func runTenantPurgeMenu(ctx context.Context, cli *client.Client, prof *protocol.SessionProfile) error {
+	return runTenantPurgeMenuWithList(ctx, func(lctx context.Context) ([]protocol.TenantSummary, error) {
+		return cli.ListTenantsByStatus(lctx, "missing")
+	}, cli, prof)
+}
+
+func runTenantPurgeMenuWithList(ctx context.Context, listFn func(context.Context) ([]protocol.TenantSummary, error), cli *client.Client, prof *protocol.SessionProfile) error {
+	hasParent := tui.BreadcrumbDepth() > 0
+	pop := tui.PushBreadcrumb("失效租户清理")
+	defer pop()
+
+	lastID := ""
 	for {
-		tenants, err := cli.ListTenantsByStatus(ctx, "missing")
+		tenants, err := listFn(ctx)
 		if err != nil {
 			return err
 		}
 		if len(tenants) == 0 {
-			_, err := tui.SelectOne("失效租户清理", "当前没有已失效租户", nil, false)
-			return err
+			if hasParent {
+				notifyInfo("当前没有已失效租户")
+			} else {
+				tui.PrintNotice(os.Stderr, tui.Notice{Level: tui.NoticeInfo, Text: "当前没有已失效租户"})
+			}
+			return nil
 		}
-		opts := []tui.Option{{ID: "purge", Label: "选择要清理的租户", IsAction: true}}
+		opts := []tui.Option{{ID: "purge", Label: "▶ 选择要清理的失效租户", Detail: fmt.Sprintf("共 %d 个已失效记录，清理仅删除本地台账", len(tenants)), IsAction: true}}
 		var choices []tui.Option
 		byID := make(map[string]protocol.TenantSummary, len(tenants))
 		for _, t := range tenants {
 			id := strconv.FormatInt(t.ID, 10)
 			name := tenantref.Format(t.ClusterName, t.TenantName)
 			reason, since := tenantMissingReason(t.MissingReason), tenantMissingTime(t)
-			opts = append(opts, tui.Option{ID: id, Label: name, Columns: []string{name, id, reason, since}})
+			opts = append(opts, tui.Option{
+				ID:          id,
+				Label:       name,
+				Columns:     []string{name, id, reason, since},
+				ColumnTones: []tui.CellTone{tui.ToneDefault, tui.ToneMuted, tui.ToneWarn, tui.ToneMuted},
+			})
 			choices = append(choices, tui.Option{ID: id, Label: name, Detail: "编号 " + id + " · " + reason + " · " + since})
 			byID[id] = t
 		}
-		sel, err := tui.SelectTable("失效租户清理", "选择租户可查看历史密码", []string{"集群与租户", "编号", "失效原因", "失效时间"}, opts, true)
+		sel, err := tui.Select(tui.SelectConfig{
+			Title:        "失效租户清理",
+			Subtitle:     fmt.Sprintf("已失效 %d 个 · 选择租户可查看历史密码", len(tenants)),
+			Headers:      []string{"集群与租户", "编号", "失效原因", "失效时间"},
+			Options:      opts,
+			SearchMode:   tui.SearchImmediate,
+			CursorID:     lastID,
+			AllowRefresh: true,
+			Paged:        true,
+		})
 		if err != nil || sel == nil {
 			return err
 		}
+		if sel.ID == tui.RefreshActionID {
+			notifyInfo("已刷新失效租户列表")
+			continue
+		}
+		lastID = sel.ID
 		if sel.ID != "purge" {
 			if err := doRevealForTenant(ctx, cli, prof, byID[sel.ID]); err != nil {
-				fmt.Fprintln(os.Stderr, err)
-				pauseBeforeMenu()
+				notifyErr(err)
 			}
 			continue
 		}

@@ -11,13 +11,25 @@ import (
 
 	"github.com/charmbracelet/bubbles/textinput"
 	tea "github.com/charmbracelet/bubbletea"
-	"github.com/charmbracelet/lipgloss"
 )
 
 const (
 	ModeAuto  = "auto"
 	ModeTUI   = "tui"
 	ModeShell = "shell"
+
+	// RefreshActionID is returned as Option.ID when the user triggers manual refresh ('r' / Ctrl+R).
+	RefreshActionID = "__tui_refresh__"
+)
+
+// SearchMode controls how filtering behaves in selectors.
+type SearchMode int
+
+const (
+	// SearchOnDemand keeps 1-9 / j/k / g/G / q shortcuts active in browse mode and opens inline filtering on '/'.
+	SearchOnDemand SearchMode = iota
+	// SearchImmediate focuses the filter input immediately and uses two-stage Esc (clear filter -> return).
+	SearchImmediate
 )
 
 var configuredUIMode = ModeAuto
@@ -59,12 +71,28 @@ func IsShellMode() bool {
 
 // Option represents an item in a unified inline TUI / shell selection list or table.
 type Option struct {
-	ID         string
-	Label      string // Display title; selector auto-renders numbering for non-table lists, so callers must not prepend "1. "
-	Detail     string
-	Columns    []string // optional structured columns for table alignment
-	SearchText string
-	IsAction   bool // highlights [+ Add / Action] rows
+	ID          string
+	Label       string // Display title; selector auto-renders numbering for non-table lists, so callers must not prepend "1. "
+	Detail      string
+	Columns     []string   // optional structured plain-text columns for table alignment
+	ColumnTones []CellTone // optional per-column semantic tones (applied only on unselected rows)
+	LabelTone   CellTone   // optional semantic tone for non-table label (applied only on unselected rows)
+	SearchText  string
+	IsAction    bool // highlights [+ / ▶ / ✓] action rows
+}
+
+// SelectConfig configures the unified inline TUI / shell selector.
+type SelectConfig struct {
+	Title        string
+	Subtitle     string
+	Headers      []string
+	Options      []Option
+	SearchMode   SearchMode
+	DefaultID    string  // Explicit business default: highlighted in TUI and chosen on empty Enter in Shell mode
+	CursorID     string  // Last-visited cursor memory: restored in TUI and sets initial page in Shell mode without changing empty-Enter back behavior
+	AllowRefresh bool    // Enables manual refresh via 'r' (browse) / Ctrl+R (search) / 'r' (shell), returning RefreshActionID
+	Notice       *Notice // Optional explicit inline flash notice; if nil, automatically consumes SetNextNotice()
+	Paged        bool    // Automatically paginates long lists in Shell mode when true
 }
 
 var leadingNumPrefixRe = regexp.MustCompile(`^[0-9]+\.\s+`)
@@ -127,43 +155,92 @@ func filterOptions(opts []Option, query string) []Option {
 	return out
 }
 
+func searchModeFromBool(searchable bool) SearchMode {
+	if searchable {
+		return SearchImmediate
+	}
+	return SearchOnDemand
+}
+
+// Select renders a unified selector configured by SelectConfig.
+// Returns (nil, nil) if the user cancels / goes back via Esc/q/0.
+func Select(cfg SelectConfig) (*Option, error) {
+	if len(cfg.Options) == 0 {
+		return nil, nil
+	}
+	if cfg.Notice == nil {
+		cfg.Notice = ConsumeNotice()
+	}
+	if IsShellMode() {
+		pageSize := 0
+		if cfg.Paged {
+			overhead := 10 + strings.Count(cfg.Subtitle, "\n") + NoticeLines(cfg.Notice)
+			pageSize = ComputePageSize(TerminalHeight(), overhead, 4, 20)
+		}
+		return selectTableShellConfig(os.Stdin, os.Stderr, cfg, pageSize)
+	}
+	return runSelector(newSelectorModelConfig(cfg))
+}
+
 // SelectOne renders a 2-column (Label + Detail) inline selector with exact display-width alignment.
 func SelectOne(title, subtitle string, opts []Option, searchable bool) (*Option, error) {
-	return SelectTableDefault(title, subtitle, nil, opts, searchable, "")
+	return Select(SelectConfig{
+		Title:      title,
+		Subtitle:   subtitle,
+		Options:    opts,
+		SearchMode: searchModeFromBool(searchable),
+		Paged:      true,
+	})
 }
 
 // SelectOneDefault renders a 2-column inline selector and pre-positions the cursor on defaultID if present.
 func SelectOneDefault(title, subtitle string, opts []Option, searchable bool, defaultID string) (*Option, error) {
-	return SelectTableDefault(title, subtitle, nil, opts, searchable, defaultID)
+	return Select(SelectConfig{
+		Title:      title,
+		Subtitle:   subtitle,
+		Options:    opts,
+		SearchMode: searchModeFromBool(searchable),
+		DefaultID:  defaultID,
+		Paged:      true,
+	})
 }
 
 // SelectTable renders a multi-column aligned inline table selector (or pure Shell fallback).
 // Returns (nil, nil) if the user cancels / goes back via Esc/q/0.
 func SelectTable(title, subtitle string, headers []string, opts []Option, searchable bool) (*Option, error) {
-	return SelectTableDefault(title, subtitle, headers, opts, searchable, "")
+	return Select(SelectConfig{
+		Title:      title,
+		Subtitle:   subtitle,
+		Headers:    headers,
+		Options:    opts,
+		SearchMode: searchModeFromBool(searchable),
+		Paged:      true,
+	})
 }
 
 // SelectPagedTable bounds long lists in both the TUI and the numbered menu.
 func SelectPagedTable(title, subtitle string, headers []string, opts []Option, searchable bool) (*Option, error) {
-	if len(opts) == 0 {
-		return nil, nil
-	}
-	if IsShellMode() {
-		pageSize := ComputePageSize(TerminalHeight(), 10+strings.Count(subtitle, "\n"), 4, 20)
-		return selectTableShellPaged(os.Stdin, os.Stderr, title, subtitle, headers, opts, searchable, "", pageSize)
-	}
-	return selectTableTUI(title, subtitle, headers, opts, searchable)
+	return Select(SelectConfig{
+		Title:      title,
+		Subtitle:   subtitle,
+		Headers:    headers,
+		Options:    opts,
+		SearchMode: searchModeFromBool(searchable),
+		Paged:      true,
+	})
 }
 
 // SelectTableDefault renders a multi-column aligned inline table selector with optional defaultID pre-selection.
 func SelectTableDefault(title, subtitle string, headers []string, opts []Option, searchable bool, defaultID string) (*Option, error) {
-	if len(opts) == 0 {
-		return nil, nil
-	}
-	if IsShellMode() {
-		return selectTableShellDefault(os.Stdin, os.Stderr, title, subtitle, headers, opts, searchable, defaultID)
-	}
-	return selectTableTUIDefault(title, subtitle, headers, opts, searchable, defaultID)
+	return Select(SelectConfig{
+		Title:      title,
+		Subtitle:   subtitle,
+		Headers:    headers,
+		Options:    opts,
+		SearchMode: searchModeFromBool(searchable),
+		DefaultID:  defaultID,
+		Paged:      true,
+	})
 }
 
 func computeSelectorLayout(headers []string, opts []Option, maxRowWidth int, withNumPrefix bool) (isTable bool, colWidths []int, labelWidth int) {
@@ -176,7 +253,7 @@ func computeSelectorLayout(headers []string, opts []Option, maxRowWidth int, wit
 	}
 	if isTable {
 		colWidths = ComputeColumnWidths(headers, tableRows, maxRowWidth, 2)
-		// Compute label width for action rows underneath
+		// Compute label width for action rows
 		for _, o := range opts {
 			if o.IsAction {
 				w := DisplayWidth(o.Label)
@@ -230,22 +307,71 @@ func selectTableShellDefault(in io.Reader, out io.Writer, title, subtitle string
 }
 
 func selectTableShellPaged(in io.Reader, out io.Writer, title, subtitle string, headers []string, opts []Option, searchable bool, defaultID string, pageSize int) (*Option, error) {
+	return selectTableShellConfig(in, out, SelectConfig{
+		Title:      title,
+		Subtitle:   subtitle,
+		Headers:    headers,
+		Options:    opts,
+		SearchMode: searchModeFromBool(searchable),
+		DefaultID:  defaultID,
+		Paged:      pageSize > 0,
+	}, pageSize)
+}
+
+func selectTableShellConfig(in io.Reader, out io.Writer, cfg SelectConfig, pageSize int) (*Option, error) {
 	reader := bufio.NewReader(in)
 	query := ""
 	page := 0
 	termW := TerminalWidth()
+	searchableImmediate := cfg.SearchMode == SearchImmediate
+
+	// Honor CursorID (or DefaultID when CursorID is empty) for initial page placement ONLY.
+	// Empty Enter selection strictly honors cfg.DefaultID, never cfg.CursorID.
+	if pageSize > 0 {
+		focusID := cfg.CursorID
+		if focusID == "" {
+			focusID = cfg.DefaultID
+		}
+		if focusID != "" {
+			for i, o := range cfg.Options {
+				if o.ID == focusID {
+					page = i / pageSize
+					break
+				}
+			}
+		}
+	}
+
+	notice := cfg.Notice
 	for {
-		matches := filterOptions(opts, query)
+		matches := filterOptions(cfg.Options, query)
 		start, end, pages := 0, len(matches), 1
 		if pageSize > 0 && len(matches) > pageSize {
 			pages = (len(matches) + pageSize - 1) / pageSize
+			if page >= pages {
+				page = pages - 1
+			}
+			if page < 0 {
+				page = 0
+			}
 			start = page * pageSize
 			end = min(start+pageSize, len(matches))
+		} else {
+			page = 0
 		}
 		visible := matches[start:end]
-		fmt.Fprintf(out, "\n=== %s ===\n", title)
-		if subtitle != "" {
-			fmt.Fprintf(out, "%s\n", subtitle)
+
+		if ctxBar := RenderContextBar(termW); ctxBar != "" {
+			fmt.Fprintf(out, "\n%s\n=== %s ===\n", ctxBar, cfg.Title)
+		} else {
+			fmt.Fprintf(out, "\n=== %s ===\n", cfg.Title)
+		}
+		if cfg.Subtitle != "" {
+			fmt.Fprintf(out, "%s\n", cfg.Subtitle)
+		}
+		if notice != nil {
+			PrintNotice(out, *notice)
+			notice = nil
 		}
 		if query != "" {
 			fmt.Fprintf(out, "当前筛选: %q (输入 / 清空筛选)\n", query)
@@ -255,11 +381,11 @@ func selectTableShellPaged(in io.Reader, out io.Writer, title, subtitle string, 
 		if maxRowWidth < 50 {
 			maxRowWidth = 50
 		}
-		isTable, colWidths, actionLblW := computeSelectorLayout(headers, visible, maxRowWidth, false)
+		isTable, colWidths, actionLblW := computeSelectorLayout(cfg.Headers, visible, maxRowWidth, false)
 		startsWithAction := len(visible) > 0 && visible[0].IsAction
 		headerPrinted := !startsWithAction
-		if !startsWithAction && isTable && len(headers) > 0 {
-			fmt.Fprintf(out, "      %s\n", FormatRow(headers, colWidths, 2))
+		if !startsWithAction && isTable && len(cfg.Headers) > 0 {
+			fmt.Fprintf(out, "      %s\n", FormatRow(cfg.Headers, colWidths, 2))
 			fmt.Fprintf(out, "      %s\n", FormatDivider(maxRowWidth))
 		}
 
@@ -268,9 +394,9 @@ func selectTableShellPaged(in io.Reader, out io.Writer, title, subtitle string, 
 		} else {
 			prevAction := false
 			for i, o := range visible {
-				if isTable && !o.IsAction && !headerPrinted && len(headers) > 0 {
+				if isTable && !o.IsAction && !headerPrinted && len(cfg.Headers) > 0 {
 					fmt.Fprintf(out, "      %s\n", FormatDivider(maxRowWidth))
-					fmt.Fprintf(out, "      %s\n", FormatRow(headers, colWidths, 2))
+					fmt.Fprintf(out, "      %s\n", FormatRow(cfg.Headers, colWidths, 2))
 					fmt.Fprintf(out, "      %s\n", FormatDivider(maxRowWidth))
 					headerPrinted = true
 				}
@@ -294,10 +420,12 @@ func selectTableShellPaged(in io.Reader, out io.Writer, title, subtitle string, 
 				}
 			}
 		}
+
+		// Business default lookup (strictly from cfg.DefaultID, never cfg.CursorID).
 		defaultIdx := -1
-		if defaultID != "" {
+		if cfg.DefaultID != "" {
 			for i, o := range visible {
-				if o.ID == defaultID {
+				if o.ID == cfg.DefaultID {
 					defaultIdx = i
 					break
 				}
@@ -307,16 +435,23 @@ func selectTableShellPaged(in io.Reader, out io.Writer, title, subtitle string, 
 		if pages > 1 {
 			fmt.Fprintf(out, "第 %d/%d 页 · 显示 %d-%d / 共 %d 项 (n/p 翻页)\n", page+1, pages, start+1, end, len(matches))
 		}
-		switch {
-		case defaultIdx >= 0 && searchable:
-			fmt.Fprintf(out, "请输入编号 [默认 %d] (或输入关键字筛选，0/q 返回): ", start+defaultIdx+1)
-		case defaultIdx >= 0:
-			fmt.Fprintf(out, "请输入编号 [默认 %d] (0/q 返回): ", start+defaultIdx+1)
-		case searchable:
-			fmt.Fprint(out, "请输入编号 (或输入关键字筛选，0/q 返回): ")
-		default:
-			fmt.Fprint(out, "请输入编号 (0/q 返回): ")
+
+		var hintParts []string
+		if searchableImmediate {
+			hintParts = append(hintParts, "关键字筛选")
+		} else {
+			hintParts = append(hintParts, "/词筛选")
 		}
+		if cfg.AllowRefresh {
+			hintParts = append(hintParts, "r 刷新")
+		}
+		hintParts = append(hintParts, "0/q 返回")
+		if defaultIdx >= 0 {
+			fmt.Fprintf(out, "请输入编号 [默认 %d] (%s): ", start+defaultIdx+1, strings.Join(hintParts, "，"))
+		} else {
+			fmt.Fprintf(out, "请输入编号 (%s): ", strings.Join(hintParts, "，"))
+		}
+
 		line, err := reader.ReadString('\n')
 		if err != nil && len(line) == 0 {
 			return nil, nil
@@ -331,6 +466,10 @@ func selectTableShellPaged(in io.Reader, out io.Writer, title, subtitle string, 
 		}
 		if ans == "0" || strings.EqualFold(ans, "q") || strings.EqualFold(ans, "quit") || strings.EqualFold(ans, "back") {
 			return nil, nil
+		}
+		// Check explicit refresh BEFORE text filter fallback so 'r' never falls into search!
+		if cfg.AllowRefresh && strings.EqualFold(ans, "r") {
+			return &Option{ID: RefreshActionID}, nil
 		}
 		if pages > 1 {
 			switch strings.ToLower(ans) {
@@ -350,8 +489,13 @@ func selectTableShellPaged(in io.Reader, out io.Writer, title, subtitle string, 
 			fmt.Fprintf(out, "无效编号 %d，请重新输入。\n", idx)
 			continue
 		}
-		if searchable {
-			query = strings.TrimPrefix(ans, "/")
+		if strings.HasPrefix(ans, "/") {
+			query = strings.TrimSpace(strings.TrimPrefix(ans, "/"))
+			page = 0
+			continue
+		}
+		if searchableImmediate {
+			query = ans
 			page = 0
 			continue
 		}
@@ -360,48 +504,75 @@ func selectTableShellPaged(in io.Reader, out io.Writer, title, subtitle string, 
 }
 
 type selectorModel struct {
-	title             string
-	subtitle          string
-	multilineSubtitle bool
-	headers           []string
-	all               []Option
-	filtered          []Option
-	searchable        bool
-	input             textinput.Model
-	cursor            int
-	offset            int
-	width             int
-	height            int
-	selected          *Option
-	cancelled         bool
-	quitting          bool
+	title        string
+	subtitle     string
+	headers      []string
+	all          []Option
+	filtered     []Option
+	searchMode   SearchMode
+	searching    bool
+	allowRefresh bool
+	notice       *Notice
+	input        textinput.Model
+	cursor       int
+	offset       int
+	width        int
+	height       int
+	selected     *Option
+	cancelled    bool
+	quitting     bool
 }
 
 func newSelectorModel(title, subtitle string, headers []string, opts []Option, searchable bool) selectorModel {
-	return newSelectorModelDefault(title, subtitle, headers, opts, searchable, "")
+	return newSelectorModelConfig(SelectConfig{
+		Title:      title,
+		Subtitle:   subtitle,
+		Headers:    headers,
+		Options:    opts,
+		SearchMode: searchModeFromBool(searchable),
+	})
 }
 
 func newSelectorModelDefault(title, subtitle string, headers []string, opts []Option, searchable bool, defaultID string) selectorModel {
+	return newSelectorModelConfig(SelectConfig{
+		Title:      title,
+		Subtitle:   subtitle,
+		Headers:    headers,
+		Options:    opts,
+		SearchMode: searchModeFromBool(searchable),
+		DefaultID:  defaultID,
+	})
+}
+
+func newSelectorModelConfig(cfg SelectConfig) selectorModel {
 	ti := textinput.New()
-	ti.Placeholder = "输入关键字实时过滤..."
+	ti.Placeholder = "输入关键字实时过滤（空格多词）..."
 	// Leave ti.Width = 0 to avoid bubbles v0.20.0 placeholderView slice panic with multi-cell CJK text.
-	if searchable {
+	searching := cfg.SearchMode == SearchImmediate
+	if searching {
 		ti.Focus()
 	}
 	m := selectorModel{
-		title:      title,
-		subtitle:   subtitle,
-		headers:    headers,
-		all:        opts,
-		filtered:   opts,
-		searchable: searchable,
-		input:      ti,
-		width:      TerminalWidth(),
-		height:     TerminalHeight(),
+		title:        cfg.Title,
+		subtitle:     cfg.Subtitle,
+		headers:      cfg.Headers,
+		all:          cfg.Options,
+		filtered:     cfg.Options,
+		searchMode:   cfg.SearchMode,
+		searching:    searching,
+		allowRefresh: cfg.AllowRefresh,
+		notice:       cfg.Notice,
+		input:        ti,
+		width:        TerminalWidth(),
+		height:       TerminalHeight(),
 	}
-	if defaultID != "" {
+	focusID := cfg.CursorID
+	if focusID == "" {
+		focusID = cfg.DefaultID
+	}
+	if focusID != "" {
 		for i, o := range m.filtered {
-			if o.ID == defaultID {
+			if o.ID == focusID {
 				m.cursor = i
 				m.ensureVisible(m.pageSize())
 				break
@@ -412,9 +583,18 @@ func newSelectorModelDefault(title, subtitle string, headers []string, opts []Op
 }
 
 func (m selectorModel) pageSize() int {
-	overhead := 10
-	if m.multilineSubtitle {
-		overhead += strings.Count(m.subtitle, "\n")
+	overhead := 9
+	if RenderContextBar(m.width) != "" {
+		overhead++
+	}
+	if m.subtitle != "" {
+		overhead += strings.Count(m.subtitle, "\n") + 1
+	}
+	if m.notice != nil {
+		overhead += NoticeLines(m.notice)
+	}
+	if m.searching || m.input.Value() != "" {
+		overhead++
 	}
 	return ComputePageSize(m.height, overhead, 4, 16)
 }
@@ -425,6 +605,7 @@ func (m *selectorModel) applyFilter() {
 		m.cursor = 0
 		m.offset = 0
 	}
+	m.ensureVisible(m.pageSize())
 }
 
 func (m *selectorModel) ensureVisible(maxShow int) {
@@ -443,7 +624,7 @@ func (m *selectorModel) ensureVisible(maxShow int) {
 }
 
 func (m selectorModel) Init() tea.Cmd {
-	if m.searchable {
+	if m.searching {
 		return textinput.Blink
 	}
 	return nil
@@ -464,13 +645,56 @@ func (m selectorModel) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 	case tea.KeyMsg:
 		k := msg.String()
 		switch k {
-		case "ctrl+c", "esc":
+		case "ctrl+c":
 			m.cancelled = true
 			m.quitting = true
 			return m, tea.Quit
+		case "esc":
+			if m.searching {
+				if m.searchMode == SearchOnDemand {
+					m.input.SetValue("")
+					m.input.Blur()
+					m.searching = false
+					m.applyFilter()
+					return m, nil
+				}
+				// SearchImmediate: two-stage Esc (clear non-empty query first, cancel on second Esc).
+				if m.input.Value() != "" {
+					m.input.SetValue("")
+					m.applyFilter()
+					return m, nil
+				}
+			}
+			m.cancelled = true
+			m.quitting = true
+			return m, tea.Quit
+		case "ctrl+u":
+			if m.searching {
+				m.input.SetValue("")
+				m.applyFilter()
+				return m, nil
+			}
+		case "ctrl+r":
+			if m.allowRefresh {
+				m.selected = &Option{ID: RefreshActionID}
+				m.quitting = true
+				return m, tea.Quit
+			}
 		case "q":
-			if !m.searchable {
+			if !m.searching {
 				m.cancelled = true
+				m.quitting = true
+				return m, tea.Quit
+			}
+		case "/":
+			if !m.searching {
+				m.searching = true
+				m.input.Focus()
+				return m, textinput.Blink
+			}
+		case "r":
+			if !m.searching && m.allowRefresh {
+				m.selected = &Option{ID: RefreshActionID}
 				m.quitting = true
 				return m, tea.Quit
 			}
@@ -504,8 +728,32 @@ func (m selectorModel) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 				m.ensureVisible(ps)
 			}
 			return m, nil
+		case "home":
+			if len(m.filtered) > 0 {
+				m.cursor = 0
+				m.ensureVisible(ps)
+			}
+			return m, nil
+		case "end":
+			if len(m.filtered) > 0 {
+				m.cursor = len(m.filtered) - 1
+				m.ensureVisible(ps)
+			}
+			return m, nil
+		case "g":
+			if !m.searching && len(m.filtered) > 0 {
+				m.cursor = 0
+				m.ensureVisible(ps)
+				return m, nil
+			}
+		case "G":
+			if !m.searching && len(m.filtered) > 0 {
+				m.cursor = len(m.filtered) - 1
+				m.ensureVisible(ps)
+				return m, nil
+			}
 		case "k":
-			if !m.searchable {
+			if !m.searching {
 				if m.cursor > 0 {
 					m.cursor--
 					m.ensureVisible(ps)
@@ -513,7 +761,7 @@ func (m selectorModel) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 				return m, nil
 			}
 		case "j":
-			if !m.searchable {
+			if !m.searching {
 				if m.cursor+1 < len(m.filtered) {
 					m.cursor++
 					m.ensureVisible(ps)
@@ -528,8 +776,8 @@ func (m selectorModel) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 			m.quitting = true
 			return m, tea.Quit
 		}
-		// Quick number keys 1-9 when not in searchable input mode
-		if !m.searchable && len(k) == 1 && k[0] >= '1' && k[0] <= '9' {
+		// Quick number keys 1-9 when in browse mode
+		if !m.searching && len(k) == 1 && k[0] >= '1' && k[0] <= '9' {
 			idx := int(k[0] - '1')
 			if idx < len(m.filtered) {
 				c := m.filtered[idx]
@@ -540,7 +788,7 @@ func (m selectorModel) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 		}
 	}
 
-	if m.searchable {
+	if m.searching {
 		prev := m.input.Value()
 		var cmd tea.Cmd
 		m.input, cmd = m.input.Update(msg)
@@ -566,38 +814,41 @@ func (m selectorModel) View() string {
 		maxRowW = 48
 	}
 
-	headerStyle := lipgloss.NewStyle().Bold(true).Foreground(lipgloss.Color("39"))
-	colHdrStyle := lipgloss.NewStyle().Bold(true).Foreground(lipgloss.Color("250"))
-	selStyle := lipgloss.NewStyle().Bold(true).Foreground(lipgloss.Color("229")).Background(lipgloss.Color("57"))
-	actStyle := lipgloss.NewStyle().Bold(true).Foreground(lipgloss.Color("42"))
-	dimStyle := lipgloss.NewStyle().Foreground(lipgloss.Color("244"))
-
-	withNum := !m.searchable
+	th := currentTheme()
+	withNum := !m.searching
 	isTable, colWidths, actionLblW := computeSelectorLayout(m.headers, m.all, maxRowW, withNum)
-	div := dimStyle.Render(FormatDivider(termW))
+	div := th.dim.Render(FormatDivider(termW))
 
 	var sb strings.Builder
-	sb.WriteString("\n" + headerStyle.Render(m.title) + "\n")
+	if ctxBar := RenderContextBar(termW); ctxBar != "" {
+		sb.WriteString("\n" + ctxBar + "\n")
+	} else {
+		sb.WriteString("\n")
+	}
+	sb.WriteString(th.title.Render(TruncateWidth(m.title, termW-2)) + "\n")
 	if m.subtitle != "" {
-		if m.multilineSubtitle {
-			for line := range strings.SplitSeq(m.subtitle, "\n") {
-				sb.WriteString(dimStyle.Render(TruncateWidth(line, termW-2)) + "\n")
-			}
-		} else {
-			sb.WriteString(dimStyle.Render(TruncateWidth(m.subtitle, termW-2)) + "\n")
+		for line := range strings.SplitSeq(m.subtitle, "\n") {
+			sb.WriteString(th.dim.Render(TruncateWidth(line, termW-2)) + "\n")
 		}
 	}
-	if m.searchable {
+	if m.notice != nil {
+		sb.WriteString(FormatNotice(*m.notice, termW-2) + "\n")
+	}
+	if m.searching {
 		sb.WriteString("搜索: " + m.input.View() + "\n")
 	}
 	sb.WriteString(div + "\n")
 
 	if len(m.filtered) == 0 {
 		if isTable && len(m.headers) > 0 {
-			sb.WriteString("  " + colHdrStyle.Render(FormatRow(m.headers, colWidths, 2)) + "\n")
+			sb.WriteString("  " + th.colHeader.Render(FormatRow(m.headers, colWidths, 2)) + "\n")
 			sb.WriteString(div + "\n")
 		}
-		sb.WriteString(dimStyle.Render("  (无匹配项)") + "\n")
+		if m.input.Value() != "" {
+			sb.WriteString(th.dim.Render("  (无匹配项，按 Esc 清空筛选)") + "\n")
+		} else {
+			sb.WriteString(th.dim.Render("  (无匹配项)") + "\n")
+		}
 	} else {
 		end := m.offset + maxShow
 		if end > len(m.filtered) {
@@ -606,7 +857,7 @@ func (m selectorModel) View() string {
 		startsWithAction := m.filtered[m.offset].IsAction
 		headerPrinted := !startsWithAction
 		if !startsWithAction && isTable && len(m.headers) > 0 {
-			sb.WriteString("  " + colHdrStyle.Render(FormatRow(m.headers, colWidths, 2)) + "\n")
+			sb.WriteString("  " + th.colHeader.Render(FormatRow(m.headers, colWidths, 2)) + "\n")
 			sb.WriteString(div + "\n")
 		}
 		prevAction := false
@@ -614,7 +865,7 @@ func (m selectorModel) View() string {
 			o := m.filtered[i]
 			if isTable && !o.IsAction && !headerPrinted && len(m.headers) > 0 {
 				sb.WriteString(div + "\n")
-				sb.WriteString("  " + colHdrStyle.Render(FormatRow(m.headers, colWidths, 2)) + "\n")
+				sb.WriteString("  " + th.colHeader.Render(FormatRow(m.headers, colWidths, 2)) + "\n")
 				sb.WriteString(div + "\n")
 				headerPrinted = true
 			}
@@ -624,10 +875,12 @@ func (m selectorModel) View() string {
 			prevAction = o.IsAction
 
 			if isTable && !o.IsAction && len(o.Columns) > 0 {
-				rowText := FormatRow(o.Columns, colWidths, 2)
 				if i == m.cursor {
-					sb.WriteString(selStyle.Render("> "+rowText) + "\n")
+					// Selected row ALWAYS uses plain unstyled text before wrapping with selected background.
+					rowText := FormatRow(o.Columns, colWidths, 2)
+					sb.WriteString(th.selected.Render("> "+rowText) + "\n")
 				} else {
+					rowText := FormatRowStyled(o.Columns, o.ColumnTones, colWidths, 2, ColorsEnabled())
 					sb.WriteString("  " + rowText + "\n")
 				}
 				continue
@@ -658,36 +911,54 @@ func (m selectorModel) View() string {
 				if detailTxt != "" {
 					fullLine += gapStr + PadRight(detailTxt, detailMax)
 				}
-				sb.WriteString(selStyle.Render(fullLine) + "\n")
+				sb.WriteString(th.selected.Render(fullLine) + "\n")
 			} else {
 				renderedLbl := paddedLbl
 				if o.IsAction {
-					renderedLbl = actStyle.Render(paddedLbl)
+					renderedLbl = th.action.Render(paddedLbl)
+				} else if o.LabelTone != ToneDefault {
+					renderedLbl = RenderTone(o.LabelTone, paddedLbl)
 				}
 				if detailTxt != "" {
-					sb.WriteString("  " + renderedLbl + gapStr + dimStyle.Render(detailTxt) + "\n")
+					sb.WriteString("  " + renderedLbl + gapStr + th.dim.Render(detailTxt) + "\n")
 				} else {
 					sb.WriteString("  " + renderedLbl + "\n")
 				}
 			}
 		}
 		if len(m.filtered) > maxShow {
-			sb.WriteString(dimStyle.Render(fmt.Sprintf("  ... 显示 %d-%d / 共 %d 项 (PgUp/PgDn 翻页)", m.offset+1, end, len(m.filtered))) + "\n")
+			sb.WriteString(th.dim.Render(fmt.Sprintf("  显示 %d-%d / 共 %d 项 (PgUp/PgDn 翻页)", m.offset+1, end, len(m.filtered))) + "\n")
+		} else if m.searching && m.input.Value() != "" && len(m.filtered) == 1 {
+			sb.WriteString(RenderTone(ToneSuccess, "  仅 1 项匹配，按 Enter 直达") + "\n")
 		}
 	}
 
-	if m.searchable {
-		sb.WriteString("\n" + dimStyle.Render("方向键选择 | 直接输入过滤 | Enter 确认 | Esc 返回") + "\n")
+	var footerParts []string
+	if m.searching {
+		footerParts = append(footerParts, "↑/↓ 选择", "直接输入过滤", "Enter 确认")
+		if m.allowRefresh {
+			footerParts = append(footerParts, "Ctrl+R 刷新")
+		}
+		if m.searchMode == SearchOnDemand {
+			footerParts = append(footerParts, "Esc 退出搜索")
+		} else if m.input.Value() != "" {
+			footerParts = append(footerParts, "Esc 清空筛选")
+		} else {
+			footerParts = append(footerParts, "Esc 返回")
+		}
 	} else {
-		sb.WriteString("\n" + dimStyle.Render("方向键或 1-9 快捷选择 | Enter 确认 | Esc/q 返回") + "\n")
+		footerParts = append(footerParts, "方向键或 1-9 快捷选择", "/ 搜索", "Enter 确认")
+		if m.allowRefresh {
+			footerParts = append(footerParts, "r 刷新")
+		}
+		footerParts = append(footerParts, "Esc/q 返回")
 	}
+	sb.WriteString("\n" + th.dim.Render(strings.Join(footerParts, " | ")) + "\n")
 	return sb.String()
 }
 
 func selectTableTUI(title, subtitle string, headers []string, opts []Option, searchable bool) (*Option, error) {
-	m := newSelectorModel(title, subtitle, headers, opts, searchable)
-	m.multilineSubtitle = true
-	return runSelector(m)
+	return runSelector(newSelectorModel(title, subtitle, headers, opts, searchable))
 }
 
 func selectTableTUIDefault(title, subtitle string, headers []string, opts []Option, searchable bool, defaultID string) (*Option, error) {

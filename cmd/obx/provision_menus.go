@@ -7,7 +7,6 @@ import (
 	"os"
 	"strings"
 	"text/tabwriter"
-	"time"
 
 	"obtool/internal/auth"
 	"obtool/internal/client"
@@ -48,7 +47,12 @@ func runProvisionHubMenu(ctx context.Context, cli *client.Client) error {
 			{ID: "jobs", Label: "部署任务与历史记录", Detail: jobsDetail, IsAction: pendingCnt > 0},
 			{ID: "roles", Label: "角色模板管理", Detail: "维护运维账号的命名、权限与预存密码绑定"},
 		}
-		sel, err := tui.SelectOne("租户标准化部署中心 (obx tenant create)", "基于 OCP 4.x API · 数据库化模板 · 两阶段幂等容错（Esc 返回）", opts, false)
+		sel, err := tui.Select(tui.SelectConfig{
+			Title:    "租户标准化部署中心",
+			Subtitle: "基于 OCP 4.x API · 数据库化模板 · 两阶段幂等容错",
+			Options:  opts,
+			Paged:    true,
+		})
 		if err != nil {
 			return err
 		}
@@ -59,18 +63,15 @@ func runProvisionHubMenu(ctx context.Context, cli *client.Client) error {
 		switch sel.ID {
 		case "create":
 			if err := runProvisionWizard(ctx, cli, prof, ""); err != nil {
-				fmt.Fprintf(os.Stderr, "部署提示: %v\n", err)
-				pauseBeforeMenu()
+				notifyErr(err)
 			}
 		case "jobs":
 			if err := runProvisionJobsHistoryMenu(ctx, cli, prof); err != nil {
-				fmt.Fprintf(os.Stderr, "查询提示: %v\n", err)
-				pauseBeforeMenu()
+				notifyErr(err)
 			}
 		case "roles":
 			if err := runRoleTemplateManagerMenu(ctx, cli); err != nil {
-				fmt.Fprintf(os.Stderr, "角色模板提示: %v\n", err)
-				pauseBeforeMenu()
+				notifyErr(err)
 			}
 		}
 	}
@@ -732,52 +733,39 @@ func applyClonedPlanToWizardState(st *provisionWizardState, plan *protocol.Provi
 }
 
 func runWithElapsedSpinner(label string, fn func() error) error {
-	if !isInteractiveTTY() || tui.IsShellMode() {
-		fmt.Fprintln(os.Stderr, label)
+	return tui.RunWithSpinner(context.Background(), label, func(context.Context) error {
 		return fn()
-	}
-	done := make(chan struct{})
-	stopped := make(chan struct{})
-	start := time.Now()
-	frames := []string{"⠋", "⠙", "⠹", "⠸", "⠼", "⠴", "⠦", "⠧", "⠇", "⠏"}
-	go func() {
-		defer close(stopped)
-		ticker := time.NewTicker(120 * time.Millisecond)
-		defer ticker.Stop()
-		idx := 0
-		for {
-			elapsed := int(time.Since(start).Seconds())
-			fmt.Fprintf(os.Stderr, "\r\033[K%s %s (已耗时 %ds)", frames[idx%len(frames)], label, elapsed)
-			idx++
-			select {
-			case <-done:
-				fmt.Fprint(os.Stderr, "\r\033[K")
-				return
-			case <-ticker.C:
-			}
-		}
-	}()
-	err := fn()
-	close(done)
-	<-stopped
-	return err
+	})
 }
 
 // runProvisionWizard implements the fine-grained back-navigable 6-step wizard with Dry-Run field edits.
 func runProvisionWizard(ctx context.Context, cli *client.Client, prof *protocol.SessionProfile, preCluster string) error {
 	st := newProvisionWizardState(prof, preCluster)
 	if st.preCluster != "" {
-		fmt.Fprintf(os.Stderr, "正在从 OCP 实时拉取集群 %s 的 Zone 拓扑、租户分布与 Unit 规格...\n", st.preCluster)
-		meta, err := cli.GetProvisionMeta(ctx, st.preCluster)
-		if err != nil {
+		var meta *protocol.ProvisionMetaResp
+		if err := tui.RunWithSpinner(ctx, fmt.Sprintf("正在从 OCP 实时拉取集群 %s 拓扑与 Unit 规格", st.preCluster), func(sctx context.Context) error {
+			var merr error
+			meta, merr = cli.GetProvisionMeta(sctx, st.preCluster)
+			return merr
+		}); err != nil {
 			return err
 		}
 		if !meta.OCPAdminConfigured {
-			return fmt.Errorf("OCP 数据源 %q 尚未配置独立的管理/建租户凭证，无法发起建租户（请先执行 obx ocp edit %s 或在 obx ocp 编辑菜单配置管理凭证）", meta.OCPSourceName, meta.OCPSourceName)
+			return fmt.Errorf("OCP 数据源 %q 尚未配置独立的管理/建租户凭证，无法发起建租户（请在 OCP 4.x 数据源管理中配置管理凭证）", meta.OCPSourceName)
 		}
 		st.applyClusterMeta(meta)
 	}
 	return runProvisionWizardLoop(ctx, cli, st, st.firstStep())
+}
+
+func formatCloneResumeNotice(clusterName, compatMode, unitSpecName, charset string) string {
+	compat := strings.ToUpper(compatMode)
+	if strings.TrimSpace(unitSpecName) == "" {
+		return fmt.Sprintf("✓ 已克隆模板配置 [%s | %s | 规格:待重选 | 字符集:%s]，历史规格在当前集群已不可用，请先重新选择 Unit 规格（%s）",
+			clusterName, compat, charset, tui.PromptHint("按 Esc 可逐级回退微调前置配置", "输入 0/q 可逐级回退微调前置配置"))
+	}
+	return fmt.Sprintf("✓ 已克隆模板配置 [%s | %s | 规格:%s | 字符集:%s]，请输入新租户名（%s）",
+		clusterName, compat, unitSpecName, charset, tui.PromptHint("按 Esc 可逐级回退微调前置配置", "输入 < 可逐级回退微调前置配置"))
 }
 
 func runProvisionWizardWithClone(ctx context.Context, cli *client.Client, prof *protocol.SessionProfile, clonePlan *protocol.ProvisionPlanResp) error {
@@ -795,8 +783,7 @@ func runProvisionWizardWithClone(ctx context.Context, cli *client.Client, prof *
 	st := newProvisionWizardState(prof, "")
 	st.applyClusterMeta(meta)
 	applyClonedPlanToWizardState(st, clonePlan)
-	fmt.Fprintf(os.Stderr, "✓ 已克隆模板配置 [%s | %s | 规格:%s | 字符集:%s]，请输入新租户名（按 Esc 可逐级回退微调前置配置）\n",
-		clonePlan.ClusterName, strings.ToUpper(st.req.CompatMode), firstNonEmptyStr(st.req.UnitSpecName, "待重选"), st.req.Charset)
+	fmt.Fprintln(os.Stderr, formatCloneResumeNotice(clonePlan.ClusterName, st.req.CompatMode, st.req.UnitSpecName, st.req.Charset))
 	startStep := pwStepTenantName
 	if st.req.UnitSpecName == "" {
 		startStep = pwStepUnitSpec
@@ -865,25 +852,28 @@ func runProvisionWizardStep(ctx context.Context, cli *client.Client, st *provisi
 		if len(ocpOpts) == 0 {
 			return false, fmt.Errorf("当前没有关联 OCP 的集群；请先执行 obx ocp 同步集群")
 		}
-		sel, err := tui.SelectTableDefault("[1/6] 选择目标集群 (仅 OCP 纳管集群)", "选择要在哪个集群创建新租户（Esc 退出向导）", []string{"集群名", "OB版本", "OBProxy 接入", "已纳管租户"}, ocpOpts, len(ocpOpts) > 5, st.req.ClusterName)
+		sel, err := tui.SelectTableDefault("[1/6] 选择目标集群 (仅 OCP 纳管集群)", "选择要在哪个集群创建新租户", []string{"集群名", "OB版本", "OBProxy 接入", "已纳管租户"}, ocpOpts, len(ocpOpts) > 5, st.req.ClusterName)
 		if err != nil || sel == nil {
 			return false, err
 		}
 		if st.meta == nil || st.meta.ClusterName != sel.ID {
-			fmt.Fprintf(os.Stderr, "正在从 OCP 实时拉取集群 %s 的 Zone 拓扑、租户分布与 Unit 规格...\n", sel.ID)
-			meta, err := cli.GetProvisionMeta(ctx, sel.ID)
-			if err != nil {
+			var meta *protocol.ProvisionMetaResp
+			if err := tui.RunWithSpinner(ctx, fmt.Sprintf("正在从 OCP 实时拉取集群 %s 拓扑与 Unit 规格", sel.ID), func(sctx context.Context) error {
+				var merr error
+				meta, merr = cli.GetProvisionMeta(sctx, sel.ID)
+				return merr
+			}); err != nil {
 				return false, err
 			}
 			if !meta.OCPAdminConfigured {
-				return false, fmt.Errorf("OCP 数据源 %q 尚未配置独立的管理/建租户凭证，无法发起建租户（请先执行 obx ocp edit %s 或在 obx ocp 编辑菜单配置管理凭证）", meta.OCPSourceName, meta.OCPSourceName)
+				return false, fmt.Errorf("OCP 数据源 %q 尚未配置独立的管理/建租户凭证，无法发起建租户（请在 OCP 4.x 数据源管理中配置管理凭证）", meta.OCPSourceName)
 			}
 			st.applyClusterMeta(meta)
 		}
 		return true, nil
 
 	case pwStepMode:
-		modeOpt, err := tui.SelectOneDefault("[2/6] 选择租户兼容模式", formatSub(st.breadcrumb(), "Esc 返回上一步"), []tui.Option{
+		modeOpt, err := tui.SelectOneDefault("[2/6] 选择租户兼容模式", st.breadcrumb(), []tui.Option{
 			{ID: "mysql", Label: "MySQL 兼容模式", Detail: "默认字符集 utf8mb4 / utf8mb4_general_ci，支持独立业务库与库级读写授权"},
 			{ID: "oracle", Label: "Oracle 兼容模式", Detail: "用户即 Schema（默认大写），字符序跟随 OCP 默认"},
 		}, false, st.req.CompatMode)
@@ -895,7 +885,7 @@ func runProvisionWizardStep(ctx context.Context, cli *client.Client, st *provisi
 
 	case pwStepWorkload:
 		defWL := firstNonEmptyStr(st.req.WorkloadType, "oltp")
-		wlOpt, err := tui.SelectOneDefault("[2/6] 选择业务负载场景 (OB >= 4.4)", formatSub(st.breadcrumb(), "自动匹配对应场景基线并联动 OCP loadType（Esc 返回上一步）"), []tui.Option{
+		wlOpt, err := tui.SelectOneDefault("[2/6] 选择业务负载场景 (OB >= 4.4)", formatSub(st.breadcrumb(), "自动匹配对应场景基线并联动 OCP loadType"), []tui.Option{
 			{ID: "oltp", Label: "OLTP (交易型场景)", Detail: "低延迟高并发交易，默认联动 EXPRESS_OLTP"},
 			{ID: "htap", Label: "HTAP (混合型场景)", Detail: "交易与分析混合负载，默认联动 HTAP"},
 			{ID: "olap", Label: "OLAP (分析型场景)", Detail: "大查询高并行分析，默认联动 OLAP"},
@@ -912,10 +902,10 @@ func runProvisionWizardStep(ctx context.Context, cli *client.Client, st *provisi
 	case pwStepUnitSpec:
 		hasStats, minCPU, minMemGB, zoneSummary := computeClusterMinFreeResources(st.meta.Zones)
 		headers := []string{"规格名", "CPU", "内存"}
-		subTip := "直接输入关键字模糊过滤（如 4C16G），Esc 返回上一步"
+		subTip := tui.PromptHint("直接输入关键字模糊过滤（如 4C16G）", "可输入 /关键词 过滤规格（如 /4C16G）")
 		if hasStats {
 			headers = []string{"规格名", "CPU", "内存", "余量评估"}
-			subTip = fmt.Sprintf("各Zone剩余: %s（Esc 返回上一步）", zoneSummary)
+			subTip = fmt.Sprintf("各Zone剩余: %s", zoneSummary)
 		}
 		specMap := make(map[string]protocol.OCPUnitSpecInfo, len(st.meta.UnitSpecs))
 		var specOpts []tui.Option
@@ -985,7 +975,7 @@ func runProvisionWizardStep(ctx context.Context, cli *client.Client, st *provisi
 				Detail: o.Reason,
 			})
 		}
-		pzSel, err := tui.SelectOneDefault("[3/6] 选择 Primary Zone (按集群业务租户数均衡推荐，禁 RANDOM/逗号)", formatSub(st.breadcrumb(), "Zone 之间统一使用分号分隔；默认仅在主承载 Zone 间均衡（Esc 返回上一步）"), pzOpts, false, defPZ)
+		pzSel, err := tui.SelectOneDefault("[3/6] 选择 Primary Zone (按集群业务租户数均衡推荐，禁 RANDOM/逗号)", formatSub(st.breadcrumb(), "Zone 之间统一使用分号分隔；默认仅在主承载 Zone 间均衡"), pzOpts, false, defPZ)
 		if err != nil || pzSel == nil {
 			return false, err
 		}
@@ -998,7 +988,7 @@ func runProvisionWizardStep(ctx context.Context, cli *client.Client, st *provisi
 			{ID: "gbk", Label: "gbk", Detail: "中文传统系统兼容"},
 			{ID: "gb18030", Label: "gb18030", Detail: "国家强制中文编码标准"},
 		}
-		csSel, err := tui.SelectOneDefault("[3/6] 选择租户字符集", formatSub(st.breadcrumb(), "白名单默认 %，副本形态跟随集群（Esc 返回上一步）"), csOpts, false, firstNonEmptyStr(st.req.Charset, "utf8mb4"))
+		csSel, err := tui.SelectOneDefault("[3/6] 选择租户字符集", formatSub(st.breadcrumb(), "白名单默认 %，副本形态跟随集群"), csOpts, false, firstNonEmptyStr(st.req.Charset, "utf8mb4"))
 		if err != nil || csSel == nil {
 			return false, err
 		}
@@ -1039,7 +1029,7 @@ func runProvisionWizardStep(ctx context.Context, cli *client.Client, st *provisi
 				Label:  "✎ 手动输入自定义字符序",
 				Detail: customDetail,
 			})
-			colSel, err := tui.SelectOneDefault(fmt.Sprintf("[3/6] 选择 MySQL 字符序 (%s)", st.req.Charset), formatSub(st.breadcrumb(), "同步应用于 OCP 建租户与 MySQL 业务库建库（Esc 返回上一步）"), colOpts, false, defCol)
+			colSel, err := tui.SelectOneDefault(fmt.Sprintf("[3/6] 选择 MySQL 字符序 (%s)", st.req.Charset), formatSub(st.breadcrumb(), "同步应用于 OCP 建租户与 MySQL 业务库建库"), colOpts, false, defCol)
 			if err != nil || colSel == nil {
 				return false, err
 			}
@@ -1053,7 +1043,7 @@ func runProvisionWizardStep(ctx context.Context, cli *client.Client, st *provisi
 			}
 			customVal, cancelled, ierr := askInput(
 				fmt.Sprintf("[3/6] 输入自定义字符序 (%s)", st.req.Charset),
-				formatSub(st.breadcrumb(), fmt.Sprintf("须以 %s_ 开头且仅含小写字母/数字/下划线（Esc 返回字符序列表）", st.req.Charset)),
+				formatSub(st.breadcrumb(), fmt.Sprintf("须以 %s_ 开头且仅含小写字母/数字/下划线", st.req.Charset)),
 				presets[0],
 				initCustom,
 				func(raw string) error {
@@ -1111,7 +1101,7 @@ func runProvisionWizardStep(ctx context.Context, cli *client.Client, st *provisi
 		} else if st.req.OCPLoadType != "" {
 			curLT = st.req.OCPLoadType
 		}
-		ltSel, err := tui.SelectOneDefault(fmt.Sprintf("[3/6] 确认 OB %s 的 OCP loadType 参数", st.meta.OBVersion), formatSub(st.breadcrumb(), "仅 OB >= 4.2.5 展示此项，Esc 返回上一步"), dedup, false, curLT)
+		ltSel, err := tui.SelectOneDefault(fmt.Sprintf("[3/6] 确认 OB %s 的 OCP loadType 参数", st.meta.OBVersion), formatSub(st.breadcrumb(), "仅 OB >= 4.2.5 展示此项"), dedup, false, curLT)
 		if err != nil || ltSel == nil {
 			return false, err
 		}
@@ -1128,7 +1118,7 @@ func runProvisionWizardStep(ctx context.Context, cli *client.Client, st *provisi
 		prevName := st.req.TenantName
 		isTestEnv := st.prof != nil && st.prof.Env == "test"
 		if !isTestEnv {
-			tname, cancelled, err := askInput("[4/6] 输入租户名称", formatSub(st.breadcrumb(), "须以字母开头，仅含字母/数字/下划线且不与集群已有租户重名（Esc 返回上一步）"), "例如: t_pay", st.req.TenantName, st.validateTenantNameInput)
+			tname, cancelled, err := askInput("[4/6] 输入租户名称", formatSub(st.breadcrumb(), "须以字母开头，仅含字母/数字/下划线且不与集群已有租户重名"), "例如: t_pay", st.req.TenantName, st.validateTenantNameInput)
 			if err != nil || cancelled {
 				return false, err
 			}
@@ -1143,13 +1133,13 @@ func runProvisionWizardStep(ctx context.Context, cli *client.Client, st *provisi
 					{ID: "batch_env", Label: "批量创建 · 多环境模板 (dev / sit / uat) [测试快捷]", Detail: "输入系统前缀并勾选环境后缀，一次确认顺序建完多套环境租户"},
 					{ID: "batch_list", Label: "批量创建 · 逗号输入多个租户名", Detail: "直接录入逗号分隔的多个租户名，一次确认顺序建完"},
 				}
-				mSel, merr := tui.SelectOneDefault("[4/6] 选择测试环境租户创建方式", formatSub(st.breadcrumb(), "支持单个或批量创建多套测试环境租户（Esc 返回上一步）"), modeOpts, false, firstNonEmptyStr(st.batchMode, "single"))
+				mSel, merr := tui.SelectOneDefault("[4/6] 选择测试环境租户创建方式", formatSub(st.breadcrumb(), "支持单个或批量创建多套测试环境租户"), modeOpts, false, firstNonEmptyStr(st.batchMode, "single"))
 				if merr != nil || mSel == nil {
 					return false, merr
 				}
 				switch mSel.ID {
 				case "single":
-					tname, cancelled, err := askInput("[4/6] 输入租户名称", formatSub(st.breadcrumb(), "须以字母开头，仅含字母/数字/下划线且不与集群已有租户重名（Esc 返回方式选择）"), "例如: t_pay", st.req.TenantName, st.validateTenantNameInput)
+					tname, cancelled, err := askInput("[4/6] 输入租户名称", formatSub(st.breadcrumb(), "须以字母开头，仅含字母/数字/下划线且不与集群已有租户重名"), "例如: t_pay", st.req.TenantName, st.validateTenantNameInput)
 					if err != nil {
 						return false, err
 					}
@@ -1165,7 +1155,7 @@ func runProvisionWizardStep(ctx context.Context, cli *client.Client, st *provisi
 					if initPrefix == "" && st.req.TenantName != "" {
 						initPrefix = st.req.TenantName
 					}
-					prefix, cancelled, err := askInput("[4/6] 输入批量租户前缀名称", formatSub(st.breadcrumb(), "将与所选环境后缀拼接为 <前缀>_<后缀>，如 ifrs -> ifrs_dev（Esc 返回方式选择）"), "例如: ifrs", initPrefix, func(raw string) error {
+					prefix, cancelled, err := askInput("[4/6] 输入批量租户前缀名称", formatSub(st.breadcrumb(), "将与所选环境后缀拼接为 <前缀>_<后缀>，如 ifrs -> ifrs_dev"), "例如: ifrs", initPrefix, func(raw string) error {
 						p := strings.TrimRight(strings.TrimSpace(raw), "_")
 						if p == "" {
 							return fmt.Errorf("前缀不能为空")
@@ -1193,7 +1183,7 @@ func runProvisionWizardStep(ctx context.Context, cli *client.Client, st *provisi
 					} else {
 						initSel["dev"], initSel["sit"], initSel["uat"] = true, true, true
 					}
-					picked, sCancelled, serr := tui.SelectMultiRequired("[4/6] 勾选需要创建的环境后缀", formatSub(st.breadcrumb(), "默认勾选 dev/sit/uat，按空格增删后回车确认（Esc 返回方式选择）"), sfxOpts, initSel)
+					picked, sCancelled, serr := tui.SelectMultiRequired("[4/6] 勾选需要创建的环境后缀", formatSub(st.breadcrumb(), "默认勾选 dev/sit/uat，可增删后确认"), sfxOpts, initSel)
 					if serr != nil {
 						return false, serr
 					}
@@ -1226,7 +1216,7 @@ func runProvisionWizardStep(ctx context.Context, cli *client.Client, st *provisi
 					} else if st.req.TenantName != "" {
 						initCSV = st.req.TenantName
 					}
-					rawList, cancelled, err := askInput("[4/6] 输入多个租户名 (逗号分隔)", formatSub(st.breadcrumb(), "例如: ifrs_dev,ifrs_sit,ifrs_uat（Esc 返回方式选择）"), "ifrs_dev,ifrs_sit,ifrs_uat", initCSV, func(raw string) error {
+					rawList, cancelled, err := askInput("[4/6] 输入多个租户名 (逗号分隔)", formatSub(st.breadcrumb(), "例如: ifrs_dev,ifrs_sit,ifrs_uat"), "ifrs_dev,ifrs_sit,ifrs_uat", initCSV, func(raw string) error {
 						names, nerr := provision.ExpandBatchTenantNames(splitCSVNonEmpty(raw), "", nil)
 						if nerr != nil {
 							return nerr
@@ -1311,7 +1301,7 @@ func runProvisionWizardStep(ctx context.Context, cli *client.Client, st *provisi
 					defAliasID = aliasCustomID
 				}
 			}
-			sel, err := tui.SelectOneDefault("[4/6] 选择或输入业务系统名称", formatSub(st.breadcrumb(), "存入别名并用于安全交付单，支持关键字筛选历史系统（Esc 返回上一步）"), opts, len(opts) > 2, defAliasID)
+			sel, err := tui.SelectOneDefault("[4/6] 选择或输入业务系统名称", formatSub(st.breadcrumb(), "存入别名并用于安全交付单，支持关键字筛选历史系统"), opts, len(opts) > 2, defAliasID)
 			if err != nil || sel == nil {
 				return false, err
 			}
@@ -1325,7 +1315,7 @@ func runProvisionWizardStep(ctx context.Context, cli *client.Client, st *provisi
 				if initAlias == st.req.TenantName {
 					initAlias = ""
 				}
-				alias, cancelled, ierr := askInput("[4/6] 输入业务系统名称", formatSub(st.breadcrumb(), "存入别名并用于给安全部门的交付单（Esc 返回选择列表）"), "例如: 支付核心系统", initAlias, validateNonEmpty("业务系统名称"))
+				alias, cancelled, ierr := askInput("[4/6] 输入业务系统名称", formatSub(st.breadcrumb(), "存入别名并用于给安全部门的交付单"), "例如: 支付核心系统", initAlias, validateNonEmpty("业务系统名称"))
 				if ierr != nil {
 					return false, ierr
 				}
@@ -1413,7 +1403,7 @@ func runProvisionWizardStep(ctx context.Context, cli *client.Client, st *provisi
 		if defMode == "quick_same" && !isTestEnv {
 			defMode = "quick_random"
 		}
-		qSel, err := tui.SelectOneDefault("[4/6] 选择业务库与业务账号配置方式", formatSub(st.breadcrumb(), "常规 1:1 业务可直接回车跳过多步输入（Esc 返回上一步）"), quickOpts, false, defMode)
+		qSel, err := tui.SelectOneDefault("[4/6] 选择业务库与业务账号配置方式", formatSub(st.breadcrumb(), "常规 1:1 业务可直接回车跳过多步输入"), quickOpts, false, defMode)
 		if err != nil || qSel == nil {
 			return false, err
 		}
@@ -1426,10 +1416,10 @@ func runProvisionWizardStep(ctx context.Context, cli *client.Client, st *provisi
 
 	case pwStepBizDBs:
 		defDB := st.req.TenantName
-		hint := "多个用逗号分隔，默认与租户同名（Esc 返回上一步）"
+		hint := "多个用逗号分隔，默认与租户同名"
 		if len(st.batchTenantNames) > 1 {
 			defDB = "{tenant}"
-			hint = "批量模式下支持 {tenant} 占位符或填固定共享库名，多个用逗号分隔（Esc 返回上一步）"
+			hint = "批量模式下支持 {tenant} 占位符或填固定共享库名，多个用逗号分隔"
 		}
 		if len(st.bizDBNames) > 0 {
 			defDB = strings.Join(st.bizDBNames, ",")
@@ -1453,16 +1443,16 @@ func runProvisionWizardStep(ctx context.Context, cli *client.Client, st *provisi
 			defUsers = strings.Join(st.bizUsernames, ",")
 		}
 		title := "[4/6] 输入业务用户名"
-		hint := "多个用逗号分隔，均默认附带全租户只读 SELECT ON *.*（Esc 返回上一步）"
+		hint := "多个用逗号分隔，均默认附带全租户只读 SELECT ON *.*"
 		placeholder := "例如: app_rw"
 		if len(st.batchTenantNames) > 1 {
-			hint = "批量模式下支持 {tenant} 占位符或填固定共享用户名，多个用逗号分隔（Esc 返回上一步）"
+			hint = "批量模式下支持 {tenant} 占位符或填固定共享用户名，多个用逗号分隔"
 		}
 		if st.req.CompatMode == "oracle" {
 			title = "[4/6] 输入 Oracle 业务用户/Schema 名"
-			hint = "多个用逗号分隔，默认大写并附带全租户只读（Esc 返回上一步）"
+			hint = "多个用逗号分隔，默认大写并附带全租户只读"
 			if len(st.batchTenantNames) > 1 {
-				hint = "批量模式下支持 {tenant} 占位符（自动转大写）或固定用户名，多个逗号分隔（Esc 返回上一步）"
+				hint = "批量模式下支持 {tenant} 占位符（自动转大写）或固定用户名，多个逗号分隔"
 			}
 			placeholder = "例如: APP_CORE"
 		}
@@ -1503,7 +1493,7 @@ func runProvisionWizardStep(ctx context.Context, cli *client.Client, st *provisi
 		if st.req.CompatMode == "oracle" {
 			title = "[4/6] Oracle 业务用户密码策略"
 		}
-		stratSel, err := tui.SelectOneDefault(title, formatSub(st.breadcrumb(), "适用于本次创建的业务用户（Esc 返回上一步）"), pwdStratOpts, false, defStrat)
+		stratSel, err := tui.SelectOneDefault(title, formatSub(st.breadcrumb(), "适用于本次创建的业务用户"), pwdStratOpts, false, defStrat)
 		if err != nil || stratSel == nil {
 			return false, err
 		}
@@ -1530,7 +1520,7 @@ func runProvisionWizardStep(ctx context.Context, cli *client.Client, st *provisi
 			}
 			picked, cancelled, err := tui.SelectMultiRequired(
 				fmt.Sprintf("[4/6] 为业务用户 %s 勾选拥有读写权限的业务库 (%d/%d)", u.Username, i+1, len(st.req.BizUsers)),
-				formatSub(st.breadcrumb(), "至少勾选 1 个业务库；全租户只读权限将默认自动赋予（Esc 返回上一项）"),
+				formatSub(st.breadcrumb(), "至少勾选 1 个业务库；全租户只读权限将默认自动赋予"),
 				dbOpts,
 				initSel,
 			)
@@ -1557,7 +1547,7 @@ func runProvisionWizardStep(ctx context.Context, cli *client.Client, st *provisi
 			u := &st.req.BizUsers[i]
 			p, cancelled, err := askPasswordConfirmed(
 				fmt.Sprintf("[4/6] 输入业务用户 %s 的密码 (%d/%d)", u.Username, i+1, len(st.req.BizUsers)),
-				formatSub(st.breadcrumb(), "必填且需二次确认；按 Esc 返回上一项"),
+				formatSub(st.breadcrumb(), "必填且需二次确认"),
 			)
 			if err != nil {
 				return false, err
@@ -1626,7 +1616,7 @@ func runProvisionWizardStep(ctx context.Context, cli *client.Client, st *provisi
 				defAdm = "random"
 			}
 		}
-		admSel, err := tui.SelectOneDefault("[5/6] 租户管理员密码策略 (root / SYS)", formatSub(st.breadcrumb(), "支持按类预存固定密码或强随机密码（Esc 返回上一步）"), adminOpts, false, defAdm)
+		admSel, err := tui.SelectOneDefault("[5/6] 租户管理员密码策略 (root / SYS)", formatSub(st.breadcrumb(), "支持按类预存固定密码或强随机密码"), adminOpts, false, defAdm)
 		if err != nil || admSel == nil {
 			return false, err
 		}
@@ -1647,7 +1637,7 @@ func runProvisionWizardStep(ctx context.Context, cli *client.Client, st *provisi
 		return true, nil
 
 	case pwStepAdminPwdInput:
-		p, cancelled, err := askPasswordConfirmed("[5/6] 输入租户管理员密码", formatSub(st.breadcrumb(), "必填且需二次确认；按 Esc 返回上一步"))
+		p, cancelled, err := askPasswordConfirmed("[5/6] 输入租户管理员密码", formatSub(st.breadcrumb(), "必填且需二次确认"))
 		if err != nil || cancelled {
 			return false, err
 		}
@@ -1695,7 +1685,7 @@ func runProvisionWizardStep(ctx context.Context, cli *client.Client, st *provisi
 			}
 		}
 		for {
-			picked, cancelled, err := tui.SelectMulti("[5/6] 勾选本次同步创建的标准化运维账号", formatSub(st.breadcrumb(), "默认勾选配置可在「角色模板管理」随时定制（Esc 返回上一步）"), opsOpts, initSel)
+			picked, cancelled, err := tui.SelectMulti("[5/6] 勾选本次同步创建的标准化运维账号", formatSub(st.breadcrumb(), "默认勾选配置可在「角色模板管理」随时定制"), opsOpts, initSel)
 			if err != nil {
 				return false, err
 			}
@@ -1734,7 +1724,7 @@ func runProvisionWizardStep(ctx context.Context, cli *client.Client, st *provisi
 			if len(missingNotes) > 0 {
 				yes, confCancelled, cerr := askConfirm(
 					"所选运维角色绑定的预存密码尚未录入 Vault",
-					fmt.Sprintf("缺失项: %s\n继续将自动切换为「18位强随机密码」（选择“否”或按 Esc 可留在当前步修改勾选）", strings.Join(missingNotes, "、")),
+					fmt.Sprintf("缺失项: %s\n继续将自动切换为「18位强随机密码」（选择“否”或取消可留在当前步修改勾选）", strings.Join(missingNotes, "、")),
 					true,
 				)
 				if cerr != nil {
@@ -1760,7 +1750,7 @@ func runProvisionWizardStep(ctx context.Context, cli *client.Client, st *provisi
 			ov := &st.req.RoleOverrides[promptIndices[pos]]
 			p, cancelled, err := askPasswordConfirmed(
 				fmt.Sprintf("[5/6] 输入运维账号 (%s) 密码 (%d/%d)", ov.RoleKey, pos+1, len(promptIndices)),
-				formatSub(st.breadcrumb(), "必填且需二次确认；按 Esc 返回上一项"),
+				formatSub(st.breadcrumb(), "必填且需二次确认"),
 			)
 			if err != nil {
 				return false, err
@@ -1801,9 +1791,9 @@ func runProvisionWizardStep(ctx context.Context, cli *client.Client, st *provisi
 			})
 		}
 		opts = append(opts, tui.Option{ID: provIDSkip, Label: "(暂不套用基线参数)", Detail: "仅建租户与账号，不下发参数与全局变量"})
-		sub := "OB < 4.4 按 OB版本 × 兼容模式匹配（Esc 返回上一步）"
+		sub := "OB < 4.4 按 OB版本 × 兼容模式匹配"
 		if is44 {
-			sub = "OB >= 4.4 按 OB版本 × 兼容模式 × 场景(OLTP/HTAP/OLAP)匹配（Esc 返回上一步）"
+			sub = "OB >= 4.4 按 OB版本 × 兼容模式 × 场景(OLTP/HTAP/OLAP)匹配"
 		}
 		defBase := recommendedID
 		if st.req.SkipBaseline {
@@ -1900,9 +1890,9 @@ func runProvisionDryRunLoop(ctx context.Context, cli *client.Client, st *provisi
 			tui.Option{ID: "cancel", Label: "✕ 取消部署并返回", Detail: "不做任何远端变更，退出部署向导"},
 		)
 
-		subtitle := "确认无误后开始执行；按 Esc 返回上一步（基线选择）"
+		subtitle := "确认无误后开始执行，返回可重选基线"
 		if planErr != nil {
-			subtitle = "存在配置校验错误，请先「修改指定配置项」修复（Esc 返回上一步）"
+			subtitle = "存在配置校验错误，请先「修改指定配置项」修复"
 		}
 		act, actErr := tui.SelectOne("Dry-Run 部署确认", subtitle, actOpts, false)
 		if actErr != nil {
@@ -2015,7 +2005,7 @@ func runProvisionSingleFieldEdit(ctx context.Context, cli *client.Client, st *pr
 			tui.Option{ID: "baseline", Label: "参数与变量基线模板", Detail: baseDesc},
 		)
 
-		sel, err := tui.SelectOne("Dry-Run 单项配置微调", "选择需要调整的配置项（Esc 返回 Dry-Run 确认页）", editOpts, false)
+		sel, err := tui.SelectOne("Dry-Run 单项配置微调", "选择需要调整的配置项", editOpts, false)
 		if err != nil || sel == nil {
 			return err
 		}
@@ -2630,7 +2620,7 @@ func runProvisionResumeMenu(ctx context.Context, cli *client.Client) error {
 		pauseBeforeMenu()
 		return nil
 	}
-	sel, err := tui.SelectOne("选择要断点续跑的部署任务", "将先探测远端 OB 现状防误续跑，再重放未完成步骤（Esc 返回）", opts, false)
+	sel, err := tui.SelectOne("选择要断点续跑的部署任务", "将先探测远端 OB 现状防误续跑，再重放未完成步骤", opts, false)
 	if err != nil || sel == nil {
 		return err
 	}
@@ -2694,7 +2684,7 @@ func runProvisionJobsHistoryMenu(ctx context.Context, cli *client.Client, prof *
 			})
 			byID[j.ID] = j
 		}
-		sub := fmt.Sprintf("最近 %d 条记录 · %s（%d 条） · 选择任务查看操作，Esc 返回", len(jobs), filterLabel, len(byID))
+		sub := fmt.Sprintf("最近 %d 条记录 · %s（%d 条） · 选择任务查看操作", len(jobs), filterLabel, len(byID))
 		sel, err := tui.SelectTable("部署任务与历史记录", sub,
 			[]string{"任务ID", "租户#集群", "系统名", "模式/场景", "规格", "基线", "状态", "时间"}, opts, true)
 		if err != nil || sel == nil {
@@ -2813,7 +2803,7 @@ func runProvisionJobDetailMenu(ctx context.Context, cli *client.Client, prof *pr
 		printProvisionExecSummary(ctx, cli, resp, false, false)
 		pauseBeforeMenu()
 	case "close":
-		reason, cancelled, rerr := askInput("输入关闭/作废原因（可选）", "例如：已由 DBA 手工补齐，按 Esc 取消", "可回车留空", "", nil)
+		reason, cancelled, rerr := askInput("输入关闭/作废原因（可选）", "例如：已由 DBA 手工补齐", "可回车留空", "", nil)
 		if rerr != nil || cancelled {
 			return rerr
 		}
@@ -2912,8 +2902,13 @@ func runRoleTemplateManagerMenu(ctx context.Context, cli *client.Client) error {
 				Columns: []string{r.RoleKey, r.DisplayName, r.UsernamePattern, ps, en},
 			})
 		}
-		sel, err := tui.SelectTable("数据库化角色模板管理 (obx template roles)", "选择角色修改命名规则、默认勾选或绑定按类预存固定密码（Esc 返回）",
-			[]string{"角色键", "显示名", "用户名规则", "密码策略", "默认状态"}, opts, false)
+		sel, err := tui.Select(tui.SelectConfig{
+			Title:    "角色模板管理",
+			Subtitle: "选择角色修改命名规则、默认勾选或绑定按类预存固定密码",
+			Headers:  []string{"角色键", "显示名", "用户名规则", "密码策略", "默认状态"},
+			Options:  opts,
+			Paged:    true,
+		})
 		if err != nil || sel == nil {
 			return err
 		}
@@ -2967,11 +2962,11 @@ func runRoleTemplateManagerMenu(ctx context.Context, cli *client.Client) error {
 				pOpts = append(pOpts, tui.Option{ID: "preset:" + p.Name, Label: "绑定预存固定密码: " + p.Name, Detail: detail})
 			}
 			pOpts = append(pOpts,
-				tui.Option{ID: "new_preset", Label: "[+ 新建并绑定预存固定密码]", Detail: fmt.Sprintf("立即加密存入 Vault 并自动归属为 %s 角色", cur.RoleKey)},
+				tui.Option{ID: "new_preset", Label: "+ 新建并绑定预存固定密码", Detail: fmt.Sprintf("立即加密存入 Vault 并自动归属为 %s 角色", cur.RoleKey), IsAction: true},
 				tui.Option{ID: "random", Label: "自动生成强随机密码 (random)", Detail: "一户一密"},
 				tui.Option{ID: "prompt", Label: "建租户时手动输入 (prompt)", Detail: "每次掩码输入"},
 			)
-			ps, err := tui.SelectOne("选择角色 "+cur.RoleKey+" 的密码策略", "已按当前角色过滤预存密码（Esc 返回）", pOpts, false)
+			ps, err := tui.SelectOne("选择角色 "+cur.RoleKey+" 的密码策略", "已按当前角色过滤预存密码", pOpts, false)
 			if err != nil || ps == nil {
 				continue
 			}
@@ -2985,7 +2980,7 @@ func runRoleTemplateManagerMenu(ctx context.Context, cli *client.Client) error {
 				if derr != nil || cancelled {
 					continue
 				}
-				pwd, cancelled, werr := askPasswordValidated("输入预存密码", "必填；按 Esc 取消", validateNonEmpty("预存密码"))
+				pwd, cancelled, werr := askPasswordValidated("输入预存密码", "必填", validateNonEmpty("预存密码"))
 				if werr != nil || cancelled || pwd == "" {
 					continue
 				}
@@ -3012,11 +3007,10 @@ func runRoleTemplateManagerMenu(ctx context.Context, cli *client.Client) error {
 		}
 
 		if err := cli.SaveRoleTemplate(ctx, cur); err != nil {
-			fmt.Fprintf(os.Stderr, "保存失败: %v\n", err)
+			notifyErrPrefix("保存角色模板失败", err)
 		} else {
-			fmt.Printf("✓ 角色模板 %s 已更新并持久化到元库\n", cur.RoleKey)
+			notifyOK("角色模板 %s 已更新并持久化到元库", cur.RoleKey)
 		}
-		pauseBeforeMenu()
 	}
 }
 
@@ -3037,11 +3031,21 @@ func runBaselineManagerMenu(ctx context.Context, cli *client.Client) error {
 		{ID: "diff_batch", Label: "整集群 / 全量批量巡检与导出报告", Detail: "并发巡检并导出 Excel 报告，可进入单目标详情修复"},
 		{ID: "templates", Label: "基线模板维护", Detail: "维护集群与租户基线，支持 Excel/CSV 批量导入导出"},
 	}
+	pop := tui.PushBreadcrumb("基线与漂移巡检")
+	defer pop()
+	lastID := ""
 	for {
-		sel, err := tui.SelectOne("基线与漂移巡检", "选择巡检范围或维护基线模板（Esc 返回）", opts, false)
+		sel, err := tui.Select(tui.SelectConfig{
+			Title:    "基线与漂移巡检",
+			Subtitle: "选择巡检范围或维护基线模板",
+			Options:  opts,
+			CursorID: lastID,
+			Paged:    true,
+		})
 		if err != nil || sel == nil {
 			return err
 		}
+		lastID = sel.ID
 		switch sel.ID {
 		case "diff_tenant":
 			tenants, err := cli.ListTenants(ctx)
@@ -3053,8 +3057,7 @@ func runBaselineManagerMenu(ctx context.Context, cli *client.Client) error {
 				continue
 			}
 			if err := runSingleBaselineDiffFlow(ctx, cli, prof, "tenant", t.ClusterName, t.TenantName, ""); err != nil {
-				fmt.Fprintf(os.Stderr, "巡检失败: %v\n", err)
-				pauseBeforeMenu()
+				notifyErrPrefix("巡检失败", err)
 			}
 
 		case "diff_cluster":
@@ -3071,8 +3074,7 @@ func runBaselineManagerMenu(ctx context.Context, cli *client.Client) error {
 				continue
 			}
 			if err := runSingleBaselineDiffFlow(ctx, cli, prof, "cluster", cSel.ID, "", ""); err != nil {
-				fmt.Fprintf(os.Stderr, "集群巡检失败: %v\n", err)
-				pauseBeforeMenu()
+				notifyErrPrefix("集群巡检失败", err)
 			}
 
 		case "diff_batch":
@@ -3080,7 +3082,7 @@ func runBaselineManagerMenu(ctx context.Context, cli *client.Client) error {
 			if err != nil {
 				return err
 			}
-			cOpts := []tui.Option{{ID: "__all__", Label: "全部已纳管集群与租户（含集群级参数）", IsAction: true}}
+			cOpts := []tui.Option{{ID: "__all__", Label: "▶ 全部已纳管集群与租户（含集群级参数）", IsAction: true}}
 			for _, cl := range clusters {
 				cOpts = append(cOpts, tui.Option{ID: cl.ClusterName, Label: "仅集群: " + cl.ClusterName, Detail: fmt.Sprintf("OB %s · %d 个租户", cl.OBVersion, cl.TenantCount)})
 			}
@@ -3093,27 +3095,29 @@ func runBaselineManagerMenu(ctx context.Context, cli *client.Client) error {
 				cFilter = ""
 			}
 			if err := runBatchBaselineDiffFlow(ctx, cli, prof, cFilter, true); err != nil {
-				fmt.Fprintf(os.Stderr, "批量巡检失败: %v\n", err)
-				pauseBeforeMenu()
+				notifyErrPrefix("批量巡检失败", err)
 			}
 		case "templates":
 			if err := runBaselineTemplatesMenu(ctx, cli); err != nil {
-				fmt.Fprintf(os.Stderr, "基线模板操作失败: %v\n", err)
-				pauseBeforeMenu()
+				notifyErrPrefix("基线模板操作失败", err)
 			}
 		}
 	}
 }
 
 func runBaselineTemplatesMenu(ctx context.Context, cli *client.Client) error {
+	pop := tui.PushBreadcrumb("基线模板维护")
+	defer pop()
+
+	lastID := ""
 	for {
 		list, err := cli.ListBaselines(ctx, "", "", "", "")
 		if err != nil {
 			return err
 		}
 		opts := []tui.Option{
-			{ID: "action:new", Label: "[+ 新建集群或租户基线模板]", Detail: "按 OceanBase 版本、作用域、兼容模式和负载场景创建", IsAction: true},
-			{ID: "action:table", Label: "[⇅ Excel/CSV 批量导入导出与空模板]", Detail: "批量维护或备份基线，下载带填写示例的空模板", IsAction: true},
+			{ID: "action:new", Label: "+ 新建集群或租户基线模板", Detail: "按 OceanBase 版本、作用域、兼容模式和负载场景创建", IsAction: true},
+			{ID: "action:table", Label: "▶ Excel/CSV 批量导入导出与空模板", Detail: "批量维护或备份基线，下载带填写示例的空模板", IsAction: true},
 		}
 		for _, b := range list {
 			modeWL := formatBaselineModeWorkload(b.CompatMode, b.WorkloadType)
@@ -3128,14 +3132,28 @@ func runBaselineTemplatesMenu(ctx context.Context, cli *client.Client) error {
 					firstNonEmptyStr(b.OCPLoadType, "-"),
 					fmt.Sprintf("%d 项", len(b.Items)),
 				},
-				SearchText: b.Name + " " + b.Scope + " " + b.OBVersion + " " + modeWL,
+				ColumnTones: []tui.CellTone{tui.ToneDefault, tui.ToneInfo, tui.ToneMuted, tui.ToneMuted, tui.ToneMuted, tui.ToneMuted},
+				SearchText:  b.Name + " " + b.Scope + " " + b.OBVersion + " " + modeWL,
 			})
 		}
-		sel, err := tui.SelectTable("基线模板维护", "集群按版本维护，租户按版本、兼容模式和负载场景维护（Esc 返回）",
-			[]string{"基线名", "作用域", "OB版本", "模式/场景", "loadType", "条目数"}, opts, true)
+		sel, err := tui.Select(tui.SelectConfig{
+			Title:        "基线模板维护",
+			Subtitle:     fmt.Sprintf("共 %d 套基线 · 集群按版本维护，租户按版本、兼容模式和负载场景维护", len(list)),
+			Headers:      []string{"基线名", "作用域", "OB版本", "模式/场景", "loadType", "条目数"},
+			Options:      opts,
+			SearchMode:   tui.SearchImmediate,
+			CursorID:     lastID,
+			AllowRefresh: true,
+			Paged:        true,
+		})
 		if err != nil || sel == nil {
 			return err
 		}
+		if sel.ID == tui.RefreshActionID {
+			notifyInfo("已刷新基线模板列表")
+			continue
+		}
+		lastID = sel.ID
 
 		switch {
 		case sel.ID == "action:new":
@@ -3202,7 +3220,7 @@ func runBaselineTableActionsMenu(ctx context.Context, cli *client.Client, list [
 }
 
 func interactiveCreateBaselinePanel(ctx context.Context, cli *client.Client) (bool, error) {
-	scopeSel, err := tui.SelectOne("新建基线模板 — 选择作用域", "选择是租户级还是集群级参数基线（Esc 返回）", []tui.Option{
+	scopeSel, err := tui.SelectOne("新建基线模板 — 选择作用域", "选择是租户级还是集群级参数基线", []tui.Option{
 		{ID: "tenant", Label: "租户参数与全局变量基线 (tenant)", Detail: "OB < 4.4 按 版本×模式；OB >= 4.4 按 版本×模式×(OLTP/HTAP/OLAP)"},
 		{ID: "cluster", Label: "集群参数基线 (cluster)", Detail: "按 OB版本 维护集群级参数，用于集群漂移巡检与对齐修复"},
 	}, false)
@@ -3256,10 +3274,10 @@ func interactiveCreateBaselinePanel(ctx context.Context, cli *client.Client) (bo
 		opts = append(opts,
 			tui.Option{ID: "name", Label: "基线唯一名称: " + firstNonEmptyStr(bp.Name, "<必填>"), Detail: "支持自动生成或自定义"},
 			tui.Option{ID: "desc", Label: "说明: " + firstNonEmptyStr(bp.Description, "(可选)"), Detail: "补充基线适用业务或规范来源"},
-			tui.Option{ID: "save", Label: "[✓ 确认创建基线]", Detail: "创建后可在列表进入单条维护或批量导入参数", IsAction: true},
+			tui.Option{ID: "save", Label: "✓ 确认创建基线", Detail: "创建后可在列表进入单条维护或批量导入参数", IsAction: true},
 		)
 
-		sub := fmt.Sprintf("作用域: %s（点选字段修改，Esc 放弃返回）", bp.Scope)
+		sub := fmt.Sprintf("作用域: %s · 点选字段修改", bp.Scope)
 		if notice != "" {
 			sub = "[!] " + notice + "\n" + sub
 		}
@@ -3406,7 +3424,7 @@ func runBaselineDetailMenu(ctx context.Context, cli *client.Client, name string)
 				}
 				kind = kSel.ID
 			}
-			pn, cancelled, perr := askInput("输入参数/变量名", "例如: ob_query_timeout", "必填，Esc 取消", "", validateNonEmpty("参数/变量名"))
+			pn, cancelled, perr := askInput("输入参数/变量名", "例如: ob_query_timeout", "必填", "", validateNonEmpty("参数/变量名"))
 			if perr != nil || cancelled {
 				continue
 			}
@@ -3490,7 +3508,7 @@ func runBaselineDetailMenu(ctx context.Context, cli *client.Client, name string)
 				pauseBeforeMenu()
 				continue
 			}
-			ltSel, lerr := tui.SelectOne("选择默认 OCP loadType 映射 (OB >= 4.3)", fmt.Sprintf("当前值: %s（Esc 返回）", firstNonEmptyStr(bp.OCPLoadType, "(未设置)")), []tui.Option{
+			ltSel, lerr := tui.SelectOne("选择默认 OCP loadType 映射 (OB >= 4.3)", fmt.Sprintf("当前值: %s", firstNonEmptyStr(bp.OCPLoadType, "(未设置)")), []tui.Option{
 				{ID: "EXPRESS_OLTP", Label: "EXPRESS_OLTP", Detail: "高吞吐核心交易型"},
 				{ID: "COMPLEX_OLTP", Label: "COMPLEX_OLTP", Detail: "复杂事务 / 联表交易型"},
 				{ID: "OLAP", Label: "OLAP", Detail: "纯分析 / 数仓型"},

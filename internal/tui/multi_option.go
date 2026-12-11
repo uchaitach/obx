@@ -9,7 +9,6 @@ import (
 
 	"github.com/charmbracelet/bubbles/textinput"
 	tea "github.com/charmbracelet/bubbletea"
-	"github.com/charmbracelet/lipgloss"
 )
 
 type optionMultiModel struct {
@@ -58,8 +57,11 @@ func newOptionMultiModel(title, subtitle string, opts []Option, initialSelected 
 
 func (m optionMultiModel) pageSize() int {
 	overhead := 11
-	if m.subtitle != "" {
+	if RenderContextBar(m.width) != "" {
 		overhead++
+	}
+	if m.subtitle != "" {
+		overhead += strings.Count(m.subtitle, "\n") + 1
 	}
 	if m.hintMsg != "" {
 		overhead++
@@ -285,31 +287,33 @@ func (m optionMultiModel) View() string {
 		maxRowW = 48
 	}
 
-	titleStyle := lipgloss.NewStyle().Bold(true).Foreground(lipgloss.Color("39"))
-	subStyle := lipgloss.NewStyle().Foreground(lipgloss.Color("244"))
-	selStyle := lipgloss.NewStyle().Bold(true).Foreground(lipgloss.Color("229")).Background(lipgloss.Color("57"))
-	badgeStyle := lipgloss.NewStyle().Bold(true).Foreground(lipgloss.Color("214"))
-	warnStyle := lipgloss.NewStyle().Foreground(lipgloss.Color("214"))
-	dimStyle := lipgloss.NewStyle().Foreground(lipgloss.Color("244"))
+	th := currentTheme()
 
 	var sb strings.Builder
-	sb.WriteString("\n" + titleStyle.Render(TruncateWidth(m.title, termW-2)) + "\n")
+	if ctxBar := RenderContextBar(termW); ctxBar != "" {
+		sb.WriteString("\n" + ctxBar + "\n")
+	} else {
+		sb.WriteString("\n")
+	}
+	sb.WriteString(th.title.Render(TruncateWidth(m.title, termW-2)) + "\n")
 	if m.subtitle != "" {
-		sb.WriteString(subStyle.Render(TruncateWidth(m.subtitle, termW-2)) + "\n")
+		for line := range strings.SplitSeq(m.subtitle, "\n") {
+			sb.WriteString(th.dim.Render(TruncateWidth(line, termW-2)) + "\n")
+		}
 	}
 	searchLine := "搜索: " + m.input.View()
 	if m.onlySelected {
-		searchLine += "  " + badgeStyle.Render("[仅看已选]")
+		searchLine += "  " + th.badge.Render("[仅看已选]")
 	}
 	sb.WriteString(searchLine + "\n")
-	sb.WriteString(dimStyle.Render(FormatDivider(termW)) + "\n")
+	sb.WriteString(th.dim.Render(FormatDivider(termW)) + "\n")
 
 	ps := m.pageSize()
 	if len(m.filtered) == 0 {
 		if m.onlySelected {
-			sb.WriteString(dimStyle.Render("  (暂无已勾选项，按 Ctrl+O 返回全部)") + "\n")
+			sb.WriteString(th.dim.Render("  (暂无已勾选项，按 Ctrl+O 返回全部)") + "\n")
 		} else {
-			sb.WriteString(dimStyle.Render("  (无匹配项，按 Esc 清空搜索)") + "\n")
+			sb.WriteString(th.dim.Render("  (无匹配项，按 Esc 清空搜索)") + "\n")
 		}
 	} else {
 		end := m.offset + ps
@@ -328,19 +332,19 @@ func (m optionMultiModel) View() string {
 			}
 			line = TruncateWidth(line, maxRowW)
 			if pos == m.cursor {
-				sb.WriteString(selStyle.Render("> "+line) + "\n")
+				sb.WriteString(th.selected.Render("> "+line) + "\n")
 			} else {
 				sb.WriteString("  " + line + "\n")
 			}
 		}
-		sb.WriteString(dimStyle.Render(fmt.Sprintf("  显示 %d-%d / 匹配 %d (共 %d 项 | PgUp/PgDn 翻页)", m.offset+1, end, len(m.filtered), len(m.opts))) + "\n")
+		sb.WriteString(th.dim.Render(fmt.Sprintf("  显示 %d-%d / 匹配 %d (共 %d 项 | PgUp/PgDn 翻页)", m.offset+1, end, len(m.filtered), len(m.opts))) + "\n")
 	}
 
-	sb.WriteString("\n" + subStyle.Render(m.selectedPreview(termW-2)) + "\n")
+	sb.WriteString("\n" + th.dim.Render(m.selectedPreview(termW-2)) + "\n")
 	if m.hintMsg != "" {
-		sb.WriteString(warnStyle.Render("! "+TruncateWidth(m.hintMsg, termW-4)) + "\n")
+		sb.WriteString(th.warn.Render("! "+TruncateWidth(m.hintMsg, termW-4)) + "\n")
 	}
-	sb.WriteString(dimStyle.Render("↑/↓ 移动 | Tab 勾选 | Ctrl+A 全选当前 | Ctrl+O 仅看已选 | Enter 确认 | Esc 清空/返回") + "\n")
+	sb.WriteString(th.dim.Render("↑/↓ 移动 | Tab 勾选 | Ctrl+A 全选当前 | Ctrl+O 仅看已选 | Enter 确认 | Esc 清空/返回") + "\n")
 	return sb.String()
 }
 

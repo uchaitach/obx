@@ -36,17 +36,24 @@ func selectBaselineDiffAction(target string, resp *protocol.BaselineDiffResp) (*
 	opts = append(opts,
 		tui.Option{ID: "export_report", Label: "导出巡检报告 (.xlsx / .csv)"},
 		tui.Option{ID: "switch_baseline", Label: "切换基线"},
-		tui.Option{ID: "back", Label: "返回上级菜单"},
 	)
 
 	subtitle := fmt.Sprintf("匹配 %d  ·  漂移 %d（可在线修复 %d）  ·  缺失 %d\n基线 %s  ·  OB %s  ·  模式 %s  ·  场景 %s",
 		resp.MatchCount, resp.DriftCount, resp.FixableCount, resp.MissingCount,
 		resp.BaselineName, resp.OBVersion, firstNonEmptyStr(resp.CompatMode, "-"), firstNonEmptyStr(strings.ToUpper(resp.WorkloadType), "-"))
+	lastID := ""
 	for {
-		sel, err := tui.SelectPagedTable("基线漂移巡检 · "+target, subtitle, nil, opts, false)
+		sel, err := tui.Select(tui.SelectConfig{
+			Title:    "基线漂移巡检 · " + target,
+			Subtitle: subtitle,
+			Options:  opts,
+			CursorID: lastID,
+			Paged:    true,
+		})
 		if err != nil || sel == nil {
 			return sel, err
 		}
+		lastID = sel.ID
 		switch sel.ID {
 		case "changes":
 			err = browseBaselineDetails("漂移与缺失 · "+target, baselineDiffHeaders, baselineDiffRows(resp.Items, true))
@@ -81,7 +88,9 @@ func baselineDiffRows(items []protocol.BaselineDiffItem, changesOnly bool) []tui
 		if item.Comment != "" {
 			detail += "\n备注 " + item.Comment
 		}
-		rows = append(rows, baselineDetailRow(item.ParamName, detail, item.Status, kind, item.ParamName, actual, expected))
+		row := baselineDetailRow(item.ParamName, detail, item.Status, kind, item.ParamName, actual, expected)
+		row.ColumnTones = []tui.CellTone{baselineStatusTone(item.Status), tui.ToneMuted, tui.ToneDefault, tui.ToneDefault, tui.ToneInfo}
+		rows = append(rows, row)
 	}
 	return rows
 }
@@ -180,6 +189,7 @@ func showBaselineFixSummary(resp *protocol.BaselineFixResp) error {
 			detail += "\n说明 " + item.Message
 		}
 		row := baselineDetailRow(item.ParamName, detail, status, kind, item.ParamName, item.Message)
+		row.ColumnTones = []tui.CellTone{baselineStatusTone(status), tui.ToneMuted, tui.ToneDefault, tui.ToneMuted}
 		rows = append(rows, row)
 		if status != baselineFixVerifiedLabel {
 			issues = append(issues, row)
@@ -194,17 +204,24 @@ func showBaselineFixSummary(resp *protocol.BaselineFixResp) error {
 		opts = append(opts, tui.Option{ID: "all", Label: "查看全部结果"})
 	}
 	if strings.TrimSpace(resp.RollbackScript) != "" {
-		opts = append(opts, tui.Option{ID: "rollback", Label: "查看本次实际回滚 SQL", Detail: "输出完整脚本"})
+		opts = append(opts, tui.Option{ID: "rollback", Label: "查看本次实际回滚 SQL", Detail: "完整输出到终端便于复制"})
 	}
-	opts = append(opts, tui.Option{ID: "back", Label: "返回巡检"})
 	subtitle := fmt.Sprintf("回查通过 %d  ·  待核对 %d  ·  失败 %d  ·  拦截 %d",
 		counts[baselineFixVerifiedLabel], counts[baselineFixReviewLabel], counts[baselineFixFailedLabel], counts[baselineFixBlockedLabel])
 	headers := []string{"结果", "类别", "名称", "说明"}
+	lastID := ""
 	for {
-		sel, err := tui.SelectPagedTable("基线偏移修复结果 · "+target, subtitle, nil, opts, false)
+		sel, err := tui.Select(tui.SelectConfig{
+			Title:    "基线偏移修复结果 · " + target,
+			Subtitle: subtitle,
+			Options:  opts,
+			CursorID: lastID,
+			Paged:    true,
+		})
 		if err != nil || sel == nil {
 			return err
 		}
+		lastID = sel.ID
 		switch sel.ID {
 		case "issues":
 			err = browseBaselineDetails("修复异常 · "+target, headers, issues)
@@ -213,8 +230,6 @@ func showBaselineFixSummary(resp *protocol.BaselineFixResp) error {
 		case "rollback":
 			fmt.Fprintf(os.Stderr, "\n%s", resp.RollbackScript)
 			pauseBeforeMenu()
-		case "back":
-			return nil
 		}
 		if err != nil {
 			return err
@@ -243,12 +258,21 @@ func baselineDetailRow(label, detail string, columns ...string) tui.Option {
 }
 
 func browseBaselineDetails(title string, headers []string, rows []tui.Option) error {
+	lastID := ""
 	for {
-		sel, err := tui.SelectPagedTable(title, fmt.Sprintf("%d 项，选择条目可查看完整内容", len(rows)), headers, rows, true)
+		sel, err := tui.Select(tui.SelectConfig{
+			Title:      title,
+			Subtitle:   fmt.Sprintf("共 %d 项 · 选择条目可查看完整内容（支持横移与按 p 打印复制）", len(rows)),
+			Headers:    headers,
+			Options:    rows,
+			SearchMode: tui.SearchImmediate,
+			CursorID:   lastID,
+			Paged:      true,
+		})
 		if err != nil || sel == nil {
 			return err
 		}
-		fmt.Fprintf(os.Stderr, "\n── %s ──\n%s\n", sel.Label, sel.Detail)
-		pauseBeforeMenu()
+		lastID = sel.ID
+		_ = tui.ShowDetail(sel.Label, title, sel.Detail)
 	}
 }

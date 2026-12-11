@@ -208,8 +208,11 @@ func (s *SimState) handleQuery(conn net.Conn, seq byte, cluster *SimCluster, ten
 
 	switch {
 	case strings.HasPrefix(upper, "CREATE USER "):
-		s.handleCreateUserSQL(tenant, sqlText)
-		_ = writeMySQLPacket(conn, seq, buildOKPacket(0, 0))
+		if errMsg := s.handleCreateUserSQL(tenant, sqlText); errMsg != "" {
+			_ = writeMySQLPacket(conn, seq, buildERRPacket(1210, "HY000", errMsg))
+		} else {
+			_ = writeMySQLPacket(conn, seq, buildOKPacket(0, 0))
+		}
 	case strings.HasPrefix(upper, "ALTER SYSTEM SET "):
 		if errMsg := s.handleAlterSystemSet(tenant, sqlText); errMsg != "" {
 			_ = writeMySQLPacket(conn, seq, buildERRPacket(1210, "HY000", errMsg))
@@ -511,13 +514,22 @@ func isWriteSQL(upper string) bool {
 	return false
 }
 
-func (s *SimState) handleCreateUserSQL(tenant *SimTenant, sqlText string) {
+func (s *SimState) handleCreateUserSQL(tenant *SimTenant, sqlText string) string {
+	s.mu.Lock()
+	if s.FailNextParamSub != "" && strings.Contains(strings.ToLower(sqlText), strings.ToLower(s.FailNextParamSub)) {
+		msg := fmt.Sprintf("injected transient failure on sql %s", s.FailNextParamSub)
+		s.FailNextParamSub = ""
+		s.mu.Unlock()
+		return msg
+	}
+	s.mu.Unlock()
+
 	// Parse MySQL: CREATE USER [IF NOT EXISTS] 'user'@'%' IDENTIFIED BY 'pwd'
 	// Or Oracle:   CREATE USER "USER" IDENTIFIED BY "pwd"
 	upper := strings.ToUpper(sqlText)
 	idx := strings.Index(upper, "IDENTIFIED BY")
 	if idx < 0 {
-		return
+		return ""
 	}
 	left := strings.TrimSpace(sqlText[:idx])
 	right := strings.TrimSpace(sqlText[idx+len("IDENTIFIED BY"):])
@@ -534,7 +546,7 @@ func (s *SimState) handleCreateUserSQL(tenant *SimTenant, sqlText string) {
 		pwd = strings.ReplaceAll(pwd, `""`, `"`)
 	}
 	if uname == "" {
-		return
+		return ""
 	}
 	s.mu.Lock()
 	defer s.mu.Unlock()
@@ -545,6 +557,7 @@ func (s *SimState) handleCreateUserSQL(tenant *SimTenant, sqlText string) {
 			Role:     "biz",
 		}
 	}
+	return ""
 }
 
 func (s *SimState) handleGrantSQL(tenant *SimTenant, sqlText string) string {

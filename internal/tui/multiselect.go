@@ -9,7 +9,6 @@ import (
 
 	"github.com/charmbracelet/bubbles/textinput"
 	tea "github.com/charmbracelet/bubbletea"
-	"github.com/charmbracelet/lipgloss"
 
 	"obtool/internal/protocol"
 )
@@ -241,12 +240,7 @@ func (m ClusterMultiModel) View() string {
 		maxRowW = 54
 	}
 
-	hdr := lipgloss.NewStyle().Bold(true).Foreground(lipgloss.Color("39"))
-	colHdr := lipgloss.NewStyle().Bold(true).Foreground(lipgloss.Color("250"))
-	selStyle := lipgloss.NewStyle().Bold(true).Foreground(lipgloss.Color("229")).Background(lipgloss.Color("57"))
-	badgeStyle := lipgloss.NewStyle().Bold(true).Foreground(lipgloss.Color("214"))
-	dim := lipgloss.NewStyle().Foreground(lipgloss.Color("244"))
-
+	th := currentTheme()
 	headers := []string{"选", "集群名", "版本", "状态", "租户", "OBProxy 接入"}
 	allRows := make([][]string, len(m.clusters))
 	for i, c := range m.clusters {
@@ -257,22 +251,27 @@ func (m ClusterMultiModel) View() string {
 		allRows[i] = ocpClusterCells(box, c)
 	}
 	widths := ComputeColumnWidths(headers, allRows, maxRowW, 2)
-	div := dim.Render(FormatDivider(termW))
+	div := th.dim.Render(FormatDivider(termW))
 
 	var sb strings.Builder
-	sb.WriteString("\n" + hdr.Render(TruncateWidth(m.title, termW-2)) + "\n")
+	if ctxBar := RenderContextBar(termW); ctxBar != "" {
+		sb.WriteString("\n" + ctxBar + "\n")
+	} else {
+		sb.WriteString("\n")
+	}
+	sb.WriteString(th.title.Render(TruncateWidth(m.title, termW-2)) + "\n")
 	searchLine := "搜索: " + m.input.View()
 	if m.onlySelected {
-		searchLine += "  " + badgeStyle.Render("[仅看已选]")
+		searchLine += "  " + th.badge.Render("[仅看已选]")
 	}
 	sb.WriteString(searchLine + "\n")
 	sb.WriteString(div + "\n")
-	sb.WriteString("  " + colHdr.Render(FormatRow(headers, widths, 2)) + "\n")
+	sb.WriteString("  " + th.colHeader.Render(FormatRow(headers, widths, 2)) + "\n")
 	sb.WriteString(div + "\n")
 
 	ps := m.pageSize()
 	if len(m.filtered) == 0 {
-		sb.WriteString(dim.Render("  (无匹配集群)") + "\n")
+		sb.WriteString(th.dim.Render("  (无匹配集群)") + "\n")
 	} else {
 		end := m.offset + ps
 		if end > len(m.filtered) {
@@ -282,13 +281,13 @@ func (m ClusterMultiModel) View() string {
 			idx := m.filtered[pos]
 			line := FormatRow(allRows[idx], widths, 2)
 			if pos == m.cursor {
-				sb.WriteString(selStyle.Render("> "+line) + "\n")
+				sb.WriteString(th.selected.Render("> "+line) + "\n")
 			} else {
 				sb.WriteString("  " + line + "\n")
 			}
 		}
 		if len(m.filtered) > ps {
-			sb.WriteString(dim.Render(fmt.Sprintf("  显示 %d-%d / 匹配 %d (共 %d 个 | PgUp/PgDn 翻页)", m.offset+1, end, len(m.filtered), len(m.clusters))) + "\n")
+			sb.WriteString(th.dim.Render(fmt.Sprintf("  显示 %d-%d / 匹配 %d (共 %d 个 | PgUp/PgDn 翻页)", m.offset+1, end, len(m.filtered), len(m.clusters))) + "\n")
 		}
 	}
 
@@ -299,7 +298,7 @@ func (m ClusterMultiModel) View() string {
 		}
 	}
 	sb.WriteString(fmt.Sprintf("\n已选中 %d / %d 个集群\n", count, len(m.clusters)))
-	sb.WriteString(dim.Render("↑/↓ 移动 | Tab 勾选 | Ctrl+A 全选当前 | Ctrl+O 仅看已选 | Enter 确认同步 | Esc 清空/返回") + "\n")
+	sb.WriteString(th.dim.Render("↑/↓ 移动 | Tab 勾选 | Ctrl+A 全选当前 | Ctrl+O 仅看已选 | Enter 确认同步 | Esc 清空/返回") + "\n")
 	return sb.String()
 }
 

@@ -2,11 +2,11 @@ package tui
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"strings"
 
 	tea "github.com/charmbracelet/bubbletea"
-	"github.com/charmbracelet/lipgloss"
 
 	"obtool/internal/auth"
 	"obtool/internal/protocol"
@@ -23,15 +23,29 @@ type DashboardModel struct {
 	cursor   int
 	width    int
 	chosen   string
-	status   string
+	notice   *Notice
 	quitting bool
 }
 
 func NewDashboardModel(profile protocol.SessionProfile) DashboardModel {
-	return DashboardModel{
+	return NewDashboardModelWithState(profile, "", nil)
+}
+
+func NewDashboardModelWithState(profile protocol.SessionProfile, cursorID string, notice *Notice) DashboardModel {
+	m := DashboardModel{
 		profile: profile,
 		width:   TerminalWidth(),
+		notice:  notice,
 	}
+	if cursorID != "" {
+		for i, item := range profile.Menus {
+			if item.ID == cursorID {
+				m.cursor = i
+				break
+			}
+		}
+	}
+	return m
 }
 
 func (m DashboardModel) Init() tea.Cmd {
@@ -58,6 +72,12 @@ func (m DashboardModel) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 		case "down", "j":
 			if m.cursor+1 < len(m.profile.Menus) {
 				m.cursor++
+			}
+		case "g", "home":
+			m.cursor = 0
+		case "G", "end":
+			if len(m.profile.Menus) > 0 {
+				m.cursor = len(m.profile.Menus) - 1
 			}
 		case "enter":
 			if len(m.profile.Menus) > 0 && m.cursor < len(m.profile.Menus) {
@@ -93,18 +113,18 @@ func (m DashboardModel) View() string {
 		maxRowW = 48
 	}
 
-	envBadgeColor := lipgloss.Color("36")
-	if m.profile.Env == "prod" {
-		envBadgeColor = lipgloss.Color("196")
+	th := currentTheme()
+	upperEnv := strings.ToUpper(m.profile.Env)
+	envBadge := "[" + upperEnv + "]"
+	if ColorsEnabled() {
+		if strings.EqualFold(m.profile.Env, "prod") {
+			envBadge = th.envProd.Render(upperEnv)
+		} else {
+			envBadge = th.envTest.Render(upperEnv)
+		}
 	}
-	envBadge := lipgloss.NewStyle().Bold(true).Foreground(lipgloss.Color("255")).Background(envBadgeColor).
-		Padding(0, 1).Render(strings.ToUpper(m.profile.Env))
-
-	roleBadge := lipgloss.NewStyle().Bold(true).Foreground(lipgloss.Color("39")).
-		Render(fmt.Sprintf("%s (%s)", m.profile.OSUser, m.profile.Role))
-
-	selStyle := lipgloss.NewStyle().Bold(true).Foreground(lipgloss.Color("229")).Background(lipgloss.Color("57"))
-	dimStyle := lipgloss.NewStyle().Foreground(lipgloss.Color("244"))
+	roleText := fmt.Sprintf("%s (%s)", m.profile.OSUser, m.profile.Role)
+	roleBadge := th.title.Render(roleText)
 
 	// Compute exact display-cell widths across all menu items
 	rows := make([][]string, len(m.profile.Menus))
@@ -115,26 +135,33 @@ func (m DashboardModel) View() string {
 
 	var sb strings.Builder
 	sb.WriteString(fmt.Sprintf("\nobx - OceanBase 跳板机轻量运维工作台  %s   当前身份: %s\n", envBadge, roleBadge))
-	sb.WriteString(dimStyle.Render(FormatDivider(termW)) + "\n")
+	if m.notice != nil {
+		sb.WriteString(FormatNotice(*m.notice, termW-2) + "\n")
+	}
+	sb.WriteString(th.dim.Render(FormatDivider(termW)) + "\n")
 
 	for i := range m.profile.Menus {
 		lbl := PadRight(rows[i][0], widths[0])
 		desc := PadRight(rows[i][1], widths[1])
 		if i == m.cursor {
-			sb.WriteString(selStyle.Render("> "+lbl+"   "+desc) + "\n")
+			sb.WriteString(th.selected.Render("> "+lbl+"   "+desc) + "\n")
 		} else {
-			sb.WriteString("  " + lbl + "   " + dimStyle.Render(TruncateWidth(rows[i][1], widths[1])) + "\n")
+			sb.WriteString("  " + lbl + "   " + th.dim.Render(TruncateWidth(rows[i][1], widths[1])) + "\n")
 		}
 	}
-	if m.status != "" {
-		sb.WriteString("\n" + m.status + "\n")
-	}
-	sb.WriteString("\n" + dimStyle.Render("方向键或 1-9 快捷选择 | Enter 进入 | q 退出") + "\n")
+	sb.WriteString("\n" + th.dim.Render("方向键或 1-9 快捷选择 | Enter 进入 | q 退出") + "\n")
 	return sb.String()
 }
 
 func RunMenuLoop(ctx context.Context, profile protocol.SessionProfile, onSelect func(menuID string) (keepLoop bool, err error)) error {
+	SetSessionContext(profile.Env, profile.OSUser, string(profile.Role))
+	defer ResetSessionContext()
+	popRoot := PushBreadcrumb("主工作台")
+	defer popRoot()
+
+	lastMenuID := ""
 	for {
+		notice := ConsumeNotice()
 		var chosen string
 		if IsShellMode() {
 			opts := make([]Option, 0, len(profile.Menus))
@@ -142,7 +169,13 @@ func RunMenuLoop(ctx context.Context, profile protocol.SessionProfile, onSelect 
 				opts = append(opts, Option{ID: it.ID, Label: it.Label, Detail: it.Description})
 			}
 			title := fmt.Sprintf("obx [%s] - 轻量运维工作台 (当前身份: %s / %s)", strings.ToUpper(profile.Env), profile.OSUser, profile.Role)
-			sel, err := SelectOne(title, "", opts, false)
+			sel, err := Select(SelectConfig{
+				Title:    title,
+				Options:  opts,
+				CursorID: lastMenuID,
+				Notice:   notice,
+				Paged:    true,
+			})
 			if err != nil {
 				return err
 			}
@@ -151,7 +184,7 @@ func RunMenuLoop(ctx context.Context, profile protocol.SessionProfile, onSelect 
 			}
 			chosen = sel.ID
 		} else {
-			m := NewDashboardModel(profile)
+			m := NewDashboardModelWithState(profile, lastMenuID, notice)
 			finalModel, err := tea.NewProgram(m).Run()
 			if err != nil {
 				return err
@@ -162,9 +195,10 @@ func RunMenuLoop(ctx context.Context, profile protocol.SessionProfile, onSelect 
 		if chosen == "" {
 			return nil
 		}
+		lastMenuID = chosen
 		keep, err := onSelect(chosen)
-		if err != nil {
-			fmt.Printf("操作提示: %v\n", err)
+		if err != nil && !errors.Is(err, ErrCancelled) {
+			SetErrorNotice(err.Error(), "")
 		}
 		if !keep {
 			return nil
@@ -194,28 +228,37 @@ func PickAccountInteractive(tenant protocol.TenantSummary, allowedRoles []string
 	}
 
 	opts := make([]Option, 0, len(valid))
+	defaultID := ""
 	for i, a := range valid {
 		status := "已纳管"
+		statusTone := ToneSuccess
 		if a.CredentialStatus != "managed" {
 			status = "未纳管"
+			statusTone = ToneWarn
 		}
 		defTag := ""
+		defTone := ToneDefault
 		if a.IsDefault {
 			defTag = "默认"
+			defTone = ToneInfo
+			if defaultID == "" {
+				defaultID = fmt.Sprintf("%d", i)
+			}
 		}
 		opts = append(opts, Option{
-			ID:      fmt.Sprintf("%d", i),
-			Label:   a.Username,
-			Columns: []string{a.Username, a.RoleType, status, defTag},
+			ID:          fmt.Sprintf("%d", i),
+			Label:       a.Username,
+			Columns:     []string{a.Username, a.RoleType, status, defTag},
+			ColumnTones: []CellTone{ToneDefault, ToneMuted, statusTone, defTone},
 		})
 	}
-	sel, err := SelectTable(
-		fmt.Sprintf("选择 %s 的连接账号", tenantref.Format(tenant.ClusterName, tenant.TenantName)),
-		"",
-		[]string{"用户名", "角色", "凭证状态", "标记"},
-		opts,
-		false,
-	)
+	sel, err := Select(SelectConfig{
+		Title:     fmt.Sprintf("选择 %s 的连接账号", tenantref.Format(tenant.ClusterName, tenant.TenantName)),
+		Headers:   []string{"用户名", "角色", "凭证状态", "标记"},
+		Options:   opts,
+		DefaultID: defaultID,
+		Paged:     true,
+	})
 	if err != nil || sel == nil {
 		return nil, err
 	}

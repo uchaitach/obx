@@ -63,7 +63,7 @@ func callWithVaultGuard[T any](ctx context.Context, actionLabel string, fn func(
 		return zero, fmt.Errorf("已启用 Vault 安全门禁（%s），请在交互终端执行或通过 --passphrase-stdin 传入 Vault 密码", actionLabel)
 	}
 
-	pass, cancelled, perr := askPassword("需要验证 Vault 密码", actionLabel+" · 按 Esc 取消")
+	pass, cancelled, perr := askPassword("需要验证 Vault 密码", actionLabel)
 	if perr != nil {
 		return zero, perr
 	}

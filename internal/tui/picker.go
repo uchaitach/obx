@@ -7,7 +7,6 @@ import (
 
 	"github.com/charmbracelet/bubbles/textinput"
 	tea "github.com/charmbracelet/bubbletea"
-	"github.com/charmbracelet/lipgloss"
 
 	"obtool/internal/protocol"
 	"obtool/internal/search"
@@ -47,7 +46,11 @@ func NewPickerModel(title string, items []protocol.TenantSummary, initialQuery s
 }
 
 func (m PickerModel) pageSize() int {
-	return ComputePageSize(m.height, 10, 4, 14)
+	overhead := 10
+	if RenderContextBar(m.width) != "" {
+		overhead++
+	}
+	return ComputePageSize(m.height, overhead, 4, 14)
 }
 
 func (m *PickerModel) refreshFilter() {
@@ -56,9 +59,13 @@ func (m *PickerModel) refreshFilter() {
 		m.cursor = 0
 		m.offset = 0
 	}
+	m.ensureVisible(m.pageSize())
 }
 
 func (m *PickerModel) ensureVisible(maxShow int) {
+	if maxShow <= 0 {
+		maxShow = 1
+	}
 	if m.cursor < m.offset {
 		m.offset = m.cursor
 	}
@@ -88,10 +95,23 @@ func (m PickerModel) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 		return m, nil
 	case tea.KeyMsg:
 		switch msg.String() {
-		case "ctrl+c", "esc":
+		case "ctrl+c":
 			m.Cancelled = true
 			m.quitting = true
 			return m, tea.Quit
+		case "esc":
+			if m.input.Value() != "" {
+				m.input.SetValue("")
+				m.refreshFilter()
+				return m, nil
+			}
+			m.Cancelled = true
+			m.quitting = true
+			return m, tea.Quit
+		case "ctrl+u":
+			m.input.SetValue("")
+			m.refreshFilter()
+			return m, nil
 		case "enter":
 			if len(m.filtered) > 0 && m.cursor < len(m.filtered) {
 				sel := m.filtered[m.cursor].Tenant
@@ -129,6 +149,18 @@ func (m PickerModel) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 				m.ensureVisible(ps)
 			}
 			return m, nil
+		case "home":
+			if len(m.filtered) > 0 {
+				m.cursor = 0
+				m.ensureVisible(ps)
+			}
+			return m, nil
+		case "end":
+			if len(m.filtered) > 0 {
+				m.cursor = len(m.filtered) - 1
+				m.ensureVisible(ps)
+			}
+			return m, nil
 		}
 	}
 
@@ -159,6 +191,25 @@ func tenantRowCells(t protocol.TenantSummary) []string {
 	}
 }
 
+func tenantRowTones(t protocol.TenantSummary) []CellTone {
+	nameTone := ToneDefault
+	if t.IsSystem {
+		nameTone = ToneInfo
+	}
+	accTone := ToneSuccess
+	if len(t.Accounts) == 0 {
+		accTone = ToneError
+	} else {
+		for _, a := range t.Accounts {
+			if a.CredentialStatus != "managed" {
+				accTone = ToneWarn
+				break
+			}
+		}
+	}
+	return []CellTone{nameTone, ToneMuted, ToneMuted, ToneMuted, accTone}
+}
+
 func (m PickerModel) View() string {
 	if m.quitting {
 		return ""
@@ -173,47 +224,61 @@ func (m PickerModel) View() string {
 		maxRowW = 54
 	}
 
-	headerStyle := lipgloss.NewStyle().Bold(true).Foreground(lipgloss.Color("39"))
-	colHdrStyle := lipgloss.NewStyle().Bold(true).Foreground(lipgloss.Color("250"))
-	selStyle := lipgloss.NewStyle().Bold(true).Foreground(lipgloss.Color("229")).Background(lipgloss.Color("57"))
-	dimStyle := lipgloss.NewStyle().Foreground(lipgloss.Color("244"))
-
+	th := currentTheme()
 	headers := []string{"租户#集群", "模式", "版本", "别名", "可用账号"}
 	allRows := make([][]string, len(m.items))
 	for i, it := range m.items {
 		allRows[i] = tenantRowCells(it)
 	}
 	widths := ComputeColumnWidths(headers, allRows, maxRowW, 2)
-	div := dimStyle.Render(FormatDivider(termW))
+	div := th.dim.Render(FormatDivider(termW))
 
 	var sb strings.Builder
-	sb.WriteString("\n" + headerStyle.Render(m.title) + "\n")
+	if ctxBar := RenderContextBar(termW); ctxBar != "" {
+		sb.WriteString("\n" + ctxBar + "\n")
+	} else {
+		sb.WriteString("\n")
+	}
+	sb.WriteString(th.title.Render(TruncateWidth(m.title, termW-2)) + "\n")
 	sb.WriteString("搜索: " + m.input.View() + "\n")
 	sb.WriteString(div + "\n")
-	sb.WriteString("  " + colHdrStyle.Render(FormatRow(headers, widths, 2)) + "\n")
+	sb.WriteString("  " + th.colHeader.Render(FormatRow(headers, widths, 2)) + "\n")
 	sb.WriteString(div + "\n")
 
 	if len(m.filtered) == 0 {
-		sb.WriteString(dimStyle.Render("  (无匹配租户)") + "\n")
+		if m.input.Value() != "" {
+			sb.WriteString(th.dim.Render("  (无匹配租户，按 Esc 清空筛选)") + "\n")
+		} else {
+			sb.WriteString(th.dim.Render("  (无匹配租户)") + "\n")
+		}
 	} else {
 		end := m.offset + maxShow
 		if end > len(m.filtered) {
 			end = len(m.filtered)
 		}
 		for i := m.offset; i < end; i++ {
-			row := FormatRow(tenantRowCells(m.filtered[i].Tenant), widths, 2)
+			t := m.filtered[i].Tenant
+			cells := tenantRowCells(t)
 			if i == m.cursor {
-				sb.WriteString(selStyle.Render("> "+row) + "\n")
+				row := FormatRow(cells, widths, 2)
+				sb.WriteString(th.selected.Render("> "+row) + "\n")
 			} else {
+				row := FormatRowStyled(cells, tenantRowTones(t), widths, 2, ColorsEnabled())
 				sb.WriteString("  " + row + "\n")
 			}
 		}
 		if len(m.filtered) > maxShow {
-			sb.WriteString(dimStyle.Render(fmt.Sprintf("  ... 显示 %d-%d / 共 %d 个租户 (PgUp/PgDn 翻页)", m.offset+1, end, len(m.filtered))) + "\n")
+			sb.WriteString(th.dim.Render(fmt.Sprintf("  显示 %d-%d / 共 %d 个租户 (PgUp/PgDn 翻页)", m.offset+1, end, len(m.filtered))) + "\n")
+		} else if m.input.Value() != "" && len(m.filtered) == 1 {
+			sb.WriteString(RenderTone(ToneSuccess, "  仅 1 项匹配，按 Enter 直达") + "\n")
 		}
 	}
 
-	sb.WriteString("\n" + dimStyle.Render("方向键选择 | Enter 确认 | Esc 取消") + "\n")
+	escHint := "Esc 返回"
+	if m.input.Value() != "" {
+		escHint = "Esc 清空筛选"
+	}
+	sb.WriteString("\n" + th.dim.Render("↑/↓ 选择 | 直接输入过滤 | Ctrl+U 清空 | Enter 确认 | "+escHint) + "\n")
 	return sb.String()
 }
 
@@ -223,7 +288,7 @@ func formatAccountBadges(accs []protocol.AccountSummary) string {
 	}
 	var parts []string
 	for _, a := range accs {
-		mark := "OK"
+		mark := "已纳管"
 		if a.CredentialStatus != "managed" {
 			mark = "未纳管"
 		}
@@ -235,10 +300,11 @@ func formatAccountBadges(accs []protocol.AccountSummary) string {
 func tenantPickerOption(i int, t protocol.TenantSummary) Option {
 	cells := tenantRowCells(t)
 	return Option{
-		ID:         fmt.Sprintf("%d", i),
-		Label:      cells[0],
-		Columns:    cells,
-		SearchText: tenantref.Legacy(t.ClusterName, t.TenantName) + " " + t.Alias + " " + t.CompatMode + " " + t.Tags,
+		ID:          fmt.Sprintf("%d", i),
+		Label:       cells[0],
+		Columns:     cells,
+		ColumnTones: tenantRowTones(t),
+		SearchText:  tenantref.Legacy(t.ClusterName, t.TenantName) + " " + t.Alias + " " + t.CompatMode + " " + t.Tags,
 	}
 }
 
@@ -248,7 +314,13 @@ func PickTenantInteractive(title string, items []protocol.TenantSummary, initial
 		for i, t := range items {
 			opts = append(opts, tenantPickerOption(i, t))
 		}
-		sel, err := SelectTable(title, "", []string{"租户#集群", "模式", "版本", "别名", "可用账号"}, opts, true)
+		sel, err := Select(SelectConfig{
+			Title:      title,
+			Headers:    []string{"租户#集群", "模式", "版本", "别名", "可用账号"},
+			Options:    opts,
+			SearchMode: SearchImmediate,
+			Paged:      true,
+		})
 		if err != nil || sel == nil {
 			return nil, err
 		}

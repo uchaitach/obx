@@ -32,6 +32,7 @@ func buildGuardCmd() *cobra.Command {
 			if prof.Role != auth.RoleAdmin {
 				return fmt.Errorf("权限不足: 仅管理员 (admin) 可管理连接护栏与熔断状态")
 			}
+			ensureSessionContext(prof)
 			return runGuardInteractiveMenu(ctx, cli)
 		},
 	}
@@ -248,7 +249,84 @@ func printGuardStatus(st *protocol.GuardStatusResp) {
 	}
 }
 
+func formatGuardStatusDetail(st *protocol.GuardStatusResp) string {
+	if st == nil {
+		return ""
+	}
+	pol := st.Policy
+	src := fmt.Sprintf("环境内置默认 (%s)", strings.ToUpper(pol.Env))
+	if pol.HasOverrides {
+		src = "在线热配置 (SQLite 覆写)"
+		if pol.UpdatedAt != "" {
+			src += " · 更新于 " + formatLocalTimestampStr(pol.UpdatedAt, "2006-01-02 15:04:05")
+		}
+	}
+	idleText := "不限制"
+	if pol.PTYIdleTimeoutMinutes > 0 {
+		idleText = fmt.Sprintf("%d 分钟", pol.PTYIdleTimeoutMinutes)
+	}
+
+	var sb strings.Builder
+	sb.WriteString("【实时护栏策略】\n")
+	sb.WriteString(fmt.Sprintf("  配置来源       : %s\n", src))
+	sb.WriteString(fmt.Sprintf("  短连接并发上限 : sys=%d · 单集群=%d · 单租户=%d · 排队超时=%ds\n",
+		pol.SysMaxConcurrency, pol.ClusterMaxConcurrency, pol.TenantMaxConcurrency, pol.QueueWaitSeconds))
+	sb.WriteString(fmt.Sprintf("  导数/导入并发  : 全局=%d · 单租户=%d\n",
+		pol.TransferGlobalMax, pol.TransferTenantMax))
+	sb.WriteString(fmt.Sprintf("  认证熔断冷却   : sys阈值=%d次 · 租户阈值=%d次 · 冷却=%d分钟 · 探测上限=%d次\n",
+		pol.AuthFailThresholdSys, pol.AuthFailThresholdTenant, pol.AuthCooldownMinutes, pol.MaxOnboardProbeAttempts))
+	sb.WriteString(fmt.Sprintf("  查询与会话限制 : 内部超时=%ds · exec上限=%d行 · PTY空闲=%s\n",
+		pol.InternalQueryTimeoutSeconds, pol.ExecMaxRows, idleText))
+
+	sb.WriteString(fmt.Sprintf("\n【活跃连接与任务】（短连接 %d · PTY %d · 导数 %d）\n",
+		st.ActiveQueries, st.ActivePTYs, st.ActiveTransfers))
+	if len(st.ActiveItems) == 0 {
+		sb.WriteString("  当前无活跃数据库连接或导数任务\n")
+	} else {
+		rows := make([][]string, 0, len(st.ActiveItems))
+		for _, it := range st.ActiveItems {
+			rows = append(rows, []string{
+				it.Kind,
+				it.ID,
+				tenantref.Format(it.ClusterName, it.TenantName),
+				it.Username,
+				it.OSUser,
+				it.Op,
+				formatLocalTimestampStr(it.StartedAt, "01-02 15:04:05"),
+			})
+		}
+		sb.WriteString(tui.RenderTable([]string{"类型", "标识", "目标租户", "数据库用户", "系统用户", "操作", "开始时间"}, rows, 0))
+	}
+
+	sb.WriteString(fmt.Sprintf("\n【认证熔断记录】（共 %d 条）\n", len(st.Breakers)))
+	if len(st.Breakers) == 0 {
+		sb.WriteString("  当前无认证失败或冷却记录\n")
+	} else {
+		rows := make([][]string, 0, len(st.Breakers))
+		for _, b := range st.Breakers {
+			state := "计数中"
+			if b.IsActive {
+				state = "冷却至 " + formatLocalTimestampStr(b.CooldownUntil, "01-02 15:04:05")
+			} else if b.CooldownUntil != "" {
+				state = "已过期"
+			}
+			rows = append(rows, []string{
+				fmt.Sprintf("%s@%s#%s", b.Username, b.TenantName, b.ClusterName),
+				fmt.Sprintf("%d/%d", b.FailCount, b.Threshold),
+				state,
+				b.LastError,
+			})
+		}
+		sb.WriteString(tui.RenderTable([]string{"账号目标", "失败次数", "状态", "最近错误"}, rows, 0))
+	}
+	return sb.String()
+}
+
 func runGuardInteractiveMenu(ctx context.Context, cli *client.Client) error {
+	pop := tui.PushBreadcrumb("连接护栏与熔断管理")
+	defer pop()
+
+	lastID := ""
 	for {
 		st, err := cli.GetGuardStatus(ctx)
 		if err != nil {
@@ -262,99 +340,128 @@ func runGuardInteractiveMenu(ctx context.Context, cli *client.Client) error {
 			}
 		}
 
-		header := fmt.Sprintf("环境=%s | 活跃短连接=%d, PTY=%d, 导数=%d | 冷却中=%d/%d | sys并发=%d, 集群=%d, 租户=%d",
+		header := fmt.Sprintf("环境 %s · 短连接 %d · PTY %d · 导数 %d · 冷却中 %d/%d\n并发上限: sys %d · 集群 %d · 租户 %d",
 			strings.ToUpper(pol.Env), st.ActiveQueries, st.ActivePTYs, st.ActiveTransfers,
 			activeBreakers, len(st.Breakers), pol.SysMaxConcurrency, pol.ClusterMaxConcurrency, pol.TenantMaxConcurrency)
 
 		opts := []tui.Option{
-			{ID: "status", Label: "查看实时连接占用与熔断明细", Detail: "展示正在运行的查询/PTY/导数任务及认证冷却账号"},
-			{ID: "concurrency", Label: "调整并发闸门上限", Detail: fmt.Sprintf("sys=%d | 单集群=%d | 单租户=%d | 导数全局=%d / 单租户=%d", pol.SysMaxConcurrency, pol.ClusterMaxConcurrency, pol.TenantMaxConcurrency, pol.TransferGlobalMax, pol.TransferTenantMax)},
-			{ID: "breaker_cfg", Label: "调整认证熔断、冷却与探测上限", Detail: fmt.Sprintf("sys阈值=%d | 租户阈值=%d | 冷却=%d分钟 | 探测上限=%d次", pol.AuthFailThresholdSys, pol.AuthFailThresholdTenant, pol.AuthCooldownMinutes, pol.MaxOnboardProbeAttempts)},
-			{ID: "session_cfg", Label: "调整查询超时、exec 行数与 PTY 空闲阈值", Detail: fmt.Sprintf("内部超时=%ds | exec上限=%d行 | PTY空闲=%d分钟", pol.InternalQueryTimeoutSeconds, pol.ExecMaxRows, pol.PTYIdleTimeoutMinutes)},
-			{ID: "unlock", Label: "手动解除认证熔断冷却", Detail: fmt.Sprintf("当前共有 %d 条熔断记录（%d 条冷却生效中）", len(st.Breakers), activeBreakers)},
-			{ID: "reset", Label: "一键恢复环境默认护栏参数", Detail: "清空 SQLite 在线覆写，恢复当前环境安全默认值"},
+			{ID: "status", Label: "查看实时连接占用与熔断明细", Detail: "浏览正在运行的查询/PTY/导数任务及认证冷却账号"},
+			{ID: "concurrency", Label: "调整并发闸门上限", Detail: fmt.Sprintf("sys=%d · 单集群=%d · 单租户=%d · 导数=%d/%d", pol.SysMaxConcurrency, pol.ClusterMaxConcurrency, pol.TenantMaxConcurrency, pol.TransferGlobalMax, pol.TransferTenantMax)},
+			{ID: "breaker_cfg", Label: "调整认证熔断与冷却阈值", Detail: fmt.Sprintf("sys=%d · 租户=%d · 冷却=%d分钟 · 探测上限=%d次", pol.AuthFailThresholdSys, pol.AuthFailThresholdTenant, pol.AuthCooldownMinutes, pol.MaxOnboardProbeAttempts)},
+			{ID: "session_cfg", Label: "调整查询超时与会话限制", Detail: fmt.Sprintf("内部超时=%ds · exec上限=%d行 · PTY空闲=%d分钟", pol.InternalQueryTimeoutSeconds, pol.ExecMaxRows, pol.PTYIdleTimeoutMinutes)},
+			{ID: "unlock", Label: "手动解除认证熔断冷却", Detail: fmt.Sprintf("熔断记录 %d 条（冷却中 %d 条）", len(st.Breakers), activeBreakers)},
+			{ID: "reset", Label: "恢复环境默认护栏参数", Detail: "清空 SQLite 在线覆写，恢复当前环境内置安全默认值"},
 		}
-		sel, err := tui.SelectOne("连接护栏与熔断管理 (obx guard)", header, opts, false)
+		sel, err := selectMenuFn(tui.SelectConfig{
+			Title:        "连接护栏与熔断管理",
+			Subtitle:     header,
+			Options:      opts,
+			CursorID:     lastID,
+			AllowRefresh: true,
+			Paged:        true,
+		})
 		if err != nil || sel == nil {
 			return err
 		}
+		if sel.ID == tui.RefreshActionID {
+			notifyInfo("已刷新实时护栏状态")
+			continue
+		}
+		lastID = sel.ID
 
 		switch sel.ID {
 		case "status":
-			printGuardStatus(st)
-			pauseBeforeMenu()
+			_ = tui.ShowDetail("实时护栏与熔断明细", fmt.Sprintf("环境 %s · 活跃连接 %d · 熔断记录 %d 条", strings.ToUpper(pol.Env), len(st.ActiveItems), len(st.Breakers)), formatGuardStatusDetail(st))
 		case "concurrency":
-			if err := editGuardConcurrencyInteractive(ctx, cli, pol); err != nil {
-				fmt.Printf("修改失败: %v\n", err)
-				pauseBeforeMenu()
+			changed, err := editGuardConcurrencyInteractive(ctx, cli, pol)
+			if err != nil {
+				notifyErrPrefix("更新并发闸门上限失败", err)
+			} else if changed {
+				notifyOK("并发闸门上限已更新并即时生效")
 			}
 		case "breaker_cfg":
-			if err := editGuardBreakerCfgInteractive(ctx, cli, pol); err != nil {
-				fmt.Printf("修改失败: %v\n", err)
-				pauseBeforeMenu()
+			changed, err := editGuardBreakerCfgInteractive(ctx, cli, pol)
+			if err != nil {
+				notifyErrPrefix("更新认证熔断阈值失败", err)
+			} else if changed {
+				notifyOK("认证熔断配置已更新并即时生效")
 			}
 		case "session_cfg":
-			if err := editGuardSessionCfgInteractive(ctx, cli, pol); err != nil {
-				fmt.Printf("修改失败: %v\n", err)
-				pauseBeforeMenu()
+			changed, err := editGuardSessionCfgInteractive(ctx, cli, pol)
+			if err != nil {
+				notifyErrPrefix("更新查询与会话护栏失败", err)
+			} else if changed {
+				notifyOK("查询与会话护栏参数已更新并即时生效")
 			}
 		case "unlock":
-			if err := unlockGuardBreakerInteractive(ctx, cli, st.Breakers); err != nil {
-				fmt.Printf("解锁失败: %v\n", err)
+			unlocked, handled, err := unlockGuardBreakerInteractive(ctx, cli, st.Breakers)
+			if err != nil {
+				notifyErrPrefix("解除熔断失败", err)
+			} else if handled {
+				notifyOK("已解除 %d 条熔断记录", unlocked)
 			}
-			pauseBeforeMenu()
 		case "reset":
-			yes, ok, cerr := tui.PromptConfirm("恢复默认护栏策略", "确认清空所有在线护栏覆写并恢复为当前环境内置默认吗？", false)
-			if cerr != nil || !ok || !yes {
-				continue
+			resetDone, err := confirmAndResetGuardPolicy(ctx, func(rctx context.Context) error {
+				_, rerr := callWithVaultGuard(rctx, "恢复默认护栏策略", func(gctx context.Context) (*protocol.GuardPolicyInfo, error) {
+					return cli.ResetGuardPolicy(gctx)
+				})
+				return rerr
+			})
+			if err != nil {
+				notifyErrPrefix("恢复默认护栏策略失败", err)
+			} else if resetDone {
+				notifyOK("已恢复环境默认护栏策略")
 			}
-			if _, err := callWithVaultGuard(ctx, "恢复默认护栏策略", func(gctx context.Context) (*protocol.GuardPolicyInfo, error) {
-				return cli.ResetGuardPolicy(gctx)
-			}); err != nil {
-				fmt.Printf("恢复失败: %v\n", err)
-			} else {
-				fmt.Println("✓ 已恢复环境默认护栏策略")
-			}
-			pauseBeforeMenu()
 		}
 	}
 }
 
+func confirmAndResetGuardPolicy(ctx context.Context, resetFn func(context.Context) error) (bool, error) {
+	ok, err := confirmRiskAction("恢复默认护栏策略", "确认清空所有在线护栏覆写并恢复为当前环境内置默认吗？")
+	if err != nil || !ok {
+		return false, err
+	}
+	if err := resetFn(ctx); err != nil {
+		return false, err
+	}
+	return true, nil
+}
+
 func promptIntField(title, subtitle string, curVal, minVal, maxVal int) (int, bool, error) {
-	valStr, ok, err := tui.PromptInput(title, subtitle, strconv.Itoa(curVal), strconv.Itoa(curVal), func(s string) error {
+	valStr, cancelled, err := promptInputFn(title, subtitle, strconv.Itoa(curVal), strconv.Itoa(curVal), func(s string) error {
 		n, perr := strconv.Atoi(strings.TrimSpace(s))
 		if perr != nil || n < minVal || n > maxVal {
 			return fmt.Errorf("请输入 %d ~ %d 之间的整数", minVal, maxVal)
 		}
 		return nil
 	})
-	if err != nil || !ok {
+	if err != nil || cancelled {
 		return curVal, false, err
 	}
 	n, _ := strconv.Atoi(strings.TrimSpace(valStr))
 	return n, true, nil
 }
 
-func editGuardConcurrencyInteractive(ctx context.Context, cli *client.Client, pol protocol.GuardPolicyInfo) error {
+func editGuardConcurrencyInteractive(ctx context.Context, cli *client.Client, pol protocol.GuardPolicyInfo) (bool, error) {
 	sysMax, ok, err := promptIntField("单集群 sys 租户短连接并发上限", "建议 prod=1 严格串行（1~32）", pol.SysMaxConcurrency, 1, 32)
 	if err != nil || !ok {
-		return err
+		return false, err
 	}
 	clusterMax, ok, err := promptIntField("单集群内部短连接并发上限", "覆盖托管/基线/对账/exec（1~64）", pol.ClusterMaxConcurrency, 1, 64)
 	if err != nil || !ok {
-		return err
+		return false, err
 	}
 	tenantMax, ok, err := promptIntField("单租户内部短连接并发上限", "1~64", pol.TenantMaxConcurrency, 1, 64)
 	if err != nil || !ok {
-		return err
+		return false, err
 	}
 	trGlobal, ok, err := promptIntField("全局导数/导入任务并发上限", "1~32", pol.TransferGlobalMax, 1, 32)
 	if err != nil || !ok {
-		return err
+		return false, err
 	}
 	trTenant, ok, err := promptIntField("单租户导数/导入任务并发上限", "1~16", pol.TransferTenantMax, 1, 16)
 	if err != nil || !ok {
-		return err
+		return false, err
 	}
 	req := protocol.GuardPolicyUpdateReq{
 		SysMaxConcurrency:     &sysMax,
@@ -366,28 +473,27 @@ func editGuardConcurrencyInteractive(ctx context.Context, cli *client.Client, po
 	if _, err := callWithVaultGuard(ctx, "更新并发闸门上限", func(gctx context.Context) (*protocol.GuardPolicyInfo, error) {
 		return cli.UpdateGuardPolicy(gctx, req)
 	}); err != nil {
-		return err
+		return false, err
 	}
-	fmt.Println("✓ 并发闸门上限已更新并即时生效")
-	return nil
+	return true, nil
 }
 
-func editGuardBreakerCfgInteractive(ctx context.Context, cli *client.Client, pol protocol.GuardPolicyInfo) error {
+func editGuardBreakerCfgInteractive(ctx context.Context, cli *client.Client, pol protocol.GuardPolicyInfo) (bool, error) {
 	authSys, ok, err := promptIntField("sys 租户连续认证失败触发冷却次数", "1~20", pol.AuthFailThresholdSys, 1, 20)
 	if err != nil || !ok {
-		return err
+		return false, err
 	}
 	authTenant, ok, err := promptIntField("业务租户连续认证失败触发冷却次数", "1~20", pol.AuthFailThresholdTenant, 1, 20)
 	if err != nil || !ok {
-		return err
+		return false, err
 	}
 	cooldownMin, ok, err := promptIntField("触发熔断后的冷却分钟数", "1~1440", pol.AuthCooldownMinutes, 1, 1440)
 	if err != nil || !ok {
-		return err
+		return false, err
 	}
 	probeMax, ok, err := promptIntField("纳管密码池单账号最大探测次数", "防锁号探测上限（1~20）", pol.MaxOnboardProbeAttempts, 1, 20)
 	if err != nil || !ok {
-		return err
+		return false, err
 	}
 	req := protocol.GuardPolicyUpdateReq{
 		AuthFailThresholdSys:    &authSys,
@@ -398,24 +504,23 @@ func editGuardBreakerCfgInteractive(ctx context.Context, cli *client.Client, pol
 	if _, err := callWithVaultGuard(ctx, "更新认证熔断阈值", func(gctx context.Context) (*protocol.GuardPolicyInfo, error) {
 		return cli.UpdateGuardPolicy(gctx, req)
 	}); err != nil {
-		return err
+		return false, err
 	}
-	fmt.Println("✓ 认证熔断配置已更新并即时生效")
-	return nil
+	return true, nil
 }
 
-func editGuardSessionCfgInteractive(ctx context.Context, cli *client.Client, pol protocol.GuardPolicyInfo) error {
+func editGuardSessionCfgInteractive(ctx context.Context, cli *client.Client, pol protocol.GuardPolicyInfo) (bool, error) {
 	internalSec, ok, err := promptIntField("内部元查询/探活上下文超时（秒）", "3~300", pol.InternalQueryTimeoutSeconds, 3, 300)
 	if err != nil || !ok {
-		return err
+		return false, err
 	}
 	execRows, ok, err := promptIntField("obx exec 单次最大返回行数", "100~500000", pol.ExecMaxRows, 100, 500000)
 	if err != nil || !ok {
-		return err
+		return false, err
 	}
 	ptyIdle, ok, err := promptIntField("交互终端 obx conn 空闲自动断开（分钟）", "0 表示不限制（0~1440）", pol.PTYIdleTimeoutMinutes, 0, 1440)
 	if err != nil || !ok {
-		return err
+		return false, err
 	}
 	req := protocol.GuardPolicyUpdateReq{
 		InternalQueryTimeoutSeconds: &internalSec,
@@ -425,34 +530,41 @@ func editGuardSessionCfgInteractive(ctx context.Context, cli *client.Client, pol
 	if _, err := callWithVaultGuard(ctx, "更新查询与会话护栏参数", func(gctx context.Context) (*protocol.GuardPolicyInfo, error) {
 		return cli.UpdateGuardPolicy(gctx, req)
 	}); err != nil {
-		return err
+		return false, err
 	}
-	fmt.Println("✓ 查询与会话护栏参数已更新并即时生效")
-	return nil
+	return true, nil
 }
 
-func unlockGuardBreakerInteractive(ctx context.Context, cli *client.Client, breakers []protocol.AuthCircuitBreakerItem) error {
+func unlockGuardBreakerInteractive(ctx context.Context, cli *client.Client, breakers []protocol.AuthCircuitBreakerItem) (int, bool, error) {
 	if len(breakers) == 0 {
-		fmt.Println("当前没有认证失败或冷却记录")
-		return nil
+		notifyInfo("当前没有认证失败或冷却记录")
+		return 0, false, nil
 	}
 	opts := []tui.Option{
-		{ID: "__ALL__", Label: "解除全部熔断记录", Detail: fmt.Sprintf("清空全部 %d 条认证冷却状态", len(breakers))},
+		{ID: "__ALL__", Label: "▶ 解除全部熔断记录", Detail: fmt.Sprintf("清空全部 %d 条认证冷却状态", len(breakers)), IsAction: true},
 	}
 	for i, b := range breakers {
 		state := fmt.Sprintf("失败 %d/%d", b.FailCount, b.Threshold)
+		tone := tui.ToneWarn
 		if b.IsActive {
-			state += " · 冷却至 " + formatLocalTimestampStr(b.CooldownUntil, "2006-01-02 15:04:05")
+			state += " · 冷却至 " + formatLocalTimestampStr(b.CooldownUntil, "01-02 15:04:05")
+			tone = tui.ToneError
 		}
 		opts = append(opts, tui.Option{
-			ID:     strconv.Itoa(i),
-			Label:  fmt.Sprintf("%s@%s#%s", b.Username, b.TenantName, b.ClusterName),
-			Detail: state + " | " + b.LastError,
+			ID:        strconv.Itoa(i),
+			Label:     fmt.Sprintf("%s@%s#%s", b.Username, b.TenantName, b.ClusterName),
+			LabelTone: tone,
+			Detail:    state + " · " + b.LastError,
 		})
 	}
-	sel, err := tui.SelectOne("选择要解除熔断冷却的目标", "Esc 取消", opts, false)
+	sel, err := tui.Select(tui.SelectConfig{
+		Title:    "选择要解除熔断冷却的目标",
+		Subtitle: fmt.Sprintf("共 %d 条熔断记录", len(breakers)),
+		Options:  opts,
+		Paged:    true,
+	})
 	if err != nil || sel == nil {
-		return err
+		return 0, false, err
 	}
 	var req protocol.GuardUnlockReq
 	if sel.ID == "__ALL__" {
@@ -468,8 +580,7 @@ func unlockGuardBreakerInteractive(ctx context.Context, cli *client.Client, brea
 		return cli.UnlockGuardBreakers(gctx, req)
 	})
 	if err != nil {
-		return err
+		return 0, false, err
 	}
-	fmt.Printf("✓ 已解除 %d 条熔断记录\n", resp.UnlockedCount)
-	return nil
+	return resp.UnlockedCount, true, nil
 }

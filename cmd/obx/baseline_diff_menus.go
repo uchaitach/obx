@@ -20,30 +20,42 @@ import (
 )
 
 func runSingleBaselineDiffFlow(ctx context.Context, cli *client.Client, prof *protocol.SessionProfile, scope, clusterName, tenantName, explicitBaseline string) error {
+	_, err := runSingleBaselineDiffFlowWithState(ctx, cli, prof, scope, clusterName, tenantName, explicitBaseline)
+	return err
+}
+
+func runSingleBaselineDiffFlowWithState(ctx context.Context, cli *client.Client, prof *protocol.SessionProfile, scope, clusterName, tenantName, explicitBaseline string) (bool, error) {
 	if scope == "" {
 		scope = "tenant"
 	}
+	targetLabel := baselineTargetLabel(scope, clusterName, tenantName)
+	pop := tui.PushBreadcrumb("基线巡检 · " + targetLabel)
+	defer pop()
+
 	curBaseline := explicitBaseline
 	curWorkload := ""
+	mutated := false
 
 	for {
-		targetLabel := baselineTargetLabel(scope, clusterName, tenantName)
-		tui.InlineStatus(fmt.Sprintf("正在连库巡检 %s (%s) 参数与全局变量...", targetLabel, scope))
-		resp, err := cli.DiffBaseline(ctx, protocol.BaselineDiffReq{
-			Scope:        scope,
-			ClusterName:  clusterName,
-			TenantName:   tenantName,
-			BaselineName: curBaseline,
-			WorkloadType: curWorkload,
+		var resp *protocol.BaselineDiffResp
+		err := tui.RunWithSpinner(ctx, fmt.Sprintf("正在巡检 %s 参数与全局变量", targetLabel), func(sctx context.Context) error {
+			var derr error
+			resp, derr = cli.DiffBaseline(sctx, protocol.BaselineDiffReq{
+				Scope:        scope,
+				ClusterName:  clusterName,
+				TenantName:   tenantName,
+				BaselineName: curBaseline,
+				WorkloadType: curWorkload,
+			})
+			return derr
 		})
-		tui.ClearInlineStatus()
 		if err != nil {
-			return err
+			return mutated, err
 		}
 
 		// OB >= 4.4 tenant with unset workload_type -> prompt once and persist to tenants.workload_type
 		if resp.NeedsWorkloadPrompt {
-			fmt.Fprintf(os.Stderr, "\n[!] %s\n", resp.ErrorMessage)
+			notifyWarn(resp.ErrorMessage, "")
 			wlSel, err := tui.SelectOne(
 				fmt.Sprintf("为 OB %s 租户 %s 标定独立的业务负载场景", resp.OBVersion, targetLabel),
 				"4.4+ 融合版本以租户自身独立场景匹配基线，标定后自动存入元库",
@@ -55,32 +67,35 @@ func runSingleBaselineDiffFlow(ctx context.Context, cli *client.Client, prof *pr
 				false,
 			)
 			if err != nil || wlSel == nil {
-				return err
+				return mutated, err
 			}
 			if err := cli.UpdateTenantWorkload(ctx, protocol.UpdateTenantWorkloadReq{
 				ClusterName:  clusterName,
 				TenantName:   tenantName,
 				WorkloadType: wlSel.ID,
 			}); err != nil {
-				return fmt.Errorf("保存租户场景失败: %w", err)
+				return mutated, fmt.Errorf("保存租户场景失败: %w", err)
 			}
 			curWorkload = wlSel.ID
-			fmt.Fprintf(os.Stderr, "✓ 已为 %s 持久化标定场景: %s\n", targetLabel, strings.ToUpper(wlSel.ID))
+			mutated = true
+			notifyOK("已为 %s 持久化标定场景: %s", targetLabel, strings.ToUpper(wlSel.ID))
 			continue
 		}
 
 		sel, err := selectBaselineDiffAction(targetLabel, resp)
 		if err != nil || sel == nil || sel.ID == "back" {
-			return err
+			return mutated, err
 		}
 
 		switch sel.ID {
 		case "fix_multi":
-			if err := runInteractiveBaselineFix(ctx, cli, prof, resp); err != nil {
-				fmt.Fprintf(os.Stderr, "\n[!] 修复流程异常: %v\n", err)
-				pauseBeforeMenu()
+			fixed, ferr := runInteractiveBaselineFix(ctx, cli, prof, resp)
+			if ferr != nil {
+				notifyErrPrefix("基线修复异常", ferr)
 			}
-			// Loop back to re-diff and show updated status!
+			if fixed {
+				mutated = true
+			}
 
 		case "export_sql":
 			ts := time.Now().Format("20060102_150405")
@@ -91,11 +106,10 @@ func runSingleBaselineDiffFlow(ctx context.Context, cli *client.Client, prof *pr
 				continue
 			}
 			if err := exportBaselineFixSQLFile(outPath, resp); err != nil {
-				fmt.Fprintf(os.Stderr, "[!] 导出 SQL 失败: %v\n", err)
+				notifyErrPrefix("导出 SQL 失败", err)
 			} else {
-				fmt.Fprintf(os.Stderr, "\n✓ 已导出修复与回滚 SQL 脚本: %s\n", outPath)
+				notifyOK("已导出修复与回滚 SQL 脚本: %s", outPath)
 			}
-			pauseBeforeMenu()
 
 		case "export_report":
 			ts := time.Now().Format("20060102_150405")
@@ -106,17 +120,15 @@ func runSingleBaselineDiffFlow(ctx context.Context, cli *client.Client, prof *pr
 				continue
 			}
 			if err := exportBaselineDiffReport(outPath, []protocol.BaselineDiffResp{*resp}); err != nil {
-				fmt.Fprintf(os.Stderr, "[!] 导出报告失败: %v\n", err)
+				notifyErrPrefix("导出报告失败", err)
 			} else {
-				fmt.Fprintf(os.Stderr, "\n✓ 已导出基线巡检报告: %s\n", outPath)
+				notifyOK("已导出基线巡检报告: %s", outPath)
 			}
-			pauseBeforeMenu()
 
 		case "switch_baseline":
 			list, err := cli.ListBaselines(ctx, scope, "", "", "")
 			if err != nil {
-				fmt.Fprintf(os.Stderr, "加载基线列表失败: %v\n", err)
-				pauseBeforeMenu()
+				notifyErrPrefix("加载基线列表失败", err)
 				continue
 			}
 			var bOpts []tui.Option
@@ -135,7 +147,7 @@ func runSingleBaselineDiffFlow(ctx context.Context, cli *client.Client, prof *pr
 	}
 }
 
-func runInteractiveBaselineFix(ctx context.Context, cli *client.Client, prof *protocol.SessionProfile, resp *protocol.BaselineDiffResp) error {
+func runInteractiveBaselineFix(ctx context.Context, cli *client.Client, prof *protocol.SessionProfile, resp *protocol.BaselineDiffResp) (bool, error) {
 	var fixOpts []tui.Option
 	itemMap := make(map[string]protocol.BaselineDiffItem)
 	var blocked int
@@ -164,9 +176,8 @@ func runInteractiveBaselineFix(ctx context.Context, cli *client.Client, prof *pr
 		})
 	}
 	if len(fixOpts) == 0 {
-		fmt.Fprintln(os.Stderr, "没有可在线安全修复的动态漂移项。")
-		pauseBeforeMenu()
-		return nil
+		notifyInfo("没有可在线安全修复的动态漂移项")
+		return false, nil
 	}
 
 	subtitle := "请跳过业务有意调整的参数"
@@ -180,7 +191,7 @@ func runInteractiveBaselineFix(ctx context.Context, cli *client.Client, prof *pr
 		nil,
 	)
 	if err != nil || canceled || len(chosen) == 0 {
-		return err
+		return false, err
 	}
 
 	target := baselineTargetLabel(resp.Scope, resp.ClusterName, resp.TenantName)
@@ -197,7 +208,7 @@ func runInteractiveBaselineFix(ctx context.Context, cli *client.Client, prof *pr
 	}
 	proceed, err := reviewBaselineFix(target, resp.BaselineName, items)
 	if err != nil || !proceed {
-		return err
+		return false, err
 	}
 
 	if prof.Env == config.EnvProd {
@@ -208,80 +219,124 @@ func runInteractiveBaselineFix(ctx context.Context, cli *client.Client, prof *pr
 		ok, cerr := tui.PromptTypedConfirm("[生产环境强确认] 在线执行参数修复",
 			fmt.Sprintf("将对生产环境在线修复 %d 项参数/变量。", len(selections)), target, alternatives...)
 		if cerr != nil || !ok {
-			fmt.Fprintln(os.Stderr, "已取消在线修复。")
-			pauseBeforeMenu()
-			return nil
+			notifyInfo("已取消在线修复")
+			return false, nil
 		}
 	} else {
 		yes, cancelled, cerr := askConfirm(fmt.Sprintf("确认在测试环境对 %s 执行 %d 项修复？", target, len(selections)), "", false)
 		if cerr != nil || cancelled || !yes {
-			fmt.Fprintln(os.Stderr, "已取消在线修复。")
-			pauseBeforeMenu()
-			return nil
+			notifyInfo("已取消在线修复")
+			return false, nil
 		}
 	}
 
-	fixResp, err := callWithVaultGuard(ctx, "执行基线一键修复", func(gctx context.Context) (*protocol.BaselineFixResp, error) {
-		return cli.FixBaseline(gctx, protocol.BaselineFixReq{
-			Scope:         resp.Scope,
-			ClusterName:   resp.ClusterName,
-			TenantName:    resp.TenantName,
-			BaselineName:  resp.BaselineName,
-			ConfirmTarget: target,
-			Items:         selections,
+	var fixResp *protocol.BaselineFixResp
+	err = tui.RunWithSpinner(ctx, fmt.Sprintf("正在对 %s 执行 %d 项基线修复与回查", target, len(selections)), func(sctx context.Context) error {
+		var ferr error
+		fixResp, ferr = callWithVaultGuard(sctx, "执行基线一键修复", func(gctx context.Context) (*protocol.BaselineFixResp, error) {
+			return cli.FixBaseline(gctx, protocol.BaselineFixReq{
+				Scope:         resp.Scope,
+				ClusterName:   resp.ClusterName,
+				TenantName:    resp.TenantName,
+				BaselineName:  resp.BaselineName,
+				ConfirmTarget: target,
+				Items:         selections,
+			})
 		})
+		return ferr
 	})
 	if err != nil {
-		return err
+		return false, err
 	}
 
-	return showBaselineFixSummary(fixResp)
+	return true, showBaselineFixSummary(fixResp)
 }
 
 func runBatchBaselineDiffFlow(ctx context.Context, cli *client.Client, prof *protocol.SessionProfile, clusterFilter string, includeCluster bool) error {
-	fmt.Fprintln(os.Stderr, "\n正在并发执行批量基线漂移巡检...")
-	batch, err := cli.BatchDiffBaseline(ctx, protocol.BaselineBatchDiffReq{
-		ClusterName:    clusterFilter,
-		IncludeCluster: includeCluster,
-	})
+	fetchBatch := func(fctx context.Context) (*protocol.BaselineBatchDiffResp, error) {
+		var res *protocol.BaselineBatchDiffResp
+		err := tui.RunWithSpinner(fctx, "正在并发执行批量基线漂移巡检", func(sctx context.Context) error {
+			var berr error
+			res, berr = cli.BatchDiffBaseline(sctx, protocol.BaselineBatchDiffReq{
+				ClusterName:    clusterFilter,
+				IncludeCluster: includeCluster,
+			})
+			return berr
+		})
+		return res, err
+	}
+	singleDiff := func(sctx context.Context, p *protocol.SessionProfile, scope, clusterName, tenantName, explicitBaseline string) (bool, error) {
+		return runSingleBaselineDiffFlowWithState(sctx, cli, p, scope, clusterName, tenantName, explicitBaseline)
+	}
+	return runBatchBaselineDiffFlowWithOps(ctx, prof, fetchBatch, singleDiff, exportBaselineDiffReport)
+}
+
+func runBatchBaselineDiffFlowWithOps(
+	ctx context.Context,
+	prof *protocol.SessionProfile,
+	fetchBatch func(context.Context) (*protocol.BaselineBatchDiffResp, error),
+	singleDiffFn func(context.Context, *protocol.SessionProfile, string, string, string, string) (bool, error),
+	exportFn func(string, []protocol.BaselineDiffResp) error,
+) error {
+	pop := tui.PushBreadcrumb("批量基线巡检")
+	defer pop()
+
+	batch, err := fetchBatch(ctx)
 	if err != nil {
 		return err
 	}
 
+	lastID := ""
 	for {
-		printBatchBaselineSummary(batch)
 		opts := []tui.Option{
-			{ID: "__export__", Label: "[导出多 Sheet 批量巡检报告 (.xlsx / .csv)]", Detail: "Sheet1 总览汇总 + Sheet2 全部漂移明细", IsAction: true},
+			{ID: "__export__", Label: "▶ 导出多 Sheet 批量巡检报告 (.xlsx / .csv)", Detail: "Sheet1 总览汇总 + Sheet2 全部漂移明细", IsAction: true},
 		}
-		for i, r := range batch.Results {
-			target := r.ClusterName
-			if r.Scope == "tenant" {
-				target = tenantref.Format(r.ClusterName, r.TenantName)
-			}
-			status := "CLEAN"
+		byID := make(map[string]protocol.BaselineDiffResp, len(batch.Results))
+		for _, r := range batch.Results {
+			target := baselineTargetLabel(r.Scope, r.ClusterName, r.TenantName)
+			status := "一致"
+			tone := tui.ToneSuccess
 			if r.ErrorMessage != "" || r.NeedsWorkloadPrompt {
-				status = "NEED_ATTN"
+				status = "待处理"
+				tone = tui.ToneError
 			} else if r.DriftCount > 0 || r.MissingCount > 0 {
-				status = fmt.Sprintf("DRIFT(%d)", r.DriftCount)
+				status = fmt.Sprintf("漂移(%d)", r.DriftCount)
+				tone = tui.ToneWarn
 			}
+			id := r.Scope + ":" + target
+			byID[id] = r
 			opts = append(opts, tui.Option{
-				ID:    fmt.Sprintf("idx:%d", i),
-				Label: fmt.Sprintf("[%s] %s (%s)", status, target, r.Scope),
-				Detail: fmt.Sprintf("OB %s · 基线: %s · MATCH=%d DRIFT=%d MISSING=%d",
-					r.OBVersion, firstNonEmptyStr(r.BaselineName, "-"), r.MatchCount, r.DriftCount, r.MissingCount),
+				ID:          id,
+				Label:       target,
+				Columns:     []string{status, target, r.Scope, "v" + r.OBVersion, firstNonEmptyStr(r.BaselineName, "-"), fmt.Sprintf("%d/%d/%d", r.MatchCount, r.DriftCount, r.MissingCount)},
+				ColumnTones: []tui.CellTone{tone, tui.ToneDefault, tui.ToneMuted, tui.ToneMuted, tui.ToneMuted, tui.ToneMuted},
+				SearchText:  status + " " + target + " " + r.Scope + " " + r.OBVersion + " " + r.BaselineName,
 			})
 		}
-		opts = append(opts, tui.Option{ID: "__back__", Label: "返回上级菜单", IsAction: true})
 
-		sel, err := tui.SelectOne(
-			"批量基线巡检总览（选中单目标可钻取深查与受控修复）",
-			fmt.Sprintf("共 %d 个目标 | 正常 %d | 存在漂移 %d | 待处理/异常 %d", batch.TotalTargets, batch.CleanTargets, batch.DriftTargets, batch.ErrorTargets),
-			opts,
-			true,
-		)
-		if err != nil || sel == nil || sel.ID == "__back__" {
+		sel, err := selectMenuFn(tui.SelectConfig{
+			Title:        "批量基线巡检总览",
+			Subtitle:     fmt.Sprintf("共 %d 目标 · 一致 %d · 漂移 %d · 异常/待标定 %d（选中目标可深查与受控修复）", batch.TotalTargets, batch.CleanTargets, batch.DriftTargets, batch.ErrorTargets),
+			Headers:      []string{"状态", "目标", "范围", "版本", "基线", "匹配/漂移/缺失"},
+			Options:      opts,
+			SearchMode:   tui.SearchImmediate,
+			CursorID:     lastID,
+			AllowRefresh: true,
+			Paged:        true,
+		})
+		if err != nil || sel == nil {
 			return err
 		}
+		if sel.ID == tui.RefreshActionID {
+			if refreshed, rerr := fetchBatch(ctx); rerr != nil {
+				notifyWarn("刷新批量巡检失败: "+rerr.Error(), tui.RefreshRetryHint(tui.SearchImmediate))
+			} else {
+				batch = refreshed
+				notifyInfo("已重新执行批量基线巡检")
+			}
+			continue
+		}
+		lastID = sel.ID
 		if sel.ID == "__export__" {
 			ts := time.Now().Format("20060102_150405")
 			defPath := fmt.Sprintf("baseline_batch_report_%s.xlsx", ts)
@@ -289,28 +344,30 @@ func runBatchBaselineDiffFlow(ctx context.Context, cli *client.Client, prof *pro
 			if back {
 				continue
 			}
-			if err := exportBaselineDiffReport(outPath, batch.Results); err != nil {
-				fmt.Fprintf(os.Stderr, "[!] 导出报告失败: %v\n", err)
+			if err := exportFn(outPath, batch.Results); err != nil {
+				notifyErrPrefix("导出报告失败", err)
 			} else {
-				fmt.Fprintf(os.Stderr, "\n✓ 已导出批量基线巡检报告: %s\n", outPath)
+				notifyOK("已导出批量基线巡检报告: %s", outPath)
 			}
-			pauseBeforeMenu()
 			continue
 		}
-		if strings.HasPrefix(sel.ID, "idx:") {
-			idx, _ := strconv.Atoi(strings.TrimPrefix(sel.ID, "idx:"))
-			if idx >= 0 && idx < len(batch.Results) {
-				r := batch.Results[idx]
-				if err := runSingleBaselineDiffFlow(ctx, cli, prof, r.Scope, r.ClusterName, r.TenantName, ""); err != nil {
-					fmt.Fprintf(os.Stderr, "巡检失败: %v\n", err)
-					pauseBeforeMenu()
-				}
-				// Refresh batch after drill-down
-				if refreshed, rerr := cli.BatchDiffBaseline(ctx, protocol.BaselineBatchDiffReq{
-					ClusterName: clusterFilter, IncludeCluster: includeCluster,
-				}); rerr == nil {
+		if r, ok := byID[sel.ID]; ok {
+			mutated, derr := singleDiffFn(ctx, prof, r.Scope, r.ClusterName, r.TenantName, "")
+			if mutated {
+				if refreshed, rerr := fetchBatch(ctx); rerr != nil {
+					if derr != nil {
+						notifyWarn("变更已生效，但单目标重查与刷新批量总览均失败: "+rerr.Error(), tui.RefreshRetryHint(tui.SearchImmediate))
+					} else {
+						notifyWarn("修复已生效，但刷新批量总览失败: "+rerr.Error(), tui.RefreshRetryHint(tui.SearchImmediate))
+					}
+				} else {
 					batch = refreshed
+					if derr != nil {
+						notifyWarn("变更已生效且批量总览已刷新，单目标重查失败: "+derr.Error(), "")
+					}
 				}
+			} else if derr != nil {
+				notifyErrPrefix("巡检失败", derr)
 			}
 		}
 	}

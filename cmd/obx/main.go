@@ -45,6 +45,7 @@ func main() {
 		fmt.Fprintln(os.Stderr, "Error:", err)
 		os.Exit(1)
 	}
+	tui.FlushNotice(os.Stderr)
 }
 
 func getSocketPath() string {
@@ -1868,7 +1869,8 @@ func buildOnboardCmd() *cobra.Command {
 				return err
 			}
 			if !runUseSaved && isInteractiveTTY() {
-				return interactiveOnboardCluster(ctx, cli, prof, runCluster, nil)
+				_, err := interactiveOnboardCluster(ctx, cli, prof, runCluster, nil)
+				return err
 			}
 			var extraAdm, extraRO []string
 			if isInteractiveTTY() && !runUseSaved {
@@ -2870,7 +2872,8 @@ func buildTemplateCmd() *cobra.Command {
 
 func promptHidden(prompt string) (string, error) {
 	title := strings.TrimRight(strings.TrimSpace(prompt), ":：")
-	val, cancelled, err := tui.PromptPassword(title, "", "输入密码后按 Enter 确认，Ctrl+U 清空，Esc 取消")
+	placeholder := tui.PromptHint("输入密码后按 Enter 确认，Ctrl+U 清空，Esc 取消", "")
+	val, cancelled, err := tui.PromptPassword(title, "", placeholder)
 	if err != nil {
 		return "", err
 	}

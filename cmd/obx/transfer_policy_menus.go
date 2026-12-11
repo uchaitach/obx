@@ -252,6 +252,10 @@ func policySizeText(s string) string {
 }
 
 func runTransferPolicyMenu(ctx context.Context, cli *client.Client) error {
+	pop := tui.PushBreadcrumb("导数与磁盘保护策略")
+	defer pop()
+
+	lastID := ""
 	for {
 		pol, err := cli.GetTransferPolicy(ctx)
 		if err != nil {
@@ -261,76 +265,83 @@ func runTransferPolicyMenu(ctx context.Context, cli *client.Client) error {
 		if pol.DefaultExportDir != "" {
 			dirLabel = pol.DefaultExportDir
 		}
-		srcState := "当前全部使用内置默认配置"
+		srcState := "内置环境默认"
 		if pol.HasOverrides {
-			srcState = "当前存在在线覆写配置"
+			srcState = "在线覆写配置"
 			if pol.UpdatedAt != "" {
-				srcState += " (" + formatLocalTimestampStr(pol.UpdatedAt, "2006-01-02 15:04:05") + ")"
+				srcState += " · " + formatLocalTimestampStr(pol.UpdatedAt, "01-02 15:04")
 			}
 		}
 
 		opts := []tui.Option{
 			{
 				ID:     "default_dir",
-				Label:  fmt.Sprintf("设置默认导出根目录模板: %s", dirLabel),
-				Detail: "支持 {user} 自动按操作系统账号隔离（如 /data/obx_exports/{user}），留空取消默认根目录",
+				Label:  "默认导出根目录模板: " + dirLabel,
+				Detail: "支持 {user} 按操作系统账号隔离（如 /data/obx_exports/{user}），留空取消",
 			},
 			{
 				ID:     "enforce_dir",
-				Label:  fmt.Sprintf("切换非管理员导出路径锁定: %s", policyBoolText(pol.EnforceExportDirNonAdmin)),
-				Detail: "启用后 viewer / operator 仅允许导出到其专属默认根目录内部，禁止路径或软链接逃逸",
+				Label:  "非管理员导出路径锁定: " + policyBoolText(pol.EnforceExportDirNonAdmin),
+				Detail: "启用后 viewer / operator 仅允许导出到专属目录内部，禁止路径或软链接逃逸",
 			},
 			{
 				ID:     "min_free_mb",
-				Label:  fmt.Sprintf("调整磁盘最小剩余空间红线: %s", policyMinFreeText(pol.MinFreeDiskMB)),
+				Label:  "磁盘最小剩余空间红线: " + policyMinFreeText(pol.MinFreeDiskMB),
 				Detail: "输出分区或暂存工作区剩余低于该值时阻断启动并自动熔断清理（0 表示不限）",
 			},
 			{
 				ID:     "max_usage_pct",
-				Label:  fmt.Sprintf("调整磁盘最大使用率红线: %s", policyMaxUsageText(pol.MaxDiskUsagePercent)),
+				Label:  "磁盘最大使用率红线: " + policyMaxUsageText(pol.MaxDiskUsagePercent),
 				Detail: "分区磁盘使用率达到或超过该百分比时阻断并触发防爆熔断（1~99，0 表示不限）",
 			},
 			{
 				ID:     "role_quota",
-				Label:  fmt.Sprintf("调整角色导数并发线程与内存配额 (viewer=%d/%s | operator=%d/%s | admin=%d/%s)", pol.ViewerMaxThread, pol.ViewerMaxMem, pol.OperatorMaxThread, pol.OperatorMaxMem, pol.AdminMaxThread, pol.AdminMaxMem),
-				Detail: "控制各角色执行 obdumper / obloader 的最大 --thread 与 JVM 内存上限",
+				Label:  "角色并发线程与内存配额",
+				Detail: fmt.Sprintf("viewer %d/%s · operator %d/%s · admin %d/%s", pol.ViewerMaxThread, pol.ViewerMaxMem, pol.OperatorMaxThread, pol.OperatorMaxMem, pol.AdminMaxThread, pol.AdminMaxMem),
 			},
 			{
 				ID:     "role_size",
-				Label:  fmt.Sprintf("调整单任务导出体积上限 (viewer=%s / operator=%s / admin=%s)", policySizeText(pol.ViewerMaxFileSize), policySizeText(pol.OperatorMaxFileSize), policySizeText(pol.AdminMaxFileSize)),
-				Detail: "单次导出产物超出上限立即终止并清除半成品（支持 K/M/G/T 或 0 不限）",
+				Label:  "单任务导出体积上限",
+				Detail: fmt.Sprintf("viewer %s · operator %s · admin %s", policySizeText(pol.ViewerMaxFileSize), policySizeText(pol.OperatorMaxFileSize), policySizeText(pol.AdminMaxFileSize)),
 			},
 			{
 				ID:     "quick_rows",
-				Label:  fmt.Sprintf("调整轻量快导行数上限: %d 行", pol.QuickExportMaxRows),
-				Detail: "控制 obx dump (quick) 与 obx exec -o 的最大导出行数（1~10000000）",
+				Label:  fmt.Sprintf("轻量快导行数上限: %d 行", pol.QuickExportMaxRows),
+				Detail: "控制轻量快导与 exec -o 的最大导出行数（1~10000000）",
 			},
 			{
 				ID:     "retention_days",
-				Label:  fmt.Sprintf("调整导数任务历史日志保留天数: %s", policyRetentionText(pol.TaskRetentionDays)),
+				Label:  "历史任务日志保留天数: " + policyRetentionText(pol.TaskRetentionDays),
 				Detail: "定期清理过期任务磁盘目录（保留 SQLite 摘要与审计；负数表示禁用自动清理）",
 			},
 			{
 				ID:     "reset",
-				Label:  "恢复为内置默认配置",
+				Label:  "恢复内置默认配置",
 				Detail: srcState,
 			},
 		}
 
-		sel, err := tui.SelectOne("导数与磁盘保护策略配置（免重启即时生效）", "选择要修改的配置项 · Esc 返回", opts, false)
+		sel, err := tui.Select(tui.SelectConfig{
+			Title:    "导数与磁盘保护策略",
+			Subtitle: "来源 " + srcState + " · 修改免重启即时生效",
+			Options:  opts,
+			CursorID: lastID,
+			Paged:    true,
+		})
 		if err != nil {
 			return err
 		}
 		if sel == nil {
 			return nil
 		}
+		lastID = sel.ID
 
 		var patch *protocol.TransferPolicyUpdateReq
 		switch sel.ID {
 		case "default_dir":
 			val, back, err := askInput(
 				"设置默认导出根目录模板",
-				"支持 {user} 占位符（例如 /data/obx_exports/{user}）；输入后按 Enter 保存，Ctrl+U 清空并回车可取消设置",
+				"支持 {user} 占位符（例如 /data/obx_exports/{user}）；"+tui.PromptHint("Ctrl+U 清空后回车取消设置", "输入 - 回车取消设置"),
 				"/data/obx_exports/{user}",
 				pol.DefaultExportDir,
 				func(raw string) error {
@@ -403,7 +414,7 @@ func runTransferPolicyMenu(ctx context.Context, cli *client.Client) error {
 				{ID: string(auth.RoleOperator), Label: fmt.Sprintf("修改 operator 配额 (当前: %d 线程, %s 内存)", pol.OperatorMaxThread, pol.OperatorMaxMem)},
 				{ID: string(auth.RoleAdmin), Label: fmt.Sprintf("修改 admin 配额 (当前: %d 线程, %s 内存)", pol.AdminMaxThread, pol.AdminMaxMem)},
 			}
-			rSel, err := tui.SelectOne("选择要修改并发与内存配额的角色", "Esc 返回上一级", roleOpts, false)
+			rSel, err := tui.SelectOne("选择要修改并发与内存配额的角色", "选择角色调整并发与内存上限", roleOpts, false)
 			if err != nil {
 				return err
 			}
@@ -462,7 +473,7 @@ func runTransferPolicyMenu(ctx context.Context, cli *client.Client) error {
 				{ID: string(auth.RoleOperator), Label: fmt.Sprintf("修改 operator 体积上限 (当前: %s)", policySizeText(pol.OperatorMaxFileSize))},
 				{ID: string(auth.RoleAdmin), Label: fmt.Sprintf("修改 admin 体积上限 (当前: %s)", policySizeText(pol.AdminMaxFileSize))},
 			}
-			rSel, err := tui.SelectOne("选择要修改单任务体积上限的角色", "Esc 返回上一级", roleOpts, false)
+			rSel, err := tui.SelectOne("选择要修改单任务体积上限的角色", "选择角色调整导出体积上限", roleOpts, false)
 			if err != nil {
 				return err
 			}

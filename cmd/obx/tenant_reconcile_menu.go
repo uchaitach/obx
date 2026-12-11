@@ -4,7 +4,6 @@ import (
 	"context"
 	"errors"
 	"fmt"
-	"os"
 	"sort"
 	"strconv"
 	"strings"
@@ -41,19 +40,31 @@ type tenantReconcileMenu struct {
 }
 
 func pickTenantReconcileCluster(ctx context.Context, cli *client.Client) error {
+	pop := tui.PushBreadcrumb("租户一致性对账")
+	defer pop()
+
 	clusters, err := cli.ListClusters(ctx)
 	if err != nil {
 		return err
 	}
-	opts := []tui.Option{{Label: "全部集群", IsAction: true}}
+	opts := []tui.Option{{ID: "", Label: "▶ 全部集群", Detail: fmt.Sprintf("并发盘点全部 %d 个已注册集群", len(clusters)), IsAction: true}}
 	for _, cluster := range clusters {
 		opts = append(opts, tui.Option{ID: cluster.ClusterName, Label: cluster.ClusterName})
 	}
+	lastID := ""
 	for {
-		sel, err := tui.SelectPagedTable("租户一致性对账", "选择要预览的集群", nil, opts, true)
+		sel, err := tui.Select(tui.SelectConfig{
+			Title:      "租户一致性对账",
+			Subtitle:   "选择要预览的集群",
+			Options:    opts,
+			SearchMode: tui.SearchImmediate,
+			CursorID:   lastID,
+			Paged:      true,
+		})
 		if err != nil || sel == nil {
 			return err
 		}
+		lastID = sel.ID
 		if err := runTenantReconcileMenu(ctx, cli, sel.ID); err != nil {
 			return err
 		}
@@ -61,44 +72,90 @@ func pickTenantReconcileCluster(ctx context.Context, cli *client.Client) error {
 }
 
 func runTenantReconcileMenu(ctx context.Context, cli *client.Client, clusterName string) error {
+	_, err := runTenantReconcileMenuWithState(ctx, cli, clusterName)
+	return err
+}
+
+func runTenantReconcileMenuWithState(ctx context.Context, cli *client.Client, clusterName string) (bool, error) {
+	crumb := "全部集群"
+	if clusterName != "" {
+		crumb = clusterName
+	}
+	pop := tui.PushBreadcrumb(crumb)
+	defer pop()
+
 	menu := tenantReconcileMenu{req: protocol.TenantReconcileReq{ClusterName: clusterName}}
 	menu.refresh(ctx, cli)
+	mutated := false
+	lastID := ""
 	for {
 		title, headers, opts := menu.summaryOptions()
-		sel, err := tui.SelectPagedTable(title, menu.subtitle(), headers, opts, len(opts) > 9)
-		if err != nil || sel == nil {
-			return err
+		searchMode := tui.SearchOnDemand
+		if len(opts) > 9 {
+			searchMode = tui.SearchImmediate
 		}
+		sel, err := tui.Select(tui.SelectConfig{
+			Title:        title,
+			Subtitle:     menu.subtitle(),
+			Headers:      headers,
+			Options:      opts,
+			SearchMode:   searchMode,
+			CursorID:     lastID,
+			AllowRefresh: true,
+			Paged:        true,
+		})
+		if err != nil || sel == nil {
+			return mutated, err
+		}
+		if sel.ID == tui.RefreshActionID {
+			menu.refresh(ctx, cli)
+			continue
+		}
+		lastID = sel.ID
 		switch sel.ID {
 		case "refresh":
 			menu.refresh(ctx, cli)
 		case "errors":
 			if err := browseTenantReconcileRows("对账错误详情", "来源", menu.errorRows()); err != nil {
-				return err
+				return mutated, err
 			}
 		case "allow_empty":
 			confirmed, canceled, err := tui.PromptConfirm("允许本次范围的空盘点", "确认远端返回零条用户租户的集群确实为空后，才允许标记失效。", false)
 			if err != nil {
-				return err
+				return mutated, err
 			}
 			if confirmed && !canceled {
 				menu.req.AllowEmptyRemote = true
 				menu.refresh(ctx, cli)
 			}
 		case "apply":
-			if err := menu.apply(ctx, cli); err != nil {
-				return err
+			prevApplied := menu.applied
+			err := menu.apply(ctx, cli)
+			if menu.applied != nil && menu.applied != prevApplied && menu.applied.Applied > 0 {
+				mutated = true
+			}
+			if err != nil {
+				return mutated, err
 			}
 		default:
 			if err := menu.showDetails(sel.ID); err != nil {
-				return err
+				return mutated, err
 			}
 		}
 	}
 }
 
 func (m *tenantReconcileMenu) refresh(ctx context.Context, cli *client.Client) {
-	resp, err := cli.ReconcileTenants(ctx, m.req)
+	scopeLabel := "全部集群"
+	if m.req.ClusterName != "" {
+		scopeLabel = m.req.ClusterName
+	}
+	var resp *protocol.TenantReconcileResp
+	err := tui.RunWithSpinner(ctx, fmt.Sprintf("正在盘点 %s 租户一致性", scopeLabel), func(sctx context.Context) error {
+		var rerr error
+		resp, rerr = cli.ReconcileTenants(sctx, m.req)
+		return rerr
+	})
 	m.previewErr = err
 	m.preview = tenantReconcilePreview{}
 	if err == nil {
@@ -375,11 +432,25 @@ func tenantReconcileDetailRow(label, detail string) tui.Option {
 }
 
 func browseTenantReconcileRows(title, heading string, rows []tui.Option) error {
+	lastID := ""
 	for {
-		sel, err := tui.SelectPagedTable(title, "选择条目可查看完整内容", []string{heading, "详情"}, rows, len(rows) > 6)
+		searchMode := tui.SearchOnDemand
+		if len(rows) > 6 {
+			searchMode = tui.SearchImmediate
+		}
+		sel, err := tui.Select(tui.SelectConfig{
+			Title:      title,
+			Subtitle:   fmt.Sprintf("共 %d 项 · 选择条目可查看完整内容", len(rows)),
+			Headers:    []string{heading, "详情"},
+			Options:    rows,
+			SearchMode: searchMode,
+			CursorID:   lastID,
+			Paged:      true,
+		})
 		if err != nil || sel == nil {
 			return err
 		}
-		fmt.Fprintf(os.Stderr, "\n%s · %s\n", sel.Label, sel.Detail)
+		lastID = sel.ID
+		_ = tui.ShowDetail(sel.Label, title, sel.Detail)
 	}
 }

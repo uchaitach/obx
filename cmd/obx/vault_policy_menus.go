@@ -2,7 +2,6 @@ package main
 
 import (
 	"context"
-	"errors"
 	"fmt"
 	"net"
 	"os"
@@ -236,7 +235,7 @@ func promptNewVaultPassphraseFlow(title string) (string, error) {
 		return "", fmt.Errorf("设置或修改 Vault 新密码必须在交互终端输入")
 	}
 	for {
-		p1, cancelled, err := askPassword(title, "按 Esc 取消")
+		p1, cancelled, err := askPassword(title, "")
 		if err != nil {
 			return "", err
 		}
@@ -247,7 +246,7 @@ func promptNewVaultPassphraseFlow(title string) (string, error) {
 			fmt.Println("口令不能为空，请重新输入。")
 			continue
 		}
-		p2, cancelled, err := askPassword("再次确认新的 Vault 密码", "请保持两次输入一致；Esc 取消")
+		p2, cancelled, err := askPassword("再次确认新的 Vault 密码", "请保持两次输入一致")
 		if err != nil {
 			return "", err
 		}
@@ -296,6 +295,10 @@ func printVaultPolicy(pol *protocol.VaultPolicyInfo) {
 }
 
 func runVaultPolicyMenu(ctx context.Context, cli *client.Client) error {
+	pop := tui.PushBreadcrumb("Vault 密码与门禁策略")
+	defer pop()
+
+	lastID := ""
 	for {
 		pol, err := cli.GetVaultPolicy(ctx)
 		if err != nil {
@@ -305,16 +308,16 @@ func runVaultPolicyMenu(ctx context.Context, cli *client.Client) error {
 		if pol.Enabled {
 			state = "已启用"
 		}
-		subtitle := fmt.Sprintf("当前状态: %s | 调整策略或启停门禁需验证当前 Vault 密码（Esc 返回）", state)
+		subtitle := fmt.Sprintf("门禁状态 %s · 查密倒计时 %d 秒 · 修改需验证当前 Vault 密码", state, pol.RevealBurnSeconds)
 
 		var opts []tui.Option
 		if pol.Enabled {
 			opts = append(opts,
-				tui.Option{ID: "toggle_reveal", Label: "明文密码暴露门禁: " + formatGuardStatus(pol.Guards.Reveal), Detail: "单账号解密 (secret reveal)、重打或查看含业务密码的安全交付单"},
-				tui.Option{ID: "toggle_secret", Label: "密钥与凭据变更门禁: " + formatGuardStatus(pol.Guards.SecretMutate), Detail: "key rotate、预设密码、探测密码池及已有密码的覆盖清空"},
-				tui.Option{ID: "toggle_remote", Label: "远端集群与租户变更门禁: " + formatGuardStatus(pol.Guards.RemoteChange), Detail: "标准化建租户、断点续跑及基线一键修复 (baseline fix)"},
+				tui.Option{ID: "toggle_reveal", Label: "明文密码暴露门禁: " + formatGuardStatus(pol.Guards.Reveal), Detail: "单账号解密、重打或查看含业务密码的安全交付单"},
+				tui.Option{ID: "toggle_secret", Label: "密钥与凭据变更门禁: " + formatGuardStatus(pol.Guards.SecretMutate), Detail: "轮换主密钥、预设密码、探测密码池及已有密码的覆盖清空"},
+				tui.Option{ID: "toggle_remote", Label: "远端集群与租户变更门禁: " + formatGuardStatus(pol.Guards.RemoteChange), Detail: "标准化建租户、断点续跑及基线一键修复"},
 				tui.Option{ID: "toggle_local", Label: "本地资产删除与策略变更门禁: " + formatGuardStatus(pol.Guards.LocalAdmin), Detail: "下线集群/租户/OCP 数据源，以及修改或重置导数保护策略"},
-				tui.Option{ID: "set_burn", Label: fmt.Sprintf("调整查密阅后即焚倒计时: %d 秒", pol.RevealBurnSeconds), Detail: "控制 obx secret reveal 终端展示明文密码的自动清屏时间 (5~300 秒)"},
+				tui.Option{ID: "set_burn", Label: fmt.Sprintf("调整查密阅后即焚倒计时: %d 秒", pol.RevealBurnSeconds), Detail: "控制终端展示明文密码的自动清屏时间 (5~300 秒)"},
 				tui.Option{ID: "passwd", Label: "修改 Vault 密码", Detail: "验证当前密码后更新为新密码"},
 				tui.Option{ID: "reset", Label: "恢复当前环境默认分组与倒计时", Detail: "prod 默认全开四组，test 默认仅开明文暴露，倒计时恢复 30 秒"},
 				tui.Option{ID: "disable", Label: "关闭 Vault 密码门禁", Detail: "验证当前密码后关闭门禁并清除口令"},
@@ -322,26 +325,30 @@ func runVaultPolicyMenu(ctx context.Context, cli *client.Client) error {
 		} else {
 			opts = append(opts,
 				tui.Option{ID: "enable", Label: "启用并设置 Vault 密码门禁", Detail: "设置独立口令并立即激活高危操作保护"},
-				tui.Option{ID: "set_burn", Label: fmt.Sprintf("调整查密阅后即焚倒计时: %d 秒", pol.RevealBurnSeconds), Detail: "控制 obx secret reveal 终端展示明文密码的自动清屏时间 (5~300 秒)"},
+				tui.Option{ID: "set_burn", Label: fmt.Sprintf("调整查密阅后即焚倒计时: %d 秒", pol.RevealBurnSeconds), Detail: "控制终端展示明文密码的自动清屏时间 (5~300 秒)"},
 			)
 		}
 
-		sel, err := tui.SelectOne("Vault 安全门禁策略 (obx secret policy)", subtitle, opts, false)
+		sel, err := tui.Select(tui.SelectConfig{
+			Title:    "Vault 安全门禁策略",
+			Subtitle: subtitle,
+			Options:  opts,
+			CursorID: lastID,
+			Paged:    true,
+		})
 		if err != nil {
 			return err
 		}
 		if sel == nil {
 			return nil
 		}
+		lastID = sel.ID
 
 		switch sel.ID {
 		case "enable":
 			newPass, err := promptNewVaultPassphraseFlow("设置新的 Vault 密码")
 			if err != nil {
-				if !errors.Is(err, tui.ErrCancelled) {
-					fmt.Fprintf(os.Stderr, "操作失败: %v\n", err)
-					pauseBeforeMenu()
-				}
+				notifyErr(err)
 				continue
 			}
 			_, err = callWithVaultGuard(ctx, "启用 Vault 安全门禁", func(gctx context.Context) (*protocol.VaultPolicyInfo, error) {
@@ -351,21 +358,16 @@ func runVaultPolicyMenu(ctx context.Context, cli *client.Client) error {
 				})
 			})
 			newPass = ""
-			if err != nil && !errors.Is(err, tui.ErrCancelled) {
-				fmt.Fprintf(os.Stderr, "启用失败: %v\n", err)
-				pauseBeforeMenu()
-			} else if err == nil {
-				fmt.Println("✓ Vault 密码门禁已启用")
-				pauseBeforeMenu()
+			if err != nil {
+				notifyErrPrefix("启用门禁失败", err)
+			} else {
+				notifyOK("Vault 密码门禁已启用")
 			}
 
 		case "passwd":
 			newPass, err := promptNewVaultPassphraseFlow("输入新的 Vault 密码")
 			if err != nil {
-				if !errors.Is(err, tui.ErrCancelled) {
-					fmt.Fprintf(os.Stderr, "操作失败: %v\n", err)
-					pauseBeforeMenu()
-				}
+				notifyErr(err)
 				continue
 			}
 			_, err = callWithVaultGuard(ctx, "修改 Vault 密码", func(gctx context.Context) (*protocol.VaultPolicyInfo, error) {
@@ -375,12 +377,10 @@ func runVaultPolicyMenu(ctx context.Context, cli *client.Client) error {
 				})
 			})
 			newPass = ""
-			if err != nil && !errors.Is(err, tui.ErrCancelled) {
-				fmt.Fprintf(os.Stderr, "修改失败: %v\n", err)
-				pauseBeforeMenu()
-			} else if err == nil {
-				fmt.Println("✓ Vault 密码已修改")
-				pauseBeforeMenu()
+			if err != nil {
+				notifyErrPrefix("修改 Vault 密码失败", err)
+			} else {
+				notifyOK("Vault 密码已修改")
 			}
 
 		case "disable":
@@ -391,12 +391,10 @@ func runVaultPolicyMenu(ctx context.Context, cli *client.Client) error {
 			_, err := callWithVaultGuard(ctx, "关闭 Vault 安全门禁", func(gctx context.Context) (*protocol.VaultPolicyInfo, error) {
 				return cli.UpdateVaultPolicy(gctx, protocol.VaultPolicyUpdateReq{Action: "disable"})
 			})
-			if err != nil && !errors.Is(err, tui.ErrCancelled) {
-				fmt.Fprintf(os.Stderr, "关闭失败: %v\n", err)
-				pauseBeforeMenu()
-			} else if err == nil {
-				fmt.Println("✓ Vault 密码门禁已关闭")
-				pauseBeforeMenu()
+			if err != nil {
+				notifyErrPrefix("关闭门禁失败", err)
+			} else {
+				notifyOK("Vault 密码门禁已关闭")
 			}
 
 		case "reset":
@@ -407,12 +405,10 @@ func runVaultPolicyMenu(ctx context.Context, cli *client.Client) error {
 			_, err := callWithVaultGuard(ctx, "恢复 Vault 默认门禁策略", func(gctx context.Context) (*protocol.VaultPolicyInfo, error) {
 				return cli.UpdateVaultPolicy(gctx, protocol.VaultPolicyUpdateReq{Action: "reset", ResetOverrides: true})
 			})
-			if err != nil && !errors.Is(err, tui.ErrCancelled) {
-				fmt.Fprintf(os.Stderr, "恢复失败: %v\n", err)
-				pauseBeforeMenu()
-			} else if err == nil {
-				fmt.Println("✓ 已恢复当前环境默认门禁分组")
-				pauseBeforeMenu()
+			if err != nil {
+				notifyErrPrefix("恢复默认分组失败", err)
+			} else {
+				notifyOK("已恢复当前环境默认门禁分组")
 			}
 
 		case "set_burn":
@@ -440,9 +436,10 @@ func runVaultPolicyMenu(ctx context.Context, cli *client.Client) error {
 						RevealBurnSeconds: &sec,
 					})
 				})
-				if err != nil && !errors.Is(err, tui.ErrCancelled) {
-					fmt.Fprintf(os.Stderr, "更新失败: %v\n", err)
-					pauseBeforeMenu()
+				if err != nil {
+					notifyErrPrefix("更新倒计时失败", err)
+				} else {
+					notifyOK("查密阅后即焚倒计时已更新为 %d 秒", sec)
 				}
 			}
 
@@ -464,9 +461,10 @@ func runVaultPolicyMenu(ctx context.Context, cli *client.Client) error {
 					Guards: &guards,
 				})
 			})
-			if err != nil && !errors.Is(err, tui.ErrCancelled) {
-				fmt.Fprintf(os.Stderr, "更新失败: %v\n", err)
-				pauseBeforeMenu()
+			if err != nil {
+				notifyErrPrefix("更新门禁开关失败", err)
+			} else {
+				notifyOK("门禁分组开关已更新")
 			}
 		}
 	}
@@ -492,7 +490,7 @@ func checkDaemonStopped(sockPath string) error {
 func runOfflineVaultPassphraseResetInteractive(cfgPath, sockOverride string) error {
 	modeSel, err := tui.SelectOne(
 		"本机停服应急重置 Vault 密码",
-		"仅在忘记 Vault 密码且已停止 obxd 服务时使用（Esc 取消）",
+		"仅在忘记 Vault 密码且已停止 obxd 服务时使用",
 		[]tui.Option{
 			{ID: "reset", Label: "重设为新的 Vault 密码", Detail: "保留当前 4 组门禁配置，覆盖为新口令"},
 			{ID: "clear", Label: "清除 Vault 密码并关闭门禁", Detail: "清空口令哈希并暂停门禁，重启后可重新启用"},
