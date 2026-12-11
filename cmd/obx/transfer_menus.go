@@ -880,8 +880,8 @@ func runLoadWizard(ctx context.Context, cli *client.Client, prof *protocol.Sessi
 		case 2: // Content mode, tables, remap & advanced options
 			modeOpts := []tui.Option{
 				{ID: "data", Label: "仅导入数据（要求目标表已存在）"},
-				{ID: "ddl", Label: "仅导入结构 DDL（强制 --skip-existing-object）"},
-				{ID: "ddl_data", Label: "导入结构 DDL + 数据（强制 --skip-existing-object）"},
+				{ID: "ddl", Label: "仅导入结构 DDL（V4.3.7+ 强制 --skip-existing-object）"},
+				{ID: "ddl_data", Label: "导入结构 DDL + 数据（V4.3.7+ 强制 --skip-existing-object）"},
 			}
 			selMode, err := tui.SelectOne("数据导入向导 — 选择导入内容模式", "[3/4] Esc 返回上一步", modeOpts, false)
 			if err != nil {
@@ -1362,7 +1362,7 @@ func editLoadAdvancedOptions(req *protocol.TransferLoadReq) (bool, error) {
 		opts := []tui.Option{
 			{ID: "__done__", Label: "[✓ 完成高级配置，进入预检]", IsAction: true},
 			{ID: "remap", Label: "表名映射 (--remap-table)", Detail: displayValOrDefault(formatRemapPairs(req.RemapTables), "(未设置，需 V4.3.7+)")},
-			{ID: "skip_header", Label: "跳过表头行数 (--skip-header)", Detail: displayValOrDefault(intStrOrEmpty(req.SkipHeader), "0")},
+			{ID: "skip_header", Label: "跳过表头行数 (--skip-header)", Detail: displayValOrDefault(intStrOrEmpty(req.SkipHeader), "0（< V5.0.0 仅支持 1）")},
 			{ID: "encoding", Label: "文件编码 (--file-encoding)", Detail: displayValOrDefault(req.FileEncoding, "UTF-8") + " (按 Enter 切换 UTF-8 / GBK)"},
 			{ID: "max_errors", Label: "最大允许错误行 (--max-errors)", Detail: displayValOrDefault(intStrOrEmpty(req.MaxErrors), "工具默认")},
 			{ID: "max_tps", Label: "写入限流 (--max-tps)", Detail: displayValOrDefault(intStrOrEmpty(req.MaxTPS), "不限")},
@@ -1385,7 +1385,7 @@ func editLoadAdvancedOptions(req *protocol.TransferLoadReq) (bool, error) {
 				req.RemapTables = parseRemapPairs(rm)
 			}
 		case "skip_header":
-			if sh, b := promptLineValidated("跳过表头行数 --skip-header", "Ctrl+U 清空恢复 0", "输入 >= 0 整数", intStrOrEmpty(req.SkipHeader), validateOptionalInt(0, "跳过表头行数")); !b {
+			if sh, b := promptLineValidated("跳过表头行数 --skip-header", "低于 V5.0.0 仅支持 1（自动转为布尔开关）；Ctrl+U 清空恢复 0", "输入 >= 0 整数", intStrOrEmpty(req.SkipHeader), validateOptionalInt(0, "跳过表头行数")); !b {
 				if sh == "" {
 					req.SkipHeader = 0
 				} else if n, err := strconv.Atoi(sh); err == nil {

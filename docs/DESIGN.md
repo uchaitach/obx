@@ -517,7 +517,7 @@ obtool/
 - **导出（`obx dump`）**：覆盖 4 类内容（仅数据 / 仅 DDL / DDL+数据 / 自定义 `--query-sql`）；DDL 支持按对象类别单选或组合多选（MySQL `TABLE`/`VIEW`/`TRIGGER`/`FUNCTION`/`PROCEDURE`/`TABLE-GROUP`，Oracle 增加 `SEQUENCE`/`SYNONYM`/`TYPE`/`TYPE-BODY`/`PACKAGE`/`PACKAGE-BODY`）；支持单/多对象精准导出与整库导出（`--all`，默认排除 `USER,ROLE` 并支持 `--exclude-table`）；高级选项（并发、弱读、分隔符、定界符、`--where`、`--partition`、编码、切分大小、压缩）默认折叠收起。
 - **导入（`obx load`）**：
   - **角色边界**：测试环境（`env=test`）开放给 `obtest` 与 `root`；**生产环境（`env=prod`）默认仅限 `root`（DBA）**，对 `obuser` 隐藏并拦截（可通过 `config.yaml` 中 `security.allow_operator_load_in_prod: true` 按需开放）。
-  - **3 类导入源**：`obx dump` 整目录导入（自动识别来源与结构）、单/多 `.sql` 文件导入、**第三方外部 CSV/CUT 文件导入**（支持目标表指定、`--remap-table`、分隔符/定界符、编码、`--skip-header`/`--skip-footer`、`--date-format`、`--max-errors`/`--max-discards`、`--max-tps`）；导入 DDL 强制 `--skip-existing-object`。
+  - **3 类导入源**：`obx dump` 整目录导入（自动识别来源与结构）、单/多 `.sql` 文件导入、**第三方外部 CSV/CUT 文件导入**（支持目标表指定、`--remap-table`、分隔符/定界符、编码、`--skip-header`/`--skip-footer`、`--date-format`、`--max-errors`/`--max-discards`、`--max-tps`）；按工具版本自动适配参数（`< V5.0.0` 将 `--skip-header 1` 编译为布尔开关 `--skip-header` 并拦截 `> 1` 及 `--skip-footer`，`>= V4.3.7` DDL 导入强制 `--skip-existing-object`）；`obloader`/`obdumper` 统一注入任务隔离工作目录与 `--log-path`，避免在用户只读导入源目录或守护进程默认工作目录创建 `logs/` 失败。
   - **防导错租户强确认**：确认页红色高亮显示 `租户#集群`、系统名和目标库表，跨租户导入另行告警。手工输入或非交互 `--confirm-target` 必须精确匹配已选租户的 `租户#集群` 或旧写法 `集群/租户`。
 
 #### 4.5.4 运行体验与任务中心（`obx task`）

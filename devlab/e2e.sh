@@ -1235,6 +1235,23 @@ if remap_old_err="$(docker exec obx-lab-prod obx --non-interactive load aptv4/t_
 fi
 assert_contains "$remap_old_err" "V4.3.7" "应明确提示 V4.3.7 版本要求"
 
+# < V5.0.0 跨版本 --skip-header 适配（1 -> 布尔开关，>1 拦截）+ 只读输入目录 --log-path 隔离验证
+if sh2_err="$(docker exec obx-lab-prod obx --non-interactive load aptv4/t_pay_01 -u root -D test_app --tool-version v4.2.8 --tables t_orders --skip-header 2 -f /tmp/pro_view_dump --confirm-target aptv4/t_pay_01 2>&1)"; then
+  fail "低于 V5.0.0 的 obloader 使用 --skip-header 2 必须被预检拦截"
+fi
+assert_contains "$sh2_err" "V5.0.0" "应明确提示 --skip-header >1 需要 V5.0.0+"
+docker exec obx-lab-prod sh -c 'rm -rf /tmp/ro_load_dir && cp -r /tmp/pro_view_dump /tmp/ro_load_dir && chmod 0555 /tmp/ro_load_dir'
+docker exec obx-lab-prod obx --non-interactive load 't_pay_01#aptv4' \
+  -u root -D test_app --tool-version v4.2.8 --mode data --tables t_orders --skip-header 1 \
+  -f /tmp/ro_load_dir --confirm-target 't_pay_01#aptv4' >/dev/null
+ro_load_id="$(docker exec obx-lab-prod obx --non-interactive task list | awk '!found && /ro_load_dir/ && /load-/{print $1; found=1}')"
+ro_load_log="$(docker exec obx-lab-prod obx --non-interactive task logs "$ro_load_id")"
+ro_load_args="$(printf '%s\n' "$ro_load_log" | awk '/参数列表:/{print}')"
+assert_contains "$ro_load_args" "--log-path " "obloader 必须显式注入隔离 --log-path"
+assert_contains "$ro_load_args" "--skip-header " "v4.2.8 --skip-header 1 应编译为布尔开关 --skip-header"
+assert_not_contains "$ro_load_args" "--skip-header 1" "v4.2.8 参数列表不得传递 --skip-header 1"
+docker exec obx-lab-prod chmod 0755 /tmp/ro_load_dir || true
+
 # 跨租户导入来源指纹告警 + 错 confirm-target 拒绝 + 正确 confirm-target 放行 (含 --skip-existing-object 与 --remap-table)
 pf_cross="$(docker exec obx-lab-prod obuds POST /v1/transfer/preflight '{"task_type":"load","load":{"cluster_name":"apv4","tenant_name":"t_shared","account_target":"root","database":"test_app","source_type":"dump_dir","input_path":"/tmp/pro_view_dump","content_mode":"ddl_data","format":"csv","table_names":["t_orders"],"remap_tables":{"t_orders":"t_orders_new"}}}')"
 assert_contains "$pf_cross" "跨租户导入告警" "跨租户导入必须触发来源指纹跨租户告警"

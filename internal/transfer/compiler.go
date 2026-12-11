@@ -410,12 +410,19 @@ func CompileLoadCommand(in CompileLoadInput) (*CompiledCommand, error) {
 		}
 	}
 
-	// Content & Format (DDL ALWAYS includes --skip-existing-object)
+	// Content & Format (DDL includes --skip-existing-object on obloader >= V4.3.7)
+	hasSkipExisting := IsToolVersionAtLeast(in.Tool.VersionTag, 4, 3, 7)
 	switch req.ContentMode {
 	case "ddl":
-		args = append(args, "--ddl", "--skip-existing-object")
+		args = append(args, "--ddl")
+		if hasSkipExisting {
+			args = append(args, "--skip-existing-object")
+		}
 	case "ddl_data":
-		args = append(args, "--ddl", "--skip-existing-object")
+		args = append(args, "--ddl")
+		if hasSkipExisting {
+			args = append(args, "--skip-existing-object")
+		}
 		args = appendFormatFlag(args, req.Format)
 	default:
 		args = appendFormatFlag(args, req.Format)
@@ -454,9 +461,18 @@ func CompileLoadCommand(in CompileLoadInput) (*CompiledCommand, error) {
 		args = append(args, "--file-encoding", req.FileEncoding)
 	}
 	if req.SkipHeader > 0 {
-		args = append(args, "--skip-header", strconv.Itoa(req.SkipHeader))
+		if IsToolVersionAtLeast(in.Tool.VersionTag, 5, 0, 0) {
+			args = append(args, "--skip-header", strconv.Itoa(req.SkipHeader))
+		} else if req.SkipHeader == 1 {
+			args = append(args, "--skip-header")
+		} else {
+			return nil, fmt.Errorf("当前集群匹配的 obloader 版本 (%s) 低于 V5.0.0，--skip-header 仅支持跳过首行（值为 1），不支持跳过 %d 行", in.Tool.VersionTag, req.SkipHeader)
+		}
 	}
 	if req.SkipFooter > 0 {
+		if !IsToolVersionAtLeast(in.Tool.VersionTag, 5, 0, 0) {
+			return nil, fmt.Errorf("当前集群匹配的 obloader 版本 (%s) 低于 V5.0.0，不支持 --skip-footer 参数", in.Tool.VersionTag)
+		}
 		args = append(args, "--skip-footer", strconv.Itoa(req.SkipFooter))
 	}
 	if req.DateFormat != "" {
@@ -593,6 +609,12 @@ func BuildEquivalentLoadCLI(req protocol.TransferLoadReq, q EffectiveQuota) stri
 	}
 	if len(req.TableNames) > 0 {
 		parts = append(parts, "--tables", strings.Join(req.TableNames, ","))
+	}
+	if req.SkipHeader > 0 {
+		parts = append(parts, "--skip-header", strconv.Itoa(req.SkipHeader))
+	}
+	if req.SkipFooter > 0 {
+		parts = append(parts, "--skip-footer", strconv.Itoa(req.SkipFooter))
 	}
 	parts = append(parts, "--thread", strconv.Itoa(q.Thread), "--mem", q.Mem)
 	if req.InputPath != "" {

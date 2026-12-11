@@ -35,7 +35,9 @@ func main() {
 	hasColDelim := false
 	remapVal := ""
 	targetPath := ""
+	logPath := ""
 	tablesVal := ""
+	isLegacyV4 := strings.Contains(os.Args[0], "4.2.8")
 
 	for i := 0; i < len(args); i++ {
 		a := args[i]
@@ -59,7 +61,16 @@ func main() {
 		case "--weak-read":
 			hasWeakRead = true
 		case "--skip-existing-object":
+			if prog == "obloader" && isLegacyV4 {
+				fmt.Fprintf(os.Stderr, "Unknown option: '--skip-existing-object'\n")
+				os.Exit(1)
+			}
 			hasSkipExisting = true
+		case "--skip-header":
+			if prog == "obloader" && isLegacyV4 && i+1 < len(args) && !strings.HasPrefix(args[i+1], "-") {
+				fmt.Fprintf(os.Stderr, "picocli.CommandLine$UnmatchedArgumentException: Unmatched argument at index %d: '%s'\n", i+1, args[i+1])
+				os.Exit(1)
+			}
 		case "--retry":
 			hasRetry = true
 		case "--column-quote":
@@ -69,6 +80,10 @@ func main() {
 		case "--remap-table":
 			if i+1 < len(args) {
 				remapVal = args[i+1]
+			}
+		case "--log-path":
+			if i+1 < len(args) {
+				logPath = args[i+1]
 			}
 		case "-f":
 			if i+1 < len(args) {
@@ -105,6 +120,25 @@ func main() {
 	if hasSysUser && !strings.Contains(credStr, "OBX_SYS_PASSWORD=") {
 		fmt.Fprintf(os.Stderr, "[SIM-SECURITY-FAIL] --sys-user passed but OBX_SYS_PASSWORD missing in cred file\n")
 		os.Exit(93)
+	}
+
+	// 3. Simulate real obloader/obdumper log directory initialization (<log-path>/logs or <f>/logs)
+	effectiveLogBase := logPath
+	if effectiveLogBase == "" {
+		if targetPath != "" {
+			effectiveLogBase = targetPath
+		} else {
+			effectiveLogBase = "."
+		}
+	}
+	logsDir := filepath.Join(effectiveLogBase, "logs")
+	if err := os.MkdirAll(logsDir, 0o755); err != nil {
+		fmt.Fprintf(os.Stderr, "[%s-sim] cannot create logs dir %s: %v\n", prog, logsDir, err)
+		os.Exit(6)
+	}
+	if err := os.WriteFile(filepath.Join(logsDir, "ob-loader-dumper.info"), []byte("sim info log\n"), 0o644); err != nil {
+		fmt.Fprintf(os.Stderr, "[%s-sim] cannot write log file in %s: %v\n", prog, logsDir, err)
+		os.Exit(7)
 	}
 
 	fmt.Printf("[%s-sim] started uid=%d args=%s\n", prog, os.Geteuid(), strings.Join(args, " "))

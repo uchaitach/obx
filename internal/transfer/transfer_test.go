@@ -1,6 +1,7 @@
 package transfer
 
 import (
+	"context"
 	"os"
 	"path/filepath"
 	"strings"
@@ -472,5 +473,208 @@ func TestCompileDumpWeakReadPolicy(t *testing.T) {
 	}
 	if cHot.Quota.Thread != 3 || cHot.Quota.Mem != "1G" {
 		t.Fatalf("expected hot quota clamped to thread=3 mem=1G, got %+v", cHot.Quota)
+	}
+}
+
+func TestLoadCompilerSkipHeaderFooterAndSkipExistingVersionAdaptation(t *testing.T) {
+	cfg, _ := config.DefaultConfig(config.EnvTest)
+	tv431 := &protocol.ToolVersionInfo{ToolKind: "obloader", VersionTag: "v4.3.1", InstallDir: "/opt/ob-4.3.1"}
+	tv500 := &protocol.ToolVersionInfo{ToolKind: "obloader", VersionTag: "v5.0.0", InstallDir: "/opt/ob-5.0.0"}
+
+	compile := func(tv *protocol.ToolVersionInfo, mode string, skipHeader, skipFooter int) (*CompiledCommand, error) {
+		return CompileLoadCommand(CompileLoadInput{
+			Req: protocol.TransferLoadReq{
+				ClusterName: "ztv4",
+				TenantName:  "receipt_sit",
+				Database:    "RECEIPT",
+				ContentMode: mode,
+				Format:      "csv",
+				TableNames:  []string{"R_ORDERRECORD_CURRENT"},
+				SkipHeader:  skipHeader,
+				SkipFooter:  skipFooter,
+				InputPath:   "/export/wh/receipt",
+			},
+			Host:        "127.0.0.1",
+			Port:        2883,
+			ClusterName: "ztv4",
+			TenantName:  "receipt_sit",
+			OBVersion:   "4.3.5.0",
+			AccountUser: "SYS",
+			Tool:        tv,
+			Role:        auth.RoleAdmin,
+			Cfg:         cfg,
+		})
+	}
+
+	// 1. v4.3.1 (< V5.0.0): --skip-header 1 -> boolean flag --skip-header (no "1" arg)
+	c1, err := compile(tv431, "data", 1, 0)
+	if err != nil {
+		t.Fatalf("v4.3.1 skip-header=1 should succeed, got: %v", err)
+	}
+	foundSkipHeader := false
+	for i, a := range c1.Args {
+		if a == "--skip-header" {
+			foundSkipHeader = true
+			if i+1 < len(c1.Args) && c1.Args[i+1] == "1" {
+				t.Fatalf("v4.3.1 must emit bare --skip-header without '1', got args: %v", c1.Args)
+			}
+		}
+	}
+	if !foundSkipHeader {
+		t.Fatalf("expected --skip-header in v4.3.1 args: %v", c1.Args)
+	}
+	if !strings.Contains(c1.EquivalentCLI, "--skip-header 1") {
+		t.Fatalf("expected equivalent CLI to include --skip-header 1, got: %s", c1.EquivalentCLI)
+	}
+
+	// 2. v4.3.1 (< V5.0.0): --skip-header 2 -> rejected with V5.0.0 error
+	if _, err := compile(tv431, "data", 2, 0); err == nil || !strings.Contains(err.Error(), "V5.0.0") {
+		t.Fatalf("v4.3.1 skip-header=2 should fail mentioning V5.0.0, got: %v", err)
+	}
+
+	// 3. v4.3.1 (< V5.0.0): --skip-footer 1 -> rejected with V5.0.0 error
+	if _, err := compile(tv431, "data", 0, 1); err == nil || !strings.Contains(err.Error(), "V5.0.0") {
+		t.Fatalf("v4.3.1 skip-footer=1 should fail mentioning V5.0.0, got: %v", err)
+	}
+
+	// 4. v4.3.1 (< V4.3.7): ddl_data omits --skip-existing-object
+	cDDL431, err := compile(tv431, "ddl_data", 1, 0)
+	if err != nil {
+		t.Fatalf("v4.3.1 ddl_data failed: %v", err)
+	}
+	if strings.Contains(strings.Join(cDDL431.Args, " "), "--skip-existing-object") {
+		t.Fatalf("v4.3.1 (< V4.3.7) must NOT emit --skip-existing-object, got: %v", cDDL431.Args)
+	}
+
+	// 5. v5.0.0 (>= V5.0.0): --skip-header N & --skip-footer N pass numeric value
+	c500, err := compile(tv500, "ddl_data", 2, 1)
+	if err != nil {
+		t.Fatalf("v5.0.0 skip-header=2 skip-footer=1 failed: %v", err)
+	}
+	joined500 := strings.Join(c500.Args, " ")
+	if !strings.Contains(joined500, "--skip-header 2") || !strings.Contains(joined500, "--skip-footer 1") || !strings.Contains(joined500, "--skip-existing-object") {
+		t.Fatalf("v5.0.0 expected --skip-header 2, --skip-footer 1, --skip-existing-object, got: %s", joined500)
+	}
+}
+
+func TestRunProProcessInjectsIsolatedLogPathAndWorkDir(t *testing.T) {
+	dir := t.TempDir()
+	workRoot := filepath.Join(dir, "jobs")
+	cfg, _ := config.DefaultConfig(config.EnvTest)
+	cfg.Daemon.TaskWorkDir = workRoot
+	cfg.Daemon.RunnerUser = "" // run as current test user
+
+	st, err := store.Open(filepath.Join(dir, "obx.db"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer st.Close()
+
+	cid, _ := st.UpsertCluster(store.ClusterRecord{
+		ClusterName: "ztv4", SourceType: "direct", OBVersion: "4.3.5.0", OBProxyHost: "127.0.0.1", OBProxyPort: 2883,
+	})
+	tid, _ := st.UpsertTenant(store.TenantRecord{
+		ClusterID: cid, TenantName: "receipt_sit", CompatMode: "oracle", OnboardSource: "onboarded",
+	})
+
+	// Create a read-only input directory simulating a user directory _obxrunner can read but cannot write.
+	inDir := filepath.Join(dir, "readonly_input")
+	if err := os.MkdirAll(inDir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(inDir, "data.csv"), []byte("h1,h2\n1,2\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Chmod(inDir, 0o555); err != nil {
+		t.Fatal(err)
+	}
+	defer os.Chmod(inDir, 0o755)
+
+	// Fake obloader script that verifies --log-path and CWD logs/ are writable, and writes a log file.
+	fakeBin := filepath.Join(dir, "obloader")
+	script := `#!/bin/sh
+set -e
+log_path=""
+prev=""
+for arg in "$@"; do
+  if [ "$prev" = "--log-path" ]; then
+    log_path="$arg"
+    prev=""
+    continue
+  fi
+  prev="$arg"
+done
+if [ -z "$log_path" ]; then
+  echo "missing --log-path" >&2
+  exit 10
+fi
+if [ ! -d "$log_path/logs" ]; then
+  echo "missing $log_path/logs" >&2
+  exit 11
+fi
+if [ ! -d "./logs" ]; then
+  echo "missing ./logs in cwd $(pwd)" >&2
+  exit 12
+fi
+echo "ok" > "$log_path/logs/ob-loader-dumper.info"
+echo "cwd=$(pwd) log_path=$log_path"
+`
+	if err := os.WriteFile(fakeBin, []byte(script), 0o755); err != nil {
+		t.Fatal(err)
+	}
+
+	taskID := "load-test-logpath"
+	taskDir := filepath.Join(workRoot, taskID)
+	if err := os.MkdirAll(taskDir, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	logPath := filepath.Join(taskDir, "task.log")
+	rec := store.TransferTaskRecord{
+		ID: taskID, TaskType: "load", OSUID: uint32(os.Getuid()), OSUser: "tester",
+		TenantID: tid, ToolVersion: "v4.3.1", ParamsSummary: "obx load", OutputOrInput: inDir,
+		Status: "running", LogPath: logPath, StartedAt: time.Now(),
+	}
+	if err := st.CreateTransferTask(rec); err != nil {
+		t.Fatal(err)
+	}
+
+	mgr := NewManager(cfg, st)
+	rs := &runningState{engine: "obloader"}
+	compiled := &CompiledCommand{
+		BinaryPath:    fakeBin,
+		Args:          []string{"-h", "127.0.0.1", "-P", "2883", "--csv", "--skip-header", "--thread", "2", "-f", inDir},
+		Quota:         EffectiveQuota{Thread: 2, Mem: "2G"},
+		EquivalentCLI: "obx load receipt_sit#ztv4 -f " + inDir,
+		ToolVersion:   "v4.3.1",
+	}
+	sc := StartContext{
+		OSUID:    uint32(os.Getuid()),
+		OSGID:    uint32(os.Getgid()),
+		OSUser:   "tester",
+		Role:     auth.RoleAdmin,
+		Password: "secret-should-not-log",
+	}
+	loadReq := &protocol.TransferLoadReq{InputPath: inDir}
+
+	mgr.runProProcess(context.Background(), taskID, taskDir, logPath, rs, sc, compiled, nil, loadReq, false, EffectiveTransferPolicy{}, "", 0, nil)
+
+	gotRec, err := st.GetTransferTask(taskID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	taskLogBytes, _ := os.ReadFile(logPath)
+	taskLog := string(taskLogBytes)
+	if gotRec.Status != "success" {
+		t.Fatalf("expected task success, got %s; task.log:\n%s", gotRec.Status, taskLog)
+	}
+	wantLogDir := filepath.Join(taskDir, "tool_logs")
+	if !strings.Contains(taskLog, "--log-path "+wantLogDir) {
+		t.Fatalf("expected --log-path %s in task.log, got:\n%s", wantLogDir, taskLog)
+	}
+	if strings.Contains(taskLog, "secret-should-not-log") {
+		t.Fatalf("plaintext password leaked in task.log:\n%s", taskLog)
+	}
+	if _, err := os.Stat(filepath.Join(wantLogDir, "logs", "ob-loader-dumper.info")); err != nil {
+		t.Fatalf("expected ob-loader-dumper.info inside tool_logs/logs, err=%v", err)
 	}
 }

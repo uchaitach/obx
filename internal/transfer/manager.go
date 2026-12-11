@@ -516,7 +516,24 @@ func (m *Manager) runProProcess(ctx context.Context, taskID, taskDir, logPath st
 		_ = os.Chown(credFile, rUID, rGID)
 	}
 
+	// Prepare isolated runner-owned working & tool log directory inside taskDir so obloader/obdumper
+	// never need write permission on the input directory (-f) or daemon CWD (/) to create logs/.
+	toolLogDir := filepath.Join(taskDir, "tool_logs")
+	toolLogsSubdir := filepath.Join(toolLogDir, "logs")
+	if err := os.MkdirAll(toolLogsSubdir, 0o700); err != nil {
+		fmt.Fprintf(lf, "[FAILED] 创建导数工具运行日志目录失败: %v\n", err)
+		_ = m.st.UpdateTransferTaskStatus(taskID, "failed", "")
+		return
+	}
+	_ = os.Chmod(toolLogDir, 0o700)
+	_ = os.Chmod(toolLogsSubdir, 0o700)
+	if hasRunner {
+		_ = os.Chown(toolLogDir, rUID, rGID)
+		_ = os.Chown(toolLogsSubdir, rUID, rGID)
+	}
+
 	execArgs := append([]string(nil), compiled.Args...)
+	execArgs = append(execArgs, "--log-path", toolLogDir)
 
 	var stageOutDir string
 	createdOutputDir := false
@@ -564,7 +581,7 @@ func (m *Manager) runProProcess(ctx context.Context, taskID, taskDir, logPath st
 	// Write sanitized logs BEFORE appending any runtime credentials to execArgs.
 	fmt.Fprintf(lf, "[%s] 启动 %s %s\n", time.Now().Format("15:04:05"), filepath.Base(compiled.BinaryPath), compiled.ToolVersion)
 	fmt.Fprintf(lf, "[%s] 等价命令: %s\n", time.Now().Format("15:04:05"), compiled.EquivalentCLI)
-	fmt.Fprintf(lf, "[%s] 参数列表: %s\n", time.Now().Format("15:04:05"), strings.Join(compiled.Args, " "))
+	fmt.Fprintf(lf, "[%s] 参数列表: %s\n", time.Now().Format("15:04:05"), strings.Join(execArgs, " "))
 
 	if !IsNativeExecutable(compiled.BinaryPath) {
 		if dbPassword != "" {
@@ -577,6 +594,7 @@ func (m *Manager) runProProcess(ctx context.Context, taskID, taskDir, logPath st
 
 	effectiveJavaHome := ResolveJavaHome(compiled.JavaHome)
 	cmd := exec.Command(compiled.BinaryPath, execArgs...)
+	cmd.Dir = toolLogDir
 	configureProcAttr(cmd, m.cfg.Daemon.RunnerUser)
 	cmd.Env = BuildProcessEnv(os.Getenv("PATH"), credFile, compiled.Quota.Mem, effectiveJavaHome, compiled.GCOpts)
 

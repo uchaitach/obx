@@ -369,7 +369,11 @@ func RunLoadPreflight(ctx context.Context, pc PreflightContext, req protocol.Tra
 		resp.EquivalentCLI = compiled.EquivalentCLI
 		msg := fmt.Sprintf("并发 --thread %d，内存 %s；已永久禁绝 7 类高危清表参数", compiled.Quota.Thread, compiled.Quota.Mem)
 		if req.ContentMode == "ddl" || req.ContentMode == "ddl_data" {
-			msg += "；DDL 导入强制附加 --skip-existing-object"
+			if tv != nil && IsToolVersionAtLeast(tv.VersionTag, 4, 3, 7) {
+				msg += "；DDL 导入强制附加 --skip-existing-object"
+			} else if tv != nil {
+				msg += fmt.Sprintf("；obloader %s (< V4.3.7) 不支持 --skip-existing-object，已自动省略（已存在对象将报错且绝不覆盖）", tv.VersionTag)
+			}
 		}
 		addCheck("参数版本与安全校验", "ok", msg)
 	}
