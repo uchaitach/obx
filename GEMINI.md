@@ -3,6 +3,7 @@
 ## 1. 项目定位与文档索引
 - 定位：OceanBase 跳板机轻量租户运维工作台，采用非特权客户端 `obx` 与特权守护进程 `obxd`（Unix Socket + `SO_PEERCRED` 内核鉴权）双进程隔离架构，单跳板机独占本地 SQLite（WAL），测试与生产物理隔离。
 - 核心真相源文档：`docs/DESIGN.md`（功能边界、Schema、CLI 速查与配置规范）。
+- 外部文档查证：涉及 OceanBase 具体版本细节或拿不准时，优先查 `ob-kb`。
 
 ## 2. 开发与验收命令
 - 运行环境：Go 版本见 `go.mod`，必须保持纯 Go 零 CGO 静态编译（`CGO_ENABLED=0`），禁止引入 CGO 或 Oracle Instant Client 依赖。
