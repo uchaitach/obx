@@ -2,21 +2,28 @@ package inspect
 
 import (
 	"fmt"
+	"math"
 	"sort"
+	"strconv"
 	"strings"
 
 	"github.com/charmbracelet/lipgloss"
 )
 
+const (
+	resourceWarnPct = 80.0
+	usageBarWidth   = 10
+)
+
 type topoTenantReplica struct {
-	tenantName   string
-	unitCount    int
-	maxCPU       float64
-	memBytes     int64
-	hasUnit      bool
-	leaderCnt    int64
-	followerCnt  int64
-	hasReplicas  bool
+	tenantName  string
+	unitCount   int
+	maxCPU      float64
+	memBytes    int64
+	hasUnit     bool
+	leaderCnt   int64
+	followerCnt int64
+	hasReplicas bool
 }
 
 func (r topoTenantReplica) roleBadge() string {
@@ -35,28 +42,19 @@ func (r topoTenantReplica) roleBadge() string {
 	}
 }
 
-func (r topoTenantReplica) roleRank() int {
-	switch r.roleBadge() {
-	case "[L]":
-		return 0
-	case "[L+F]":
-		return 1
-	case "[F]":
-		return 2
-	default:
-		return 3
-	}
-}
-
 func (r topoTenantReplica) specText() string {
 	if !r.hasUnit {
 		return "-"
 	}
-	cpuStr := formatCPUShort(r.maxCPU)
-	memStr := FormatCompactBytes(r.memBytes)
-	base := fmt.Sprintf("%sC/%s", cpuStr, memStr)
-	if r.unitCount > 1 {
-		return fmt.Sprintf("%s*%d", base, r.unitCount)
+	cnt := r.unitCount
+	if cnt <= 0 {
+		cnt = 1
+	}
+	perCPU := r.maxCPU / float64(cnt)
+	perMem := r.memBytes / int64(cnt)
+	base := fmt.Sprintf("%sC/%s", formatCPUShort(perCPU), FormatCompactBytes(perMem))
+	if cnt > 1 {
+		return fmt.Sprintf("%s x%d", base, cnt)
 	}
 	return base
 }
@@ -75,16 +73,29 @@ type topoServerCard struct {
 	hasDataDisk   bool
 	dataDiskCap   int64
 	dataDiskInUse int64
-	replicas      []topoTenantReplica
+	hasLogDisk    bool
+	logDiskCap    int64
+	logDiskInUse  int64
+	hasTenants    bool
+	tenantCount   int
+	hasUnits      bool
+	unitCount     int
+	hasReplicas   bool
+	leaderCnt     int64
+	followerCnt   int64
 }
 
 type topoZoneColumn struct {
-	region  string
-	zone    string
-	servers []topoServerCard
+	region     string
+	zone       string
+	zoneStatus string
+	servers    []topoServerCard
 }
 
 func formatCPUShort(v float64) string {
+	if v < 0 {
+		v = 0
+	}
 	s := fmt.Sprintf("%.1f", v)
 	return strings.TrimSuffix(s, ".0")
 }
@@ -134,50 +145,84 @@ func padRightCells(s string, width int) string {
 	return t
 }
 
-// buildClusterTopologyGrid renders a horizontal Region/Zone × vertical OBServer ASCII topology grid.
-func buildClusterTopologyGrid(cols []topoZoneColumn, replicaUnit string, tenantFilter string) string {
+func renderUsageBar(pct float64, width int) string {
+	if width <= 0 {
+		width = usageBarWidth
+	}
+	filled := int(math.Round(pct / 100.0 * float64(width)))
+	if filled < 0 {
+		filled = 0
+	}
+	if filled > width {
+		filled = width
+	}
+	return "[" + strings.Repeat("█", filled) + strings.Repeat("░", width-filled) + "]"
+}
+
+func formatResourceBarLine(label string, usedStr, capStr string, pct float64, ok bool) string {
+	tag := fmt.Sprintf("%-4s", label)
+	if !ok {
+		return tag + " -"
+	}
+	warnMark := ""
+	if pct >= resourceWarnPct {
+		warnMark = "!"
+	}
+	return fmt.Sprintf("%s %s %s/%s (%.0f%%)%s", tag, renderUsageBar(pct, usageBarWidth), usedStr, capStr, pct, warnMark)
+}
+
+// buildClusterTopologyGrid renders a horizontal Region/Zone × vertical OBServer compact topology grid.
+// Each OBServer card has a fixed 6-line layout regardless of tenant count.
+func buildClusterTopologyGrid(cols []topoZoneColumn, replicaUnit string) string {
 	if len(cols) == 0 {
 		return "(无节点数据)"
 	}
-	sort.Slice(cols, func(i, j int) bool {
-		if cols[i].region != cols[j].region {
-			return cols[i].region < cols[j].region
+	sorted := append([]topoZoneColumn(nil), cols...)
+	sort.Slice(sorted, func(i, j int) bool {
+		if sorted[i].region != sorted[j].region {
+			return sorted[i].region < sorted[j].region
 		}
-		return cols[i].zone < cols[j].zone
+		return sorted[i].zone < sorted[j].zone
 	})
 
 	const colsPerRow = 3
 	var groups []string
-	for start := 0; start < len(cols); start += colsPerRow {
+	for start := 0; start < len(sorted); start += colsPerRow {
 		end := start + colsPerRow
-		if end > len(cols) {
-			end = len(cols)
+		if end > len(sorted) {
+			end = len(sorted)
 		}
-		groups = append(groups, renderTopologyRowGroup(cols[start:end], tenantFilter))
+		groups = append(groups, renderTopologyRowGroup(sorted[start:end]))
 	}
 	res := strings.Join(groups, "\n\n")
 	if replicaUnit != "" {
-		res += "\n图例: [L] 仅Leader  [L+F] 混合  [F] 仅Follower  [U] 仅Unit  |  (L/F 计数单位: " + replicaUnit + ")"
+		res += "\n图例: 水位条 ≥80% 标 !  |  L/F 计数单位: " + replicaUnit
 	}
 	return res
 }
 
-func renderTopologyRowGroup(cols []topoZoneColumn, tenantFilter string) string {
-	// Precompute formatted content lines per server in each column, then measure uniform box width.
+func zoneHeaderTitle(col topoZoneColumn) string {
+	base := col.zone
+	if col.region != "" {
+		base = col.region + " / " + col.zone
+	}
+	nodePart := fmt.Sprintf("%d节点", len(col.servers))
+	if st := strings.ToUpper(strings.TrimSpace(col.zoneStatus)); st != "" {
+		return fmt.Sprintf("%s (%s · %s)", base, st, nodePart)
+	}
+	return fmt.Sprintf("%s (%s)", base, nodePart)
+}
+
+func renderTopologyRowGroup(cols []topoZoneColumn) string {
 	type renderedServer struct {
-		headerLine string
-		capLine    string
-		repLines   []string
+		lines [6]string
 	}
 	colRendered := make([][]renderedServer, len(cols))
 	colInnerW := make([]int, len(cols))
 
 	for ci, col := range cols {
-		title := col.zone
-		if col.region != "" {
-			title = col.region + " / " + col.zone
-		}
-		innerW := cellWidth(title) + 4
+		title := zoneHeaderTitle(col)
+		innerW := cellWidth(title) + 2
 		if innerW < 38 {
 			innerW = 38
 		}
@@ -187,100 +232,71 @@ func renderTopologyRowGroup(cols []topoZoneColumn, tenantFilter string) string {
 			if srv.isRS {
 				hdr += "[RS]"
 			}
-			var capLine string
-			if !srv.hasCap {
-				capLine = "资源容量: -"
-			} else {
-				capParts := []string{
-					fmt.Sprintf("CPU %s/%sC", formatCPUShort(srv.cpuAssigned), formatCPUShort(srv.cpuCap)),
-					fmt.Sprintf("MEM %s/%s", FormatCompactBytes(srv.memAssigned), FormatCompactBytes(srv.memCap)),
-				}
-				if srv.hasDataDisk && srv.dataDiskCap > 0 {
-					pct := float64(srv.dataDiskInUse) * 100.0 / float64(srv.dataDiskCap)
-					capParts = append(capParts, fmt.Sprintf("DISK %.0f%%", pct))
-				}
-				capLine = strings.Join(capParts, " | ")
-			}
 
-			reps := append([]topoTenantReplica(nil), srv.replicas...)
-			sort.Slice(reps, func(i, j int) bool {
-				ri, rj := reps[i].roleRank(), reps[j].roleRank()
-				if ri != rj {
-					return ri < rj
-				}
-				if reps[i].memBytes != reps[j].memBytes {
-					return reps[i].memBytes > reps[j].memBytes
-				}
-				return reps[i].tenantName < reps[j].tenantName
-			})
+			cpuOK := srv.hasCap && srv.cpuCap > 0
+			cpuPct := 0.0
+			if cpuOK {
+				cpuPct = srv.cpuAssigned * 100.0 / srv.cpuCap
+			}
+			cpuLine := formatResourceBarLine("CPU", formatCPUShort(srv.cpuAssigned), formatCPUShort(srv.cpuCap)+"C", cpuPct, cpuOK)
 
-			// Compute aligned sub-columns inside this server card.
-			nameW := 6
-			specW := 4
-			for _, r := range reps {
-				if w := cellWidth(truncateCells(r.tenantName, 20)); w > nameW {
-					nameW = w
-				}
-				if w := cellWidth(r.specText()); w > specW {
-					specW = w
-				}
+			memOK := srv.hasCap && srv.memCap > 0
+			memPct := 0.0
+			if memOK {
+				memPct = float64(srv.memAssigned) * 100.0 / float64(srv.memCap)
 			}
+			memLine := formatResourceBarLine("MEM", FormatCompactBytes(srv.memAssigned), FormatCompactBytes(srv.memCap), memPct, memOK)
 
-			var repLines []string
-			if len(reps) == 0 {
-				if tenantFilter != "" {
-					repLines = append(repLines, "(无匹配租户副本)")
-				} else {
-					repLines = append(repLines, "(无业务租户副本)")
-				}
-			} else {
-				for _, r := range reps {
-					cntText := "(L:- F:-)"
-					if r.hasReplicas {
-						cntText = fmt.Sprintf("(L:%d F:%d)", r.leaderCnt, r.followerCnt)
-					}
-					badge := padRightCells(r.roleBadge(), 5)
-					name := padRightCells(truncateCells(r.tenantName, 20), nameW)
-					spec := padRightCells(r.specText(), specW)
-					line := fmt.Sprintf("%s %s %s %s", badge, name, spec, cntText)
-					repLines = append(repLines, line)
-				}
+			dataOK := srv.hasDataDisk && srv.dataDiskCap > 0
+			dataPct := 0.0
+			if dataOK {
+				dataPct = float64(srv.dataDiskInUse) * 100.0 / float64(srv.dataDiskCap)
 			}
+			dataLine := formatResourceBarLine("DATA", FormatCompactBytes(srv.dataDiskInUse), FormatCompactBytes(srv.dataDiskCap), dataPct, dataOK)
 
-			if w := cellWidth(hdr); w > innerW {
-				innerW = w
+			logOK := srv.hasLogDisk && srv.logDiskCap > 0
+			logPct := 0.0
+			if logOK {
+				logPct = float64(srv.logDiskInUse) * 100.0 / float64(srv.logDiskCap)
 			}
-			if w := cellWidth(capLine); w > innerW {
-				innerW = w
+			logLine := formatResourceBarLine("LOG", FormatCompactBytes(srv.logDiskInUse), FormatCompactBytes(srv.logDiskCap), logPct, logOK)
+
+			tText := "-"
+			if srv.hasTenants {
+				tText = strconv.Itoa(srv.tenantCount)
 			}
-			for _, l := range repLines {
+			uText := "-"
+			if srv.hasUnits {
+				uText = strconv.Itoa(srv.unitCount)
+			}
+			lfText := "L:- F:-"
+			if srv.hasReplicas {
+				lfText = fmt.Sprintf("L:%d F:%d", srv.leaderCnt, srv.followerCnt)
+			}
+			loadLine := fmt.Sprintf("承载: %s 租户 · %s Unit · %s", tText, uText, lfText)
+
+			rs := renderedServer{
+				lines: [6]string{hdr, cpuLine, memLine, dataLine, logLine, loadLine},
+			}
+			for _, l := range rs.lines {
 				if w := cellWidth(l); w > innerW {
 					innerW = w
 				}
 			}
-			rsList = append(rsList, renderedServer{
-				headerLine: hdr,
-				capLine:    capLine,
-				repLines:   repLines,
-			})
+			rsList = append(rsList, rs)
 		}
-		if innerW > 58 {
-			innerW = 58
+		if innerW > 48 {
+			innerW = 48
 		}
 		colInnerW[ci] = innerW
 		colRendered[ci] = rsList
 	}
 
-	// Build each Zone column as a slice of equal-width box lines.
 	colLines := make([][]string, len(cols))
 	maxLines := 0
 	for ci, col := range cols {
 		innerW := colInnerW[ci]
-		title := col.zone
-		if col.region != "" {
-			title = col.region + " / " + col.zone
-		}
-		title = truncateCells(title, innerW-2)
+		title := truncateCells(zoneHeaderTitle(col), innerW-2)
 		dashRem := innerW + 2 - 2 - cellWidth(title) - 1
 		if dashRem < 1 {
 			dashRem = 1
@@ -294,10 +310,7 @@ func renderTopologyRowGroup(cols []topoZoneColumn, tenantFilter string) string {
 			if si > 0 {
 				lines = append(lines, "├"+strings.Repeat("─", innerW+2)+"┤")
 			}
-			lines = append(lines, "│ "+padRightCells(rs.headerLine, innerW)+" │")
-			lines = append(lines, "│ "+padRightCells(rs.capLine, innerW)+" │")
-			lines = append(lines, "│ "+strings.Repeat("-", innerW)+" │")
-			for _, rl := range rs.repLines {
+			for _, rl := range rs.lines {
 				lines = append(lines, "│ "+padRightCells(rl, innerW)+" │")
 			}
 		}
@@ -325,4 +338,128 @@ func renderTopologyRowGroup(cols []topoZoneColumn, tenantFilter string) string {
 		sb.WriteString(strings.TrimRight(strings.Join(parts, " "), " "))
 	}
 	return sb.String()
+}
+
+// summarizeLocality compacts OceanBase LOCALITY strings like
+// "FULL{1}@zone1, FULL{1}@zone2, READONLY{1}@zone3" into "2F1R".
+func summarizeLocality(raw string) string {
+	raw = strings.TrimSpace(raw)
+	if raw == "" {
+		return ""
+	}
+	counts := make(map[string]int)
+	for _, part := range strings.Split(raw, ",") {
+		item := strings.TrimSpace(part)
+		if item == "" {
+			continue
+		}
+		if at := strings.Index(item, "@"); at >= 0 {
+			item = strings.TrimSpace(item[:at])
+		}
+		if item == "" {
+			continue
+		}
+		cnt := 1
+		typeName := item
+		if lb := strings.Index(item, "{"); lb >= 0 {
+			typeName = strings.TrimSpace(item[:lb])
+			if rb := strings.Index(item[lb+1:], "}"); rb >= 0 {
+				inner := strings.TrimSpace(item[lb+1 : lb+1+rb])
+				if n, err := strconv.Atoi(inner); err == nil && n > 0 {
+					cnt = n
+				}
+			}
+		}
+		upper := strings.ToUpper(strings.TrimSpace(typeName))
+		if upper == "" {
+			continue
+		}
+		var code string
+		switch upper {
+		case "FULL", "F":
+			code = "F"
+		case "READONLY", "R":
+			code = "R"
+		case "LOGONLY", "L":
+			code = "L"
+		case "ENCRYPTION_LOGONLY", "E":
+			code = "E"
+		case "COLUMNSTORE", "C":
+			code = "C"
+		default:
+			code = upper[:1]
+		}
+		counts[code] += cnt
+	}
+	if len(counts) == 0 {
+		return ""
+	}
+	order := []string{"F", "R", "L", "E", "C"}
+	seen := make(map[string]bool, len(order))
+	var sb strings.Builder
+	for _, k := range order {
+		if n := counts[k]; n > 0 {
+			sb.WriteString(strconv.Itoa(n))
+			sb.WriteString(k)
+			seen[k] = true
+		}
+	}
+	var extras []string
+	for k := range counts {
+		if !seen[k] {
+			extras = append(extras, k)
+		}
+	}
+	sort.Strings(extras)
+	for _, k := range extras {
+		sb.WriteString(strconv.Itoa(counts[k]))
+		sb.WriteString(k)
+	}
+	return sb.String()
+}
+
+func isTenantStatusNormal(st string) bool {
+	u := strings.ToUpper(strings.TrimSpace(st))
+	return u == "NORMAL" || u == "TENANT_STATUS_NORMAL"
+}
+
+func normalizeTenantStatusDisplay(st string) string {
+	trimmed := strings.TrimSpace(st)
+	if trimmed == "" {
+		return "-"
+	}
+	u := strings.ToUpper(trimmed)
+	if strings.HasPrefix(u, "TENANT_STATUS_") {
+		return strings.TrimPrefix(u, "TENANT_STATUS_")
+	}
+	return u
+}
+
+func normalizeBuildVersion(raw string) string {
+	s := strings.TrimSpace(raw)
+	if s == "" {
+		return ""
+	}
+	if idx := strings.Index(s, "("); idx > 0 {
+		s = strings.TrimSpace(s[:idx])
+	}
+	return s
+}
+
+func shortBuildVersion(normalized string) string {
+	if normalized == "" {
+		return "-"
+	}
+	if idx := strings.Index(normalized, "-"); idx > 0 {
+		head := normalized[:idx]
+		tail := normalized[idx+1:]
+		if len(tail) > 8 {
+			tail = tail[:8]
+		}
+		if tail != "" {
+			return head + "-" + tail
+		}
+		return head
+	}
+	return normalized
 }

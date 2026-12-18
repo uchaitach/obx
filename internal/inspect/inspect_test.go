@@ -212,6 +212,195 @@ func (f *fakeInspectRunner) Query(_ context.Context, opts QueryOptions, sqlStr s
 	return f.handler(opts, sqlStr)
 }
 
+func TestBuiltinClusterTopologyOB4AndOB3(t *testing.T) {
+	sc, ok := FindBuiltin("cluster_topology")
+	if !ok {
+		t.Fatal("cluster_topology not found")
+	}
+	if len(sc.Params) != 0 {
+		t.Fatalf("expected cluster_topology to have zero params, got %+v", sc.Params)
+	}
+
+	// Missing sys cred must fail with clear guidance
+	noSys := &fakeInspectRunner{hasSys: false}
+	if _, err := sc.Run(context.Background(), TargetContext{ClusterName: "c1", OBVersion: "4.3.5", OBMajor: 4}, nil, noSys); err == nil {
+		t.Fatal("expected error when sys cred is missing")
+	}
+
+	// OB 4.x multi-region/multi-zone/multi-node:
+	// - zone1 has 2 ACTIVE nodes: n1 (85% CPU, 85% MEM, 85% DATA, 30% LOG) & n2 (25% CPU, 25% MEM, 20% DATA, 10% LOG) -> high watermark + >=20% imbalance
+	// - zone2 has 1 INACTIVE node with a different build version -> inactive node + build version drift + "-" max buildable
+	r4 := &fakeInspectRunner{
+		hasSys: true,
+		handler: func(opts QueryOptions, sqlStr string) (*QueryOutcome, error) {
+			if strings.Contains(sqlStr, "CDB_OB_TABLE_LOCATIONS") {
+				t.Fatalf("cluster_topology must not scan CDB_OB_TABLE_LOCATIONS")
+			}
+			switch {
+			case strings.Contains(sqlStr, "DBA_OB_ZONES"):
+				return &QueryOutcome{
+					ExecutedChannel: "sys_ro", ReadConsistency: "STRONG",
+					Rows: [][]string{
+						{"zone1", "region_a", "ACTIVE"},
+						{"zone2", "region_b", "INACTIVE"},
+					},
+				}, nil
+			case strings.Contains(sqlStr, "DBA_OB_SERVERS"):
+				return &QueryOutcome{
+					ExecutedChannel: "sys_ro", ReadConsistency: "STRONG",
+					Rows: [][]string{
+						{"zone1", "10.0.1.1", "2882", "ACTIVE", "YES", "4.3.5.3_20250613-aaaa1111bbbb(Jun 13 2025)", "80", "68", "274877906944", "233646220902", "1099511627776", "934584883609", "549755813888", "164926744166"},
+						{"zone1", "10.0.1.2", "2882", "ACTIVE", "NO", "4.3.5.3_20250613-aaaa1111bbbb(Jun 13 2025)", "80", "20", "274877906944", "68719476736", "1099511627776", "219902325555", "549755813888", "54975581388"},
+						{"zone2", "10.0.2.1", "2882", "INACTIVE", "NO", "4.3.5.4_20250701-cccc2222dddd(Jul 01 2025)", "80", "10", "274877906944", "34359738368", "1099511627776", "109951162777", "549755813888", "54975581388"},
+					},
+				}, nil
+			case strings.Contains(sqlStr, "DBA_OB_TENANTS"):
+				return &QueryOutcome{
+					ExecutedChannel: "sys_ro", ReadConsistency: "STRONG",
+					Rows: [][]string{
+						{"1004", "t_pay", "MYSQL", "zone1;zone2", "FULL{1}@zone1, FULL{1}@zone2", "NORMAL"},
+						{"1006", "t_crm", "ORACLE", "zone1;zone2", "FULL{1}@zone1, FULL{1}@zone2", "NORMAL"},
+					},
+				}, nil
+			case strings.Contains(sqlStr, "GV$OB_UNITS"):
+				return &QueryOutcome{
+					ExecutedChannel: "sys_ro", ReadConsistency: "STRONG",
+					Rows: [][]string{
+						{"1004", "zone1", "10.0.1.1", "2882", "2", "16", "16", "34359738368"},
+						{"1006", "zone1", "10.0.1.2", "2882", "1", "8", "8", "17179869184"},
+					},
+				}, nil
+			case strings.Contains(sqlStr, "CDB_OB_LS_LOCATIONS"):
+				return &QueryOutcome{
+					ExecutedChannel: "sys_ro", ReadConsistency: "STRONG",
+					Rows: [][]string{
+						{"1004", "zone1", "10.0.1.1", "2882", "LEADER", "4"},
+						{"1006", "zone1", "10.0.1.2", "2882", "LEADER", "2"},
+						{"1004", "zone2", "10.0.2.1", "2882", "FOLLOWER", "4"},
+					},
+				}, nil
+			default:
+				t.Fatalf("unexpected OB4 cluster_topology SQL: %s", sqlStr)
+				return nil, nil
+			}
+		},
+	}
+	resp4, err := sc.Run(context.Background(), TargetContext{ClusterName: "ob4", OBVersion: "4.3.5", OBMajor: 4}, nil, r4)
+	if err != nil {
+		t.Fatalf("OB4 cluster_topology failed: %v", err)
+	}
+	if len(resp4.Sections) != 1 {
+		t.Fatalf("expected 1 topology section, got %d", len(resp4.Sections))
+	}
+	grid := resp4.Sections[0].Body
+	if !strings.Contains(grid, "region_a / zone1 (ACTIVE · 2节点)") || !strings.Contains(grid, "region_b / zone2 (INACTIVE · 1节点)") {
+		t.Fatalf("expected region/zone headers with status & node count:\n%s", grid)
+	}
+	if strings.Contains(grid, "t_pay") || strings.Contains(grid, "t_crm") {
+		t.Fatalf("cluster_topology card must NOT list tenant names:\n%s", grid)
+	}
+	if !strings.Contains(grid, "█") || !strings.Contains(grid, "!") || !strings.Contains(grid, "承载: 1 租户 · 2 Unit · L:4 F:0") {
+		t.Fatalf("expected progress bars, >=80%% '!' marker, and compact load line:\n%s", grid)
+	}
+	warnAll := strings.Join(resp4.Warnings, "\n")
+	for _, want := range []string{"非活跃可用区", "非活跃 OBServer", "≥80%", "分配差异 ≥20%", "构建版本不一致"} {
+		if !strings.Contains(warnAll, want) {
+			t.Fatalf("expected diagnostic warning %q, got:\n%s", want, warnAll)
+		}
+	}
+	if len(resp4.Tables) != 2 || len(resp4.Tables[0].Rows) != 2 || len(resp4.Tables[1].Rows) != 3 {
+		t.Fatalf("expected 2 tables (2 zone rows, 3 node rows), got: %+v", resp4.Tables)
+	}
+	// zone1 best active single node is 10.0.1.2: free CPU 60C, free MEM 192G
+	if resp4.Tables[0].Rows[0][7] != "60C/192G" {
+		t.Fatalf("expected zone1 max single-node buildable 60C/192G, got %q", resp4.Tables[0].Rows[0][7])
+	}
+	// zone2 has only an INACTIVE node -> max buildable must be "-"
+	if resp4.Tables[0].Rows[1][7] != "-" {
+		t.Fatalf("expected inactive zone2 max buildable '-', got %q", resp4.Tables[0].Rows[1][7])
+	}
+
+	// Dual auxiliary failure (!hasUnits && !hasReplicas) + capacity fallback must show "-" everywhere instead of "0"
+	rFail := &fakeInspectRunner{
+		hasSys: true,
+		handler: func(opts QueryOptions, sqlStr string) (*QueryOutcome, error) {
+			switch {
+			case strings.Contains(sqlStr, "DBA_OB_ZONES"):
+				return &QueryOutcome{ExecutedChannel: "sys_ro", ReadConsistency: "STRONG", Rows: [][]string{{"zone1", "r1", "ACTIVE"}}}, nil
+			case strings.Contains(sqlStr, "GV$OB_SERVERS"):
+				return nil, errors.New("gv_servers timeout")
+			case strings.Contains(sqlStr, "DBA_OB_SERVERS"):
+				return &QueryOutcome{ExecutedChannel: "sys_ro", ReadConsistency: "STRONG", Rows: [][]string{{"zone1", "10.0.0.1", "2882", "ACTIVE", "YES", "4.3.5.3"}}}, nil
+			case strings.Contains(sqlStr, "DBA_OB_TENANTS"):
+				return &QueryOutcome{ExecutedChannel: "sys_ro", ReadConsistency: "STRONG", Rows: [][]string{{"1004", "t1", "MYSQL", "zone1", "FULL{1}@zone1", "NORMAL"}}}, nil
+			case strings.Contains(sqlStr, "GV$OB_UNITS"), strings.Contains(sqlStr, "CDB_OB_LS_LOCATIONS"):
+				return nil, errors.New("timeout")
+			default:
+				return &QueryOutcome{}, nil
+			}
+		},
+	}
+	respFail, err := sc.Run(context.Background(), TargetContext{ClusterName: "fail", OBVersion: "4.3.5", OBMajor: 4}, nil, rFail)
+	if err != nil {
+		t.Fatalf("degraded cluster_topology failed: %v", err)
+	}
+	if !strings.Contains(respFail.Sections[0].Body, "CPU  -") || !strings.Contains(respFail.Sections[0].Body, "承载: - 租户 · - Unit · L:- F:-") {
+		t.Fatalf("expected '-' markers on degraded card:\n%s", respFail.Sections[0].Body)
+	}
+	// Node table columns 10..14: 承载租户, Unit, Leader LS, Follower LS, 主副本占比
+	nodeRow := respFail.Tables[1].Rows[0]
+	for _, idx := range []int{4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14} {
+		if nodeRow[idx] != "-" {
+			t.Fatalf("expected degraded node col[%d] to be '-', got %q (row=%+v)", idx, nodeRow[idx], nodeRow)
+		}
+	}
+
+	// OB 3.x path (including optional __all_virtual_disk_stat, LOG disk degrades to "-")
+	r3 := &fakeInspectRunner{
+		hasSys: true,
+		handler: func(opts QueryOptions, sqlStr string) (*QueryOutcome, error) {
+			switch {
+			case strings.Contains(sqlStr, "__all_zone"):
+				return &QueryOutcome{ExecutedChannel: "sys_admin", ReadConsistency: "STRONG", Rows: [][]string{
+					{"z1", "region", "reg_sh"},
+					{"z1", "status", "ACTIVE"},
+				}}, nil
+			case strings.Contains(sqlStr, "__all_server"):
+				return &QueryOutcome{ExecutedChannel: "sys_admin", ReadConsistency: "STRONG", Rows: [][]string{
+					{"z1", "10.0.1.1", "2882", "ACTIVE", "1", "3.2.4_20240101-abc", "64", "16", "137438953472", "34359738368"},
+				}}, nil
+			case strings.Contains(sqlStr, "__all_virtual_disk_stat"):
+				return &QueryOutcome{ExecutedChannel: "sys_admin", ReadConsistency: "STRONG", Rows: [][]string{
+					{"10.0.1.1", "2882", "1099511627776", "439804651110"},
+				}}, nil
+			case strings.Contains(sqlStr, "__all_tenant"):
+				return &QueryOutcome{ExecutedChannel: "sys_admin", ReadConsistency: "STRONG", Rows: [][]string{
+					{"1002", "t_old", "1", "z1", "FULL{1}@z1", "TENANT_STATUS_NORMAL"},
+				}}, nil
+			case strings.Contains(sqlStr, "gv$unit"):
+				return &QueryOutcome{ExecutedChannel: "sys_admin", ReadConsistency: "STRONG", Rows: [][]string{
+					{"1002", "z1", "10.0.1.1", "2882", "1", "4", "4", "8589934592"},
+				}}, nil
+			case strings.Contains(sqlStr, "gv$partition"):
+				return &QueryOutcome{ExecutedChannel: "sys_admin", ReadConsistency: "STRONG", Rows: [][]string{
+					{"1002", "z1", "10.0.1.1", "2882", "1", "35"},
+					{"1002", "z1", "10.0.1.1", "2882", "2", "5"},
+				}}, nil
+			default:
+				t.Fatalf("unexpected OB3 cluster_topology SQL: %s", sqlStr)
+				return nil, nil
+			}
+		},
+	}
+	resp3, err := sc.Run(context.Background(), TargetContext{ClusterName: "ob3", OBVersion: "3.2.4", OBMajor: 3}, nil, r3)
+	if err != nil {
+		t.Fatalf("OB3 cluster_topology failed: %v", err)
+	}
+	if !strings.Contains(resp3.Sections[0].Body, "DATA [████░░░░░░]") || !strings.Contains(resp3.Sections[0].Body, "LOG  -") || !strings.Contains(resp3.Sections[0].Body, "分区") {
+		t.Fatalf("expected OB3 disk bar, LOG '-', and 分区 legend:\n%s", resp3.Sections[0].Body)
+	}
+}
+
 func TestBuiltinClusterLeaderDistOB4AndOB3(t *testing.T) {
 	sc, ok := FindBuiltin("cluster_leader_dist")
 	if !ok {
@@ -224,82 +413,122 @@ func TestBuiltinClusterLeaderDistOB4AndOB3(t *testing.T) {
 		t.Fatal("expected error when sys cred is missing")
 	}
 
-	// OB 4.x multi-Zone happy path: must NOT touch slow CDB_OB_TABLE_LOCATIONS, renders ASCII topology grid
-	r4 := &fakeInspectRunner{
-		hasSys: true,
-		handler: func(opts QueryOptions, sqlStr string) (*QueryOutcome, error) {
-			if strings.Contains(sqlStr, "CDB_OB_TABLE_LOCATIONS") {
-				t.Fatalf("cluster_leader_dist must not scan slow CDB_OB_TABLE_LOCATIONS")
-			}
-			switch {
-			case strings.Contains(sqlStr, "DBA_OB_ZONES"):
-				return &QueryOutcome{
-					ExecutedChannel: "sys_ro", ReadConsistency: "STRONG",
-					Rows: [][]string{
-						{"zone1", "region1", "ACTIVE"},
-						{"zone2", "region1", "ACTIVE"},
-					},
-				}, nil
-			case strings.Contains(sqlStr, "DBA_OB_SERVERS"):
-				return &QueryOutcome{
-					ExecutedChannel: "sys_ro", ReadConsistency: "STRONG",
-					Rows: [][]string{
-						{"zone1", "10.0.0.1", "2882", "ACTIVE", "YES", "32", "16", "137438953472", "68719476736", "1099511627776", "439804651110", "536870912000", "107374182400"},
-						{"zone2", "10.0.0.2", "2882", "ACTIVE", "NO", "32", "16", "137438953472", "68719476736", "1099511627776", "418381529088", "536870912000", "107374182400"},
-					},
-				}, nil
-			case strings.Contains(sqlStr, "DBA_OB_TENANTS"):
-				return &QueryOutcome{
-					ExecutedChannel: "sys_ro", ReadConsistency: "STRONG",
-					Rows: [][]string{
-						{"1004", "t_pay", "MYSQL", "zone1;zone2", "NORMAL"},
-						{"1006", "t_crm", "ORACLE", "RANDOM", "NORMAL"},
-					},
-				}, nil
-			case strings.Contains(sqlStr, "GV$OB_UNITS"):
-				return &QueryOutcome{
-					ExecutedChannel: "sys_ro", ReadConsistency: "STRONG",
-					Rows: [][]string{
-						{"1004", "zone1", "10.0.0.1", "2882", "1", "4", "4", "8589934592"},
-						{"1004", "zone2", "10.0.0.2", "2882", "1", "4", "4", "8589934592"},
-						{"1006", "zone1", "10.0.0.1", "2882", "1", "2", "2", "4294967296"},
-						{"1006", "zone2", "10.0.0.2", "2882", "1", "2", "2", "4294967296"},
-					},
-				}, nil
-			case strings.Contains(sqlStr, "CDB_OB_LS_LOCATIONS"):
-				return &QueryOutcome{
-					ExecutedChannel: "sys_ro", ReadConsistency: "STRONG",
-					Rows: [][]string{
-						{"1004", "zone1", "10.0.0.1", "2882", "LEADER", "2"},
-						{"1004", "zone2", "10.0.0.2", "2882", "FOLLOWER", "2"},
-						{"1006", "zone1", "10.0.0.1", "2882", "FOLLOWER", "1"},
-						{"1006", "zone2", "10.0.0.2", "2882", "LEADER", "1"},
-					},
-				}, nil
-			default:
-				t.Fatalf("unexpected OB4 SQL: %s", sqlStr)
-				return nil, nil
-			}
-		},
-	}
-	resp4, err := sc.Run(context.Background(), TargetContext{ClusterName: "ob4", OBVersion: "4.3.5", OBMajor: 4}, map[string]string{}, r4)
-	if err != nil {
-		t.Fatalf("OB4 cluster_leader_dist failed: %v", err)
-	}
-	if len(resp4.Sections) != 1 || !strings.Contains(resp4.Sections[0].Body, "region1 / zone1") || !strings.Contains(resp4.Sections[0].Body, "region1 / zone2") {
-		t.Fatalf("expected Region/Zone topology grid section, got: %+v", resp4.Sections)
-	}
-	if !strings.Contains(resp4.Sections[0].Body, "[L]") || !strings.Contains(resp4.Sections[0].Body, "[F]") || !strings.Contains(resp4.Sections[0].Body, "4C/8G") {
-		t.Fatalf("expected L/F badges and unit spec in topology grid:\n%s", resp4.Sections[0].Body)
-	}
-	if len(resp4.Tables) != 2 || len(resp4.Tables[0].Rows) != 2 || len(resp4.Tables[1].Rows) != 4 {
-		t.Fatalf("unexpected OB4 tables: %+v", resp4.Tables)
-	}
-	if len(resp4.Warnings) == 0 || !strings.Contains(resp4.Warnings[0], "RANDOM") {
-		t.Fatalf("expected RANDOM primary_zone warning in multi-zone cluster, got %+v", resp4.Warnings)
+	// OB 4.x multi-Zone cluster with 6 tenants (>5):
+	// - must NOT touch CDB_OB_TABLE_LOCATIONS or GV$OB_SERVERS
+	// - without tenant_filter: ONLY 1 matrix table (1 row per tenant, abnormal tenant first, then alphabetical)
+	// - with tenant_filter: 2 tables (filtered matrix + node-level drilldown)
+	makeOB4Runner := func() *fakeInspectRunner {
+		return &fakeInspectRunner{
+			hasSys: true,
+			handler: func(opts QueryOptions, sqlStr string) (*QueryOutcome, error) {
+				if strings.Contains(sqlStr, "CDB_OB_TABLE_LOCATIONS") || strings.Contains(sqlStr, "GV$OB_SERVERS") {
+					t.Fatalf("cluster_leader_dist must not scan CDB_OB_TABLE_LOCATIONS or GV$OB_SERVERS: %s", sqlStr)
+				}
+				switch {
+				case strings.Contains(sqlStr, "DBA_OB_ZONES"):
+					return &QueryOutcome{
+						ExecutedChannel: "sys_ro", ReadConsistency: "STRONG",
+						Rows: [][]string{
+							{"zone1", "region_a", "ACTIVE"},
+							{"zone2", "region_a", "ACTIVE"},
+							{"zone3", "region_b", "ACTIVE"},
+						},
+					}, nil
+				case strings.Contains(sqlStr, "DBA_OB_SERVERS"):
+					return &QueryOutcome{
+						ExecutedChannel: "sys_ro", ReadConsistency: "STRONG",
+						Rows: [][]string{
+							{"zone1", "10.0.1.1", "2882", "ACTIVE"},
+							{"zone2", "10.0.2.1", "2882", "ACTIVE"},
+							{"zone3", "10.0.3.1", "2882", "ACTIVE"},
+						},
+					}, nil
+				case strings.Contains(sqlStr, "DBA_OB_TENANTS"):
+					return &QueryOutcome{
+						ExecutedChannel: "sys_ro", ReadConsistency: "STRONG",
+						Rows: [][]string{
+							{"1004", "t_pay", "MYSQL", "zone1;zone2", "FULL{1}@zone1, FULL{1}@zone2, READONLY{1}@zone3", "NORMAL"},
+							{"1006", "t_crm", "ORACLE", "RANDOM", "FULL{1}@zone1, FULL{1}@zone2, FULL{1}@zone3", "NORMAL"},
+							{"1008", "t_z_restore", "MYSQL", "zone1;zone2", "FULL{1}@zone1, FULL{1}@zone2, FULL{1}@zone3", "RESTORE"},
+							{"1010", "t_alpha", "MYSQL", "zone1;zone2", "FULL{1}@zone1, FULL{1}@zone2, FULL{1}@zone3", "NORMAL"},
+							{"1012", "t_beta", "ORACLE", "zone1;zone2", "FULL{1}@zone1, FULL{1}@zone2, FULL{1}@zone3", "NORMAL"},
+							{"1014", "t_gamma", "MYSQL", "zone1;zone2", "FULL{1}@zone1, FULL{1}@zone2, FULL{1}@zone3", "NORMAL"},
+						},
+					}, nil
+				case strings.Contains(sqlStr, "GV$OB_UNITS"):
+					return &QueryOutcome{
+						ExecutedChannel: "sys_ro", ReadConsistency: "STRONG",
+						Rows: [][]string{
+							{"1004", "zone1", "10.0.1.1", "2882", "1", "4", "4", "8589934592"},
+							{"1004", "zone2", "10.0.2.1", "2882", "1", "4", "4", "8589934592"},
+							{"1004", "zone3", "10.0.3.1", "2882", "1", "4", "4", "8589934592"},
+							{"1006", "zone1", "10.0.1.1", "2882", "2", "8", "8", "17179869184"},
+						},
+					}, nil
+				case strings.Contains(sqlStr, "CDB_OB_LS_LOCATIONS"):
+					return &QueryOutcome{
+						ExecutedChannel: "sys_ro", ReadConsistency: "STRONG",
+						Rows: [][]string{
+							{"1004", "zone1", "10.0.1.1", "2882", "LEADER", "4"},
+							{"1004", "zone2", "10.0.2.1", "2882", "FOLLOWER", "4"},
+							{"1004", "zone3", "10.0.3.1", "2882", "FOLLOWER", "4"},
+							{"1006", "zone1", "10.0.1.1", "2882", "LEADER", "4"},
+							{"1006", "zone2", "10.0.2.1", "2882", "LEADER", "1"},
+						},
+					}, nil
+				default:
+					t.Fatalf("unexpected OB4 cluster_leader_dist SQL: %s", sqlStr)
+					return nil, nil
+				}
+			},
+		}
 	}
 
-	// Single-Zone cluster with PRIMARY_ZONE=RANDOM must NOT emit RANDOM warning, and degraded replica view shows "-" not "0"
+	respAll, err := sc.Run(context.Background(), TargetContext{ClusterName: "ob4", OBVersion: "4.3.5", OBMajor: 4}, map[string]string{}, makeOB4Runner())
+	if err != nil {
+		t.Fatalf("OB4 cluster_leader_dist (all) failed: %v", err)
+	}
+	if len(respAll.Sections) != 0 {
+		t.Fatalf("cluster_leader_dist should not render ASCII topology grid section, got %d", len(respAll.Sections))
+	}
+	if len(respAll.Tables) != 1 || len(respAll.Tables[0].Rows) != 6 {
+		t.Fatalf("expected 1 matrix table with 6 rows (>5 tenants hides node drilldown), got %d tables / %d rows", len(respAll.Tables), len(respAll.Tables[0].Rows))
+	}
+	// Abnormal RESTORE tenant must be sorted first, then t_alpha
+	if respAll.Tables[0].Rows[0][0] != "t_z_restore" || respAll.Tables[0].Rows[1][0] != "t_alpha" {
+		t.Fatalf("expected abnormal tenant first then alphabetical, got: %q, %q", respAll.Tables[0].Rows[0][0], respAll.Tables[0].Rows[1][0])
+	}
+	// Check t_pay row: condensed locality + single-zone spec "2F1R · 4C/8G x1" and zone cells
+	var payRow []string
+	for _, r := range respAll.Tables[0].Rows {
+		if r[0] == "t_pay" {
+			payRow = r
+			break
+		}
+	}
+	if len(payRow) != 8 || payRow[4] != "2F1R · 4C/8G x1" || payRow[5] != "[L] L:4 F:0" || payRow[6] != "[F] L:0 F:4" {
+		t.Fatalf("unexpected t_pay matrix row: %+v", payRow)
+	}
+	warnText := strings.Join(respAll.Warnings, "\n")
+	for _, want := range []string{"非正常状态", "RANDOM", "承载了"} {
+		if !strings.Contains(warnText, want) {
+			t.Fatalf("expected warning containing %q, got:\n%s", want, warnText)
+		}
+	}
+
+	// With tenant_filter="pay": auto-expands Table 2 (node-level drilldown)
+	respFiltered, err := sc.Run(context.Background(), TargetContext{ClusterName: "ob4", OBVersion: "4.3.5", OBMajor: 4}, map[string]string{"tenant_filter": "pay"}, makeOB4Runner())
+	if err != nil {
+		t.Fatalf("OB4 cluster_leader_dist (filtered) failed: %v", err)
+	}
+	if len(respFiltered.Tables) != 2 || len(respFiltered.Tables[0].Rows) != 1 || len(respFiltered.Tables[1].Rows) != 3 {
+		t.Fatalf("expected 2 tables (1 matrix row + 3 node placement rows), got: %+v", respFiltered.Tables)
+	}
+
+	// Single-Zone cluster with <=5 tenants and PRIMARY_ZONE=RANDOM:
+	// - auto-expands node detail (<=5 tenants)
+	// - must NOT emit RANDOM or leader skew warnings
+	// - degraded replica query shows "[U]" in matrix and "-" in node detail
 	rSingle := &fakeInspectRunner{
 		hasSys: true,
 		handler: func(opts QueryOptions, sqlStr string) (*QueryOutcome, error) {
@@ -307,9 +536,9 @@ func TestBuiltinClusterLeaderDistOB4AndOB3(t *testing.T) {
 			case strings.Contains(sqlStr, "DBA_OB_ZONES"):
 				return &QueryOutcome{ExecutedChannel: "sys_ro", ReadConsistency: "STRONG", Rows: [][]string{{"zone1", "region1", "ACTIVE"}}}, nil
 			case strings.Contains(sqlStr, "DBA_OB_SERVERS"):
-				return &QueryOutcome{ExecutedChannel: "sys_ro", ReadConsistency: "STRONG", Rows: [][]string{{"zone1", "10.0.0.1", "2882", "ACTIVE", "YES", "16", "4", "68719476736", "17179869184", "0", "0", "0", "0"}}}, nil
+				return &QueryOutcome{ExecutedChannel: "sys_ro", ReadConsistency: "STRONG", Rows: [][]string{{"zone1", "10.0.0.1", "2882", "ACTIVE"}}}, nil
 			case strings.Contains(sqlStr, "DBA_OB_TENANTS"):
-				return &QueryOutcome{ExecutedChannel: "sys_ro", ReadConsistency: "STRONG", Rows: [][]string{{"1004", "t_single", "MYSQL", "RANDOM", "NORMAL"}}}, nil
+				return &QueryOutcome{ExecutedChannel: "sys_ro", ReadConsistency: "STRONG", Rows: [][]string{{"1004", "t_single", "MYSQL", "RANDOM", "FULL{1}@zone1", "NORMAL"}}}, nil
 			case strings.Contains(sqlStr, "GV$OB_UNITS"):
 				return &QueryOutcome{ExecutedChannel: "sys_ro", ReadConsistency: "STRONG", Rows: [][]string{{"1004", "zone1", "10.0.0.1", "2882", "1", "2", "2", "4294967296"}}}, nil
 			case strings.Contains(sqlStr, "CDB_OB_LS_LOCATIONS"):
@@ -324,41 +553,46 @@ func TestBuiltinClusterLeaderDistOB4AndOB3(t *testing.T) {
 		t.Fatalf("single-zone cluster_leader_dist failed: %v", err)
 	}
 	for _, w := range respSingle.Warnings {
-		if strings.Contains(w, "RANDOM") {
-			t.Fatalf("single-zone cluster should NOT warn on PRIMARY_ZONE=RANDOM, got: %+v", respSingle.Warnings)
+		if strings.Contains(w, "RANDOM") || strings.Contains(w, "承载了") {
+			t.Fatalf("single-zone cluster must not warn on RANDOM or leader skew, got: %+v", respSingle.Warnings)
 		}
 	}
-	if respSingle.Tables[0].Rows[0][9] != "-" || respSingle.Tables[0].Rows[0][10] != "-" {
-		t.Fatalf("expected degraded replica counts to show '-', got: %+v", respSingle.Tables[0].Rows[0])
+	if len(respSingle.Tables) != 2 || respSingle.Tables[0].Rows[0][5] != "[U]" || respSingle.Tables[1].Rows[0][6] != "-" || respSingle.Tables[1].Rows[0][7] != "-" {
+		t.Fatalf("unexpected single-zone degraded tables: %+v", respSingle.Tables)
 	}
 
-	// Dual auxiliary failure (!hasUnits && !hasReplicas) must render "-" for tenant count too
-	rDualFail := &fakeInspectRunner{
+	// >5 Zones (6 zones) must automatically fold into 8-column summary instead of wide matrix
+	rWide := &fakeInspectRunner{
 		hasSys: true,
 		handler: func(opts QueryOptions, sqlStr string) (*QueryOutcome, error) {
 			switch {
 			case strings.Contains(sqlStr, "DBA_OB_ZONES"):
-				return &QueryOutcome{ExecutedChannel: "sys_ro", ReadConsistency: "STRONG", Rows: [][]string{{"zone1", "region1", "ACTIVE"}}}, nil
+				return &QueryOutcome{ExecutedChannel: "sys_ro", ReadConsistency: "STRONG", Rows: [][]string{
+					{"z1", "r1", "ACTIVE"}, {"z2", "r1", "ACTIVE"}, {"z3", "r2", "ACTIVE"},
+					{"z4", "r2", "ACTIVE"}, {"z5", "r3", "ACTIVE"}, {"z6", "r3", "ACTIVE"},
+				}}, nil
 			case strings.Contains(sqlStr, "DBA_OB_SERVERS"):
-				return &QueryOutcome{ExecutedChannel: "sys_ro", ReadConsistency: "STRONG", Rows: [][]string{{"zone1", "10.0.0.1", "2882", "ACTIVE", "YES", "16", "4", "68719476736", "17179869184", "0", "0", "0", "0"}}}, nil
+				return &QueryOutcome{ExecutedChannel: "sys_ro", ReadConsistency: "STRONG", Rows: [][]string{{"z1", "10.0.0.1", "2882", "ACTIVE"}}}, nil
 			case strings.Contains(sqlStr, "DBA_OB_TENANTS"):
-				return &QueryOutcome{ExecutedChannel: "sys_ro", ReadConsistency: "STRONG", Rows: [][]string{{"1004", "t_single", "MYSQL", "RANDOM", "NORMAL"}}}, nil
-			case strings.Contains(sqlStr, "GV$OB_UNITS"), strings.Contains(sqlStr, "CDB_OB_LS_LOCATIONS"):
-				return nil, errors.New("timeout")
+				return &QueryOutcome{ExecutedChannel: "sys_ro", ReadConsistency: "STRONG", Rows: [][]string{{"1004", "t_wide", "MYSQL", "z1;z2", "FULL{1}@z1", "NORMAL"}}}, nil
+			case strings.Contains(sqlStr, "GV$OB_UNITS"):
+				return &QueryOutcome{ExecutedChannel: "sys_ro", ReadConsistency: "STRONG", Rows: [][]string{{"1004", "z1", "10.0.0.1", "2882", "1", "2", "2", "4294967296"}}}, nil
+			case strings.Contains(sqlStr, "CDB_OB_LS_LOCATIONS"):
+				return &QueryOutcome{ExecutedChannel: "sys_ro", ReadConsistency: "STRONG", Rows: [][]string{{"1004", "z1", "10.0.0.1", "2882", "LEADER", "2"}}}, nil
 			default:
 				return &QueryOutcome{}, nil
 			}
 		},
 	}
-	respDualFail, err := sc.Run(context.Background(), TargetContext{ClusterName: "dual_fail", OBVersion: "4.3.5", OBMajor: 4}, map[string]string{}, rDualFail)
+	respWide, err := sc.Run(context.Background(), TargetContext{ClusterName: "wide6", OBVersion: "4.3.5", OBMajor: 4}, map[string]string{}, rWide)
 	if err != nil {
-		t.Fatalf("dual-fail cluster_leader_dist failed: %v", err)
+		t.Fatalf("6-zone cluster_leader_dist failed: %v", err)
 	}
-	if respDualFail.Tables[0].Rows[0][8] != "-" || respDualFail.Tables[0].Rows[0][9] != "-" || respDualFail.Tables[0].Rows[0][10] != "-" {
-		t.Fatalf("expected '-' for tenant/leader/follower counts when both units and replicas fail, got: %+v", respDualFail.Tables[0].Rows[0])
+	if len(respWide.Tables[0].Columns) != 8 || respWide.Tables[0].Columns[5] != "主副本可用区" {
+		t.Fatalf("expected >5 zones to fold into 8-column table, got cols=%+v", respWide.Tables[0].Columns)
 	}
 
-	// OB 3.x path (region + __all_virtual_server_stat + gv$unit + gv$partition L/F)
+	// OB 3.x path: TENANT_STATUS_NORMAL must be normalized to NORMAL and not flagged abnormal
 	r3 := &fakeInspectRunner{
 		hasSys: true,
 		handler: func(opts QueryOptions, sqlStr string) (*QueryOutcome, error) {
@@ -366,30 +600,18 @@ func TestBuiltinClusterLeaderDistOB4AndOB3(t *testing.T) {
 			case strings.Contains(sqlStr, "__all_zone"):
 				return &QueryOutcome{ExecutedChannel: "sys_admin", ReadConsistency: "STRONG", Rows: [][]string{{"z1", "region", "reg_sh"}}}, nil
 			case strings.Contains(sqlStr, "__all_server"):
-				return &QueryOutcome{
-					ExecutedChannel: "sys_admin", ReadConsistency: "STRONG",
-					Rows: [][]string{{"z1", "10.0.1.1", "2882", "ACTIVE", "1", "64", "16", "137438953472", "34359738368"}},
-				}, nil
+				return &QueryOutcome{ExecutedChannel: "sys_admin", ReadConsistency: "STRONG", Rows: [][]string{{"z1", "10.0.1.1", "2882", "ACTIVE"}}}, nil
 			case strings.Contains(sqlStr, "__all_tenant"):
-				return &QueryOutcome{
-					ExecutedChannel: "sys_admin", ReadConsistency: "STRONG",
-					Rows: [][]string{{"1002", "t_old", "1", "z1", "TENANT_STATUS_NORMAL"}},
-				}, nil
+				return &QueryOutcome{ExecutedChannel: "sys_admin", ReadConsistency: "STRONG", Rows: [][]string{{"1002", "t_old", "1", "z1", "FULL{1}@z1", "TENANT_STATUS_NORMAL"}}}, nil
 			case strings.Contains(sqlStr, "gv$unit"):
-				return &QueryOutcome{
-					ExecutedChannel: "sys_admin", ReadConsistency: "STRONG",
-					Rows: [][]string{{"1002", "z1", "10.0.1.1", "2882", "1", "4", "4", "8589934592"}},
-				}, nil
+				return &QueryOutcome{ExecutedChannel: "sys_admin", ReadConsistency: "STRONG", Rows: [][]string{{"1002", "z1", "10.0.1.1", "2882", "1", "4", "4", "8589934592"}}}, nil
 			case strings.Contains(sqlStr, "gv$partition"):
-				return &QueryOutcome{
-					ExecutedChannel: "sys_admin", ReadConsistency: "STRONG",
-					Rows: [][]string{
-						{"1002", "z1", "10.0.1.1", "2882", "1", "35"},
-						{"1002", "z1", "10.0.1.1", "2882", "2", "5"},
-					},
-				}, nil
+				return &QueryOutcome{ExecutedChannel: "sys_admin", ReadConsistency: "STRONG", Rows: [][]string{
+					{"1002", "z1", "10.0.1.1", "2882", "1", "35"},
+					{"1002", "z1", "10.0.1.1", "2882", "2", "5"},
+				}}, nil
 			default:
-				t.Fatalf("unexpected OB3 SQL: %s", sqlStr)
+				t.Fatalf("unexpected OB3 cluster_leader_dist SQL: %s", sqlStr)
 				return nil, nil
 			}
 		},
@@ -398,51 +620,101 @@ func TestBuiltinClusterLeaderDistOB4AndOB3(t *testing.T) {
 	if err != nil {
 		t.Fatalf("OB3 cluster_leader_dist failed: %v", err)
 	}
-	if len(resp3.Sections) != 1 || !strings.Contains(resp3.Sections[0].Body, "reg_sh / z1") || !strings.Contains(resp3.Sections[0].Body, "[L+F]") {
-		t.Fatalf("expected OB3 topology grid with region and [L+F], got: %+v", resp3.Sections)
+	for _, w := range resp3.Warnings {
+		if strings.Contains(w, "非正常状态") {
+			t.Fatalf("OB3 TENANT_STATUS_NORMAL must not trigger abnormal tenant warning, got: %+v", resp3.Warnings)
+		}
 	}
-	if resp3.Tables[1].Rows[0][1] != "ORACLE" || resp3.Tables[1].Rows[0][8] != "35" || resp3.Tables[1].Rows[0][9] != "5" {
-		t.Fatalf("unexpected OB3 row mapping: %+v", resp3.Tables[1].Rows)
+	if resp3.Tables[0].Rows[0][1] != "ORACLE" || resp3.Tables[0].Rows[0][2] != "NORMAL" || resp3.Tables[0].Rows[0][5] != "[L+F] L:35 F:5" {
+		t.Fatalf("unexpected OB3 matrix row: %+v", resp3.Tables[0].Rows[0])
+	}
+	if len(resp3.Tables) != 2 || resp3.Tables[1].Rows[0][6] != "35" || resp3.Tables[1].Rows[0][7] != "5" {
+		t.Fatalf("unexpected OB3 node detail rows: %+v", resp3.Tables)
 	}
 }
 
 func TestBuildClusterTopologyGridAlignment(t *testing.T) {
 	cols := []topoZoneColumn{
 		{
-			region: "华东一区",
-			zone:   "zone1",
+			region: "华东一区", zone: "zone1", zoneStatus: "ACTIVE",
 			servers: []topoServerCard{
 				{
 					region: "华东一区", zone: "zone1", addr: "10.0.0.1:2882", status: "ACTIVE", isRS: true,
-					hasCap: true, cpuCap: 32, cpuAssigned: 12, memCap: 128 << 30, memAssigned: 48 << 30,
-					hasDataDisk: true, dataDiskCap: 1000 << 30, dataDiskInUse: 420 << 30,
-					replicas: []topoTenantReplica{
-						{tenantName: "very_long_business_tenant_name_01", maxCPU: 4, memBytes: 8 << 30, hasUnit: true, leaderCnt: 2, followerCnt: 0, hasReplicas: true},
-					},
+					hasCap: true, cpuCap: 80, cpuAssigned: 68, memCap: 256 << 30, memAssigned: 220 << 30,
+					hasDataDisk: true, dataDiskCap: 2000 << 30, dataDiskInUse: 800 << 30,
+					hasLogDisk: true, logDiskCap: 1000 << 30, logDiskInUse: 300 << 30,
+					hasTenants: true, tenantCount: 22, hasUnits: true, unitCount: 24, hasReplicas: true, leaderCnt: 38, followerCnt: 10,
 				},
 			},
 		},
 		{
-			region: "华东一区",
-			zone:   "zone2",
+			region: "华东一区", zone: "zone2", zoneStatus: "ACTIVE",
 			servers: []topoServerCard{
 				{
 					region: "华东一区", zone: "zone2", addr: "10.0.0.2:2882", status: "ACTIVE",
 					hasCap: false,
-					replicas: []topoTenantReplica{
-						{tenantName: "t_short", maxCPU: 2, memBytes: 4 << 30, hasUnit: true, leaderCnt: 0, followerCnt: 2, hasReplicas: true},
-					},
+				},
+			},
+		},
+		{
+			region: "华南二区", zone: "zone3", zoneStatus: "ACTIVE",
+			servers: []topoServerCard{
+				{
+					region: "华南二区", zone: "zone3", addr: "10.0.0.3:2882", status: "ACTIVE",
+					hasCap: true, cpuCap: 64, cpuAssigned: 32, memCap: 128 << 30, memAssigned: 64 << 30,
+				},
+			},
+		},
+		{
+			region: "华北三区", zone: "zone4", zoneStatus: "ACTIVE",
+			servers: []topoServerCard{
+				{
+					region: "华北三区", zone: "zone4", addr: "10.0.0.4:2882", status: "INACTIVE",
 				},
 			},
 		},
 	}
-	grid := buildClusterTopologyGrid(cols, "日志流 LS", "")
-	lines := strings.Split(grid, "\n")
-	// All box lines (excluding trailing legend line) should have consistent width across the top/bottom borders.
-	topW := lipgloss.Width(lines[0])
-	botW := lipgloss.Width(lines[len(lines)-2])
-	if topW != botW {
-		t.Fatalf("topology grid border width mismatch: top=%d bot=%d\n%s", topW, botW, grid)
+	grid := buildClusterTopologyGrid(cols, "日志流 LS")
+	// 4 zones wrap into 2 groups separated by "\n\n"
+	parts := strings.Split(grid, "\n\n")
+	if len(parts) != 2 {
+		t.Fatalf("expected 2 row groups for 4 zones (3+1), got %d:\n%s", len(parts), grid)
+	}
+	// First row group: top border and bottom border must have exact same terminal display width
+	g1Lines := strings.Split(parts[0], "\n")
+	if len(g1Lines) != 8 { // 1 top + 6 card lines + 1 bottom
+		t.Fatalf("expected 8 lines for single-node row group (fixed 6-line card), got %d:\n%s", len(g1Lines), parts[0])
+	}
+	topW := lipgloss.Width(g1Lines[0])
+	for i, line := range g1Lines {
+		if w := lipgloss.Width(line); w != topW {
+			t.Fatalf("row group 1 line %d width mismatch: got %d want %d\nline: %q\nfull:\n%s", i, w, topW, line, parts[0])
+		}
+	}
+}
+
+func TestSummarizeLocalityAndBuildVersion(t *testing.T) {
+	cases := []struct {
+		in   string
+		want string
+	}{
+		{"FULL{1}@zone1, FULL{1}@zone2, FULL{1}@zone3", "3F"},
+		{"FULL{1}@z1, FULL{1}@z2, READONLY{1}@z3", "2F1R"},
+		{"FULL{1}@z1, FULL{1}@z2, LOGONLY{1}@z3", "2F1L"},
+		{"F@z1, R{ALL_SERVER}@z2", "1F1R"},
+		{"", ""},
+	}
+	for _, tc := range cases {
+		if got := summarizeLocality(tc.in); got != tc.want {
+			t.Errorf("summarizeLocality(%q) = %q, want %q", tc.in, got, tc.want)
+		}
+	}
+	if !isTenantStatusNormal("NORMAL") || !isTenantStatusNormal("TENANT_STATUS_NORMAL") || isTenantStatusNormal("RESTORE") {
+		t.Fatal("isTenantStatusNormal mismatch")
+	}
+	v1 := normalizeBuildVersion("4.3.5.3_200000162025061317-ee7cf795b6b9ef2b(Jun 13 2025 17:57:16)")
+	if got := shortBuildVersion(v1); got != "4.3.5.3_200000162025061317-ee7cf795" {
+		t.Fatalf("shortBuildVersion(%q) = %q", v1, got)
 	}
 }
 

@@ -120,6 +120,9 @@ func TestInspectRBACVaultGateAndSysFallback(t *testing.T) {
 	}
 
 	// Deleting a builtin scenario must be rejected
+	if err := cliAdmin.DeleteInspectScenario(ctxVault, "cluster_topology"); err == nil {
+		t.Fatal("expected rejection when deleting builtin cluster_topology scenario")
+	}
 	if err := cliAdmin.DeleteInspectScenario(ctxVault, "cluster_leader_dist"); err == nil {
 		t.Fatal("expected rejection when deleting builtin scenario")
 	}
@@ -363,14 +366,14 @@ func TestInspectRBACVaultGateAndSysFallback(t *testing.T) {
 		t.Fatal(err)
 	}
 
-	// Viewer must NOT see cluster_leader_dist (admin-only by default), and must see tenant builtins without SQL
+	// Viewer must NOT see cluster_topology or cluster_leader_dist (admin-only by default), and must see tenant builtins without SQL
 	vList, err := cliViewer.ListInspectScenarios(ctx, true, "")
 	if err != nil {
 		t.Fatalf("viewer ListInspectScenarios: %v", err)
 	}
 	for _, sc := range vList {
-		if sc.Key == "cluster_leader_dist" {
-			t.Fatalf("viewer should not see default admin-only cluster scenario")
+		if sc.Key == "cluster_topology" || sc.Key == "cluster_leader_dist" {
+			t.Fatalf("viewer should not see default admin-only cluster scenario %q", sc.Key)
 		}
 		if len(sc.Variants) > 0 {
 			t.Fatalf("viewer must not receive raw SQL variants")
@@ -381,7 +384,12 @@ func TestInspectRBACVaultGateAndSysFallback(t *testing.T) {
 	if err != nil || len(targets.Clusters) != 0 {
 		t.Fatalf("expected empty targets for viewer without cluster scenario access, got %+v err=%v", targets, err)
 	}
-	// Viewer blocked from running unauthorized cluster scenario, viewing SQL, or managing policy
+	// Viewer blocked from running unauthorized cluster scenarios, viewing SQL, or managing policy
+	if _, err := cliViewer.RunInspectScenario(ctx, protocol.InspectRunReq{
+		ScenarioKey: "cluster_topology", ClusterName: "ob_prod_01",
+	}); err == nil {
+		t.Fatal("viewer must be denied unauthorized cluster_topology scenario")
+	}
 	if _, err := cliViewer.RunInspectScenario(ctx, protocol.InspectRunReq{
 		ScenarioKey: "cluster_leader_dist", ClusterName: "ob_prod_01",
 	}); err == nil {

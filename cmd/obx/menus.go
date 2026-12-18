@@ -339,7 +339,7 @@ func runClusterDetailMenuWithOps(
 
 		opts := []tui.Option{
 			{ID: "conn_sys", Label: "免密连接 sys 租户", Detail: "管理员专属直连 sys 租户"},
-			{ID: "inspect", Label: "集群运维快查", Detail: "运行集群级只读场景（如租户 Leader 副本分布）与导出"},
+			{ID: "inspect", Label: "集群运维快查", Detail: "运行集群级只读场景（拓扑与资源容量、租户副本分布等）与导出"},
 			{ID: "set_sys", Label: "配置/更新 sys 租户凭证", Detail: "登记 root@sys 或自定义只读账号（如 view@sys）"},
 			{ID: "probe_sys", Label: "探活/探测该集群 sys 密码", Detail: "用内存候选密码池校验并纳管"},
 			{ID: "set_ep", Label: "修改 OBProxy 接入地址", Detail: "覆盖 VIP / 域名与端口"},
