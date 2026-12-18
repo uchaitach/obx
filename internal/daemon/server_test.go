@@ -121,7 +121,7 @@ func TestDaemonRBACSecretRevealAndKeyRotate(t *testing.T) {
 	if err != nil {
 		t.Fatalf("SessionProfile: %v", err)
 	}
-	if prof.Role != auth.RoleAdmin || len(prof.Menus) != 9 || prof.Menus[5].ID != "assets" || !prof.RequireRevealPassword {
+	if prof.Role != auth.RoleAdmin || len(prof.Menus) != 10 || prof.Menus[1].ID != "inspect" || prof.Menus[6].ID != "assets" || !prof.RequireRevealPassword {
 		t.Fatalf("unexpected profile: %+v", prof)
 	}
 
@@ -205,7 +205,7 @@ func TestDaemonViewerIsolation(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if prof.Role != auth.RoleViewer || len(prof.Menus) != 3 {
+	if prof.Role != auth.RoleViewer || len(prof.Menus) != 4 || prof.Menus[1].ID != "inspect" {
 		t.Fatalf("unexpected viewer profile: %+v", prof)
 	}
 

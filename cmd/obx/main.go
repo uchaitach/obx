@@ -142,12 +142,14 @@ func buildRootCmd() *cobra.Command {
 	)
 
 	connCmd := buildConnCmd()
+	inspectCmd := buildInspectCmd()
 	execCmd := buildExecCmd()
 	dumpCmd := buildDumpCmd()
 	loadCmd := buildLoadCmd()
 	taskCmd := buildTaskCmd()
 	tenantCmd := buildTenantCmd()
 	connCmd.GroupID = "daily"
+	inspectCmd.GroupID = "daily"
 	execCmd.GroupID = "daily"
 	dumpCmd.GroupID = "daily"
 	loadCmd.GroupID = "daily"
@@ -194,7 +196,7 @@ func buildRootCmd() *cobra.Command {
 	baselineCmd.GroupID = "assets"
 
 	root.AddCommand(
-		connCmd, execCmd, dumpCmd, loadCmd, taskCmd, tenantCmd, clusterCmd, ocpCmd, onboardCmd, filterCmd, baselineCmd,
+		connCmd, inspectCmd, execCmd, dumpCmd, loadCmd, taskCmd, tenantCmd, clusterCmd, ocpCmd, onboardCmd, filterCmd, baselineCmd,
 		secretCmd, auditCmd, keyCmd, initCmd, upgradeCmd, toolCmd, transferPolicyCmd, guardCmd, templateCmd, verCmd,
 	)
 
@@ -204,6 +206,7 @@ func buildRootCmd() *cobra.Command {
 			loadCmd.Hidden = true
 		}
 		if prof.Role != auth.RoleAdmin {
+			hideAdminInspectSubcommands(inspectCmd)
 			clusterCmd.Hidden = true
 			ocpCmd.Hidden = true
 			onboardCmd.Hidden = true
@@ -236,6 +239,8 @@ func runInteractiveDashboard() error {
 		switch menuID {
 		case "connect":
 			return true, doConnectInteractive(ctx, cli, prof, "", "")
+		case "inspect":
+			return true, runInspectHubMenu(ctx, cli, prof)
 		case "dump":
 			return true, runDumpWizard(ctx, cli, prof, "")
 		case "load":

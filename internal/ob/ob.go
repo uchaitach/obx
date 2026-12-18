@@ -53,6 +53,11 @@ func BuildDSN(host string, port int, username, tenantName, clusterName, password
 
 // BuildDSNWithAttrs builds a MySQL DSN with connectionAttributes (always including program_name:obx).
 func BuildDSNWithAttrs(host string, port int, username, tenantName, clusterName, password, database string, extraAttrs map[string]string) string {
+	return BuildDSNWithOptions(host, port, username, tenantName, clusterName, password, database, extraAttrs, 0)
+}
+
+// BuildDSNWithOptions builds a MySQL DSN with connectionAttributes and optional readTimeout override.
+func BuildDSNWithOptions(host string, port int, username, tenantName, clusterName, password, database string, extraAttrs map[string]string, readTimeout time.Duration) string {
 	fullUser := BuildOBProxyUser(username, tenantName, clusterName)
 	dbPart := ""
 	if database != "" {
@@ -76,18 +81,29 @@ func BuildDSNWithAttrs(host string, port int, username, tenantName, clusterName,
 		pairs = append(pairs, k+":"+attrs[k])
 	}
 	attrVal := url.QueryEscape(strings.Join(pairs, ","))
-	return fmt.Sprintf("%s:%s@tcp(%s:%d)/%s?timeout=5s&readTimeout=15s&writeTimeout=15s&parseTime=true&connectionAttributes=%s",
-		fullUser, password, host, port, dbPart, attrVal)
+	rt := "15s"
+	if readTimeout > 0 {
+		rt = readTimeout.Round(time.Second).String()
+		if rt == "0s" {
+			rt = "1s"
+		}
+	}
+	return fmt.Sprintf("%s:%s@tcp(%s:%d)/%s?timeout=5s&readTimeout=%s&writeTimeout=15s&parseTime=true&connectionAttributes=%s",
+		fullUser, password, host, port, dbPart, rt, attrVal)
 }
 
 func OpenDB(ctx context.Context, host string, port int, username, tenantName, clusterName, password, database string) (*sql.DB, error) {
-	dsn := BuildDSN(host, port, username, tenantName, clusterName, password, database)
+	return OpenDBWithTimeout(ctx, host, port, username, tenantName, clusterName, password, database, 0)
+}
+
+func OpenDBWithTimeout(ctx context.Context, host string, port int, username, tenantName, clusterName, password, database string, readTimeout time.Duration) (*sql.DB, error) {
+	dsn := BuildDSNWithOptions(host, port, username, tenantName, clusterName, password, database, nil, readTimeout)
 	db, err := sql.Open("mysql", dsn)
 	if err != nil {
 		return nil, err
 	}
 	db.SetMaxOpenConns(1)
-	db.SetMaxIdleConns(0)
+	db.SetMaxIdleConns(1)
 	db.SetConnMaxLifetime(2 * time.Minute)
 	if err := db.PingContext(ctx); err != nil {
 		_ = db.Close()

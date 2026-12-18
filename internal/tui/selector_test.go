@@ -14,13 +14,28 @@ import (
 
 func TestAdminDashboardNumberShortcuts(t *testing.T) {
 	profile := protocol.SessionProfile{Menus: auth.VisibleMenus(auth.RoleAdmin)}
-	for i, menu := range profile.Menus {
+	limit := len(profile.Menus)
+	if limit > 9 {
+		limit = 9
+	}
+	for i := 0; i < limit; i++ {
+		menu := profile.Menus[i]
 		key := rune('1' + i)
 		model := NewDashboardModel(profile)
 		next, _ := model.Update(tea.KeyMsg{Type: tea.KeyRunes, Runes: []rune{key}})
 		got := next.(DashboardModel)
 		if got.chosen != menu.ID || !got.quitting {
 			t.Errorf("shortcut %c selected %q, want %q", key, got.chosen, menu.ID)
+		}
+	}
+	if len(profile.Menus) > 9 {
+		model := NewDashboardModel(profile)
+		next, _ := model.Update(tea.KeyMsg{Type: tea.KeyRunes, Runes: []rune{'G'}})
+		next, _ = next.Update(tea.KeyMsg{Type: tea.KeyEnter})
+		got := next.(DashboardModel)
+		want := profile.Menus[len(profile.Menus)-1].ID
+		if got.chosen != want || !got.quitting {
+			t.Errorf("G+Enter selected %q, want %q", got.chosen, want)
 		}
 	}
 }

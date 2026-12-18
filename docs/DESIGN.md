@@ -556,8 +556,23 @@ obtool/
   - 每项修复 SQL 执行成功后立即回查。整批执行结束后，对尚未读到期望值的项每秒重查，整批共用最多 5 秒的复查窗口。窗口结束仍未确认的项标为待核对。复查仅执行查询。
   - 修复结果写入 `audit_logs`（`baseline.fix`）。交互结果页汇总回查通过、待核对、失败和拦截，可查看异常、全部逐项结果和本次实际回滚 SQL。实际回滚值在执行前重新读取。返回巡检时重新比对并刷新摘要。带 `--fix-params` 执行仍输出完整逐项结果及实际回滚 SQL，`--json` 继续返回完整结构化响应。
 
-#### 4.6.2 操作审计（`obx audit`）
-- 覆盖全部关键事件：`auth.denied`（越权拦截）、`conn.open` / `conn.close`、`exec.sql`、`transfer.dump` / `transfer.load` / `transfer.cancel` / `transfer.retry`、`tenant.create` / `tenant.workload`、`baseline.save` / `baseline.import` / `baseline.delete` / `baseline.diff` / `baseline.fix`、`onboard.scan` / `onboard.apply`、`secret.reveal`、`key.rotate`、`config.change`。
+#### 4.6.2 运维快查（`obx inspect`）
+- **定位与双轨扩展模型**：面向单集群或单租户的按需单次只读快照查询与导出工作台（不做持续监控大盘、定时告警或写操作，不侵入 `obclient` 交互会话）：
+  1. **深度内置场景引擎**：代码级注册、支持多 SQL 服务端聚合计算、顶部概览摘要卡片与多张明细表复合展示；内置首批 5 个跨 **OB 3.x / 4.x × MySQL / Oracle 双模式**场景：
+     - `cluster_leader_dist`（集群 · 租户 Leader 副本分布：按 Zone/节点与租户聚合 Leader 日志流/Tablet 或 OB 3.x 分区分布，默认仅 `admin`）；
+     - `tenant_top_tables`（租户 · TOP 大表统计：物理占用空间与数据量排行，支持 `top_n` 与库/Schema 过滤，默认全角色）；
+     - `tenant_ddl_progress`（租户 · 建索引与 DDL 任务进度：解析 `GV$SESSION_LONGOPS` `MESSAGE` 阶段/进度及 OB 3.x 全局索引构建表，按 `r` 持续刷新，默认全角色）；
+     - `tenant_active_sessions`（租户 · 活跃会话与长事务速查：排除空闲与自身查询，定位慢 SQL、长事务与悬挂事务，默认全角色）；
+     - `tenant_lock_waits`（租户 · 锁等待与阻塞链排查：基于 `GV$OB_LOCKS` 基线列或 OB 3.x 行锁视图拼装阻塞链并识别根阻塞源，默认全角色）。
+  2. **管理员自定义只读场景**：管理员可在工具内交互新增/编辑/删除自定义场景并持久化至本地 SQLite；支持按 `OB 版本区间 × 兼容模式` 挂载 1 条或多条只读 SQL 变体，提供 `{{cluster_name}}` / `{{tenant_name}}` / `{{tenant_id}}` / `{{compat_mode}}` / `{{ob_version}}` 内置上下文变量及 `int` / `string` 强类型安全入参。
+- **权限裁剪、受控代跑与安全护栏**：
+  - 按场景独立配置开放角色（`admin` / `operator` / `viewer`）与启停状态（默认集群级仅 `admin`，租户级全角色），工作台与场景列表按当前 OS 角色自动裁剪，非管理员无法查看场景底层 SQL 或执行管理接口；
+  - 走 `sys` 通道时优先选用已纳管的 `sys` 只读账号，未配置时回退 `sys` 主账号并强制叠加**静态词法级单条只读 SQL 校验 + 数据库只读会话约束**双重护栏；租户级场景在集群未配 `sys` 凭证时自动降级走租户内视图并标注降级说明；
+  - 默认查询超时 **30 秒**（可配 1~120s）、单表返回上限 **500 行**（可配 1~2000 行），统一经 `ob.OpenSession` 受并发闸门管控；生产环境下增改删自定义场景与调整角色权限接入 `local_admin` Vault 口令门禁；
+  - 交互端统一走轻量结果页（支持长宽表滚动/搜索、`r` 刷新重跑、`p` 打印完整原文至终端滚屏、`e` 导出 `.xlsx`/`.csv`/`.md`/`.txt`/`.json`、`s` 管理员查看底层 SQL），并在集群详情、租户详情提供快捷入口；命令行支持 `obx inspect list|run|sql|policy|delete`。
+
+#### 4.6.3 操作审计（`obx audit`）
+- 覆盖全部关键事件：`auth.denied`（越权拦截）、`conn.open` / `conn.close`、`exec.sql`、`inspect.run` / `inspect.scenario.save` / `inspect.scenario.policy` / `inspect.scenario.delete`、`transfer.dump` / `transfer.load` / `transfer.cancel` / `transfer.retry`、`tenant.create` / `tenant.workload`、`baseline.save` / `baseline.import` / `baseline.delete` / `baseline.diff` / `baseline.fix`、`onboard.scan` / `onboard.apply`、`secret.reveal`、`key.rotate`、`config.change`。
 - 每条日志不可篡改追加写入 SQLite，记录操作时间、调用方 Linux UID/Username、映射角色、目标 `账号@租户#集群`、脱敏后的动作参数、可选用途/单号、执行状态与耗时摘要，支持按时间/用户/租户/事件类型过滤查询并导出 CSV/JSON 审计报表。
 
 ---
@@ -845,6 +860,33 @@ CREATE TABLE IF NOT EXISTS auth_circuit_breakers (
     updated_at      TEXT NOT NULL DEFAULT '',
     PRIMARY KEY (cluster_name, tenant_name, username)
 );
+
+-- 20. 运维快查内置场景策略覆写表（持久化启停状态与开放角色，重启不复活）
+CREATE TABLE IF NOT EXISTS inspect_builtin_overrides (
+    scenario_key       TEXT PRIMARY KEY,
+    enabled            INTEGER NOT NULL DEFAULT 1,
+    allowed_roles_json TEXT NOT NULL DEFAULT '[]',
+    updated_at         DATETIME NOT NULL DEFAULT CURRENT_TIMESTAMP
+);
+
+-- 21. 运维快查自定义只读场景表（支持按版本/模式配置多条 SQL 变体与强类型入参）
+CREATE TABLE IF NOT EXISTS inspect_custom_scenarios (
+    scenario_key       TEXT PRIMARY KEY,
+    name               TEXT NOT NULL,
+    scope              TEXT NOT NULL CHECK (scope IN ('cluster', 'tenant')),
+    category           TEXT NOT NULL DEFAULT '自定义',
+    description        TEXT NOT NULL DEFAULT '',
+    channel            TEXT NOT NULL CHECK (channel IN ('sys', 'tenant_admin', 'tenant_ro')),
+    consistency        TEXT NOT NULL DEFAULT 'auto' CHECK (consistency IN ('strong', 'weak', 'auto')),
+    timeout_seconds    INTEGER NOT NULL DEFAULT 30,
+    max_rows           INTEGER NOT NULL DEFAULT 500,
+    allowed_roles_json TEXT NOT NULL DEFAULT '["admin"]',
+    enabled            INTEGER NOT NULL DEFAULT 1,
+    params_json        TEXT NOT NULL DEFAULT '[]',
+    variants_json      TEXT NOT NULL DEFAULT '[]',
+    created_at         DATETIME NOT NULL DEFAULT CURRENT_TIMESTAMP,
+    updated_at         DATETIME NOT NULL DEFAULT CURRENT_TIMESTAMP
+);
 ```
 
 ### 5.2 `obx` ↔ `obxd` Unix Domain Socket 通信协议
@@ -885,6 +927,7 @@ CREATE TABLE IF NOT EXISTS auth_circuit_breakers (
 | :--- | :--- | :--- |
 | `obx [--ui auto\|tui\|shell]` | 启动角色专属交互式主工作台（支持 Inline TUI 与纯 Shell 模式切换） | 全角色 |
 | `obx conn [tenant#cluster] [-u role_or_user]` | 免密连接租户（同名租户自动弹窗确认，支持模糊搜索） | 全角色 |
+| `obx inspect [list \| run \| sql \| policy \| delete]` | 运维快查：无参进入角色裁剪交互工作台；支持集群/租户只读场景快查、刷新导出、底层 SQL 查看（admin）及自定义场景与授权管理 | `list`/`run` 全角色（按场景授权裁剪）；`sql`/`policy`/`delete` 仅 `admin` |
 | `obx exec <tenant#cluster> [-u user] (-e sql \| -f file) [-o out.xlsx\|csv\|sql\|md\|json]` | 免密执行单条 SQL/脚本文件，支持 `-o` 一键另存为所见即所得表格文件 | 全角色（受账号读写范围约束） |
 | `obx dump [tenant#cluster] [flags]` | 数据/结构导出（支持轻量所见即所得快导与专业 `obdumper` 双引擎、Preflight 预检、静默紧凑进度区） | 全角色（受配额与弱读约束） |
 | `obx load [tenant#cluster] [flags]` | 安全数据/结构导入（支持 `obx dump` 目录 / 第三方 CSV / SQL、`--remap-table`、手打目标强确认与防跨租户误导） | 生产默认 `admin`；测试 `admin`/`operator` |

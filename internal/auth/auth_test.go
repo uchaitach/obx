@@ -49,9 +49,9 @@ func TestRoleResolutionAndRBAC(t *testing.T) {
 }
 
 func TestVisibleMenusForEnv(t *testing.T) {
-	basic := []string{"connect", "dump", "tasks"}
-	withLoad := []string{"connect", "dump", "load", "tasks"}
-	admin := []string{"connect", "dump", "load", "tasks", "provision", "assets", "baseline", "secret_reveal", "admin_center"}
+	basic := []string{"connect", "inspect", "dump", "tasks"}
+	withLoad := []string{"connect", "inspect", "dump", "load", "tasks"}
+	admin := []string{"connect", "inspect", "dump", "load", "tasks", "provision", "assets", "baseline", "secret_reveal", "admin_center"}
 
 	tests := []struct {
 		name              string

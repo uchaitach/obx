@@ -38,6 +38,8 @@ const (
 	ActionKeyRotate       Action = "key.rotate"
 	ActionAuditRead       Action = "audit.read"
 	ActionConfigManage    Action = "config.manage"
+	ActionInspectRun      Action = "inspect.run"
+	ActionInspectManage   Action = "inspect.manage"
 )
 
 type PeerIdentity struct {
@@ -125,14 +127,14 @@ func CanAccess(role Role, action Action) bool {
 		return true
 	case RoleOperator:
 		switch action {
-		case ActionSessionProfile, ActionTenantList, ActionConnect, ActionExecRead, ActionExecWrite, ActionDump, ActionLoad, ActionTaskList:
+		case ActionSessionProfile, ActionTenantList, ActionConnect, ActionExecRead, ActionExecWrite, ActionDump, ActionLoad, ActionTaskList, ActionInspectRun:
 			return true
 		default:
 			return false
 		}
 	case RoleViewer:
 		switch action {
-		case ActionSessionProfile, ActionTenantList, ActionConnect, ActionExecRead, ActionDump, ActionTaskList:
+		case ActionSessionProfile, ActionTenantList, ActionConnect, ActionExecRead, ActionDump, ActionTaskList, ActionInspectRun:
 			return true
 		default:
 			return false
@@ -186,12 +188,14 @@ func VisibleMenusForEnv(role Role, env string, allowOperatorLoadInProd bool) []M
 	case RoleViewer:
 		return []MenuItem{
 			{ID: "connect", Label: "免密连库", Description: "连接只读账号（默认弱读）"},
+			{ID: "inspect", Label: "运维快查", Description: "常用运维只读场景快查与结果导出"},
 			{ID: "dump", Label: "数据导出", Description: "轻量快导 (Excel/表格) 或专业安全导出（受配额与弱读约束）"},
 			{ID: "tasks", Label: "我的导数任务", Description: "查看本人导数任务进度、日志与取消"},
 		}
 	case RoleOperator:
 		menus := []MenuItem{
 			{ID: "connect", Label: "免密连库", Description: "连接业务或只读账号"},
+			{ID: "inspect", Label: "运维快查", Description: "常用运维只读场景快查与结果导出"},
 			{ID: "dump", Label: "数据导出", Description: "轻量快导 (Excel/表格) 或专业安全导出"},
 		}
 		if CanLoadInEnv(role, env, allowOperatorLoadInProd) {
@@ -202,6 +206,7 @@ func VisibleMenusForEnv(role Role, env string, allowOperatorLoadInProd bool) []M
 	case RoleAdmin:
 		return []MenuItem{
 			{ID: "connect", Label: "免密连库", Description: "全账号免密连接（含管理员与运维账号）"},
+			{ID: "inspect", Label: "运维快查", Description: "集群与租户只读运维场景快查、自定义场景与授权管理"},
 			{ID: "dump", Label: "数据导出", Description: "轻量快导 (Excel/表格) 与多版本专业导出"},
 			{ID: "load", Label: "数据导入", Description: "安全导入（防导错租户手打确认与来源指纹核对）"},
 			{ID: "tasks", Label: "导数任务中心", Description: "查看与管控全部用户的导数任务、日志与取消"},

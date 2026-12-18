@@ -5,6 +5,7 @@ import (
 	"database/sql"
 	"strings"
 	"sync"
+	"time"
 )
 
 // Cell represents a single tabular result value with SQL NULL distinction.
@@ -42,6 +43,7 @@ type ConnConfig struct {
 	Op             string
 	OSUser         string
 	BypassCooldown bool
+	ReadTimeout    time.Duration
 }
 
 // Session abstracts SQL execution across MySQL (pure Go driver) and Oracle (obclient) tenants.
@@ -146,26 +148,42 @@ func WrapSQLDB(db *sql.DB) Session {
 
 type mysqlSession struct {
 	db      *sql.DB
+	conn    *sql.Conn
 	ownsDB  bool
 	meta    SessionMeta
 	release func()
 }
 
 func openMySQLSession(ctx context.Context, cfg ConnConfig, meta SessionMeta, release func()) (Session, error) {
-	db, err := OpenDB(ctx, cfg.Host, cfg.Port, cfg.Username, cfg.TenantName, cfg.ClusterName, cfg.Password, cfg.Database)
+	db, err := OpenDBWithTimeout(ctx, cfg.Host, cfg.Port, cfg.Username, cfg.TenantName, cfg.ClusterName, cfg.Password, cfg.Database, cfg.ReadTimeout)
 	if err != nil {
 		return nil, err
 	}
-	return &mysqlSession{db: db, ownsDB: true, meta: meta, release: release}, nil
+	conn, err := db.Conn(ctx)
+	if err != nil {
+		_ = db.Close()
+		return nil, err
+	}
+	return &mysqlSession{db: db, conn: conn, ownsDB: true, meta: meta, release: release}, nil
 }
 
 func (s *mysqlSession) Ping(ctx context.Context) error {
+	if s.conn != nil {
+		return s.conn.PingContext(ctx)
+	}
 	return s.db.PingContext(ctx)
+}
+
+func (s *mysqlSession) queryRows(ctx context.Context, query string) (*sql.Rows, error) {
+	if s.conn != nil {
+		return s.conn.QueryContext(ctx, query)
+	}
+	return s.db.QueryContext(ctx, query)
 }
 
 func (s *mysqlSession) Query(ctx context.Context, sqlStr string) (*QueryResult, error) {
 	tagged := TagReadOnlySQL(sqlStr, s.meta.Op, s.meta.OSUser)
-	rows, err := s.db.QueryContext(ctx, tagged)
+	rows, err := s.queryRows(ctx, tagged)
 	if err != nil {
 		return nil, err
 	}
@@ -203,7 +221,7 @@ func (s *mysqlSession) Query(ctx context.Context, sqlStr string) (*QueryResult, 
 
 func (s *mysqlSession) QueryStream(ctx context.Context, sqlStr string, fn func(columns []string, row []Cell) error) error {
 	tagged := TagReadOnlySQL(sqlStr, s.meta.Op, s.meta.OSUser)
-	rows, err := s.db.QueryContext(ctx, tagged)
+	rows, err := s.queryRows(ctx, tagged)
 	if err != nil {
 		return err
 	}
@@ -241,7 +259,15 @@ func (s *mysqlSession) QueryStream(ctx context.Context, sqlStr string, fn func(c
 }
 
 func (s *mysqlSession) Exec(ctx context.Context, sqlStr string) (int64, error) {
-	res, err := s.db.ExecContext(ctx, sqlStr)
+	var (
+		res sql.Result
+		err error
+	)
+	if s.conn != nil {
+		res, err = s.conn.ExecContext(ctx, sqlStr)
+	} else {
+		res, err = s.db.ExecContext(ctx, sqlStr)
+	}
 	if err != nil {
 		return 0, err
 	}
@@ -254,8 +280,13 @@ func (s *mysqlSession) Exec(ctx context.Context, sqlStr string) (int64, error) {
 
 func (s *mysqlSession) Close() error {
 	var err error
+	if s.conn != nil {
+		err = s.conn.Close()
+	}
 	if s.ownsDB && s.db != nil {
-		err = s.db.Close()
+		if cerr := s.db.Close(); err == nil {
+			err = cerr
+		}
 	}
 	if s.release != nil {
 		s.release()

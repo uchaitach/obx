@@ -148,6 +148,10 @@ func NewServer(cfg *config.Config, st *store.Store, v *vault.Vault) *Server {
 	mux.HandleFunc("/v1/governance/role-rules", s.handleGovernanceRoleRules)
 	mux.HandleFunc("/v1/governance/role-rules/", s.handleGovernanceRoleRuleAction)
 	mux.HandleFunc("/v1/governance/reconcile", s.handleGovernanceReconcile)
+	mux.HandleFunc("/v1/inspect/scenarios", s.handleInspectScenarios)
+	mux.HandleFunc("/v1/inspect/scenarios/", s.handleInspectScenarioAction)
+	mux.HandleFunc("/v1/inspect/targets", s.handleInspectTargets)
+	mux.HandleFunc("/v1/inspect/run", s.handleInspectRun)
 
 	s.httpSrv = &http.Server{
 		Handler: mux,

@@ -121,7 +121,7 @@ obx upgrade --from /path/to/unpacked-dir
 | **`obx`** | 普通 OS 用户（`0755`） | Cobra CLI 入口、Bubble Tea Inline TUI、`fzf` + Frecency 模糊选租户、全屏 30s 阅后即焚弹窗与 PTY 终端桥接 |
 | **`obxd`** | `root` systemd 常驻（`0700`） | `SO_PEERCRED` 鉴权、Vault 分级门禁、并发闸门与冷却熔断（`obx guard`）、OCP 同步、基线引擎、导数调度与 `audit_logs` 落盘 |
 | **`_obxrunner`** | `nologin` 低权隔离账号 | 承接交互式 `obclient`、Oracle 批处理管道与 `obdumper`/`obloader` 子进程，配合 `0700` 家目录自适应暂存移交 |
-| **`obx.db` + `master.key`** | `root` 独占（`0750` / `0400`） | 本地 SQLite WAL 单源台账（18 张表）与分离存放的主密钥，运行时策略通过 `meta_kv` 热更新 |
+| **`obx.db` + `master.key`** | `root` 独占（`0750` / `0400`） | 本地 SQLite WAL 单源台账（21 张表）与分离存放的主密钥，运行时策略通过 `meta_kv` 热更新 |
 
 ## 常用命令
 
@@ -133,6 +133,7 @@ obx upgrade --from /path/to/unpacked-dir
 | :--- | :--- | :--- |
 | `obx [--ui auto\|tui\|shell]` | 启动角色专属交互式工作台（支持 Inline TUI 与纯 Shell 切换） | 全角色 |
 | `obx conn [tenant#cluster] [-u role_or_user]` | 免密交互连库（重名租户自动弹窗确认，支持模糊搜索） | 全角色 |
+| `obx inspect [list \| run \| sql \| policy \| delete]` | 运维快查：集群/租户只读场景快查、结果导出与自定义场景管理（OB 3.x/4.x 双模式） | 全角色（按场景授权裁剪；管理仅 `admin`） |
 | `obx exec <tenant#cluster> (-e sql \| -f file) [-o out]` | 免密执行单条 SQL 或脚本，支持导出 `.xlsx`/`.csv`/`.sql`/`.md`/`.json` | 全角色（受账号读写范围约束） |
 | `obx dump [tenant#cluster] [flags]` | 数据/结构导出（轻量所见即所得快导与专业 `obdumper` 双引擎） | 全角色（受配额与弱读约束） |
 | `obx load [tenant#cluster] [flags]` | 安全数据/结构导入（支持 `--remap-table` 与手打目标强确认） | `prod` 默认 `admin`；`test` `admin`/`operator` |

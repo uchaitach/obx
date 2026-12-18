@@ -238,6 +238,31 @@ CREATE TABLE IF NOT EXISTS auth_circuit_breakers (
     updated_at      TEXT NOT NULL DEFAULT '',
     PRIMARY KEY (cluster_name, tenant_name, username)
 );
+
+CREATE TABLE IF NOT EXISTS inspect_builtin_overrides (
+    scenario_key       TEXT PRIMARY KEY,
+    enabled            INTEGER NOT NULL DEFAULT 1,
+    allowed_roles_json TEXT NOT NULL DEFAULT '[]',
+    updated_at         DATETIME NOT NULL DEFAULT CURRENT_TIMESTAMP
+);
+
+CREATE TABLE IF NOT EXISTS inspect_custom_scenarios (
+    scenario_key       TEXT PRIMARY KEY,
+    name               TEXT NOT NULL,
+    scope              TEXT NOT NULL CHECK (scope IN ('cluster', 'tenant')),
+    category           TEXT NOT NULL DEFAULT '自定义',
+    description        TEXT NOT NULL DEFAULT '',
+    channel            TEXT NOT NULL CHECK (channel IN ('sys', 'tenant_admin', 'tenant_ro')),
+    consistency        TEXT NOT NULL DEFAULT 'auto' CHECK (consistency IN ('strong', 'weak', 'auto')),
+    timeout_seconds    INTEGER NOT NULL DEFAULT 30,
+    max_rows           INTEGER NOT NULL DEFAULT 500,
+    allowed_roles_json TEXT NOT NULL DEFAULT '["admin"]',
+    enabled            INTEGER NOT NULL DEFAULT 1,
+    params_json        TEXT NOT NULL DEFAULT '[]',
+    variants_json      TEXT NOT NULL DEFAULT '[]',
+    created_at         DATETIME NOT NULL DEFAULT CURRENT_TIMESTAMP,
+    updated_at         DATETIME NOT NULL DEFAULT CURRENT_TIMESTAMP
+);
 `
 
 const tenantsTableColumns = `(

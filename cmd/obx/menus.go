@@ -339,6 +339,7 @@ func runClusterDetailMenuWithOps(
 
 		opts := []tui.Option{
 			{ID: "conn_sys", Label: "免密连接 sys 租户", Detail: "管理员专属直连 sys 租户"},
+			{ID: "inspect", Label: "集群运维快查", Detail: "运行集群级只读场景（如租户 Leader 副本分布）与导出"},
 			{ID: "set_sys", Label: "配置/更新 sys 租户凭证", Detail: "登记 root@sys 或自定义只读账号（如 view@sys）"},
 			{ID: "probe_sys", Label: "探活/探测该集群 sys 密码", Detail: "用内存候选密码池校验并纳管"},
 			{ID: "set_ep", Label: "修改 OBProxy 接入地址", Detail: "覆盖 VIP / 域名与端口"},
@@ -383,6 +384,10 @@ func runClusterDetailMenuWithOps(
 			}
 			if err := doConnectInteractive(ctx, cli, prof, clusterName+"/sys", ""); err != nil && !errors.Is(err, tui.ErrCancelled) {
 				notifyErrPrefix("连接结束", err)
+			}
+		case "inspect":
+			if err := runInspectForClusterMenu(ctx, cli, prof, clusterName); err != nil && !errors.Is(err, tui.ErrCancelled) {
+				notifyErr(err)
 			}
 		case "set_sys":
 			saved, err := interactiveSetClusterSys(ctx, cli, clusterName, current.SysUser)
@@ -1025,6 +1030,12 @@ func runTenantDetailMenuWithOps(
 			{ID: "exec", Label: "执行单条 SQL", Detail: "快速查询并将完整结果输出到终端"},
 			{ID: "accounts", Label: "查看账号明细", Detail: "查看已纳管账号角色与凭证状态"},
 		}
+		if !t.IsSystem {
+			opts = append([]tui.Option{
+				opts[0],
+				{ID: "inspect", Label: "租户运维快查", Detail: "TOP 大表、建索引进度、活跃会话/长事务、锁等待与自定义快查"},
+			}, opts[1:]...)
+		}
 		if prof.Role == auth.RoleAdmin {
 			opts = append(opts, tui.Option{ID: "reveal", Label: "解密单账号密码 (30s 阅后即焚)", Detail: "管理员专属单账号解密并写审计"})
 			if !t.IsSystem {
@@ -1069,6 +1080,10 @@ func runTenantDetailMenuWithOps(
 		case "connect":
 			if err := doConnectInteractive(ctx, cli, prof, targetKey, ""); err != nil && !errors.Is(err, tui.ErrCancelled) {
 				notifyErrPrefix("连接结束", err)
+			}
+		case "inspect":
+			if err := runInspectForTenantMenu(ctx, cli, prof, t); err != nil && !errors.Is(err, tui.ErrCancelled) {
+				notifyErr(err)
 			}
 		case "exec":
 			dbName, cancelled, derr := askInput("默认数据库", "可选，直接回车跳过", "可回车留空", "", nil)

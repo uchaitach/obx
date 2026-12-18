@@ -284,8 +284,8 @@ func TestPickerTwoStageEscAndDashboardCursorMemory(t *testing.T) {
 	// Dashboard cursor memory + notice + g/G navigation.
 	prof := protocol.SessionProfile{Env: "prod", OSUser: "dba", Role: auth.RoleAdmin, Menus: auth.VisibleMenus(auth.RoleAdmin)}
 	dm := NewDashboardModelWithState(prof, "assets", &Notice{Level: NoticeWarn, Text: "示例提醒"})
-	if dm.cursor != 5 {
-		t.Fatalf("expected cursor on 'assets' (index 5), got %d", dm.cursor)
+	if dm.cursor != 6 {
+		t.Fatalf("expected cursor on 'assets' (index 6), got %d", dm.cursor)
 	}
 	if !strings.Contains(dm.View(), "! 示例提醒") {
 		t.Fatalf("expected notice rendered in dashboard view")
@@ -503,5 +503,37 @@ func TestRefreshHintsAndFlushNoticeAndBreadcrumbDepth(t *testing.T) {
 	}
 	if FlushNotice(&buf) {
 		t.Fatalf("expected second FlushNotice to return false after notice consumed")
+	}
+}
+
+func TestDetailViewerCustomActions(t *testing.T) {
+	t.Cleanup(func() { SetUIMode(ModeAuto) })
+	actions := []DetailAction{
+		{Key: "r", ID: "refresh", Label: "刷新重跑"},
+		{Key: "e", ID: "export", Label: "导出文件"},
+		{Key: "s", ID: "sql", Label: "查看底层SQL"},
+	}
+
+	// Bubble Tea action key triggers corresponding action ID cleanly
+	SetUIMode(ModeTUI)
+	m := newDetailModelWithActions("运维快查", "OB v4.3.5", "line1\nline2", actions)
+	if v := m.View(); !strings.Contains(v, "r 刷新重跑") || !strings.Contains(v, "e 导出文件") || !strings.Contains(v, "s 查看底层SQL") {
+		t.Fatalf("expected footer action hints in detail view, got:\n%s", v)
+	}
+	next, _ := m.Update(tea.KeyMsg{Type: tea.KeyRunes, Runes: []rune{'r'}})
+	res := next.(detailModel)
+	if res.triggeredID != "refresh" || !res.quitting {
+		t.Fatalf("expected 'r' to trigger refresh action, got id=%q quitting=%v", res.triggeredID, res.quitting)
+	}
+
+	// Shell mode short-body action prompt triggers matching action
+	SetUIMode(ModeShell)
+	var shellOut bytes.Buffer
+	gotID, err := showDetailShellWithActions(strings.NewReader("e\n"), &shellOut, "运维快查", "", "short line", 10, actions)
+	if err != nil {
+		t.Fatalf("shell action error: %v", err)
+	}
+	if gotID != "export" {
+		t.Fatalf("expected shell 'e' to return export, got %q", gotID)
 	}
 }

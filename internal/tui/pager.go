@@ -13,6 +13,13 @@ import (
 	"golang.org/x/term"
 )
 
+// DetailAction defines an extra single-key action available in ShowDetailWithActions.
+type DetailAction struct {
+	Key   string // single lowercase key e.g. "r", "e", "s"
+	ID    string // returned action ID when triggered
+	Label string // footer hint text e.g. "刷新重跑"
+}
+
 type detailModel struct {
 	title       string
 	subtitle    string
@@ -28,11 +35,17 @@ type detailModel struct {
 	query       string
 	matches     []int // line indices in active display lines
 	matchPos    int
+	actions     []DetailAction
+	triggeredID string
 	printOnExit bool
 	quitting    bool
 }
 
 func newDetailModel(title, subtitle, body string) detailModel {
+	return newDetailModelWithActions(title, subtitle, body, nil)
+}
+
+func newDetailModelWithActions(title, subtitle, body string, actions []DetailAction) detailModel {
 	normalized := strings.ReplaceAll(body, "\r\n", "\n")
 	rawLines := strings.Split(strings.TrimRight(normalized, "\n"), "\n")
 	if len(rawLines) == 1 && rawLines[0] == "" {
@@ -49,6 +62,7 @@ func newDetailModel(title, subtitle, body string) detailModel {
 		width:       TerminalWidth(),
 		height:      TerminalHeight(),
 		searchInput: ti,
+		actions:     actions,
 	}
 }
 
@@ -324,6 +338,14 @@ func (m detailModel) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 				m.clampScroll()
 			}
 			return m, nil
+		default:
+			for _, act := range m.actions {
+				if act.Key != "" && k == act.Key {
+					m.triggeredID = act.ID
+					m.quitting = true
+					return m, tea.Quit
+				}
+			}
 		}
 	}
 	return m, nil
@@ -396,7 +418,14 @@ func (m detailModel) View() string {
 	}
 	status := fmt.Sprintf("第 %d-%d / 共 %d 行 · 模式:%s", m.yOffset+1, end, len(lines), modeLabel)
 	sb.WriteString(th.dim.Render(status) + "\n")
-	sb.WriteString(th.dim.Render("↑/↓ 滚动 | ←/→ 横移 | w 换行 | / 搜索 | p 打印到终端复制 | q/Esc 关闭") + "\n")
+	footerParts := []string{"↑/↓ 滚动", "←/→ 横移", "w 换行", "/ 搜索"}
+	for _, act := range m.actions {
+		if act.Key != "" && act.Label != "" {
+			footerParts = append(footerParts, act.Key+" "+act.Label)
+		}
+	}
+	footerParts = append(footerParts, "p 打印到终端复制", "q/Esc 返回")
+	sb.WriteString(th.dim.Render(strings.Join(footerParts, " | ")) + "\n")
 	return sb.String()
 }
 
@@ -407,24 +436,35 @@ func ShowDetail(title, subtitle, body string) error {
 	return showDetailWithIO(os.Stdin, os.Stderr, term.IsTerminal(int(os.Stdin.Fd())), title, subtitle, body)
 }
 
+// ShowDetailWithActions opens an inline scrollable viewer with optional single-key actions (e.g. r/e/s).
+// It returns the triggered action ID, or "" if closed normally (including after pressing 'p' to print).
+func ShowDetailWithActions(title, subtitle, body string, actions []DetailAction) (string, error) {
+	return showDetailWithActionsIO(os.Stdin, os.Stderr, term.IsTerminal(int(os.Stdin.Fd())), title, subtitle, body, actions)
+}
+
 func showDetailWithIO(in io.Reader, out io.Writer, isTTY bool, title, subtitle, body string) error {
+	_, err := showDetailWithActionsIO(in, out, isTTY, title, subtitle, body, nil)
+	return err
+}
+
+func showDetailWithActionsIO(in io.Reader, out io.Writer, isTTY bool, title, subtitle, body string, actions []DetailAction) (string, error) {
 	if !isTTY {
 		printFullDetail(out, title, subtitle, body)
-		return nil
+		return "", nil
 	}
 	if IsShellMode() {
-		return showDetailShell(in, out, title, subtitle, body, ComputePageSize(TerminalHeight(), 8, 6, 24))
+		return showDetailShellWithActions(in, out, title, subtitle, body, ComputePageSize(TerminalHeight(), 8, 6, 24), actions)
 	}
-	m := newDetailModel(title, subtitle, body)
+	m := newDetailModelWithActions(title, subtitle, body, actions)
 	fm, err := tea.NewProgram(m).Run()
 	if err != nil {
-		return err
+		return "", err
 	}
 	res := fm.(detailModel)
 	if res.printOnExit {
 		printFullDetail(out, title, subtitle, body)
 	}
-	return nil
+	return res.triggeredID, nil
 }
 
 func printFullDetail(out io.Writer, title, subtitle, body string) {
@@ -438,10 +478,46 @@ func printFullDetail(out io.Writer, title, subtitle, body string) {
 }
 
 func showDetailShell(in io.Reader, out io.Writer, title, subtitle, body string, pageSize int) error {
+	_, err := showDetailShellWithActions(in, out, title, subtitle, body, pageSize, nil)
+	return err
+}
+
+func showDetailShellWithActions(in io.Reader, out io.Writer, title, subtitle, body string, pageSize int, actions []DetailAction) (string, error) {
 	lines := strings.Split(strings.TrimRight(strings.ReplaceAll(body, "\r\n", "\n"), "\n"), "\n")
+	actionPrompt := func() string {
+		var parts []string
+		for _, act := range actions {
+			if act.Key != "" && act.Label != "" {
+				parts = append(parts, act.Key+" "+act.Label)
+			}
+		}
+		return strings.Join(parts, " | ")
+	}
+	matchAction := func(ans string) (string, bool) {
+		for _, act := range actions {
+			if act.Key != "" && strings.EqualFold(ans, act.Key) {
+				return act.ID, true
+			}
+		}
+		return "", false
+	}
+
 	if pageSize <= 0 || len(lines) <= pageSize {
 		printFullDetail(out, title, subtitle, body)
-		return nil
+		if len(actions) == 0 {
+			return "", nil
+		}
+		reader := bufio.NewReader(in)
+		fmt.Fprintf(out, "\n%s | q 返回: ", actionPrompt())
+		line, err := reader.ReadString('\n')
+		if err != nil && len(line) == 0 {
+			return "", nil
+		}
+		ans := strings.TrimSpace(line)
+		if id, ok := matchAction(ans); ok {
+			return id, nil
+		}
+		return "", nil
 	}
 	reader := bufio.NewReader(in)
 	offset := 0
@@ -457,18 +533,26 @@ func showDetailShell(in io.Reader, out io.Writer, title, subtitle, body string, 
 		for i := offset; i < end; i++ {
 			fmt.Fprintln(out, lines[i])
 		}
-		fmt.Fprint(out, "Enter/n 下一页 | p 上一页 | a 全部输出 | /词 搜索 | q 关闭: ")
+		extra := actionPrompt()
+		if extra != "" {
+			fmt.Fprintf(out, "Enter/n 下一页 | p 上一页 | a 全部输出 | /词 搜索 | %s | q 关闭: ", extra)
+		} else {
+			fmt.Fprint(out, "Enter/n 下一页 | p 上一页 | a 全部输出 | /词 搜索 | q 关闭: ")
+		}
 		line, err := reader.ReadString('\n')
 		if err != nil && len(line) == 0 {
-			return nil
+			return "", nil
 		}
 		ans := strings.TrimSpace(line)
+		if id, ok := matchAction(ans); ok {
+			return id, nil
+		}
 		switch {
 		case strings.EqualFold(ans, "q") || ans == "0":
-			return nil
+			return "", nil
 		case strings.EqualFold(ans, "a"):
 			printFullDetail(out, title, subtitle, body)
-			return nil
+			return "", nil
 		case strings.EqualFold(ans, "p"):
 			offset -= pageSize
 			if offset < 0 {
@@ -493,7 +577,7 @@ func showDetailShell(in io.Reader, out io.Writer, title, subtitle, body string, 
 			}
 		default:
 			if end >= len(lines) {
-				return nil
+				return "", nil
 			}
 			offset = end
 		}
