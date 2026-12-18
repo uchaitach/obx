@@ -22,9 +22,10 @@ const (
 )
 
 var (
-	scenarioKeyRe = regexp.MustCompile(`^[a-z][a-z0-9_-]{1,63}$`)
-	paramNameRe   = regexp.MustCompile(`^[a-z][a-z0-9_]{0,31}$`)
-	placeholderRe = regexp.MustCompile(`\{\{\s*([a-zA-Z0-9_]+)\s*\}\}`)
+	scenarioKeyRe      = regexp.MustCompile(`^[a-z][a-z0-9_-]{1,63}$`)
+	paramNameRe        = regexp.MustCompile(`^[a-z][a-z0-9_]{0,31}$`)
+	placeholderRe      = regexp.MustCompile(`\{\{\s*([a-zA-Z0-9_]+)\s*\}\}`)
+	forbiddenHintToken = regexp.MustCompile(`(?i)\b(PARALLEL|USE_PX|PQ_DISTRIBUTE|ENABLE_PARALLEL_DML)\b`)
 
 	// System context placeholders available to custom SQL variants.
 	systemPlaceholders = map[string]string{
@@ -196,10 +197,13 @@ func scanSQLTokens(s string) ([]sqlToken, string, error) {
 			if strings.HasPrefix(body, "!") {
 				return nil, "", fmt.Errorf("只读校验禁止使用 MySQL 条件执行注释 /*! ... */")
 			}
-			// Preserve only safe optimizer hints /*+ ... */ (must not contain nested /*, ;, quotes, \, or newlines)
+			// Preserve only safe optimizer hints /*+ ... */ (must not contain nested /*, ;, quotes, \, newlines, or parallel hints)
 			if strings.HasPrefix(body, "+") {
 				if strings.Contains(body, "/*") || strings.ContainsAny(body, ";'\"\\\r\n\x00") {
 					return nil, "", fmt.Errorf("优化器 Hint /*+ ... */ 包含非法字符")
+				}
+				if m := forbiddenHintToken.FindString(body[1:]); m != "" {
+					return nil, "", fmt.Errorf("只读巡检禁止使用并行执行 Hint %q（防止高并发查询冲击生产环境）", strings.ToUpper(m))
 				}
 				cleanedBuf.WriteString(s[i : i+2+end+2])
 				lastWasSpace = false

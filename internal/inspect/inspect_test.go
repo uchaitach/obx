@@ -17,6 +17,8 @@ func TestValidateReadOnlySQL(t *testing.T) {
 	validCases := []string{
 		"SELECT 1",
 		"SELECT /*+ READ_CONSISTENCY(WEAK) */ * FROM oceanbase.DBA_OB_TENANTS;",
+		"SELECT /*+ NO_PARALLEL */ * FROM oceanbase.DBA_OB_TENANTS;",
+		"SELECT '/*+ PARALLEL(8) */' AS literal_hint FROM DUAL",
 		"-- leading comment\nWITH t AS (SELECT 1 AS a) SELECT REPLACE(CAST(a AS CHAR), '1', '2') FROM t",
 		"SHOW GLOBAL VARIABLES LIKE 'ob_%'",
 		"DESC oceanbase.DBA_OB_TENANTS",
@@ -73,6 +75,12 @@ func TestValidateReadOnlySQL(t *testing.T) {
 		"SELECT 1\x00 FROM DUAL",
 		"SELECT * FROM t FOR\vSHARE",
 		"SELECT * FROM t FOR\vUPDATE",
+		// Production anti-impact: block parallel execution hints
+		"SELECT /*+ PARALLEL(8) */ * FROM oceanbase.DBA_OB_TENANTS",
+		"SELECT /*+ parallel(t 16) */ * FROM t",
+		"SELECT /*+ USE_PX */ * FROM t",
+		"SELECT /*+ PQ_DISTRIBUTE(t HASH HASH) */ * FROM t",
+		"SELECT /*+ ENABLE_PARALLEL_DML */ * FROM t",
 	}
 	for _, sql := range invalidCases {
 		if _, err := ValidateReadOnlySQL(sql); err == nil {
@@ -279,6 +287,14 @@ func TestBuiltinClusterTopologyOB4AndOB3(t *testing.T) {
 						{"1004", "zone2", "10.0.2.1", "2882", "FOLLOWER", "4"},
 					},
 				}, nil
+			case strings.Contains(sqlStr, "GV$OB_PROCESSLIST"):
+				return &QueryOutcome{
+					ExecutedChannel: "sys_ro", ReadConsistency: "STRONG",
+					Rows: [][]string{
+						{"10.0.1.1", "2882", "45", "5"},
+						{"10.0.1.2", "2882", "30", "2"},
+					},
+				}, nil
 			default:
 				t.Fatalf("unexpected OB4 cluster_topology SQL: %s", sqlStr)
 				return nil, nil
@@ -319,8 +335,15 @@ func TestBuiltinClusterTopologyOB4AndOB3(t *testing.T) {
 	if resp4.Tables[0].Rows[1][7] != "-" {
 		t.Fatalf("expected inactive zone2 max buildable '-', got %q", resp4.Tables[0].Rows[1][7])
 	}
+	// Node table column 10: 连接(总/活)
+	if resp4.Tables[1].Rows[0][10] != "45/5" {
+		t.Fatalf("expected node1 connections '45/5', got %q", resp4.Tables[1].Rows[0][10])
+	}
+	if len(resp4.HealthChecks) != 4 {
+		t.Fatalf("expected 4 structured health checks from cluster_topology, got %+v", resp4.HealthChecks)
+	}
 
-	// Dual auxiliary failure (!hasUnits && !hasReplicas) + capacity fallback must show "-" everywhere instead of "0"
+	// Dual auxiliary failure (!hasUnits && !hasReplicas) + capacity fallback + processlist failure must show "-" everywhere instead of "0"
 	rFail := &fakeInspectRunner{
 		hasSys: true,
 		handler: func(opts QueryOptions, sqlStr string) (*QueryOutcome, error) {
@@ -333,7 +356,7 @@ func TestBuiltinClusterTopologyOB4AndOB3(t *testing.T) {
 				return &QueryOutcome{ExecutedChannel: "sys_ro", ReadConsistency: "STRONG", Rows: [][]string{{"zone1", "10.0.0.1", "2882", "ACTIVE", "YES", "4.3.5.3"}}}, nil
 			case strings.Contains(sqlStr, "DBA_OB_TENANTS"):
 				return &QueryOutcome{ExecutedChannel: "sys_ro", ReadConsistency: "STRONG", Rows: [][]string{{"1004", "t1", "MYSQL", "zone1", "FULL{1}@zone1", "NORMAL"}}}, nil
-			case strings.Contains(sqlStr, "GV$OB_UNITS"), strings.Contains(sqlStr, "CDB_OB_LS_LOCATIONS"):
+			case strings.Contains(sqlStr, "GV$OB_UNITS"), strings.Contains(sqlStr, "CDB_OB_LS_LOCATIONS"), strings.Contains(sqlStr, "GV$OB_PROCESSLIST"):
 				return nil, errors.New("timeout")
 			default:
 				return &QueryOutcome{}, nil
@@ -347,9 +370,9 @@ func TestBuiltinClusterTopologyOB4AndOB3(t *testing.T) {
 	if !strings.Contains(respFail.Sections[0].Body, "CPU  -") || !strings.Contains(respFail.Sections[0].Body, "承载: - 租户 · - Unit · L:- F:-") {
 		t.Fatalf("expected '-' markers on degraded card:\n%s", respFail.Sections[0].Body)
 	}
-	// Node table columns 10..14: 承载租户, Unit, Leader LS, Follower LS, 主副本占比
+	// Node table columns 4..15: CPU, MEM, disk, conn, tenant, Unit, L, F, ratio
 	nodeRow := respFail.Tables[1].Rows[0]
-	for _, idx := range []int{4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14} {
+	for _, idx := range []int{4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15} {
 		if nodeRow[idx] != "-" {
 			t.Fatalf("expected degraded node col[%d] to be '-', got %q (row=%+v)", idx, nodeRow[idx], nodeRow)
 		}
@@ -385,6 +408,10 @@ func TestBuiltinClusterTopologyOB4AndOB3(t *testing.T) {
 				return &QueryOutcome{ExecutedChannel: "sys_admin", ReadConsistency: "STRONG", Rows: [][]string{
 					{"1002", "z1", "10.0.1.1", "2882", "1", "35"},
 					{"1002", "z1", "10.0.1.1", "2882", "2", "5"},
+				}}, nil
+			case strings.Contains(sqlStr, "__all_virtual_processlist"):
+				return &QueryOutcome{ExecutedChannel: "sys_admin", ReadConsistency: "STRONG", Rows: [][]string{
+					{"10.0.1.1", "2882", "18", "3"},
 				}}, nil
 			default:
 				t.Fatalf("unexpected OB3 cluster_topology SQL: %s", sqlStr)
@@ -715,6 +742,346 @@ func TestSummarizeLocalityAndBuildVersion(t *testing.T) {
 	v1 := normalizeBuildVersion("4.3.5.3_200000162025061317-ee7cf795b6b9ef2b(Jun 13 2025 17:57:16)")
 	if got := shortBuildVersion(v1); got != "4.3.5.3_200000162025061317-ee7cf795" {
 		t.Fatalf("shortBuildVersion(%q) = %q", v1, got)
+	}
+}
+
+func TestBuiltinClusterHealthOpsOB4AndOB3(t *testing.T) {
+	sc, ok := FindBuiltin("cluster_health_ops")
+	if !ok {
+		t.Fatal("cluster_health_ops not found")
+	}
+	if len(sc.Params) != 0 {
+		t.Fatalf("expected zero params for cluster_health_ops, got %+v", sc.Params)
+	}
+	if _, err := sc.Run(context.Background(), TargetContext{ClusterName: "c1", OBVersion: "4.3.5", OBMajor: 4}, nil, &fakeInspectRunner{hasSys: false}); err == nil {
+		t.Fatal("expected error when sys cred is missing")
+	}
+
+	// 1. OB 4.x healthy cluster (no archive/backup configured, 0 replica anomalies -> concise output without empty tables)
+	rHealthy := &fakeInspectRunner{
+		hasSys: true,
+		handler: func(opts QueryOptions, sqlStr string) (*QueryOutcome, error) {
+			switch {
+			case strings.Contains(sqlStr, "DBA_OB_TENANTS"):
+				return &QueryOutcome{ExecutedChannel: "sys_ro", ReadConsistency: "STRONG", Rows: [][]string{
+					{"1", "sys", "SYS"}, {"1001", "META$1002", "META"}, {"1002", "t_pay", "USER"},
+				}}, nil
+			case strings.Contains(sqlStr, "GV$OB_LOG_STAT"):
+				return &QueryOutcome{ExecutedChannel: "sys_ro", ReadConsistency: "STRONG", Rows: [][]string{
+					{"1002", "1001", "10.0.1.1", "2882", "LEADER", "3", "YES", "1748455203800778000"},
+					{"1002", "1001", "10.0.2.1", "2882", "FOLLOWER", "3", "YES", "1748455203800778000"},
+					{"1002", "1001", "10.0.3.1", "2882", "FOLLOWER", "3", "YES", "1748455203800778000"},
+				}}, nil
+			case strings.Contains(sqlStr, "CDB_OB_LS_REPLICA_TASKS"):
+				return &QueryOutcome{ExecutedChannel: "sys_ro", ReadConsistency: "STRONG"}, nil
+			case strings.Contains(sqlStr, "CDB_OB_MAJOR_COMPACTION"):
+				return &QueryOutcome{ExecutedChannel: "sys_ro", ReadConsistency: "STRONG", Rows: [][]string{
+					{"1", "1748", "2026-12-18 02:00:00", "1748", "2026-12-18 02:00:01", "2026-12-18 02:05:00", "IDLE", "NO", "NO", ""},
+					{"1001", "1748", "2026-12-18 02:00:00", "1748", "2026-12-18 02:00:01", "2026-12-18 02:05:00", "IDLE", "NO", "NO", ""},
+					{"1002", "1748", "2026-12-18 02:00:00", "1748", "2026-12-18 02:00:01", "2026-12-18 02:05:00", "IDLE", "NO", "NO", ""},
+				}}, nil
+			case strings.Contains(sqlStr, "CDB_OB_ARCHIVELOG"), strings.Contains(sqlStr, "CDB_OB_BACKUP_JOBS"), strings.Contains(sqlStr, "CDB_OB_BACKUP_JOB_HISTORY"):
+				return &QueryOutcome{ExecutedChannel: "sys_ro", ReadConsistency: "STRONG"}, nil
+			default:
+				t.Fatalf("unexpected SQL in healthy OB4 cluster_health_ops: %s", sqlStr)
+				return nil, nil
+			}
+		},
+	}
+	respHealthy, err := sc.Run(context.Background(), TargetContext{ClusterName: "ob4_ok", OBVersion: "4.3.5", OBMajor: 4}, nil, rHealthy)
+	if err != nil {
+		t.Fatalf("healthy cluster_health_ops failed: %v", err)
+	}
+	// Only 1 table (每日合并状态); healthy IDLE META tenant skipped -> 2 rows (sys + t_pay)
+	if len(respHealthy.Tables) != 1 || respHealthy.Tables[0].Title != "每日合并状态" || len(respHealthy.Tables[0].Rows) != 2 {
+		t.Fatalf("expected only 1 compaction table with 2 rows, got: %+v", respHealthy.Tables)
+	}
+	if len(respHealthy.HealthChecks) != 4 {
+		t.Fatalf("expected 4 health checks, got %+v", respHealthy.HealthChecks)
+	}
+	for _, hc := range respHealthy.HealthChecks {
+		if hc.Status != "ok" {
+			t.Fatalf("expected all health checks 'ok', got %+v", hc)
+		}
+	}
+
+	// 2. OB 4.x abnormal cluster: leaderless + out-of-sync + lag + ongoing task + compaction error + archive INTERRUPTED/STOP + failed backup
+	rAbn := &fakeInspectRunner{
+		hasSys: true,
+		handler: func(opts QueryOptions, sqlStr string) (*QueryOutcome, error) {
+			switch {
+			case strings.Contains(sqlStr, "DBA_OB_TENANTS"):
+				return &QueryOutcome{ExecutedChannel: "sys_ro", ReadConsistency: "STRONG", Rows: [][]string{
+					{"1", "sys", "SYS"}, {"1002", "t_pay", "USER"}, {"1004", "t_crm", "USER"},
+				}}, nil
+			case strings.Contains(sqlStr, "GV$OB_LOG_STAT"):
+				return &QueryOutcome{ExecutedChannel: "sys_ro", ReadConsistency: "STRONG", Rows: [][]string{
+					{"1002", "1001", "10.0.1.1", "2882", "FOLLOWER", "3", "NO", "1748455200000000000"},
+					{"1004", "1001", "10.0.1.1", "2882", "LEADER", "3", "YES", "1748455220000000000"},
+					{"1004", "1001", "10.0.2.1", "2882", "FOLLOWER", "3", "YES", "1748455200000000000"},
+					{"1004", "1001", "10.0.3.1", "2882", "FOLLOWER", "3", "YES", "1748455220000000000"},
+				}}, nil
+			case strings.Contains(sqlStr, "CDB_OB_LS_REPLICA_TASKS"):
+				return &QueryOutcome{ExecutedChannel: "sys_ro", ReadConsistency: "STRONG", Rows: [][]string{
+					{"1002", "1001", "MIGRATE REPLICA", "INPROGRESS", "HIGH", "10.0.2.1", "2882"},
+				}}, nil
+			case strings.Contains(sqlStr, "CDB_OB_MAJOR_COMPACTION"):
+				return &QueryOutcome{ExecutedChannel: "sys_ro", ReadConsistency: "STRONG", Rows: [][]string{
+					{"1002", "1748", "2026-12-18 02:00:00", "1747", "2026-12-18 02:00:01", "", "COMPACTION", "YES", "NO", "checksum err"},
+					{"1004", "1748", "2026-12-18 02:00:00", "1748", "2026-12-18 02:00:01", "2026-12-18 02:04:00", "IDLE", "NO", "NO", ""},
+				}}, nil
+			case strings.Contains(sqlStr, "CDB_OB_ARCHIVELOG"):
+				return &QueryOutcome{ExecutedChannel: "sys_ro", ReadConsistency: "STRONG", Rows: [][]string{
+					{"1002", "INTERRUPTED", "2026-12-18 01:00:00", "3600", "1"},
+					{"1004", "STOP", "2026-12-18 01:00:00", "0", "1"},
+				}}, nil
+			case strings.Contains(sqlStr, "CDB_OB_BACKUP_JOBS"):
+				return &QueryOutcome{ExecutedChannel: "sys_ro", ReadConsistency: "STRONG"}, nil
+			case strings.Contains(sqlStr, "CDB_OB_BACKUP_JOB_HISTORY"):
+				return &QueryOutcome{ExecutedChannel: "sys_ro", ReadConsistency: "STRONG", Rows: [][]string{
+					{"1002", "99", "FULL", "FAILED", "2026-12-18 01:00:00", "2026-12-18 01:05:00", "-4016", "io error"},
+				}}, nil
+			default:
+				return &QueryOutcome{}, nil
+			}
+		},
+	}
+	respAbn, err := sc.Run(context.Background(), TargetContext{ClusterName: "ob4_abn", OBVersion: "4.3.5", OBMajor: 4}, nil, rAbn)
+	if err != nil {
+		t.Fatalf("abnormal cluster_health_ops failed: %v", err)
+	}
+	if len(respAbn.Tables) != 4 {
+		t.Fatalf("expected 4 tables (replica abn + tasks + compaction + backup/archive), got %d", len(respAbn.Tables))
+	}
+	for _, hc := range respAbn.HealthChecks {
+		if hc.Status != "err" {
+			t.Fatalf("expected all 4 health checks 'err' on abnormal cluster, got %+v", hc)
+		}
+	}
+
+	// 3. OB 3.x path
+	r3 := &fakeInspectRunner{
+		hasSys: true,
+		handler: func(opts QueryOptions, sqlStr string) (*QueryOutcome, error) {
+			switch {
+			case strings.Contains(sqlStr, "__all_tenant"):
+				return &QueryOutcome{ExecutedChannel: "sys_admin", ReadConsistency: "STRONG", Rows: [][]string{{"1002", "t_old", "USER"}}}, nil
+			case strings.Contains(sqlStr, "__all_virtual_clog_stat"):
+				return &QueryOutcome{ExecutedChannel: "sys_admin", ReadConsistency: "STRONG", Rows: [][]string{
+					{"10.0.1.1", "2882", "1100611139453888", "0", "FOLLOWER", "ACTIVE", "0", "0"},
+				}}, nil
+			case strings.Contains(sqlStr, "__all_virtual_rebalance_task_stat"):
+				return &QueryOutcome{ExecutedChannel: "sys_admin", ReadConsistency: "STRONG"}, nil
+			case strings.Contains(sqlStr, "__all_zone"):
+				return &QueryOutcome{ExecutedChannel: "sys_admin", ReadConsistency: "STRONG", Rows: [][]string{
+					{"zone1", "merge_status", "0", "MERGING"},
+					{"zone1", "frozen_version", "25", ""},
+					{"zone1", "last_merged_version", "24", ""},
+					{"zone1", "is_merge_error", "1", ""},
+				}}, nil
+			case strings.Contains(sqlStr, "CDB_OB_BACKUP_ARCHIVELOG"):
+				return &QueryOutcome{ExecutedChannel: "sys_admin", ReadConsistency: "STRONG", Rows: [][]string{{"1002", "INTERRUPTED", "2026-12-18 01:00:00", "1"}}}, nil
+			case strings.Contains(sqlStr, "CDB_OB_BACKUP_PROGRESS"):
+				return &QueryOutcome{ExecutedChannel: "sys_admin", ReadConsistency: "STRONG"}, nil
+			case strings.Contains(sqlStr, "CDB_OB_BACKUP_SET_FILES"):
+				return &QueryOutcome{ExecutedChannel: "sys_admin", ReadConsistency: "STRONG", Rows: [][]string{{"1002", "5", "D", "FAILED", "2026-12-18 01:00:00", "2026-12-18 01:02:00"}}}, nil
+			default:
+				t.Fatalf("unexpected OB3 cluster_health_ops SQL: %s", sqlStr)
+				return nil, nil
+			}
+		},
+	}
+	resp3, err := sc.Run(context.Background(), TargetContext{ClusterName: "ob3_abn", OBVersion: "3.2.4", OBMajor: 3}, nil, r3)
+	if err != nil {
+		t.Fatalf("OB3 cluster_health_ops failed: %v", err)
+	}
+	if len(resp3.Tables) != 3 {
+		t.Fatalf("expected 3 tables for OB3 abnormal cluster, got %d", len(resp3.Tables))
+	}
+	if resp3.HealthChecks[0].Status != "err" || resp3.HealthChecks[1].Status != "err" || resp3.HealthChecks[2].Status != "err" || resp3.HealthChecks[3].Status != "err" {
+		t.Fatalf("expected OB3 health checks to flag err, got %+v", resp3.HealthChecks)
+	}
+
+	// 4. Truncated GV$OB_LOG_STAT must drop trailing split LS (no false leaderless alert) & DOING with 1970-01-01 checkpoint must not false-error
+	rEdge := &fakeInspectRunner{
+		hasSys: true,
+		handler: func(opts QueryOptions, sqlStr string) (*QueryOutcome, error) {
+			switch {
+			case strings.Contains(sqlStr, "DBA_OB_TENANTS"):
+				return &QueryOutcome{ExecutedChannel: "sys_ro", ReadConsistency: "STRONG", Rows: [][]string{{"1002", "t_ok", "USER"}, {"1004", "t_split", "USER"}}}, nil
+			case strings.Contains(sqlStr, "GV$OB_LOG_STAT"):
+				return &QueryOutcome{
+					ExecutedChannel: "sys_ro", ReadConsistency: "STRONG", Truncated: true,
+					Rows: [][]string{
+						{"1002", "1001", "10.0.1.1", "2882", "LEADER", "3", "YES", "1748455200000000000"},
+						{"1002", "1001", "10.0.2.1", "2882", "FOLLOWER", "3", "YES", "1748455200000000000"},
+						{"1002", "1001", "10.0.3.1", "2882", "FOLLOWER", "3", "YES", "1748455200000000000"},
+						// Trailing split LS: only 1 FOLLOWER row made it before 2000-row cutoff
+						{"1004", "1001", "10.0.2.1", "2882", "FOLLOWER", "3", "YES", "1748455200000000000"},
+					},
+				}, nil
+			case strings.Contains(sqlStr, "CDB_OB_LS_REPLICA_TASKS"), strings.Contains(sqlStr, "CDB_OB_BACKUP_JOBS"), strings.Contains(sqlStr, "CDB_OB_BACKUP_JOB_HISTORY"):
+				return &QueryOutcome{ExecutedChannel: "sys_ro", ReadConsistency: "STRONG"}, nil
+			case strings.Contains(sqlStr, "CDB_OB_MAJOR_COMPACTION"):
+				return &QueryOutcome{ExecutedChannel: "sys_ro", ReadConsistency: "STRONG", Rows: [][]string{
+					{"1002", "1748", "2026-12-18 02:00:00", "1748", "2026-12-18 02:00:01", "2026-12-18 02:05:00", "IDLE", "NO", "NO", ""},
+				}}, nil
+			case strings.Contains(sqlStr, "CDB_OB_ARCHIVELOG"):
+				return &QueryOutcome{ExecutedChannel: "sys_ro", ReadConsistency: "STRONG", Rows: [][]string{
+					{"1002", "DOING", "1970-01-01 08:00:00", "1790000000", "1"},
+				}}, nil
+			default:
+				return &QueryOutcome{}, nil
+			}
+		},
+	}
+	respEdge, err := sc.Run(context.Background(), TargetContext{ClusterName: "ob4_edge", OBVersion: "4.3.5", OBMajor: 4}, nil, rEdge)
+	if err != nil {
+		t.Fatalf("edge cluster_health_ops failed: %v", err)
+	}
+	if respEdge.HealthChecks[0].Status != "warn" {
+		t.Fatalf("expected truncated GV$OB_LOG_STAT to produce 'warn' (not false 'err'), got %+v", respEdge.HealthChecks[0])
+	}
+	if respEdge.HealthChecks[2].Status != "ok" {
+		t.Fatalf("expected DOING archive with 1970-01-01 checkpoint to be 'ok' (not false 'err'), got %+v", respEdge.HealthChecks[2])
+	}
+	for _, tbl := range respEdge.Tables {
+		if tbl.Title == "副本与日志同步异常明细" {
+			t.Fatalf("truncated split LS must not generate false replica anomaly table: %+v", tbl)
+		}
+	}
+
+	// 5. Client cancellation mid-scenario must abort and return ctx.Err() instead of degraded report
+	cctx, cancel := context.WithCancel(context.Background())
+	rCancel := &fakeInspectRunner{
+		hasSys: true,
+		handler: func(opts QueryOptions, sqlStr string) (*QueryOutcome, error) {
+			if strings.Contains(sqlStr, "DBA_OB_TENANTS") {
+				cancel()
+				return &QueryOutcome{ExecutedChannel: "sys_ro", ReadConsistency: "STRONG", Rows: [][]string{{"1", "sys", "SYS"}}}, nil
+			}
+			return nil, cctx.Err()
+		},
+	}
+	if _, err := sc.Run(cctx, TargetContext{ClusterName: "ob4_cancel", OBVersion: "4.3.5", OBMajor: 4}, nil, rCancel); !errors.Is(err, context.Canceled) {
+		t.Fatalf("expected context.Canceled on client cancel mid-run, got: %v", err)
+	}
+}
+
+func TestBuiltinClusterRecentEventsOB4AndOB3(t *testing.T) {
+	sc, ok := FindBuiltin("cluster_recent_events")
+	if !ok {
+		t.Fatal("cluster_recent_events not found")
+	}
+
+	// Invalid only_critical rejected
+	if _, err := sc.Run(context.Background(), TargetContext{ClusterName: "c1", OBVersion: "4.3.5", OBMajor: 4}, map[string]string{"hours": "12", "only_critical": "bad"}, &fakeInspectRunner{hasSys: true}); err == nil {
+		t.Fatal("expected error for invalid only_critical")
+	}
+
+	makeOB4EventRunner := func() *fakeInspectRunner {
+		return &fakeInspectRunner{
+			hasSys: true,
+			handler: func(opts QueryOptions, sqlStr string) (*QueryOutcome, error) {
+				if !strings.Contains(sqlStr, "INTERVAL 12 HOUR") || !strings.Contains(sqlStr, "LIMIT") {
+					t.Fatalf("expected bounded time window INTERVAL 12 HOUR and LIMIT in SQL: %s", sqlStr)
+				}
+				switch {
+				case strings.Contains(sqlStr, "DBA_OB_ROOTSERVICE_EVENT_HISTORY"):
+					return &QueryOutcome{ExecutedChannel: "sys_ro", ReadConsistency: "STRONG", Rows: [][]string{
+						{"2026-12-18 19:00:00.123456", "disaster_recovery", "remove_ls_paxos_replica", "ret", "-4038", "ls_id", "1001", "", "", "", "10.0.1.1", "2882"},
+						{"2026-12-18 18:30:00.000000", "unit", "create_unit", "unit_id", "10", "", "", "", "", "", "10.0.1.1", "2882"},
+						{"2026-12-18 18:00:00.000000", "schema_refresh", "refresh_schema", "ret", "0", "", "", "", "", "", "10.0.1.1", "2882"},
+					}}, nil
+				case strings.Contains(sqlStr, "DBA_OB_SERVER_EVENT_HISTORY"):
+					return &QueryOutcome{ExecutedChannel: "sys_ro", ReadConsistency: "STRONG", Rows: [][]string{
+						{"2026-12-18 19:10:00.000000", "10.0.2.1", "2882", "FAILURE_DETECTOR", "switch_leader", "reason", "CLOG_DISK_FULL", "", "", "", "", ""},
+					}}, nil
+				case strings.Contains(sqlStr, "DBA_OB_CLUSTER_EVENT_HISTORY"):
+					return nil, errors.New("table doesn't exist on 4.0")
+				default:
+					t.Fatalf("unexpected OB4 event SQL: %s", sqlStr)
+					return nil, nil
+				}
+			},
+		}
+	}
+
+	respAll, err := sc.Run(context.Background(), TargetContext{ClusterName: "ob4", OBVersion: "4.3.5", OBMajor: 4}, map[string]string{"hours": "12", "only_critical": "all"}, makeOB4EventRunner())
+	if err != nil {
+		t.Fatalf("OB4 cluster_recent_events (all) failed: %v", err)
+	}
+	// Noise (schema_refresh with ret=0) filtered out -> 3 retained events (2 critical + 1 change)
+	if len(respAll.Tables) != 2 || len(respAll.Tables[1].Rows) != 3 {
+		t.Fatalf("expected 2 tables and 3 retained events, got: %+v", respAll.Tables)
+	}
+	if respAll.Tables[1].Rows[0][1] != "高危" || respAll.Tables[1].Rows[0][4] != "FAILURE_DETECTOR" {
+		t.Fatalf("expected newest critical FAILURE_DETECTOR first, got: %+v", respAll.Tables[1].Rows[0])
+	}
+	if len(respAll.HealthChecks) != 1 || respAll.HealthChecks[0].Status != "err" {
+		t.Fatalf("expected critical health check err, got: %+v", respAll.HealthChecks)
+	}
+
+	// only_critical=critical filters timeline strictly to high-severity rows (2 rows)
+	respCrit, err := sc.Run(context.Background(), TargetContext{ClusterName: "ob4", OBVersion: "4.3.5", OBMajor: 4}, map[string]string{"hours": "12", "only_critical": "critical"}, makeOB4EventRunner())
+	if err != nil {
+		t.Fatalf("OB4 cluster_recent_events (critical) failed: %v", err)
+	}
+	if len(respCrit.Tables[1].Rows) != 2 {
+		t.Fatalf("expected 2 critical rows, got %d: %+v", len(respCrit.Tables[1].Rows), respCrit.Tables[1].Rows)
+	}
+
+	// OB 3.x path
+	r3 := &fakeInspectRunner{
+		hasSys: true,
+		handler: func(opts QueryOptions, sqlStr string) (*QueryOutcome, error) {
+			switch {
+			case strings.Contains(sqlStr, "__all_rootservice_event_history"):
+				return &QueryOutcome{ExecutedChannel: "sys_admin", ReadConsistency: "STRONG", Rows: [][]string{
+					{"2026-12-18 19:00:00", "server", "server_offline", "server", "10.0.1.2:2882", "", "", "", "", "", "10.0.1.1", "2882"},
+				}}, nil
+			case strings.Contains(sqlStr, "__all_server_event_history"):
+				return &QueryOutcome{ExecutedChannel: "sys_admin", ReadConsistency: "STRONG"}, nil
+			case strings.Contains(sqlStr, "__all_virtual_election_event_history"):
+				return &QueryOutcome{ExecutedChannel: "sys_admin", ReadConsistency: "STRONG", Rows: [][]string{
+					{"2026-12-18 19:05:00", "10.0.1.1", "2882", "leader_revoke", "false", "lease expired"},
+				}}, nil
+			default:
+				t.Fatalf("unexpected OB3 event SQL: %s", sqlStr)
+				return nil, nil
+			}
+		},
+	}
+	resp3, err := sc.Run(context.Background(), TargetContext{ClusterName: "ob3", OBVersion: "3.2.4", OBMajor: 3}, map[string]string{"hours": "24", "only_critical": "all"}, r3)
+	if err != nil {
+		t.Fatalf("OB3 cluster_recent_events failed: %v", err)
+	}
+	if len(resp3.Tables[1].Rows) != 2 || resp3.HealthChecks[0].Status != "err" {
+		t.Fatalf("unexpected OB3 events result: tables=%+v hc=%+v", resp3.Tables, resp3.HealthChecks)
+	}
+
+	// Partial view degradation (RS fails, OBServer succeeds with 0 critical) must mark HealthCheck "warn" instead of "ok"
+	rPartial := &fakeInspectRunner{
+		hasSys: true,
+		handler: func(opts QueryOptions, sqlStr string) (*QueryOutcome, error) {
+			switch {
+			case strings.Contains(sqlStr, "DBA_OB_ROOTSERVICE_EVENT_HISTORY"):
+				return nil, errors.New("rs view timeout")
+			case strings.Contains(sqlStr, "DBA_OB_SERVER_EVENT_HISTORY"):
+				return &QueryOutcome{ExecutedChannel: "sys_ro", ReadConsistency: "STRONG", Rows: [][]string{
+					{"2026-12-18 19:00:00", "10.0.1.1", "2882", "unit", "create_unit", "unit_id", "1", "", "", "", "", ""},
+				}}, nil
+			default:
+				return &QueryOutcome{ExecutedChannel: "sys_ro", ReadConsistency: "STRONG"}, nil
+			}
+		},
+	}
+	respPartial, err := sc.Run(context.Background(), TargetContext{ClusterName: "ob4_partial", OBVersion: "4.3.5", OBMajor: 4}, map[string]string{"hours": "24", "only_critical": "all"}, rPartial)
+	if err != nil {
+		t.Fatalf("partial degraded cluster_recent_events failed: %v", err)
+	}
+	if len(respPartial.HealthChecks) != 1 || respPartial.HealthChecks[0].Status != "warn" {
+		t.Fatalf("expected HealthCheck status 'warn' when RS view degraded, got: %+v", respPartial.HealthChecks)
 	}
 }
 

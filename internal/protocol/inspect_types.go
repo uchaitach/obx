@@ -77,6 +77,16 @@ type InspectKV struct {
 	Tone  string `json:"tone,omitempty"` // "" | ok | warn | err
 }
 
+// InspectHealthCheck is a structured health-check anchor emitted by inspect scenarios
+// for reuse in future emergency quick-health-check orchestration.
+type InspectHealthCheck struct {
+	Key     string `json:"key"`
+	Label   string `json:"label"`
+	Status  string `json:"status"` // ok | warn | err
+	Value   string `json:"value"`
+	Summary string `json:"summary,omitempty"`
+}
+
 // InspectTable is one tabular section in an inspect result.
 type InspectTable struct {
 	Title     string     `json:"title"`
@@ -102,7 +112,10 @@ type InspectRunResp struct {
 	ReadConsistency string               `json:"read_consistency"` // STRONG | WEAK
 	ExecutedAt      time.Time            `json:"executed_at"`
 	Duration        string               `json:"duration"`
+	Cached          bool                 `json:"cached,omitempty"`
+	CacheAgeSeconds int                  `json:"cache_age_seconds,omitempty"`
 	Summary         []InspectKV          `json:"summary,omitempty"`
+	HealthChecks    []InspectHealthCheck `json:"health_checks,omitempty"`
 	Sections        []InspectTextSection `json:"sections,omitempty"`
 	Tables          []InspectTable       `json:"tables,omitempty"`
 	Warnings        []string             `json:"warnings,omitempty"`

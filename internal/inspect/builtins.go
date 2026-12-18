@@ -30,6 +30,8 @@ func init() {
 	builtinScenarioList = []BuiltinScenario{
 		newClusterTopologyScenario(),
 		newClusterLeaderDistScenario(),
+		newClusterHealthOpsScenario(),
+		newClusterRecentEventsScenario(),
 		newTenantTopTablesScenario(),
 		newTenantDDLProgressScenario(),
 		newTenantActiveSessionsScenario(),

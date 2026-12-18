@@ -134,6 +134,7 @@ func (s *Server) handleInspectScenarios(w http.ResponseWriter, r *http.Request) 
 			writeError(w, http.StatusInternalServerError, err.Error())
 			return
 		}
+		s.inspectGuard.InvalidateScenario(saved.Key)
 		_ = s.st.InsertAuditLog(protocol.AuditLogEntry{
 			OSUID: pc.Identity.UID, OSUser: pc.Identity.Username, Role: string(pc.Role),
 			Action:     "inspect.scenario.save",
@@ -221,6 +222,7 @@ func (s *Server) handleInspectScenarioAction(w http.ResponseWriter, r *http.Requ
 				writeError(w, http.StatusInternalServerError, err.Error())
 				return
 			}
+			s.inspectGuard.InvalidateScenario(key)
 			_ = s.st.InsertAuditLog(protocol.AuditLogEntry{
 				OSUID: pc.Identity.UID, OSUser: pc.Identity.Username, Role: string(pc.Role),
 				Action:     "inspect.scenario.policy",
@@ -259,6 +261,7 @@ func (s *Server) handleInspectScenarioAction(w http.ResponseWriter, r *http.Requ
 			writeError(w, http.StatusInternalServerError, err.Error())
 			return
 		}
+		s.inspectGuard.InvalidateScenario(key)
 		_ = s.st.InsertAuditLog(protocol.AuditLogEntry{
 			OSUID: pc.Identity.UID, OSUser: pc.Identity.Username, Role: string(pc.Role),
 			Action:     "inspect.scenario.policy",
@@ -292,6 +295,7 @@ func (s *Server) handleInspectScenarioAction(w http.ResponseWriter, r *http.Requ
 			writeError(w, status, err.Error())
 			return
 		}
+		s.inspectGuard.InvalidateScenario(key)
 		_ = s.st.InsertAuditLog(protocol.AuditLogEntry{
 			OSUID: pc.Identity.UID, OSUser: pc.Identity.Username, Role: string(pc.Role),
 			Action:     "inspect.scenario.delete",
@@ -538,6 +542,56 @@ func (s *Server) handleInspectRun(w http.ResponseWriter, r *http.Request) {
 		target.CompatMode = tenantRec.CompatMode
 	}
 
+	var resolvedParams map[string]string
+	if builtinSc != nil {
+		var perr error
+		resolvedParams, perr = inspect.ValidateAndResolveParams(builtinSc.Params, req.Params)
+		if perr != nil {
+			writeError(w, http.StatusBadRequest, perr.Error())
+			return
+		}
+	} else {
+		var perr error
+		resolvedParams, perr = inspect.ValidateAndResolveParams(customRec.Params, req.Params)
+		if perr != nil {
+			writeError(w, http.StatusBadRequest, perr.Error())
+			return
+		}
+	}
+
+	// 10s short-term snapshot debounce cache (role + target + scenario + timeout + resolved params).
+	cacheKey := buildInspectCacheKey(string(pc.Role), info.Key, clusterRec.ClusterName, target.TenantName, req.TimeoutSeconds, resolvedParams)
+	if cachedResp, hit := s.inspectGuard.GetCached(cacheKey); hit {
+		detail := fmt.Sprintf(`{"scenario":%q,"scope":%q,"source":%q,"cached":true,"cache_age_sec":%d}`,
+			info.Key, info.Scope, info.Source, cachedResp.CacheAgeSeconds)
+		_ = s.st.InsertAuditLog(protocol.AuditLogEntry{
+			OSUID: pc.Identity.UID, OSUser: pc.Identity.Username, Role: string(pc.Role),
+			Action: "inspect.run", TargetCluster: clusterRec.ClusterName, TargetTenant: target.TenantName, TargetUser: info.Key,
+			DetailJSON: detail, Result: "success",
+		})
+		writeJSON(w, http.StatusOK, cachedResp)
+		return
+	}
+
+	// Enforce per-cluster concurrent inspect cap (max 2) to protect production clusters.
+	releaseSlot, curInFlight, slotOK := s.inspectGuard.AcquireClusterSlot(clusterRec.ClusterName)
+	if !slotOK {
+		msg := fmt.Sprintf("集群 %s 当前已有 %d 个运维快查正在执行（已达并发上限 %d），为避免冲击生产环境请稍后重试",
+			clusterRec.ClusterName, curInFlight, s.inspectGuard.maxPerCluster)
+		_ = s.st.InsertAuditLog(protocol.AuditLogEntry{
+			OSUID: pc.Identity.UID, OSUser: pc.Identity.Username, Role: string(pc.Role),
+			Action: "inspect.run", TargetCluster: clusterRec.ClusterName, TargetTenant: target.TenantName, TargetUser: info.Key,
+			DetailJSON: fmt.Sprintf(`{"scenario":%q,"rate_limited":true,"in_flight":%d}`, info.Key, curInFlight),
+			Result:     "denied", ErrorMessage: msg,
+		})
+		writeError(w, http.StatusTooManyRequests, msg)
+		return
+	}
+	defer releaseSlot()
+
+	// Capture invalidation generations before execution to prevent stale write-back on concurrent policy/SQL edits.
+	snapGlobalGen, snapScenarioGen := s.inspectGuard.SnapshotGen(info.Key)
+
 	runner := &daemonInspectRunner{
 		server:  s,
 		pc:      pc,
@@ -548,14 +602,13 @@ func (s *Server) handleInspectRun(w http.ResponseWriter, r *http.Request) {
 
 	var runResp *protocol.InspectRunResp
 	if builtinSc != nil {
-		resolvedParams, perr := inspect.ValidateAndResolveParams(builtinSc.Params, req.Params)
-		if perr != nil {
-			writeError(w, http.StatusBadRequest, perr.Error())
-			return
-		}
 		runResp, err = builtinSc.Run(r.Context(), target, resolvedParams, runner)
 	} else {
-		runResp, err = inspect.RunCustomScenario(r.Context(), *customRec, target, req.Params, runner)
+		runResp, err = inspect.RunCustomScenario(r.Context(), *customRec, target, resolvedParams, runner)
+	}
+	// Never treat a cancelled/expired client request as a valid cacheable snapshot, even if auxiliary subqueries degraded.
+	if err == nil && r.Context().Err() != nil {
+		err = r.Context().Err()
 	}
 
 	auditRes := "success"
@@ -565,6 +618,7 @@ func (s *Server) handleInspectRun(w http.ResponseWriter, r *http.Request) {
 		auditRes = "failed"
 		auditErr = ob.WithTenantReconcileHint(err.Error())
 	} else {
+		s.inspectGuard.PutCached(cacheKey, info.Key, snapGlobalGen, snapScenarioGen, runResp)
 		detail = fmt.Sprintf(`{"scenario":%q,"scope":%q,"source":%q,"channel":%q,"consistency":%q,"duration":%q,"tables":%d}`,
 			info.Key, info.Scope, info.Source, runResp.ExecutedChannel, runResp.ReadConsistency, runResp.Duration, len(runResp.Tables))
 		if tenantRec != nil && tenantRec.ID > 0 {

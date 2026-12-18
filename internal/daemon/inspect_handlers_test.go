@@ -2,8 +2,11 @@ package daemon
 
 import (
 	"context"
+	"errors"
 	"strings"
+	"sync/atomic"
 	"testing"
+	"time"
 
 	"obtool/internal/client"
 	"obtool/internal/config"
@@ -120,11 +123,10 @@ func TestInspectRBACVaultGateAndSysFallback(t *testing.T) {
 	}
 
 	// Deleting a builtin scenario must be rejected
-	if err := cliAdmin.DeleteInspectScenario(ctxVault, "cluster_topology"); err == nil {
-		t.Fatal("expected rejection when deleting builtin cluster_topology scenario")
-	}
-	if err := cliAdmin.DeleteInspectScenario(ctxVault, "cluster_leader_dist"); err == nil {
-		t.Fatal("expected rejection when deleting builtin scenario")
+	for _, bKey := range []string{"cluster_topology", "cluster_leader_dist", "cluster_health_ops", "cluster_recent_events"} {
+		if err := cliAdmin.DeleteInspectScenario(ctxVault, bKey); err == nil {
+			t.Fatalf("expected rejection when deleting builtin scenario %q", bKey)
+		}
 	}
 
 	// Running against a missing tenant must be blocked
@@ -232,7 +234,8 @@ func TestInspectRBACVaultGateAndSysFallback(t *testing.T) {
 		t.Fatalf("cleanup custom_ora_to: %v", err)
 	}
 
-	// Verify SET SESSION ob_query_timeout failure aborts query
+	// Verify SET SESSION ob_query_timeout failure aborts query (clear 10s debounce cache first)
+	srvAdmin.inspectGuard.ClearCache()
 	openInspectSession = func(_ context.Context, cfg ob.ConnConfig) (ob.Session, error) {
 		return &fakeInspectDBSession{
 			execErr:   context.DeadlineExceeded,
@@ -366,13 +369,13 @@ func TestInspectRBACVaultGateAndSysFallback(t *testing.T) {
 		t.Fatal(err)
 	}
 
-	// Viewer must NOT see cluster_topology or cluster_leader_dist (admin-only by default), and must see tenant builtins without SQL
+	// Viewer must NOT see any default admin-only cluster scenarios, and must see tenant builtins without SQL
 	vList, err := cliViewer.ListInspectScenarios(ctx, true, "")
 	if err != nil {
 		t.Fatalf("viewer ListInspectScenarios: %v", err)
 	}
 	for _, sc := range vList {
-		if sc.Key == "cluster_topology" || sc.Key == "cluster_leader_dist" {
+		if sc.Scope == "cluster" {
 			t.Fatalf("viewer should not see default admin-only cluster scenario %q", sc.Key)
 		}
 		if len(sc.Variants) > 0 {
@@ -411,5 +414,225 @@ func TestInspectRBACVaultGateAndSysFallback(t *testing.T) {
 	targetsAfter, err := cliViewer.ListInspectTargets(ctx)
 	if err != nil || len(targetsAfter.Clusters) != 1 || targetsAfter.Clusters[0].ClusterName != "ob_prod_01" {
 		t.Fatalf("expected viewer to see desensitized cluster target after authorization, got %+v err=%v", targetsAfter, err)
+	}
+}
+
+func TestInspectDebounceCacheAndClusterConcurrencyLimit(t *testing.T) {
+	ctx := context.Background()
+	srv, cli, st, _ := startTestServer(t, "admin", false)
+	srv.cfg.Env = config.EnvTest
+	srv.inspectGuard.cacheTTL = 200 * time.Millisecond
+
+	ctSys, nonceSys, err := srv.vault.Encrypt([]byte("SysPass#1"), vault.ClusterSysAAD("ob_guard_01", "root"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := st.UpsertCluster(store.ClusterRecord{
+		ClusterName: "ob_guard_01", SourceType: "direct", OBVersion: "4.3.5.0",
+		OBProxyHost: "127.0.0.1", OBProxyPort: 2883,
+		SysUser: "root", SysPwdCiphertext: ctSys, SysPwdNonce: nonceSys,
+	}); err != nil {
+		t.Fatal(err)
+	}
+
+	if _, err := cli.UpsertInspectScenario(ctx, protocol.InspectUpsertScenarioReq{
+		Key: "custom_guard_test", Name: "防冲击验证", Scope: "cluster", Channel: "sys", Consistency: "strong",
+		AllowedRoles: []string{"admin", "viewer"},
+		Variants:     []protocol.InspectSQLVariant{{Title: "v1", OBVersionRange: "4.x", CompatMode: "all", SQL: "SELECT 1 AS ok"}},
+	}); err != nil {
+		t.Fatalf("UpsertInspectScenario failed: %v", err)
+	}
+
+	// Reject parallel hint on custom scenario upsert
+	if _, err := cli.UpsertInspectScenario(ctx, protocol.InspectUpsertScenarioReq{
+		Key: "custom_parallel_bad", Name: "并行拦截", Scope: "cluster", Channel: "sys", Consistency: "strong",
+		AllowedRoles: []string{"admin"},
+		Variants:     []protocol.InspectSQLVariant{{Title: "bad", OBVersionRange: "4.x", CompatMode: "all", SQL: "SELECT /*+ PARALLEL(8) */ 1"}},
+	}); err == nil || !strings.Contains(err.Error(), "并行") {
+		t.Fatalf("expected parallel hint rejection on custom scenario save, got: %v", err)
+	}
+
+	origOpen := openInspectSession
+	t.Cleanup(func() { openInspectSession = origOpen })
+
+	var dbCalls int64
+	var failNext int32
+	openInspectSession = func(_ context.Context, cfg ob.ConnConfig) (ob.Session, error) {
+		atomic.AddInt64(&dbCalls, 1)
+		if atomic.LoadInt32(&failNext) == 1 {
+			return nil, errors.New("transient db error")
+		}
+		return &fakeInspectDBSession{
+			onQuery: func(sqlStr string) ([]string, [][]ob.Cell, error) {
+				return []string{"ok"}, [][]ob.Cell{{{Valid: true, Text: "1"}}}, nil
+			},
+		}, nil
+	}
+
+	// 1. First run hits DB; second immediate run hits debounce cache
+	r1, err := cli.RunInspectScenario(ctx, protocol.InspectRunReq{ScenarioKey: "custom_guard_test", ClusterName: "ob_guard_01"})
+	if err != nil || r1.Cached || atomic.LoadInt64(&dbCalls) != 1 {
+		t.Fatalf("expected 1st run uncached with dbCalls=1, got cached=%v calls=%d err=%v", r1 != nil && r1.Cached, atomic.LoadInt64(&dbCalls), err)
+	}
+	r2, err := cli.RunInspectScenario(ctx, protocol.InspectRunReq{ScenarioKey: "custom_guard_test", ClusterName: "ob_guard_01"})
+	if err != nil || !r2.Cached || atomic.LoadInt64(&dbCalls) != 1 {
+		t.Fatalf("expected 2nd run cached with dbCalls=1, got cached=%v calls=%d err=%v", r2 != nil && r2.Cached, atomic.LoadInt64(&dbCalls), err)
+	}
+
+	// 2. Role isolation: cache key for viewer must NOT hit admin's cached entry
+	adminKey := buildInspectCacheKey("admin", "custom_guard_test", "ob_guard_01", "", 0, map[string]string{})
+	viewerKey := buildInspectCacheKey("viewer", "custom_guard_test", "ob_guard_01", "", 0, map[string]string{})
+	if adminKey == viewerKey {
+		t.Fatal("cache keys must isolate roles")
+	}
+	if _, hit := srv.inspectGuard.GetCached(viewerKey); hit {
+		t.Fatal("viewer must not hit admin cached snapshot")
+	}
+
+	// 3. Updating scenario invalidates cache immediately
+	if _, err := cli.UpsertInspectScenario(ctx, protocol.InspectUpsertScenarioReq{
+		Key: "custom_guard_test", Name: "防冲击验证v2", Scope: "cluster", Channel: "sys", Consistency: "strong",
+		AllowedRoles: []string{"admin", "viewer"},
+		Variants:     []protocol.InspectSQLVariant{{Title: "v2", OBVersionRange: "4.x", CompatMode: "all", SQL: "SELECT 2 AS ok"}},
+	}); err != nil {
+		t.Fatalf("re-upsert failed: %v", err)
+	}
+	r3, err := cli.RunInspectScenario(ctx, protocol.InspectRunReq{ScenarioKey: "custom_guard_test", ClusterName: "ob_guard_01"})
+	if err != nil || r3.Cached || atomic.LoadInt64(&dbCalls) != 2 {
+		t.Fatalf("expected cache invalidation after upsert (dbCalls=2), got cached=%v calls=%d err=%v", r3 != nil && r3.Cached, atomic.LoadInt64(&dbCalls), err)
+	}
+
+	// 4. Wait past TTL -> cache expires; failed run must not be cached
+	time.Sleep(250 * time.Millisecond)
+	atomic.StoreInt32(&failNext, 1)
+	if _, err := cli.RunInspectScenario(ctx, protocol.InspectRunReq{ScenarioKey: "custom_guard_test", ClusterName: "ob_guard_01"}); err == nil {
+		t.Fatal("expected simulated DB failure")
+	}
+	atomic.StoreInt32(&failNext, 0)
+	r4, err := cli.RunInspectScenario(ctx, protocol.InspectRunReq{ScenarioKey: "custom_guard_test", ClusterName: "ob_guard_01"})
+	if err != nil || r4.Cached || atomic.LoadInt64(&dbCalls) != 4 {
+		t.Fatalf("expected failed run not cached and next run succeeds (dbCalls=4), got cached=%v calls=%d err=%v", r4 != nil && r4.Cached, atomic.LoadInt64(&dbCalls), err)
+	}
+
+	// 5. Per-cluster concurrency limit = 2: 3rd concurrent run returns 429, and slots release cleanly afterward
+	srv.inspectGuard.ClearCache()
+	startedCh := make(chan struct{}, 4)
+	releaseCh := make(chan struct{})
+	openInspectSession = func(_ context.Context, cfg ob.ConnConfig) (ob.Session, error) {
+		startedCh <- struct{}{}
+		<-releaseCh
+		return &fakeInspectDBSession{
+			onQuery: func(sqlStr string) ([]string, [][]ob.Cell, error) {
+				return []string{"ok"}, [][]ob.Cell{{{Valid: true, Text: "1"}}}, nil
+			},
+		}, nil
+	}
+	errCh := make(chan error, 2)
+	for i := 0; i < 2; i++ {
+		go func(to int) {
+			_, e := cli.RunInspectScenario(ctx, protocol.InspectRunReq{ScenarioKey: "custom_guard_test", ClusterName: "ob_guard_01", TimeoutSeconds: to})
+			errCh <- e
+		}(20 + i)
+	}
+	<-startedCh
+	<-startedCh
+	// 3rd concurrent execution on the same cluster must be rejected with concurrency limit error
+	if _, err := cli.RunInspectScenario(ctx, protocol.InspectRunReq{ScenarioKey: "custom_guard_test", ClusterName: "ob_guard_01", TimeoutSeconds: 25}); err == nil || !strings.Contains(err.Error(), "并发上限") {
+		t.Fatalf("expected 3rd concurrent inspect run to be rejected by concurrency cap, got: %v", err)
+	}
+	close(releaseCh)
+	for i := 0; i < 2; i++ {
+		if e := <-errCh; e != nil {
+			t.Fatalf("expected in-flight run to finish cleanly, got: %v", e)
+		}
+	}
+	// After release, subsequent run acquires slot normally
+	srv.inspectGuard.ClearCache()
+	openInspectSession = func(_ context.Context, cfg ob.ConnConfig) (ob.Session, error) {
+		return &fakeInspectDBSession{
+			onQuery: func(sqlStr string) ([]string, [][]ob.Cell, error) {
+				return []string{"ok"}, [][]ob.Cell{{{Valid: true, Text: "1"}}}, nil
+			},
+		}, nil
+	}
+	if _, err := cli.RunInspectScenario(ctx, protocol.InspectRunReq{ScenarioKey: "custom_guard_test", ClusterName: "ob_guard_01", TimeoutSeconds: 30}); err != nil {
+		t.Fatalf("expected post-release inspect run to succeed, got: %v", err)
+	}
+
+	// 6. Concurrent scenario update during in-flight execution must block stale write-back into cache
+	srv.inspectGuard.ClearCache()
+	srv.inspectGuard.cacheTTL = 5 * time.Second
+	inFlightEntered := make(chan struct{}, 1)
+	inFlightRelease := make(chan struct{})
+	var genCalls int64
+	openInspectSession = func(_ context.Context, cfg ob.ConnConfig) (ob.Session, error) {
+		n := atomic.AddInt64(&genCalls, 1)
+		if n == 1 {
+			inFlightEntered <- struct{}{}
+			<-inFlightRelease
+		}
+		return &fakeInspectDBSession{
+			onQuery: func(sqlStr string) ([]string, [][]ob.Cell, error) {
+				val := "old"
+				if strings.Contains(sqlStr, "3") {
+					val = "new"
+				}
+				return []string{"ok"}, [][]ob.Cell{{{Valid: true, Text: val}}}, nil
+			},
+		}, nil
+	}
+	doneA := make(chan error, 1)
+	go func() {
+		_, e := cli.RunInspectScenario(ctx, protocol.InspectRunReq{ScenarioKey: "custom_guard_test", ClusterName: "ob_guard_01"})
+		doneA <- e
+	}()
+	<-inFlightEntered
+	// Admin updates scenario SQL while Request A is still in-flight
+	if _, err := cli.UpsertInspectScenario(ctx, protocol.InspectUpsertScenarioReq{
+		Key: "custom_guard_test", Name: "防冲击验证v3", Scope: "cluster", Channel: "sys", Consistency: "strong",
+		AllowedRoles: []string{"admin", "viewer"},
+		Variants:     []protocol.InspectSQLVariant{{Title: "v3", OBVersionRange: "4.x", CompatMode: "all", SQL: "SELECT 3 AS ok"}},
+	}); err != nil {
+		t.Fatalf("concurrent upsert failed: %v", err)
+	}
+	close(inFlightRelease)
+	if e := <-doneA; e != nil {
+		t.Fatalf("in-flight Request A failed: %v", e)
+	}
+	// Request B immediately afterward must NOT hit Request A's stale cached snapshot
+	rFresh, err := cli.RunInspectScenario(ctx, protocol.InspectRunReq{ScenarioKey: "custom_guard_test", ClusterName: "ob_guard_01"})
+	if err != nil {
+		t.Fatalf("Request B failed: %v", err)
+	}
+	if rFresh.Cached || atomic.LoadInt64(&genCalls) != 2 || len(rFresh.Tables) == 0 || rFresh.Tables[0].Rows[0][0] != "new" {
+		t.Fatalf("expected Request B to bypass stale in-flight write-back and return 'new', got cached=%v calls=%d tables=%+v",
+			rFresh.Cached, atomic.LoadInt64(&genCalls), rFresh.Tables)
+	}
+
+	// 7. Cancelled client request must NOT write degraded snapshot into cache
+	srv.inspectGuard.ClearCache()
+	cancelCtx, cancelFn := context.WithCancel(ctx)
+	var cancelCalls int64
+	openInspectSession = func(qctx context.Context, cfg ob.ConnConfig) (ob.Session, error) {
+		n := atomic.AddInt64(&cancelCalls, 1)
+		return &fakeInspectDBSession{
+			onQuery: func(sqlStr string) ([]string, [][]ob.Cell, error) {
+				if n == 1 {
+					cancelFn()
+					<-qctx.Done()
+					return []string{"ok"}, [][]ob.Cell{{{Valid: true, Text: "1"}}}, nil
+				}
+				return []string{"ok"}, [][]ob.Cell{{{Valid: true, Text: "fresh"}}}, nil
+			},
+		}, nil
+	}
+	_, _ = cli.RunInspectScenario(cancelCtx, protocol.InspectRunReq{ScenarioKey: "custom_guard_test", ClusterName: "ob_guard_01"})
+	// Next healthy request must NOT hit a cached snapshot from the cancelled run
+	rAfterCancel, err := cli.RunInspectScenario(ctx, protocol.InspectRunReq{ScenarioKey: "custom_guard_test", ClusterName: "ob_guard_01"})
+	if err != nil {
+		t.Fatalf("post-cancel request failed: %v", err)
+	}
+	if rAfterCancel.Cached || len(rAfterCancel.Tables) == 0 || rAfterCancel.Tables[0].Rows[0][0] != "fresh" {
+		t.Fatalf("cancelled request must never populate debounce cache, got cached=%v tables=%+v", rAfterCancel.Cached, rAfterCancel.Tables)
 	}
 }

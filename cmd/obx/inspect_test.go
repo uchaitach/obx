@@ -58,6 +58,14 @@ func TestRenderAndExportInspectResult(t *testing.T) {
 	if !strings.Contains(body, "orders") || !strings.Contains(body, "示例提示") || !strings.Contains(body, "┌─ zone1 ─┐") {
 		t.Fatalf("unexpected body: %s", body)
 	}
+	resp.Cached = true
+	resp.CacheAgeSeconds = 3
+	_, cachedSub, _ := renderInspectResultText(resp)
+	if !strings.Contains(cachedSub, "缓存快照(3s前)") {
+		t.Fatalf("expected cached snapshot marker in subtitle, got: %s", cachedSub)
+	}
+	resp.Cached = false
+	resp.CacheAgeSeconds = 0
 
 	dir := t.TempDir()
 	// Test xlsx (multi-sheet zip validation)

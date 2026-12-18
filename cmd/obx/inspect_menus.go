@@ -514,6 +514,9 @@ func renderInspectResultText(resp *protocol.InspectRunResp) (title, subtitle, bo
 		"耗时:"+resp.Duration,
 		"快照时间:"+formatLocalTime(resp.ExecutedAt, "2006-01-02 15:04:05"),
 	)
+	if resp.Cached {
+		metaParts = append(metaParts, fmt.Sprintf("缓存快照(%ds前)", resp.CacheAgeSeconds))
+	}
 	subtitle = strings.Join(metaParts, " · ")
 
 	var sb strings.Builder

@@ -44,9 +44,10 @@ type Server struct {
 	cfg         *config.Config
 	st          *store.Store
 	resolver    *auth.Resolver
-	prober      onboard.Prober
-	transferMgr *transfer.Manager
-	guard       *GuardManager
+	prober       onboard.Prober
+	transferMgr  *transfer.Manager
+	guard        *GuardManager
+	inspectGuard *inspectGuard
 
 	vaultMu  sync.RWMutex
 	tenantMu sync.RWMutex
@@ -67,9 +68,10 @@ func NewServer(cfg *config.Config, st *store.Store, v *vault.Vault) *Server {
 		st:          st,
 		vault:       v,
 		resolver:    auth.NewResolver(cfg.OSRoleMapping),
-		prober:      onboard.LiveProber{},
-		transferMgr: tm,
-		guard:       guard,
+		prober:       onboard.LiveProber{},
+		transferMgr:  tm,
+		guard:        guard,
+		inspectGuard: newInspectGuard(),
 	}
 	ob.ConfigureRuntime(ob.RuntimeConfig{
 		RunnerUser: cfg.Daemon.RunnerUser,

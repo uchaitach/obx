@@ -295,7 +295,7 @@ ORDER BY s.ZONE, s.SVR_IP, s.SVR_PORT`,
 					OBVersionRange: "4.x",
 					CompatMode:     "all",
 					Channel:        "sys",
-					Notes:          "聚合活跃业务租户（DBA_OB_TENANTS）在各节点上的 GV$OB_UNITS 与 CDB_OB_LS_LOCATIONS 承载统计",
+					Notes:          "聚合活跃业务租户（DBA_OB_TENANTS）在各节点上的 GV$OB_UNITS、CDB_OB_LS_LOCATIONS 承载统计与 GV$OB_PROCESSLIST 实时连接数",
 					SQL: `SELECT TENANT_ID, ZONE, SVR_IP, SVR_PORT, ROLE, COUNT(*) AS LS_CNT
 FROM oceanbase.CDB_OB_LS_LOCATIONS
 WHERE TENANT_ID > 1000
@@ -341,6 +341,9 @@ func runClusterTopology(ctx context.Context, target TargetContext, _ map[string]
 
 	// 1. Zones (region & status)
 	zoneRegion, zoneStatus, zWarn := queryClusterZones(ctx, ob3, timeoutSec, runner)
+	if ctx.Err() != nil {
+		return nil, ctx.Err()
+	}
 	if zWarn != "" {
 		resp.Warnings = append(resp.Warnings, zWarn)
 	}
@@ -420,6 +423,8 @@ ORDER BY s.ZONE, s.SVR_IP, s.SVR_PORT`
 		unitCount     int
 		leaderCnt     int64
 		followerCnt   int64
+		totalConns    int64
+		activeConns   int64
 	}
 	nodeKey := func(zone, ip, port string) string { return zone + "|" + ip + "|" + port }
 	nodeFallbackKey := func(zone, ip string) string { return zone + "|" + ip }
@@ -544,6 +549,8 @@ ORDER BY s.ZONE, s.SVR_IP, s.SVR_PORT`
 					totalDataInUse += du
 				}
 			}
+		} else if ctx.Err() != nil {
+			return nil, ctx.Err()
 		}
 	}
 
@@ -558,6 +565,9 @@ ORDER BY s.ZONE, s.SVR_IP, s.SVR_PORT`
 	hasTenantsMeta := true
 	tenantList, tenantsByID, terr := queryClusterTenants(ctx, ob3, timeoutSec, runner)
 	if terr != nil {
+		if ctx.Err() != nil {
+			return nil, ctx.Err()
+		}
 		hasTenantsMeta = false
 		tenantsByID = make(map[int64]clusterTenantMeta)
 		resp.Warnings = append(resp.Warnings, "查询业务租户列表失败（承载租户统计已降级显示为 -）: "+terr.Error())
@@ -565,6 +575,9 @@ ORDER BY s.ZONE, s.SVR_IP, s.SVR_PORT`
 
 	// 4. Units per node (filtered to active user tenants when tenant list is available)
 	unitRows, hasUnits, uWarn := queryClusterUnits(ctx, ob3, timeoutSec, runner)
+	if ctx.Err() != nil {
+		return nil, ctx.Err()
+	}
 	if uWarn != "" {
 		resp.Warnings = append(resp.Warnings, uWarn)
 	}
@@ -588,6 +601,9 @@ ORDER BY s.ZONE, s.SVR_IP, s.SVR_PORT`
 
 	// 5. Replicas (Leader/Follower counts) per node
 	repRows, hasReplicas, rWarn := queryClusterReplicas(ctx, ob3, timeoutSec, runner)
+	if ctx.Err() != nil {
+		return nil, ctx.Err()
+	}
 	if rWarn != "" {
 		resp.Warnings = append(resp.Warnings, rWarn)
 	}
@@ -615,6 +631,49 @@ ORDER BY s.ZONE, s.SVR_IP, s.SVR_PORT`
 				}
 			}
 		}
+	}
+
+	// 6. Per-node real-time connections (strictly serial, non-fatal)
+	hasConns := true
+	var totalClusterConns, totalActiveConns int64
+	connSQL := `SELECT SVR_IP, SVR_PORT, COUNT(*) AS TOTAL_CONN,
+       SUM(CASE WHEN COMMAND <> 'Sleep' AND (INFO IS NULL OR INFO NOT LIKE '%/* obx:inspect_%') THEN 1 ELSE 0 END) AS ACTIVE_CONN
+FROM oceanbase.GV$OB_PROCESSLIST
+GROUP BY SVR_IP, SVR_PORT`
+	if ob3 {
+		connSQL = `SELECT svr_ip, svr_port, COUNT(*) AS total_conn,
+       SUM(CASE WHEN command <> 'Sleep' AND (info IS NULL OR info NOT LIKE '%/* obx:inspect_%') THEN 1 ELSE 0 END) AS active_conn
+FROM oceanbase.__all_virtual_processlist
+GROUP BY svr_ip, svr_port`
+	}
+	if cOut, cerr := runner.Query(ctx, QueryOptions{
+		Channel: "sys", Consistency: "strong", TimeoutSec: timeoutSec, MaxRows: MaxMaxRows, Op: "inspect_topo_conns",
+	}, connSQL); cerr == nil {
+		for _, r := range cOut.Rows {
+			ip, port := cellAt(r, 0), cellAt(r, 1)
+			tc, ac := parseInt64Safe(cellAt(r, 2)), parseInt64Safe(cellAt(r, 3))
+			totalClusterConns += tc
+			totalActiveConns += ac
+			if na := nodesByIPPort[ipPortKey(ip, port)]; na != nil {
+				na.totalConns += tc
+				na.activeConns += ac
+			} else {
+				for _, nk := range nodeOrder {
+					cand := nodes[nk]
+					if cand != nil && cand.ip == ip {
+						cand.totalConns += tc
+						cand.activeConns += ac
+						break
+					}
+				}
+			}
+		}
+	} else {
+		if ctx.Err() != nil {
+			return nil, ctx.Err()
+		}
+		hasConns = false
+		resp.Warnings = append(resp.Warnings, "查询节点实时连接数失败（连接列已降级显示为 -）: "+cerr.Error())
 	}
 
 	nodeHasTenantCnt := hasTenantsMeta && (hasUnits || hasReplicas)
@@ -664,6 +723,7 @@ ORDER BY s.ZONE, s.SVR_IP, s.SVR_PORT`
 	}
 
 	var highWaterAlerts []string
+	maxResourcePct := 0.0
 	for _, nk := range nodeOrder {
 		na := nodes[nk]
 		addr := na.ip
@@ -689,6 +749,9 @@ ORDER BY s.ZONE, s.SVR_IP, s.SVR_PORT`
 
 			if na.cpuCap > 0 {
 				p := na.cpuAssigned * 100.0 / na.cpuCap
+				if p > maxResourcePct {
+					maxResourcePct = p
+				}
 				if p >= resourceWarnPct {
 					hotItems = append(hotItems, fmt.Sprintf("CPU %.0f%%", p))
 				}
@@ -698,6 +761,9 @@ ORDER BY s.ZONE, s.SVR_IP, s.SVR_PORT`
 			}
 			if na.memCap > 0 {
 				p := float64(na.memAssigned) * 100.0 / float64(na.memCap)
+				if p > maxResourcePct {
+					maxResourcePct = p
+				}
 				if p >= resourceWarnPct {
 					hotItems = append(hotItems, fmt.Sprintf("内存 %.0f%%", p))
 				}
@@ -720,7 +786,12 @@ ORDER BY s.ZONE, s.SVR_IP, s.SVR_PORT`
 			za.dataDiskCap += na.dataDiskCap
 			za.dataDiskInUse += na.dataDiskInUse
 			if p := float64(na.dataDiskInUse) * 100.0 / float64(na.dataDiskCap); p >= resourceWarnPct {
+				if p > maxResourcePct {
+					maxResourcePct = p
+				}
 				hotItems = append(hotItems, fmt.Sprintf("数据盘 %.0f%%", p))
+			} else if p > maxResourcePct {
+				maxResourcePct = p
 			}
 		}
 		if na.hasLogDisk && na.logDiskCap > 0 {
@@ -728,7 +799,12 @@ ORDER BY s.ZONE, s.SVR_IP, s.SVR_PORT`
 			za.logDiskCap += na.logDiskCap
 			za.logDiskInUse += na.logDiskInUse
 			if p := float64(na.logDiskInUse) * 100.0 / float64(na.logDiskCap); p >= resourceWarnPct {
+				if p > maxResourcePct {
+					maxResourcePct = p
+				}
 				hotItems = append(hotItems, fmt.Sprintf("日志盘 %.0f%%", p))
+			} else if p > maxResourcePct {
+				maxResourcePct = p
 			}
 		}
 		if len(hotItems) > 0 {
@@ -908,8 +984,8 @@ ORDER BY s.ZONE, s.SVR_IP, s.SVR_PORT`
 		leaderCol = "Leader 分区"
 		followerCol = "Follower 分区"
 	}
-	nodeCols := []string{"Region/Zone", "节点地址", "状态", "RS", "CPU 已分配/总量", "CPU 剩余", "内存 已分配/总量", "内存剩余", "数据盘使用", "日志盘使用", "承载租户", "Unit", leaderCol, followerCol, "主副本占比"}
-	nodeAlign := []string{"left", "left", "left", "left", "right", "right", "right", "right", "right", "right", "right", "right", "right", "right", "right"}
+	nodeCols := []string{"Region/Zone", "节点地址", "状态", "RS", "CPU 已分配/总量", "CPU 剩余", "内存 已分配/总量", "内存剩余", "数据盘使用", "日志盘使用", "连接(总/活)", "承载租户", "Unit", leaderCol, followerCol, "主副本占比"}
+	nodeAlign := []string{"left", "left", "left", "left", "right", "right", "right", "right", "right", "right", "right", "right", "right", "right", "right", "right"}
 	nodeRows := make([][]string, 0, len(nodeOrder))
 	for _, nk := range nodeOrder {
 		na := nodes[nk]
@@ -938,6 +1014,10 @@ ORDER BY s.ZONE, s.SVR_IP, s.SVR_PORT`
 				FormatCompactBytes(na.logDiskInUse), FormatCompactBytes(na.logDiskCap),
 				float64(na.logDiskInUse)*100.0/float64(na.logDiskCap))
 		}
+		connText := "-"
+		if hasConns {
+			connText = fmt.Sprintf("%d/%d", na.totalConns, na.activeConns)
+		}
 		tCntText := "-"
 		if nodeHasTenantCnt {
 			tCntText = strconv.Itoa(len(na.tenants))
@@ -960,7 +1040,7 @@ ORDER BY s.ZONE, s.SVR_IP, s.SVR_PORT`
 			formatRegionZoneLabel(na.region, na.zone),
 			addr, na.status, rsLabel,
 			cpuText, cpuFreeText, memText, memFreeText,
-			dataText, logText,
+			dataText, logText, connText,
 			tCntText, uCntText, lText, fText, pctText,
 		})
 	}
@@ -1037,6 +1117,55 @@ ORDER BY s.ZONE, s.SVR_IP, s.SVR_PORT`
 			Value: fmt.Sprintf("%s/%s (%.0f%%)", FormatCompactBytes(totalLogInUse), FormatCompactBytes(totalLogCap), pct),
 			Tone:  tone,
 		})
+	}
+	connSumVal := "-"
+	if hasConns {
+		connSumVal = fmt.Sprintf("总 %d / 活跃 %d", totalClusterConns, totalActiveConns)
+	}
+	resp.Summary = append(resp.Summary, protocol.InspectKV{
+		Label: "集群连接数",
+		Value: connSumVal,
+	})
+
+	// Structured health-check anchors for future quick emergency health check reuse
+	nodeCheckStatus := "ok"
+	nodeCheckSummary := "全部节点活跃"
+	if activeNodes < len(nodes) {
+		nodeCheckStatus = "err"
+		nodeCheckSummary = fmt.Sprintf("%d 台节点非活跃", len(nodes)-activeNodes)
+	}
+	zoneCheckStatus := "ok"
+	zoneCheckSummary := "全部可用区活跃"
+	if len(inactiveZones) > 0 {
+		zoneCheckStatus = "err"
+		zoneCheckSummary = fmt.Sprintf("%d 个可用区非活跃", len(inactiveZones))
+	}
+	waterStatus := "ok"
+	waterVal := fmt.Sprintf("最高 %.0f%%", maxResourcePct)
+	waterSummary := "各节点资源水位正常"
+	if !hasServerCap {
+		waterStatus = "warn"
+		waterVal = "-"
+		waterSummary = "节点容量视图降级未采集"
+	} else if maxResourcePct >= 95.0 {
+		waterStatus = "err"
+		waterSummary = fmt.Sprintf("%d 台节点存在极高资源水位", len(highWaterAlerts))
+	} else if len(highWaterAlerts) > 0 {
+		waterStatus = "warn"
+		waterSummary = fmt.Sprintf("%d 台节点资源水位 ≥80%%", len(highWaterAlerts))
+	}
+	verStatus := "ok"
+	verVal := fmt.Sprintf("%d 个版本", len(distinctVersions))
+	verSummary := "各节点构建版本一致"
+	if len(distinctVersions) > 1 {
+		verStatus = "warn"
+		verSummary = "检测到节点版本不一致（可能处于灰度升级）"
+	}
+	resp.HealthChecks = []protocol.InspectHealthCheck{
+		{Key: "cluster_nodes_active", Label: "OBServer 活跃节点", Status: nodeCheckStatus, Value: fmt.Sprintf("%d/%d", activeNodes, len(nodes)), Summary: nodeCheckSummary},
+		{Key: "cluster_zones_active", Label: "可用区在线状态", Status: zoneCheckStatus, Value: fmt.Sprintf("%d/%d", len(zoneList)-len(inactiveZones), len(zoneList)), Summary: zoneCheckSummary},
+		{Key: "cluster_resource_watermark", Label: "节点资源水位", Status: waterStatus, Value: waterVal, Summary: waterSummary},
+		{Key: "cluster_version_consistency", Label: "节点版本一致性", Status: verStatus, Value: verVal, Summary: verSummary},
 	}
 
 	resp.Tables = []protocol.InspectTable{
@@ -1166,6 +1295,9 @@ func runClusterLeaderDist(ctx context.Context, target TargetContext, params map[
 
 	// 1. Zones (region & status)
 	zoneRegion, zoneStatus, zWarn := queryClusterZones(ctx, ob3, timeoutSec, runner)
+	if ctx.Err() != nil {
+		return nil, ctx.Err()
+	}
 	if zWarn != "" {
 		resp.Warnings = append(resp.Warnings, zWarn)
 	}
@@ -1297,6 +1429,9 @@ func runClusterLeaderDist(ctx context.Context, target TargetContext, params map[
 	}
 
 	unitRows, hasUnits, uWarn := queryClusterUnits(ctx, ob3, timeoutSec, runner)
+	if ctx.Err() != nil {
+		return nil, ctx.Err()
+	}
 	if uWarn != "" {
 		resp.Warnings = append(resp.Warnings, uWarn)
 	}
@@ -1320,6 +1455,9 @@ func runClusterLeaderDist(ctx context.Context, target TargetContext, params map[
 	}
 
 	repRows, hasReplicas, rWarn := queryClusterReplicas(ctx, ob3, timeoutSec, runner)
+	if ctx.Err() != nil {
+		return nil, ctx.Err()
+	}
 	if rWarn != "" {
 		resp.Warnings = append(resp.Warnings, rWarn)
 	}
@@ -1629,6 +1767,8 @@ func runClusterLeaderDist(ctx context.Context, target TargetContext, params map[
 	}
 
 	// Diagnostics
+	leaderSkewed := false
+	skewZone, skewShare := "", 0.0
 	if len(abnormalTenants) > 0 {
 		resp.Warnings = append(resp.Warnings, fmt.Sprintf("检测到 %d 个非正常状态业务租户: %s", len(abnormalTenants), strings.Join(abnormalTenants, ", ")))
 	}
@@ -1640,10 +1780,37 @@ func runClusterLeaderDist(ctx context.Context, target TargetContext, params map[
 			cnt := zoneLeaderTotals[z]
 			share := float64(cnt) * 100.0 / float64(totalLeaders)
 			if share >= 70.0 {
+				leaderSkewed = true
+				skewZone, skewShare = z, share
 				resp.Warnings = append(resp.Warnings, fmt.Sprintf("可用区 %s 承载了 %.1f%% 的主副本（%d/%d），如非刻意单主区部署建议按业务优先级评估均衡", z, share, cnt, totalLeaders))
 				break
 			}
 		}
+	}
+
+	// Structured health-check anchors for cluster_leader_dist
+	tCheckStatus, tCheckSum := "ok", "全部业务租户状态正常"
+	if len(abnormalTenants) > 0 {
+		tCheckStatus = "err"
+		tCheckSum = fmt.Sprintf("%d 个业务租户非正常状态", len(abnormalTenants))
+	}
+	pzCheckStatus, pzCheckSum := "ok", "主可用区策略正常"
+	if len(allZones) > 1 && randomPZTenants > 0 {
+		pzCheckStatus = "warn"
+		pzCheckSum = fmt.Sprintf("%d 个租户配置为 RANDOM", randomPZTenants)
+	}
+	lbCheckStatus, lbCheckVal, lbCheckSum := "ok", "均衡", "多可用区主副本分布正常"
+	if !hasReplicas {
+		lbCheckStatus, lbCheckVal, lbCheckSum = "warn", "-", "副本分布视图降级未采集"
+	} else if leaderSkewed {
+		lbCheckStatus = "warn"
+		lbCheckVal = fmt.Sprintf("%s %.1f%%", skewZone, skewShare)
+		lbCheckSum = fmt.Sprintf("可用区 %s 主副本占比 ≥70%%", skewZone)
+	}
+	resp.HealthChecks = []protocol.InspectHealthCheck{
+		{Key: "cluster_tenants_status", Label: "业务租户状态", Status: tCheckStatus, Value: fmt.Sprintf("%d/%d 正常", len(tenantList)-len(abnormalTenants), len(tenantList)), Summary: tCheckSum},
+		{Key: "cluster_primary_zone_random", Label: "Primary Zone 策略", Status: pzCheckStatus, Value: fmt.Sprintf("%d RANDOM", randomPZTenants), Summary: pzCheckSum},
+		{Key: "cluster_leader_balance", Label: "主副本均衡度", Status: lbCheckStatus, Value: lbCheckVal, Summary: lbCheckSum},
 	}
 
 	// Summary
