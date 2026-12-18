@@ -155,14 +155,105 @@ func TestInspectRBACVaultGateAndSysFallback(t *testing.T) {
 	if runResp.ExecutedChannel != "sys_admin" || capturedCfg.TenantName != "sys" {
 		t.Fatalf("expected sys_admin fallback on sys tenant, got channel=%s cfg=%+v", runResp.ExecutedChannel, capturedCfg)
 	}
-	foundRO := false
+	foundRO, foundTimeout := false, false
 	for _, ex := range capturedSess.execLog {
 		if strings.Contains(ex, "transaction_read_only = 1") {
 			foundRO = true
 		}
+		if strings.Contains(ex, "ob_query_timeout = 30000000") {
+			foundTimeout = true
+		}
 	}
-	if !foundRO {
-		t.Fatalf("expected SET SESSION transaction_read_only = 1 guard, execLog=%v", capturedSess.execLog)
+	if !foundRO || !foundTimeout {
+		t.Fatalf("expected SET SESSION transaction_read_only = 1 and ob_query_timeout = 30000000, execLog=%v", capturedSess.execLog)
+	}
+
+	// Verify per-run TimeoutSeconds override propagates to ob_query_timeout and invalid bounds are rejected
+	if _, err := cliAdmin.RunInspectScenario(ctx, protocol.InspectRunReq{
+		ScenarioKey: "custom_ping", ClusterName: "ob_prod_01", TimeoutSeconds: 90,
+	}); err != nil {
+		t.Fatalf("RunInspectScenario with TimeoutSeconds=90 failed: %v", err)
+	}
+	found90 := false
+	for _, ex := range capturedSess.execLog {
+		if strings.Contains(ex, "ob_query_timeout = 90000000") {
+			found90 = true
+		}
+	}
+	if !found90 {
+		t.Fatalf("expected SET SESSION ob_query_timeout = 90000000 on override, execLog=%v", capturedSess.execLog)
+	}
+	if _, err := cliAdmin.RunInspectScenario(ctx, protocol.InspectRunReq{
+		ScenarioKey: "custom_ping", ClusterName: "ob_prod_01", TimeoutSeconds: 121,
+	}); err == nil {
+		t.Fatal("expected rejection for TimeoutSeconds > 120")
+	}
+
+	// Verify Oracle mode prepends SET ob_query_timeout before SET TRANSACTION READ ONLY
+	tidOra, err := stAdmin.UpsertTenant(store.TenantRecord{
+		ClusterID: cid, TenantName: "t_ora_to", OBTenantID: 1011, CompatMode: "oracle", Status: "active",
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	ctOra, nonceOra, err := srvAdmin.vault.Encrypt([]byte("OraPass#1"), vault.AccountAAD("ob_prod_01", "t_ora_to", "app_ro"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := stAdmin.UpsertTenantAccount(store.AccountRecord{
+		TenantID: tidOra, RoleType: "readonly", Username: "app_ro", IsDefault: true,
+		CredentialStatus: "managed", PwdCiphertext: ctOra, PwdNonce: nonceOra,
+	}); err != nil {
+		t.Fatal(err)
+	}
+	oraCustomReq := protocol.InspectUpsertScenarioReq{
+		Key: "custom_ora_to", Name: "Oracle超时验证", Scope: "tenant", Channel: "tenant_ro", Consistency: "weak",
+		AllowedRoles: []string{"admin"},
+		Variants:     []protocol.InspectSQLVariant{{Title: "ora", OBVersionRange: "4.x", CompatMode: "oracle", SQL: "SELECT 1 FROM DUAL"}},
+	}
+	if _, err := cliAdmin.UpsertInspectScenario(ctxVault, oraCustomReq); err != nil {
+		t.Fatalf("UpsertInspectScenario custom_ora_to: %v", err)
+	}
+	if _, err := cliAdmin.RunInspectScenario(ctx, protocol.InspectRunReq{
+		ScenarioKey: "custom_ora_to", ClusterName: "ob_prod_01", TenantName: "t_ora_to", TimeoutSeconds: 45,
+	}); err != nil {
+		t.Fatalf("RunInspectScenario custom_ora_to failed: %v", err)
+	}
+	if len(capturedSess.queryLog) == 0 ||
+		!strings.Contains(capturedSess.queryLog[0], "SET ob_query_timeout = 45000000;") ||
+		!strings.Contains(capturedSess.queryLog[0], "SET ob_read_consistency = 'WEAK';") ||
+		!strings.Contains(capturedSess.queryLog[0], "SET TRANSACTION READ ONLY;") {
+		t.Fatalf("expected Oracle session timeout+weak+readonly prefix, got: %v", capturedSess.queryLog)
+	}
+	if err := cliAdmin.DeleteInspectScenario(ctxVault, "custom_ora_to"); err != nil {
+		t.Fatalf("cleanup custom_ora_to: %v", err)
+	}
+
+	// Verify SET SESSION ob_query_timeout failure aborts query
+	openInspectSession = func(_ context.Context, cfg ob.ConnConfig) (ob.Session, error) {
+		return &fakeInspectDBSession{
+			execErr:   context.DeadlineExceeded,
+			execErrOn: "ob_query_timeout",
+			onQuery: func(sqlStr string) ([]string, [][]ob.Cell, error) {
+				t.Fatalf("query must not execute when SET SESSION ob_query_timeout fails")
+				return nil, nil, nil
+			},
+		}, nil
+	}
+	if _, err := cliAdmin.RunInspectScenario(ctx, protocol.InspectRunReq{
+		ScenarioKey: "custom_ping", ClusterName: "ob_prod_01",
+	}); err == nil || !strings.Contains(err.Error(), "ob_query_timeout") {
+		t.Fatalf("expected ob_query_timeout error propagation, got: %v", err)
+	}
+	// Restore stub for subsequent checks
+	openInspectSession = func(_ context.Context, cfg ob.ConnConfig) (ob.Session, error) {
+		capturedCfg = cfg
+		capturedSess = &fakeInspectDBSession{
+			onQuery: func(sqlStr string) ([]string, [][]ob.Cell, error) {
+				return []string{"ok"}, [][]ob.Cell{{{Valid: true, Text: "1"}}}, nil
+			},
+		}
+		return capturedSess, nil
 	}
 
 	// Admin SQL preview works

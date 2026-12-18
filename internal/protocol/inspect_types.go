@@ -56,10 +56,18 @@ type InspectTargetsResp struct {
 
 // InspectRunReq triggers a single on-demand read-only inspect scenario.
 type InspectRunReq struct {
-	ScenarioKey string            `json:"scenario_key"`
-	ClusterName string            `json:"cluster_name"`
-	TenantName  string            `json:"tenant_name,omitempty"`
-	Params      map[string]string `json:"params,omitempty"`
+	ScenarioKey    string            `json:"scenario_key"`
+	ClusterName    string            `json:"cluster_name"`
+	TenantName     string            `json:"tenant_name,omitempty"`
+	Params         map[string]string `json:"params,omitempty"`
+	TimeoutSeconds int               `json:"timeout_seconds,omitempty"` // optional per-run override (1..120)
+}
+
+// InspectTextSection is a preformatted visual text section (e.g., cluster topology grid).
+type InspectTextSection struct {
+	Title    string `json:"title"`
+	Subtitle string `json:"subtitle,omitempty"`
+	Body     string `json:"body"`
 }
 
 // InspectKV is one summary metric item rendered at the top of an inspect result.
@@ -74,6 +82,7 @@ type InspectTable struct {
 	Title     string     `json:"title"`
 	Subtitle  string     `json:"subtitle,omitempty"`
 	Columns   []string   `json:"columns"`
+	Align     []string   `json:"align,omitempty"` // optional per-column alignment: "left" | "right"
 	Rows      [][]string `json:"rows"`
 	Truncated bool       `json:"truncated,omitempty"`
 	TotalRows int        `json:"total_rows,omitempty"`
@@ -81,21 +90,22 @@ type InspectTable struct {
 
 // InspectRunResp holds the structured output of an inspect scenario run.
 type InspectRunResp struct {
-	ScenarioKey     string         `json:"scenario_key"`
-	ScenarioName    string         `json:"scenario_name"`
-	Scope           string         `json:"scope"`
-	Source          string         `json:"source"`
-	ClusterName     string         `json:"cluster_name"`
-	TenantName      string         `json:"tenant_name,omitempty"`
-	OBVersion       string         `json:"ob_version"`
-	CompatMode      string         `json:"compat_mode,omitempty"`
-	ExecutedChannel string         `json:"executed_channel"` // sys_ro | sys_admin | tenant_admin | tenant_ro
-	ReadConsistency string         `json:"read_consistency"` // STRONG | WEAK
-	ExecutedAt      time.Time      `json:"executed_at"`
-	Duration        string         `json:"duration"`
-	Summary         []InspectKV    `json:"summary,omitempty"`
-	Tables          []InspectTable `json:"tables,omitempty"`
-	Warnings        []string       `json:"warnings,omitempty"`
+	ScenarioKey     string               `json:"scenario_key"`
+	ScenarioName    string               `json:"scenario_name"`
+	Scope           string               `json:"scope"`
+	Source          string               `json:"source"`
+	ClusterName     string               `json:"cluster_name"`
+	TenantName      string               `json:"tenant_name,omitempty"`
+	OBVersion       string               `json:"ob_version"`
+	CompatMode      string               `json:"compat_mode,omitempty"`
+	ExecutedChannel string               `json:"executed_channel"` // sys_ro | sys_admin | tenant_admin | tenant_ro
+	ReadConsistency string               `json:"read_consistency"` // STRONG | WEAK
+	ExecutedAt      time.Time            `json:"executed_at"`
+	Duration        string               `json:"duration"`
+	Summary         []InspectKV          `json:"summary,omitempty"`
+	Sections        []InspectTextSection `json:"sections,omitempty"`
+	Tables          []InspectTable       `json:"tables,omitempty"`
+	Warnings        []string             `json:"warnings,omitempty"`
 }
 
 // InspectUpsertScenarioReq creates or updates a custom read-only inspect scenario (admin only).

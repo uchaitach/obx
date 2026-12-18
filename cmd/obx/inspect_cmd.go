@@ -7,10 +7,10 @@ import (
 	"os"
 	"path/filepath"
 	"strings"
-	"text/tabwriter"
 
 	"github.com/spf13/cobra"
 
+	"obtool/internal/inspect"
 	"obtool/internal/protocol"
 	"obtool/internal/search"
 	"obtool/internal/tenantref"
@@ -55,17 +55,19 @@ func buildInspectCmd() *cobra.Command {
 				enc.SetIndent("", "  ")
 				return enc.Encode(items)
 			}
-			w := tabwriter.NewWriter(os.Stdout, 0, 2, 2, ' ', 0)
-			fmt.Fprintln(w, "KEY\tNAME\tSCOPE\tSOURCE\tENABLED\tROLES\tCHANNEL\tCATEGORY")
+			cols := []string{"KEY", "NAME", "SCOPE", "SOURCE", "ENABLED", "ROLES", "CHANNEL", "CATEGORY"}
+			rows := make([][]string, 0, len(items))
 			for _, it := range items {
 				st := "yes"
 				if !it.Enabled {
 					st = "no"
 				}
-				fmt.Fprintf(w, "%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\n",
-					it.Key, it.Name, it.Scope, it.Source, st, strings.Join(it.AllowedRoles, ","), it.Channel, it.Category)
+				rows = append(rows, []string{
+					it.Key, it.Name, it.Scope, it.Source, st, strings.Join(it.AllowedRoles, ","), it.Channel, it.Category,
+				})
 			}
-			return w.Flush()
+			fmt.Print(renderAlignedInspectTable(cols, rows, nil))
+			return nil
 		},
 	}
 	listCmd.Flags().StringVar(&listScope, "scope", "", "按作用域筛选 (cluster|tenant)")
@@ -77,21 +79,26 @@ func buildInspectCmd() *cobra.Command {
 		runCluster string
 		runTenant  string
 		runParams  []string
+		runTimeout int
 		runJSON    bool
 		runOut     string
 	)
 	runCmd := &cobra.Command{
 		Use:   "run <scenario_key>",
-		Short: "运行指定的只读运维快查场景（支持 --json 与 -o 导出）",
+		Short: "运行指定的只读运维快查场景（支持 --timeout、--json 与 -o 导出）",
 		Args:  cobra.ExactArgs(1),
 		RunE: func(cmd *cobra.Command, args []string) error {
+			if runTimeout < 0 || runTimeout > inspect.MaxTimeoutSeconds {
+				return fmt.Errorf("--timeout 必须介于 1 ~ %d 秒之间（0 表示使用场景默认值）", inspect.MaxTimeoutSeconds)
+			}
 			ctx := context.Background()
 			cli := newClient()
 			key := strings.TrimSpace(args[0])
 			req := protocol.InspectRunReq{
-				ScenarioKey: key,
-				ClusterName: strings.TrimSpace(runCluster),
-				Params:      make(map[string]string),
+				ScenarioKey:    key,
+				ClusterName:    strings.TrimSpace(runCluster),
+				Params:         make(map[string]string),
+				TimeoutSeconds: runTimeout,
 			}
 			for _, kv := range runParams {
 				idx := strings.IndexByte(kv, '=')
@@ -151,6 +158,7 @@ func buildInspectCmd() *cobra.Command {
 	runCmd.Flags().StringVarP(&runCluster, "cluster", "c", "", "目标集群名（集群级场景）")
 	runCmd.Flags().StringVarP(&runTenant, "tenant", "t", "", "目标租户（租户级场景，如 tenant#cluster）")
 	runCmd.Flags().StringArrayVarP(&runParams, "param", "p", nil, "场景参数，格式 key=value（可多次指定）")
+	runCmd.Flags().IntVar(&runTimeout, "timeout", 0, "临时覆写查询超时秒数（1~120，默认使用场景默认值）")
 	runCmd.Flags().BoolVar(&runJSON, "json", false, "以 JSON 格式输出")
 	runCmd.Flags().StringVarP(&runOut, "out", "o", "", "导出结果至文件（支持 .xlsx/.csv/.md/.txt/.json）")
 

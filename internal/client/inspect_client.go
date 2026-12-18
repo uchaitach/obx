@@ -38,8 +38,18 @@ func (c *Client) ListInspectTargets(ctx context.Context) (*protocol.InspectTarge
 }
 
 func (c *Client) RunInspectScenario(ctx context.Context, req protocol.InspectRunReq) (*protocol.InspectRunResp, error) {
+	timeout := 130 * time.Second
+	if req.TimeoutSeconds > 0 {
+		cand := time.Duration(req.TimeoutSeconds)*2*time.Second + 20*time.Second
+		if cand > timeout {
+			timeout = cand
+		}
+		if timeout > 260*time.Second {
+			timeout = 260 * time.Second
+		}
+	}
 	var out protocol.InspectRunResp
-	if err := c.doJSONWithTimeout(ctx, 130*time.Second, http.MethodPost, "/v1/inspect/run", req, &out); err != nil {
+	if err := c.doJSONWithTimeout(ctx, timeout, http.MethodPost, "/v1/inspect/run", req, &out); err != nil {
 		return nil, err
 	}
 	return &out, nil

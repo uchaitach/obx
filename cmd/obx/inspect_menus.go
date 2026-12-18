@@ -1,16 +1,15 @@
 package main
 
 import (
-	"bytes"
 	"context"
 	"encoding/json"
 	"errors"
 	"fmt"
 	"os"
 	"path/filepath"
+	"regexp"
 	"strconv"
 	"strings"
-	"text/tabwriter"
 
 	"obtool/internal/auth"
 	"obtool/internal/client"
@@ -323,7 +322,7 @@ func runInspectScenarioInteractiveFlow(
 		}
 	}
 
-	return executeAndShowInspectResult(ctx, cli, prof, req)
+	return executeAndShowInspectResult(ctx, cli, prof, req, sc.TimeoutSeconds)
 }
 
 func pickInspectCluster(ctx context.Context, cli *client.Client, scenarioName string) (string, error) {
@@ -362,7 +361,38 @@ func pickInspectCluster(ctx context.Context, cli *client.Client, scenarioName st
 	return sel.ID, nil
 }
 
-func executeAndShowInspectResult(ctx context.Context, cli *client.Client, prof *protocol.SessionProfile, req protocol.InspectRunReq) error {
+func isInspectTimeoutError(err error) bool {
+	if err == nil {
+		return false
+	}
+	msg := strings.ToLower(err.Error())
+	// Strip session variable name so non-timeout errors setting ob_query_timeout are not misclassified.
+	sanitized := strings.ReplaceAll(msg, "ob_query_timeout", "")
+	return strings.Contains(sanitized, "context deadline exceeded") ||
+		strings.Contains(sanitized, "i/o timeout") ||
+		strings.Contains(sanitized, "timeout") ||
+		strings.Contains(sanitized, "error 4012") ||
+		strings.Contains(sanitized, "ora-04012") ||
+		strings.Contains(sanitized, "obe-04012")
+}
+
+func nextInspectRetryTimeout(cur int) int {
+	if cur <= 0 {
+		cur = inspect.DefaultTimeoutSeconds
+	}
+	if cur < 60 {
+		return 60
+	}
+	if cur < inspect.MaxTimeoutSeconds {
+		return inspect.MaxTimeoutSeconds
+	}
+	return 0
+}
+
+func executeAndShowInspectResult(ctx context.Context, cli *client.Client, prof *protocol.SessionProfile, req protocol.InspectRunReq, defaultTimeoutSec int) error {
+	if defaultTimeoutSec <= 0 {
+		defaultTimeoutSec = inspect.DefaultTimeoutSeconds
+	}
 	var resp *protocol.InspectRunResp
 	runOnce := func() error {
 		return tui.RunWithSpinner(ctx, "正在执行运维快查...", func(sctx context.Context) error {
@@ -374,8 +404,36 @@ func executeAndShowInspectResult(ctx context.Context, cli *client.Client, prof *
 			return nil
 		})
 	}
+	runWithTimeoutRetry := func() error {
+		for {
+			err := runOnce()
+			if err == nil {
+				return nil
+			}
+			if !isInspectTimeoutError(err) {
+				return err
+			}
+			cur := req.TimeoutSeconds
+			if cur <= 0 {
+				cur = defaultTimeoutSec
+			}
+			next := nextInspectRetryTimeout(cur)
+			if next <= cur {
+				return err
+			}
+			ok, cancelled, cerr := askConfirm(
+				fmt.Sprintf("查询超时（当前 %ds），是否临时调大超时至 %ds 立即重试？", cur, next),
+				err.Error(),
+				true,
+			)
+			if cerr != nil || cancelled || !ok {
+				return err
+			}
+			req.TimeoutSeconds = next
+		}
+	}
 
-	if err := runOnce(); err != nil {
+	if err := runWithTimeoutRetry(); err != nil {
 		return err
 	}
 
@@ -395,7 +453,7 @@ func executeAndShowInspectResult(ctx context.Context, cli *client.Client, prof *
 		}
 		switch actID {
 		case "refresh":
-			if err := runOnce(); err != nil {
+			if err := runWithTimeoutRetry(); err != nil {
 				notifyErr(err)
 			}
 		case "export":
@@ -473,6 +531,19 @@ func renderInspectResultText(resp *protocol.InspectRunResp) (title, subtitle, bo
 			sb.WriteString("  ! " + w + "\n")
 		}
 	}
+	for _, sec := range resp.Sections {
+		sb.WriteString("\n")
+		sb.WriteString(fmt.Sprintf("【%s】\n", sec.Title))
+		if sec.Subtitle != "" {
+			sb.WriteString("  " + sec.Subtitle + "\n")
+		}
+		if sec.Body != "" {
+			sb.WriteString(sec.Body)
+			if !strings.HasSuffix(sec.Body, "\n") {
+				sb.WriteString("\n")
+			}
+		}
+	}
 	for _, tbl := range resp.Tables {
 		sb.WriteString("\n")
 		header := fmt.Sprintf("【%s】(%d 行", tbl.Title, len(tbl.Rows))
@@ -488,39 +559,126 @@ func renderInspectResultText(resp *protocol.InspectRunResp) (title, subtitle, bo
 			sb.WriteString("  (无匹配记录)\n")
 			continue
 		}
-		sb.WriteString(renderAlignedInspectTable(tbl.Columns, tbl.Rows))
+		sb.WriteString(renderAlignedInspectTable(tbl.Columns, tbl.Rows, tbl.Align))
 	}
 	return title, subtitle, sb.String()
 }
 
-func renderAlignedInspectTable(cols []string, rows [][]string) string {
-	var buf bytes.Buffer
-	tw := tabwriter.NewWriter(&buf, 0, 2, 2, ' ', 0)
-	if len(cols) > 0 {
-		fmt.Fprintln(tw, strings.Join(cols, "\t"))
-		seps := make([]string, len(cols))
-		for i, c := range cols {
-			w := tui.DisplayWidth(c)
-			if w < 4 {
-				w = 4
-			}
-			seps[i] = strings.Repeat("-", w)
-		}
-		fmt.Fprintln(tw, strings.Join(seps, "\t"))
-	}
+var reInspectNumericCell = regexp.MustCompile(`^(?:-|\d[\d,]*(?:\.\d+)?(?:\s*(?:%|B|KiB|MiB|GiB|TiB|KB|MB|GB|TB|K|M|G|T|C|s|ms|us))?|\d+h\d+m\d+s|\d+m\d+s)$`)
+
+func isNumericLikeColumn(rows [][]string, colIdx int) bool {
+	seenNonDash := false
 	for _, r := range rows {
-		vals := make([]string, len(cols))
-		for i := range cols {
-			if i < len(r) && r[i] != "" {
-				vals[i] = strings.ReplaceAll(strings.ReplaceAll(r[i], "\t", " "), "\n", " ")
+		if colIdx >= len(r) {
+			continue
+		}
+		v := strings.TrimSpace(r[colIdx])
+		if v == "" || v == "-" {
+			continue
+		}
+		seenNonDash = true
+		if !reInspectNumericCell.MatchString(v) {
+			return false
+		}
+	}
+	return seenNonDash
+}
+
+func padDisplayCell(s string, width int, rightAlign bool) string {
+	w := tui.DisplayWidth(s)
+	if w >= width {
+		return s
+	}
+	pad := strings.Repeat(" ", width-w)
+	if rightAlign {
+		return pad + s
+	}
+	return s + pad
+}
+
+func sanitizeInspectCell(s string) string {
+	s = strings.ReplaceAll(s, "\r\n", " ")
+	s = strings.ReplaceAll(s, "\r", " ")
+	s = strings.ReplaceAll(s, "\n", " ")
+	s = strings.ReplaceAll(s, "\t", " ")
+	s = strings.TrimSpace(s)
+	if s == "" {
+		return "-"
+	}
+	return s
+}
+
+// renderAlignedInspectTable formats an inspect table using exact CJK terminal cell widths
+// (no text/tabwriter byte/rune drift) and supports per-column right alignment for numeric/size metrics.
+func renderAlignedInspectTable(cols []string, rows [][]string, align []string) string {
+	numCols := len(cols)
+	for _, r := range rows {
+		if len(r) > numCols {
+			numCols = len(r)
+		}
+	}
+	if numCols == 0 {
+		return ""
+	}
+
+	cleanCols := make([]string, numCols)
+	widths := make([]int, numCols)
+	for i := 0; i < numCols; i++ {
+		if i < len(cols) {
+			cleanCols[i] = sanitizeInspectCell(cols[i])
+		}
+		w := tui.DisplayWidth(cleanCols[i])
+		if w < 2 {
+			w = 2
+		}
+		widths[i] = w
+	}
+
+	cleanRows := make([][]string, len(rows))
+	for ri, r := range rows {
+		vals := make([]string, numCols)
+		for ci := 0; ci < numCols; ci++ {
+			if ci < len(r) {
+				vals[ci] = sanitizeInspectCell(r[ci])
 			} else {
-				vals[i] = "-"
+				vals[ci] = "-"
+			}
+			if w := tui.DisplayWidth(vals[ci]); w > widths[ci] {
+				widths[ci] = w
 			}
 		}
-		fmt.Fprintln(tw, strings.Join(vals, "\t"))
+		cleanRows[ri] = vals
 	}
-	_ = tw.Flush()
-	return buf.String()
+
+	rightAlign := make([]bool, numCols)
+	for ci := 0; ci < numCols; ci++ {
+		if ci < len(align) && strings.TrimSpace(align[ci]) != "" {
+			rightAlign[ci] = strings.EqualFold(strings.TrimSpace(align[ci]), "right")
+		} else {
+			rightAlign[ci] = isNumericLikeColumn(cleanRows, ci)
+		}
+	}
+
+	const gap = "  "
+	var sb strings.Builder
+	if len(cols) > 0 {
+		hdrParts := make([]string, numCols)
+		sepParts := make([]string, numCols)
+		for ci := 0; ci < numCols; ci++ {
+			hdrParts[ci] = padDisplayCell(cleanCols[ci], widths[ci], rightAlign[ci])
+			sepParts[ci] = strings.Repeat("-", widths[ci])
+		}
+		sb.WriteString(strings.TrimRight(strings.Join(hdrParts, gap), " ") + "\n")
+		sb.WriteString(strings.TrimRight(strings.Join(sepParts, gap), " ") + "\n")
+	}
+	for _, vals := range cleanRows {
+		parts := make([]string, numCols)
+		for ci := 0; ci < numCols; ci++ {
+			parts[ci] = padDisplayCell(vals[ci], widths[ci], rightAlign[ci])
+		}
+		sb.WriteString(strings.TrimRight(strings.Join(parts, gap), " ") + "\n")
+	}
+	return sb.String()
 }
 
 func promptAndExportInspectResult(resp *protocol.InspectRunResp) (string, error) {

@@ -21,6 +21,7 @@ var (
 	reLongopsInserted   = regexp.MustCompile(`(?i)\bROW_INSERTED\s*:\s*(\d+)`)
 	reLongopsPendingTx  = regexp.MustCompile(`(?i)\bPENDING_TX_ID\s*:\s*(\d+)`)
 	reLongopsSSTable    = regexp.MustCompile(`(?i)\bROW_INSERTED_SSTABLE\s*:\s*([^,\r\n]+)`)
+	reDigitsOnly        = regexp.MustCompile(`^\d+$`)
 	builtinScenarioList []BuiltinScenario
 	builtinScenarioMap  map[string]BuiltinScenario
 )
@@ -126,17 +127,85 @@ func parseOBTimestamp(raw string) (time.Time, bool) {
 	return time.Time{}, false
 }
 
+func fallbackDash(s string) string {
+	if strings.TrimSpace(s) == "" {
+		return "-"
+	}
+	return s
+}
+
+// sqlInNumericList preserves first-seen priority order (e.g. longest lock wait first),
+// deduplicates valid positive integer IDs, and reports whether the list was truncated at limit.
+func sqlInNumericList(raw []string, limit int) (string, bool) {
+	seen := make(map[string]bool)
+	var clean []string
+	truncated := false
+	for _, s := range raw {
+		v := strings.TrimSpace(s)
+		if v == "" || v == "0" || !reDigitsOnly.MatchString(v) {
+			continue
+		}
+		if !seen[v] {
+			seen[v] = true
+			if limit > 0 && len(clean) >= limit {
+				truncated = true
+				continue
+			}
+			clean = append(clean, v)
+		}
+	}
+	if len(clean) == 0 {
+		return "", false
+	}
+	return strings.Join(clean, ", "), truncated
+}
+
+func isSafeSQLIdentifierLiteral(s string) bool {
+	if s == "" || len(s) > 128 {
+		return false
+	}
+	for _, r := range s {
+		if r < 0x20 || r == 0x7f || r == '\'' || r == '"' || r == '\\' || r == ';' || r == '`' {
+			return false
+		}
+	}
+	return true
+}
+
+func sqlInSafeStringList(raw []string, limit int) string {
+	seen := make(map[string]bool)
+	var clean []string
+	for _, s := range raw {
+		v := strings.TrimSpace(s)
+		if !isSafeSQLIdentifierLiteral(v) {
+			continue
+		}
+		if !seen[v] {
+			seen[v] = true
+			clean = append(clean, "'"+v+"'")
+		}
+	}
+	if len(clean) == 0 {
+		return ""
+	}
+	sort.Strings(clean)
+	if limit > 0 && len(clean) > limit {
+		clean = clean[:limit]
+	}
+	return strings.Join(clean, ", ")
+}
+
 // ============================================================================
-// Scenario 1: cluster_leader_dist (集群 · 租户 Leader 副本分布)
+// Scenario 1: cluster_leader_dist (集群 · 拓扑容量与副本分布)
 // ============================================================================
 
 func newClusterLeaderDistScenario() BuiltinScenario {
 	return BuiltinScenario{
 		Key:            "cluster_leader_dist",
-		Name:           "租户 Leader 副本分布",
+		Name:           "集群拓扑与副本分布",
 		Scope:          "cluster",
 		Category:       "集群拓扑",
-		Description:    "按 Zone 与节点汇总业务租户 Leader 分布、Primary Zone 与均衡状态（兼容 OB 3.x / 4.x）",
+		Description:    "以 Region/Zone × OBServer 全局视角展示节点容量、租户 Leader/Follower 副本分布与 Unit 规格（兼容 OB 3.x / 4.x）",
 		Channel:        "sys",
 		Consistency:    "strong",
 		TimeoutSeconds: DefaultTimeoutSeconds,
@@ -149,59 +218,66 @@ func newClusterLeaderDistScenario() BuiltinScenario {
 				Type:        "string",
 				Required:    false,
 				Default:     "",
-				Description: "按租户名模糊筛选明细表，留空展示全部业务租户",
+				Description: "按租户名模糊筛选拓扑网格与明细表，留空展示全部业务租户",
 			},
 		},
 		PreviewSQL: func(target TargetContext) []protocol.InspectSQLPreviewItem {
 			return []protocol.InspectSQLPreviewItem{
 				{
-					Title:          "OB 4.x 节点拓扑",
+					Title:          "OB 4.x Region 与 Zone 拓扑",
 					OBVersionRange: "4.x",
 					CompatMode:     "all",
 					Channel:        "sys",
-					SQL:            `SELECT ZONE, SVR_IP, SVR_PORT, STATUS, WITH_ROOTSERVER FROM oceanbase.DBA_OB_SERVERS ORDER BY ZONE, SVR_IP, SVR_PORT`,
+					SQL:            `SELECT ZONE, REGION, STATUS FROM oceanbase.DBA_OB_ZONES ORDER BY REGION, ZONE`,
 				},
 				{
-					Title:          "OB 4.x 租户日志流 Leader 分布",
+					Title:          "OB 4.x OBServer 状态与容量分配",
 					OBVersionRange: "4.x",
 					CompatMode:     "all",
 					Channel:        "sys",
-					SQL: `SELECT t.TENANT_ID, t.TENANT_NAME, t.COMPATIBILITY_MODE, t.PRIMARY_ZONE, t.STATUS,
-       l.ZONE, l.SVR_IP, COUNT(*) AS LEADER_LS_CNT
-FROM oceanbase.DBA_OB_TENANTS t
-LEFT JOIN oceanbase.CDB_OB_LS_LOCATIONS l
-  ON t.TENANT_ID = l.TENANT_ID AND l.ROLE = 'LEADER'
-WHERE t.TENANT_TYPE = 'USER' AND t.IN_RECYCLEBIN = 'NO'
-GROUP BY t.TENANT_ID, t.TENANT_NAME, t.COMPATIBILITY_MODE, t.PRIMARY_ZONE, t.STATUS, l.ZONE, l.SVR_IP
-ORDER BY t.TENANT_NAME, l.ZONE, l.SVR_IP`,
+					SQL: `SELECT s.ZONE, s.SVR_IP, s.SVR_PORT, s.STATUS, s.WITH_ROOTSERVER,
+       COALESCE(g.CPU_CAPACITY, 0), COALESCE(g.CPU_ASSIGNED_MAX, 0),
+       COALESCE(g.MEM_CAPACITY, 0), COALESCE(g.MEM_ASSIGNED, 0),
+       COALESCE(g.DATA_DISK_CAPACITY, 0), COALESCE(g.DATA_DISK_IN_USE, 0),
+       COALESCE(g.LOG_DISK_CAPACITY, 0), COALESCE(g.LOG_DISK_IN_USE, 0)
+FROM oceanbase.DBA_OB_SERVERS s
+LEFT JOIN oceanbase.GV$OB_SERVERS g
+  ON s.SVR_IP = g.SVR_IP AND s.SVR_PORT = g.SVR_PORT
+ORDER BY s.ZONE, s.SVR_IP, s.SVR_PORT`,
 				},
 				{
-					Title:          "OB 4.x 租户 Tablet Leader 计数",
+					Title:          "OB 4.x 租户 Unit 规格分布",
 					OBVersionRange: "4.x",
 					CompatMode:     "all",
 					Channel:        "sys",
-					SQL: `SELECT t.TENANT_NAME, loc.ZONE, loc.SVR_IP, COUNT(*) AS LEADER_TABLET_CNT
-FROM oceanbase.CDB_OB_TABLE_LOCATIONS loc
-JOIN oceanbase.DBA_OB_TENANTS t ON loc.TENANT_ID = t.TENANT_ID
-WHERE t.TENANT_TYPE = 'USER' AND t.IN_RECYCLEBIN = 'NO'
-  AND loc.ROLE = 'LEADER' AND loc.TABLE_TYPE IN ('USER TABLE', 'INDEX')
-GROUP BY t.TENANT_NAME, loc.ZONE, loc.SVR_IP
-ORDER BY LEADER_TABLET_CNT DESC
-LIMIT 500`,
+					SQL: `SELECT TENANT_ID, ZONE, SVR_IP, SVR_PORT, COUNT(*) AS UNIT_CNT,
+       COALESCE(SUM(MAX_CPU), 0) AS MAX_CPU, COALESCE(SUM(MIN_CPU), 0) AS MIN_CPU,
+       COALESCE(SUM(MEMORY_SIZE), 0) AS MEMORY_SIZE
+FROM oceanbase.GV$OB_UNITS
+WHERE TENANT_ID > 1000
+GROUP BY TENANT_ID, ZONE, SVR_IP, SVR_PORT
+ORDER BY ZONE, SVR_IP, TENANT_ID`,
 				},
 				{
-					Title:          "OB 3.x 节点与分区 Leader 分布",
+					Title:          "OB 4.x 租户日志流 Leader/Follower 分布",
+					OBVersionRange: "4.x",
+					CompatMode:     "all",
+					Channel:        "sys",
+					SQL: `SELECT TENANT_ID, ZONE, SVR_IP, SVR_PORT, ROLE, COUNT(*) AS LS_CNT
+FROM oceanbase.CDB_OB_LS_LOCATIONS
+WHERE TENANT_ID > 1000
+GROUP BY TENANT_ID, ZONE, SVR_IP, SVR_PORT, ROLE`,
+				},
+				{
+					Title:          "OB 3.x Zone/Server/Unit/分区副本分布",
 					OBVersionRange: "3.x",
 					CompatMode:     "all",
 					Channel:        "sys",
-					SQL: `SELECT t.tenant_id, t.tenant_name, t.compatibility_mode, t.primary_zone, t.status,
-       p.zone, p.svr_ip, COUNT(*) AS leader_part_cnt
-FROM oceanbase.__all_tenant t
-LEFT JOIN oceanbase.gv$partition p
-  ON t.tenant_id = p.tenant_id AND p.role = 1
-WHERE t.tenant_id > 1000 AND t.in_recyclebin = 0
-GROUP BY t.tenant_id, t.tenant_name, t.compatibility_mode, t.primary_zone, t.status, p.zone, p.svr_ip
-ORDER BY t.tenant_name, p.zone, p.svr_ip`,
+					Notes:          "依次查询 __all_zone、__all_server + __all_virtual_server_stat、__all_tenant、gv$unit 与 gv$partition (role 1=Leader, 2=Follower)",
+					SQL: `SELECT tenant_id, zone, svr_ip, svr_port, role, COUNT(*) AS part_cnt
+FROM oceanbase.gv$partition
+WHERE tenant_id > 1000 AND role IN (1, 2)
+GROUP BY tenant_id, zone, svr_ip, svr_port, role`,
 				},
 			}
 		},
@@ -212,13 +288,14 @@ ORDER BY t.tenant_name, p.zone, p.svr_ip`,
 func runClusterLeaderDist(ctx context.Context, target TargetContext, params map[string]string, runner Runner) (*protocol.InspectRunResp, error) {
 	start := time.Now()
 	if !runner.HasSysCred() {
-		return nil, fmt.Errorf("集群级场景「租户 Leader 副本分布」依赖集群 sys 凭证，请管理员先通过 obx cluster set-sys 为集群 %s 配置 sys 只读或主账号", target.ClusterName)
+		return nil, fmt.Errorf("集群级场景「集群拓扑与副本分布」依赖集群 sys 凭证，请管理员先通过 obx cluster set-sys 为集群 %s 配置 sys 只读或主账号", target.ClusterName)
 	}
 	tenantFilter := strings.ToLower(strings.TrimSpace(params["tenant_filter"]))
+	timeoutSec := ResolveQueryTimeout(target, DefaultTimeoutSeconds)
 
 	resp := &protocol.InspectRunResp{
 		ScenarioKey:  "cluster_leader_dist",
-		ScenarioName: "租户 Leader 副本分布",
+		ScenarioName: "集群拓扑与副本分布",
 		Scope:        "cluster",
 		Source:       "builtin",
 		ClusterName:  target.ClusterName,
@@ -227,124 +304,212 @@ func runClusterLeaderDist(ctx context.Context, target TargetContext, params map[
 	}
 
 	ob3 := isOB3(target)
-	serverSQL := `SELECT ZONE, SVR_IP, SVR_PORT, STATUS, WITH_ROOTSERVER FROM oceanbase.DBA_OB_SERVERS ORDER BY ZONE, SVR_IP, SVR_PORT`
+
+	// 1. Query Zone -> Region mapping (non-fatal if unavailable).
+	zoneRegion := make(map[string]string)
 	if ob3 {
-		serverSQL = `SELECT zone, svr_ip, svr_port, status, with_rootserver FROM oceanbase.__all_server ORDER BY zone, svr_ip, svr_port`
+		zSQL := `SELECT zone, name, info FROM oceanbase.__all_zone WHERE zone <> '' AND name IN ('region', 'status')`
+		if zOut, zerr := runner.Query(ctx, QueryOptions{
+			Channel: "sys", Consistency: "strong", TimeoutSec: timeoutSec, MaxRows: MaxMaxRows, Op: "inspect_cluster_zones3",
+		}, zSQL); zerr == nil {
+			for _, r := range zOut.Rows {
+				z, name, info := cellAt(r, 0), strings.ToLower(cellAt(r, 1)), cellAt(r, 2)
+				if z != "" && name == "region" && info != "" {
+					zoneRegion[z] = info
+				}
+			}
+		} else {
+			resp.Warnings = append(resp.Warnings, "查询 __all_zone Region 信息失败（将仅按 Zone 展示）: "+zerr.Error())
+		}
+	} else {
+		zSQL := `SELECT ZONE, REGION, STATUS FROM oceanbase.DBA_OB_ZONES ORDER BY REGION, ZONE`
+		if zOut, zerr := runner.Query(ctx, QueryOptions{
+			Channel: "sys", Consistency: "strong", TimeoutSec: timeoutSec, MaxRows: MaxMaxRows, Op: "inspect_cluster_zones",
+		}, zSQL); zerr == nil {
+			for _, r := range zOut.Rows {
+				z, reg := cellAt(r, 0), cellAt(r, 1)
+				if z != "" && reg != "" {
+					zoneRegion[z] = reg
+				}
+			}
+		} else {
+			resp.Warnings = append(resp.Warnings, "查询 DBA_OB_ZONES Region 信息失败（将仅按 Zone 展示）: "+zerr.Error())
+		}
 	}
-	srvOut, err := runner.Query(ctx, QueryOptions{
-		Channel: "sys", Consistency: "strong", TimeoutSec: DefaultTimeoutSeconds, MaxRows: DefaultMaxRows, Op: "inspect_cluster_leader_dist",
-	}, serverSQL)
-	if err != nil {
-		return nil, err
+
+	// 2. Query OBServer nodes + resource capacity (with graceful fallback if capacity view fails).
+	hasServerCap := true
+	var srvOut *QueryOutcome
+	var err error
+	if ob3 {
+		srvSQL := `SELECT b.zone, b.svr_ip, b.svr_port, b.status, b.with_rootserver,
+       COALESCE(a.cpu_total, 0), COALESCE(a.cpu_assigned, 0),
+       COALESCE(a.mem_total, 0), COALESCE(a.mem_assigned, 0)
+FROM oceanbase.__all_server b
+LEFT JOIN oceanbase.__all_virtual_server_stat a
+  ON b.svr_ip = a.svr_ip AND b.svr_port = a.svr_port
+ORDER BY b.zone, b.svr_ip, b.svr_port`
+		srvOut, err = runner.Query(ctx, QueryOptions{
+			Channel: "sys", Consistency: "strong", TimeoutSec: timeoutSec, MaxRows: MaxMaxRows, Op: "inspect_cluster_servers3",
+		}, srvSQL)
+		if err != nil {
+			hasServerCap = false
+			resp.Warnings = append(resp.Warnings, "查询 __all_virtual_server_stat 容量失败（已降级仅展示节点状态，容量显示为 -）: "+err.Error())
+			srvOut, err = runner.Query(ctx, QueryOptions{
+				Channel: "sys", Consistency: "strong", TimeoutSec: timeoutSec, MaxRows: MaxMaxRows, Op: "inspect_cluster_servers3_basic",
+			}, `SELECT zone, svr_ip, svr_port, status, with_rootserver FROM oceanbase.__all_server ORDER BY zone, svr_ip, svr_port`)
+			if err != nil {
+				return nil, err
+			}
+		}
+	} else {
+		srvSQL := `SELECT s.ZONE, s.SVR_IP, s.SVR_PORT, s.STATUS, s.WITH_ROOTSERVER,
+       COALESCE(g.CPU_CAPACITY, 0), COALESCE(g.CPU_ASSIGNED_MAX, 0),
+       COALESCE(g.MEM_CAPACITY, 0), COALESCE(g.MEM_ASSIGNED, 0),
+       COALESCE(g.DATA_DISK_CAPACITY, 0), COALESCE(g.DATA_DISK_IN_USE, 0),
+       COALESCE(g.LOG_DISK_CAPACITY, 0), COALESCE(g.LOG_DISK_IN_USE, 0)
+FROM oceanbase.DBA_OB_SERVERS s
+LEFT JOIN oceanbase.GV$OB_SERVERS g
+  ON s.SVR_IP = g.SVR_IP AND s.SVR_PORT = g.SVR_PORT
+ORDER BY s.ZONE, s.SVR_IP, s.SVR_PORT`
+		srvOut, err = runner.Query(ctx, QueryOptions{
+			Channel: "sys", Consistency: "strong", TimeoutSec: timeoutSec, MaxRows: MaxMaxRows, Op: "inspect_cluster_servers",
+		}, srvSQL)
+		if err != nil {
+			hasServerCap = false
+			resp.Warnings = append(resp.Warnings, "查询 GV$OB_SERVERS 容量失败（已降级仅展示节点状态，容量显示为 -）: "+err.Error())
+			srvOut, err = runner.Query(ctx, QueryOptions{
+				Channel: "sys", Consistency: "strong", TimeoutSec: timeoutSec, MaxRows: MaxMaxRows, Op: "inspect_cluster_servers_basic",
+			}, `SELECT ZONE, SVR_IP, SVR_PORT, STATUS, WITH_ROOTSERVER FROM oceanbase.DBA_OB_SERVERS ORDER BY ZONE, SVR_IP, SVR_PORT`)
+			if err != nil {
+				return nil, err
+			}
+		}
 	}
 	resp.ExecutedChannel = srvOut.ExecutedChannel
 	resp.ReadConsistency = srvOut.ReadConsistency
 
 	type nodeAgg struct {
+		region        string
 		zone          string
 		ip            string
 		port          string
 		status        string
-		isRS          string
-		tenants       map[string]bool
-		leaderPrimary int64 // OB4: LS count; OB3: Partition count
-		leaderTablet  int64 // OB4: Tablet count
+		isRS          bool
+		hasCap        bool
+		cpuCap        float64
+		cpuAssigned   float64
+		memCap        int64
+		memAssigned   int64
+		hasDataDisk   bool
+		dataDiskCap   int64
+		dataDiskInUse int64
+		tenants       map[int64]bool
+		leaderCnt     int64
+		followerCnt   int64
 	}
-	nodeKey := func(zone, ip string) string { return zone + "|" + ip }
+	nodeKey := func(zone, ip, port string) string { return zone + "|" + ip + "|" + port }
+	nodeFallbackKey := func(zone, ip string) string { return zone + "|" + ip }
+
 	nodes := make(map[string]*nodeAgg)
+	nodesByIP := make(map[string]*nodeAgg)
 	var nodeOrder []string
 	activeNodes := 0
 	zoneSet := make(map[string]bool)
+	regionSet := make(map[string]bool)
+	var totalCPUCap, totalCPUAssigned float64
+	var totalMemCap, totalMemAssigned int64
 
 	for _, r := range srvOut.Rows {
 		z, ip, port, st, rs := cellAt(r, 0), cellAt(r, 1), cellAt(r, 2), cellAt(r, 3), cellAt(r, 4)
-		k := nodeKey(z, ip)
+		k := nodeKey(z, ip, port)
 		if _, exists := nodes[k]; !exists {
-			rsLabel := rs
-			if rs == "1" {
-				rsLabel = "YES"
-			} else if rs == "0" {
-				rsLabel = "NO"
+			isRS := rs == "1" || strings.EqualFold(rs, "YES") || strings.EqualFold(rs, "TRUE")
+			reg := zoneRegion[z]
+			na := &nodeAgg{
+				region:  reg,
+				zone:    z,
+				ip:      ip,
+				port:    port,
+				status:  st,
+				isRS:    isRS,
+				hasCap:  hasServerCap && len(r) >= 9,
+				tenants: make(map[int64]bool),
 			}
-			nodes[k] = &nodeAgg{
-				zone: z, ip: ip, port: port, status: st, isRS: rsLabel,
-				tenants: make(map[string]bool),
+			if na.hasCap {
+				na.cpuCap = parseFloat64Safe(cellAt(r, 5))
+				na.cpuAssigned = parseFloat64Safe(cellAt(r, 6))
+				na.memCap = parseInt64Safe(cellAt(r, 7))
+				na.memAssigned = parseInt64Safe(cellAt(r, 8))
+				if !ob3 && len(r) >= 11 {
+					na.hasDataDisk = true
+					na.dataDiskCap = parseInt64Safe(cellAt(r, 9))
+					na.dataDiskInUse = parseInt64Safe(cellAt(r, 10))
+				}
+				if na.cpuCap == 0 && na.memCap == 0 {
+					na.hasCap = false
+				} else {
+					totalCPUCap += na.cpuCap
+					totalCPUAssigned += na.cpuAssigned
+					totalMemCap += na.memCap
+					totalMemAssigned += na.memAssigned
+				}
 			}
+			nodes[k] = na
+			nodesByIP[nodeFallbackKey(z, ip)] = na
 			nodeOrder = append(nodeOrder, k)
-		}
-		if strings.EqualFold(st, "ACTIVE") {
-			activeNodes++
+			if strings.EqualFold(st, "ACTIVE") {
+				activeNodes++
+			}
 		}
 		if z != "" {
 			zoneSet[z] = true
 		}
+		if reg := zoneRegion[z]; reg != "" {
+			regionSet[reg] = true
+		}
+	}
+	resolveNode := func(zone, ip, port string) *nodeAgg {
+		if na := nodes[nodeKey(zone, ip, port)]; na != nil {
+			return na
+		}
+		return nodesByIP[nodeFallbackKey(zone, ip)]
 	}
 
-	var distSQL string
-	if ob3 {
-		distSQL = `SELECT t.tenant_id, t.tenant_name, t.compatibility_mode, t.primary_zone, t.status,
-       p.zone, p.svr_ip, COUNT(*) AS leader_part_cnt
-FROM oceanbase.__all_tenant t
-LEFT JOIN oceanbase.gv$partition p
-  ON t.tenant_id = p.tenant_id AND p.role = 1
-WHERE t.tenant_id > 1000 AND t.in_recyclebin = 0
-GROUP BY t.tenant_id, t.tenant_name, t.compatibility_mode, t.primary_zone, t.status, p.zone, p.svr_ip
-ORDER BY t.tenant_name, p.zone, p.svr_ip`
-	} else {
-		distSQL = `SELECT t.TENANT_ID, t.TENANT_NAME, t.COMPATIBILITY_MODE, t.PRIMARY_ZONE, t.STATUS,
-       l.ZONE, l.SVR_IP, COUNT(*) AS LEADER_LS_CNT
-FROM oceanbase.DBA_OB_TENANTS t
-LEFT JOIN oceanbase.CDB_OB_LS_LOCATIONS l
-  ON t.TENANT_ID = l.TENANT_ID AND l.ROLE = 'LEADER'
-WHERE t.TENANT_TYPE = 'USER' AND t.IN_RECYCLEBIN = 'NO'
-GROUP BY t.TENANT_ID, t.TENANT_NAME, t.COMPATIBILITY_MODE, t.PRIMARY_ZONE, t.STATUS, l.ZONE, l.SVR_IP
-ORDER BY t.TENANT_NAME, l.ZONE, l.SVR_IP`
+	// 3. Query all active user tenants.
+	type tenantMeta struct {
+		id          int64
+		name        string
+		compat      string
+		primaryZone string
+		status      string
 	}
-	distOut, err := runner.Query(ctx, QueryOptions{
-		Channel: "sys", Consistency: "strong", TimeoutSec: DefaultTimeoutSeconds, MaxRows: DefaultMaxRows, Op: "inspect_cluster_leader_dist",
-	}, distSQL)
+	tenantSQL := `SELECT TENANT_ID, TENANT_NAME, COMPATIBILITY_MODE, PRIMARY_ZONE, STATUS
+FROM oceanbase.DBA_OB_TENANTS
+WHERE TENANT_TYPE = 'USER' AND IN_RECYCLEBIN = 'NO'
+ORDER BY TENANT_NAME`
+	if ob3 {
+		tenantSQL = `SELECT tenant_id, tenant_name, compatibility_mode, primary_zone, status
+FROM oceanbase.__all_tenant
+WHERE tenant_id > 1000 AND in_recyclebin = 0
+ORDER BY tenant_name`
+	}
+	tenantOut, err := runner.Query(ctx, QueryOptions{
+		Channel: "sys", Consistency: "strong", TimeoutSec: timeoutSec, MaxRows: MaxMaxRows, Op: "inspect_cluster_tenants",
+	}, tenantSQL)
 	if err != nil {
 		return nil, err
 	}
 
-	// For OB 4.x, optionally collect Tablet Leader counts (non-blocking if huge cluster times out).
-	tabletMap := make(map[string]int64) // tenant|zone|ip -> count
-	if !ob3 {
-		tabSQL := `SELECT t.TENANT_NAME, loc.ZONE, loc.SVR_IP, COUNT(*) AS LEADER_TABLET_CNT
-FROM oceanbase.CDB_OB_TABLE_LOCATIONS loc
-JOIN oceanbase.DBA_OB_TENANTS t ON loc.TENANT_ID = t.TENANT_ID
-WHERE t.TENANT_TYPE = 'USER' AND t.IN_RECYCLEBIN = 'NO'
-  AND loc.ROLE = 'LEADER' AND loc.TABLE_TYPE IN ('USER TABLE', 'INDEX')
-GROUP BY t.TENANT_NAME, loc.ZONE, loc.SVR_IP
-ORDER BY LEADER_TABLET_CNT DESC
-LIMIT 500`
-		tabOut, terr := runner.Query(ctx, QueryOptions{
-			Channel: "sys", Consistency: "strong", TimeoutSec: 15, MaxRows: DefaultMaxRows, Op: "inspect_cluster_leader_dist_tablet",
-		}, tabSQL)
-		if terr != nil {
-			resp.Warnings = append(resp.Warnings, "Tablet 级 Leader 聚合查询未完成（已降级仅展示日志流 Leader 分布）: "+terr.Error())
-		} else {
-			for _, r := range tabOut.Rows {
-				tn, z, ip, cnt := cellAt(r, 0), cellAt(r, 1), cellAt(r, 2), parseInt64Safe(cellAt(r, 3))
-				tabletMap[tn+"|"+z+"|"+ip] = cnt
-				if na := nodes[nodeKey(z, ip)]; na != nil {
-					na.leaderTablet += cnt
-				}
-			}
-			if tabOut.Truncated {
-				resp.Warnings = append(resp.Warnings, "Tablet 级分布超过 500 行，仅统计 Top 500 组合")
-			}
-		}
-	}
-
-	tenantSet := make(map[string]bool)
-	zoneTenantCount := make(map[string]map[string]bool)
+	tenantsByID := make(map[int64]tenantMeta)
+	var tenantOrder []int64
 	randomPZTenants := 0
-	var totalPrimaryLeaders int64
-	var detailRows [][]string
-
-	for _, r := range distOut.Rows {
+	for _, r := range tenantOut.Rows {
+		tid := parseInt64Safe(cellAt(r, 0))
 		tName := cellAt(r, 1)
+		if tid <= 0 || tName == "" {
+			continue
+		}
 		compat := cellAt(r, 2)
 		if ob3 {
 			switch compat {
@@ -356,127 +521,374 @@ LIMIT 500`
 		}
 		pz := cellAt(r, 3)
 		st := cellAt(r, 4)
-		z := cellAt(r, 5)
-		ip := cellAt(r, 6)
-		cnt := parseInt64Safe(cellAt(r, 7))
-		if z == "" && ip == "" {
-			cnt = 0
+		tenantsByID[tid] = tenantMeta{id: tid, name: tName, compat: compat, primaryZone: pz, status: st}
+		tenantOrder = append(tenantOrder, tid)
+		if strings.EqualFold(strings.TrimSpace(pz), "RANDOM") {
+			randomPZTenants++
 		}
+	}
 
-		if tName != "" && !tenantSet[tName] {
-			tenantSet[tName] = true
-			if strings.EqualFold(strings.TrimSpace(pz), "RANDOM") {
-				randomPZTenants++
-			}
+	// 4. Query Unit specs per (tenant, node).
+	type placementAgg struct {
+		tenantID    int64
+		nodeKey     string
+		zone        string
+		ip          string
+		port        string
+		unitCnt     int
+		maxCPU      float64
+		minCPU      float64
+		memBytes    int64
+		hasUnit     bool
+		leaderCnt   int64
+		followerCnt int64
+	}
+	placements := make(map[string]*placementAgg) // tid|nodeKey
+	getPlacement := func(tid int64, zone, ip, port string) *placementAgg {
+		na := resolveNode(zone, ip, port)
+		nk := nodeKey(zone, ip, port)
+		if na != nil {
+			nk = nodeKey(na.zone, na.ip, na.port)
+			zone, ip, port = na.zone, na.ip, na.port
 		}
-		if z != "" {
-			if zoneTenantCount[z] == nil {
-				zoneTenantCount[z] = make(map[string]bool)
-			}
-			if tName != "" {
-				zoneTenantCount[z][tName] = true
-			}
+		pk := fmt.Sprintf("%d|%s", tid, nk)
+		p := placements[pk]
+		if p == nil {
+			p = &placementAgg{tenantID: tid, nodeKey: nk, zone: zone, ip: ip, port: port}
+			placements[pk] = p
 		}
-		if na := nodes[nodeKey(z, ip)]; na != nil && cnt > 0 {
-			na.leaderPrimary += cnt
-			if tName != "" {
-				na.tenants[tName] = true
-			}
-		}
-		totalPrimaryLeaders += cnt
+		return p
+	}
 
-		if tenantFilter != "" && !strings.Contains(strings.ToLower(tName), tenantFilter) {
+	hasUnits := true
+	unitSQL := `SELECT TENANT_ID, ZONE, SVR_IP, SVR_PORT, COUNT(*) AS UNIT_CNT,
+       COALESCE(SUM(MAX_CPU), 0) AS MAX_CPU, COALESCE(SUM(MIN_CPU), 0) AS MIN_CPU,
+       COALESCE(SUM(MEMORY_SIZE), 0) AS MEMORY_SIZE
+FROM oceanbase.GV$OB_UNITS
+WHERE TENANT_ID > 1000
+GROUP BY TENANT_ID, ZONE, SVR_IP, SVR_PORT
+ORDER BY ZONE, SVR_IP, TENANT_ID`
+	if ob3 {
+		unitSQL = `SELECT tenant_id, zone, svr_ip, svr_port, COUNT(*) AS unit_cnt,
+       COALESCE(SUM(max_cpu), 0) AS max_cpu, COALESCE(SUM(min_cpu), 0) AS min_cpu,
+       COALESCE(SUM(max_memory), 0) AS max_memory
+FROM oceanbase.gv$unit
+WHERE tenant_id > 1000
+GROUP BY tenant_id, zone, svr_ip, svr_port
+ORDER BY zone, svr_ip, tenant_id`
+	}
+	if uOut, uerr := runner.Query(ctx, QueryOptions{
+		Channel: "sys", Consistency: "strong", TimeoutSec: timeoutSec, MaxRows: MaxMaxRows, Op: "inspect_cluster_units",
+	}, unitSQL); uerr == nil {
+		for _, r := range uOut.Rows {
+			tid := parseInt64Safe(cellAt(r, 0))
+			if _, ok := tenantsByID[tid]; !ok {
+				continue
+			}
+			z, ip, port := cellAt(r, 1), cellAt(r, 2), cellAt(r, 3)
+			p := getPlacement(tid, z, ip, port)
+			p.unitCnt += int(parseInt64Safe(cellAt(r, 4)))
+			if p.unitCnt <= 0 {
+				p.unitCnt = 1
+			}
+			p.maxCPU += parseFloat64Safe(cellAt(r, 5))
+			p.minCPU += parseFloat64Safe(cellAt(r, 6))
+			p.memBytes += parseInt64Safe(cellAt(r, 7))
+			p.hasUnit = true
+			if na := resolveNode(z, ip, port); na != nil {
+				na.tenants[tid] = true
+			}
+		}
+	} else {
+		hasUnits = false
+		resp.Warnings = append(resp.Warnings, "查询租户 Unit 规格失败（规格列已降级显示为 -）: "+uerr.Error())
+	}
+
+	// 5. Query Leader & Follower counts per (tenant, node).
+	hasReplicas := true
+	repSQL := `SELECT TENANT_ID, ZONE, SVR_IP, SVR_PORT, ROLE, COUNT(*) AS LS_CNT
+FROM oceanbase.CDB_OB_LS_LOCATIONS
+WHERE TENANT_ID > 1000
+GROUP BY TENANT_ID, ZONE, SVR_IP, SVR_PORT, ROLE`
+	if ob3 {
+		repSQL = `SELECT tenant_id, zone, svr_ip, svr_port, role, COUNT(*) AS part_cnt
+FROM oceanbase.gv$partition
+WHERE tenant_id > 1000 AND role IN (1, 2)
+GROUP BY tenant_id, zone, svr_ip, svr_port, role`
+	}
+	var totalLeaders, totalFollowers int64
+	if rOut, rerr := runner.Query(ctx, QueryOptions{
+		Channel: "sys", Consistency: "strong", TimeoutSec: timeoutSec, MaxRows: MaxMaxRows, Op: "inspect_cluster_replicas",
+	}, repSQL); rerr == nil {
+		for _, r := range rOut.Rows {
+			tid := parseInt64Safe(cellAt(r, 0))
+			if _, ok := tenantsByID[tid]; !ok {
+				continue
+			}
+			z, ip, port := cellAt(r, 1), cellAt(r, 2), cellAt(r, 3)
+			roleRaw := strings.ToUpper(cellAt(r, 4))
+			cnt := parseInt64Safe(cellAt(r, 5))
+			p := getPlacement(tid, z, ip, port)
+			na := resolveNode(z, ip, port)
+			if na != nil {
+				na.tenants[tid] = true
+			}
+			isLeader := roleRaw == "LEADER" || roleRaw == "1"
+			isFollower := roleRaw == "FOLLOWER" || roleRaw == "2"
+			if isLeader {
+				p.leaderCnt += cnt
+				totalLeaders += cnt
+				if na != nil {
+					na.leaderCnt += cnt
+				}
+			} else if isFollower {
+				p.followerCnt += cnt
+				totalFollowers += cnt
+				if na != nil {
+					na.followerCnt += cnt
+				}
+			}
+		}
+	} else {
+		hasReplicas = false
+		resp.Warnings = append(resp.Warnings, "查询副本 Leader/Follower 分布失败（L/F 计数已降级显示为 -）: "+rerr.Error())
+	}
+
+	// Build ASCII global topology grid grouped by (Region, Zone) -> OBServer cards.
+	serverReplicas := make(map[string][]topoTenantReplica)
+	for _, p := range placements {
+		tm, ok := tenantsByID[p.tenantID]
+		if !ok {
 			continue
 		}
-		if ob3 {
-			detailRows = append(detailRows, []string{
-				tName, compat, pz, st, fallbackDash(z), fallbackDash(ip), strconv.FormatInt(cnt, 10),
-			})
-		} else {
-			tCnt := tabletMap[tName+"|"+z+"|"+ip]
-			detailRows = append(detailRows, []string{
-				tName, compat, pz, st, fallbackDash(z), fallbackDash(ip),
-				strconv.FormatInt(cnt, 10), strconv.FormatInt(tCnt, 10),
-			})
+		if tenantFilter != "" && !strings.Contains(strings.ToLower(tm.name), tenantFilter) {
+			continue
 		}
+		serverReplicas[p.nodeKey] = append(serverReplicas[p.nodeKey], topoTenantReplica{
+			tenantName:  tm.name,
+			unitCount:   p.unitCnt,
+			maxCPU:      p.maxCPU,
+			memBytes:    p.memBytes,
+			hasUnit:     hasUnits && p.hasUnit,
+			leaderCnt:   p.leaderCnt,
+			followerCnt: p.followerCnt,
+			hasReplicas: hasReplicas,
+		})
 	}
 
-	var nodeCols []string
-	if ob3 {
-		nodeCols = []string{"Zone", "节点地址", "状态", "RootServer", "承载租户数", "Leader 分区数", "占比"}
-	} else {
-		nodeCols = []string{"Zone", "节点地址", "状态", "RootServer", "承载租户数", "Leader 日志流", "Leader Tablet", "LS 占比"}
-	}
-	var nodeRows [][]string
-	for _, k := range nodeOrder {
-		na := nodes[k]
-		pct := "0.0%"
-		if totalPrimaryLeaders > 0 {
-			pct = fmt.Sprintf("%.1f%%", float64(na.leaderPrimary)*100.0/float64(totalPrimaryLeaders))
-		}
+	zoneColsMap := make(map[string]*topoZoneColumn)
+	for _, nk := range nodeOrder {
+		na := nodes[nk]
 		addr := na.ip
 		if na.port != "" {
 			addr = na.ip + ":" + na.port
 		}
-		if ob3 {
-			nodeRows = append(nodeRows, []string{
-				na.zone, addr, na.status, na.isRS,
-				strconv.Itoa(len(na.tenants)),
-				strconv.FormatInt(na.leaderPrimary, 10),
-				pct,
-			})
-		} else {
-			nodeRows = append(nodeRows, []string{
-				na.zone, addr, na.status, na.isRS,
-				strconv.Itoa(len(na.tenants)),
-				strconv.FormatInt(na.leaderPrimary, 10),
-				strconv.FormatInt(na.leaderTablet, 10),
-				pct,
-			})
+		col := zoneColsMap[na.zone]
+		if col == nil {
+			col = &topoZoneColumn{region: na.region, zone: na.zone}
+			zoneColsMap[na.zone] = col
 		}
+		col.servers = append(col.servers, topoServerCard{
+			region:        na.region,
+			zone:          na.zone,
+			addr:          addr,
+			status:        na.status,
+			isRS:          na.isRS,
+			hasCap:        na.hasCap,
+			cpuCap:        na.cpuCap,
+			cpuAssigned:   na.cpuAssigned,
+			memCap:        na.memCap,
+			memAssigned:   na.memAssigned,
+			hasDataDisk:   na.hasDataDisk,
+			dataDiskCap:   na.dataDiskCap,
+			dataDiskInUse: na.dataDiskInUse,
+			replicas:      serverReplicas[nk],
+		})
+	}
+	var zoneCols []topoZoneColumn
+	for _, c := range zoneColsMap {
+		zoneCols = append(zoneCols, *c)
+	}
+	replicaUnit := "日志流 LS"
+	if ob3 {
+		replicaUnit = "分区"
+	}
+	gridSubtitle := "横向按 Region / Zone 排布，纵向为各 Zone 内 OBServer 及其承载的租户副本与 Unit 规格"
+	if tenantFilter != "" {
+		gridSubtitle += fmt.Sprintf("（已按关键字 %q 过滤租户）", params["tenant_filter"])
+	}
+	resp.Sections = []protocol.InspectTextSection{
+		{
+			Title:    "集群全局拓扑与副本分布视图",
+			Subtitle: gridSubtitle,
+			Body:     buildClusterTopologyGrid(zoneCols, replicaUnit, tenantFilter),
+		},
 	}
 
-	zones := make([]string, 0, len(zoneSet))
-	for z := range zoneSet {
-		zones = append(zones, z)
+	// Build Table 1: Zone / OBServer capacity & replica summary.
+	leaderCol := "Leader LS"
+	followerCol := "Follower LS"
+	if ob3 {
+		leaderCol = "Leader 分区"
+		followerCol = "Follower 分区"
 	}
-	sort.Strings(zones)
-	var zoneParts []string
-	for _, z := range zones {
-		zoneParts = append(zoneParts, fmt.Sprintf("%s:%d租户", z, len(zoneTenantCount[z])))
+	nodeCols := []string{"Region", "Zone", "节点地址", "状态", "RS", "CPU 分配", "内存分配", "数据盘使用", "承载租户", leaderCol, followerCol, "Leader 占比"}
+	nodeAlign := []string{"left", "left", "left", "left", "left", "right", "right", "right", "right", "right", "right", "right"}
+	var nodeRows [][]string
+	for _, nk := range nodeOrder {
+		na := nodes[nk]
+		addr := na.ip
+		if na.port != "" {
+			addr = na.ip + ":" + na.port
+		}
+		rsLabel := "NO"
+		if na.isRS {
+			rsLabel = "YES"
+		}
+		cpuText, memText, diskText := "-", "-", "-"
+		if na.hasCap {
+			cpuText = fmt.Sprintf("%s/%sC", formatCPUShort(na.cpuAssigned), formatCPUShort(na.cpuCap))
+			memText = fmt.Sprintf("%s/%s", FormatCompactBytes(na.memAssigned), FormatCompactBytes(na.memCap))
+			if na.hasDataDisk && na.dataDiskCap > 0 {
+				diskText = fmt.Sprintf("%s/%s (%.0f%%)",
+					FormatCompactBytes(na.dataDiskInUse), FormatCompactBytes(na.dataDiskCap),
+					float64(na.dataDiskInUse)*100.0/float64(na.dataDiskCap))
+			}
+		}
+		lText, fText, pctText := "-", "-", "-"
+		if hasReplicas {
+			lText = strconv.FormatInt(na.leaderCnt, 10)
+			fText = strconv.FormatInt(na.followerCnt, 10)
+			if totalLeaders > 0 {
+				pctText = fmt.Sprintf("%.1f%%", float64(na.leaderCnt)*100.0/float64(totalLeaders))
+			} else {
+				pctText = "0.0%"
+			}
+		}
+		tenantCntText := "-"
+		if hasUnits || hasReplicas {
+			tenantCntText = strconv.Itoa(len(na.tenants))
+		}
+		nodeRows = append(nodeRows, []string{
+			fallbackDash(na.region), na.zone, addr, na.status, rsLabel,
+			cpuText, memText, diskText,
+			tenantCntText, lText, fText, pctText,
+		})
 	}
-	if randomPZTenants > 0 {
-		resp.Warnings = append(resp.Warnings, fmt.Sprintf("检测到 %d 个业务租户的 PRIMARY_ZONE 为 RANDOM，建议按主承载 Zone 显式分号排序以避免分布式执行计划", randomPZTenants))
+
+	// Build Table 2: Tenant replica placements across nodes.
+	var detailList []*placementAgg
+	for _, p := range placements {
+		tm, ok := tenantsByID[p.tenantID]
+		if !ok {
+			continue
+		}
+		if tenantFilter != "" && !strings.Contains(strings.ToLower(tm.name), tenantFilter) {
+			continue
+		}
+		detailList = append(detailList, p)
+	}
+	sort.Slice(detailList, func(i, j int) bool {
+		ti, tj := tenantsByID[detailList[i].tenantID].name, tenantsByID[detailList[j].tenantID].name
+		if ti != tj {
+			return ti < tj
+		}
+		if detailList[i].zone != detailList[j].zone {
+			return detailList[i].zone < detailList[j].zone
+		}
+		return detailList[i].ip < detailList[j].ip
+	})
+
+	detailCols := []string{"租户名", "模式", "Primary Zone", "状态", "Region/Zone", "节点地址", "副本角色", "Unit 规格", leaderCol, followerCol}
+	detailAlign := []string{"left", "left", "left", "left", "left", "left", "left", "right", "right", "right"}
+	var detailRows [][]string
+	placedTenants := make(map[int64]bool)
+	for _, p := range detailList {
+		tm := tenantsByID[p.tenantID]
+		placedTenants[tm.id] = true
+		rep := topoTenantReplica{
+			tenantName:  tm.name,
+			unitCount:   p.unitCnt,
+			maxCPU:      p.maxCPU,
+			memBytes:    p.memBytes,
+			hasUnit:     hasUnits && p.hasUnit,
+			leaderCnt:   p.leaderCnt,
+			followerCnt: p.followerCnt,
+			hasReplicas: hasReplicas,
+		}
+		rz := p.zone
+		if reg := zoneRegion[p.zone]; reg != "" {
+			rz = reg + "/" + p.zone
+		}
+		addr := p.ip
+		if p.port != "" {
+			addr = p.ip + ":" + p.port
+		}
+		lText, fText := "-", "-"
+		if hasReplicas {
+			lText = strconv.FormatInt(p.leaderCnt, 10)
+			fText = strconv.FormatInt(p.followerCnt, 10)
+		}
+		detailRows = append(detailRows, []string{
+			tm.name, tm.compat, fallbackDash(tm.primaryZone), tm.status,
+			fallbackDash(rz), fallbackDash(addr),
+			rep.roleBadge(), rep.specText(), lText, fText,
+		})
+	}
+	// Include tenants with no detected unit/replica placements so none disappear silently.
+	for _, tid := range tenantOrder {
+		if placedTenants[tid] {
+			continue
+		}
+		tm := tenantsByID[tid]
+		if tenantFilter != "" && !strings.Contains(strings.ToLower(tm.name), tenantFilter) {
+			continue
+		}
+		detailRows = append(detailRows, []string{
+			tm.name, tm.compat, fallbackDash(tm.primaryZone), tm.status,
+			"-", "-", "-", "-", "-", "-",
+		})
+	}
+
+	// Only warn about PRIMARY_ZONE = RANDOM in multi-Zone clusters (single-Zone RANDOM is benign).
+	if len(zoneSet) > 1 && randomPZTenants > 0 {
+		resp.Warnings = append(resp.Warnings, fmt.Sprintf("检测到 %d 个业务租户的 PRIMARY_ZONE 为 RANDOM，多 Zone 集群建议按主承载 Zone 显式分号排序以避免分布式执行计划", randomPZTenants))
 	}
 
 	nodeTone := "ok"
 	if activeNodes < len(nodes) {
 		nodeTone = "warn"
 	}
-	leaderUnit := "Leader 日志流"
-	if ob3 {
-		leaderUnit = "Leader 分区"
+	topoSummary := fmt.Sprintf("%d Zone", len(zoneSet))
+	if len(regionSet) > 0 {
+		topoSummary = fmt.Sprintf("%d Region / %d Zone", len(regionSet), len(zoneSet))
+	}
+	leaderVal := "-"
+	if hasReplicas {
+		leaderVal = fmt.Sprintf("L:%d / F:%d (%s)", totalLeaders, totalFollowers, replicaUnit)
 	}
 	resp.Summary = []protocol.InspectKV{
 		{Label: "活跃节点", Value: fmt.Sprintf("%d / %d", activeNodes, len(nodes)), Tone: nodeTone},
-		{Label: "业务租户", Value: fmt.Sprintf("%d 个", len(tenantSet))},
-		{Label: leaderUnit, Value: fmt.Sprintf("%d", totalPrimaryLeaders)},
-		{Label: "Zone 承载", Value: fallbackDash(strings.Join(zoneParts, " · "))},
+		{Label: "拓扑规模", Value: topoSummary},
+		{Label: "业务租户", Value: fmt.Sprintf("%d 个", len(tenantsByID))},
+		{Label: "副本分布", Value: leaderVal},
+	}
+	if totalCPUCap > 0 && totalMemCap > 0 {
+		resp.Summary = append(resp.Summary, protocol.InspectKV{
+			Label: "集群资源分配",
+			Value: fmt.Sprintf("CPU %s/%sC · MEM %s/%s",
+				formatCPUShort(totalCPUAssigned), formatCPUShort(totalCPUCap),
+				FormatCompactBytes(totalMemAssigned), FormatCompactBytes(totalMemCap)),
+		})
 	}
 
-	var detailCols []string
-	if ob3 {
-		detailCols = []string{"租户名", "模式", "Primary Zone", "状态", "Leader Zone", "Leader 节点", "Leader 分区数"}
-	} else {
-		detailCols = []string{"租户名", "模式", "Primary Zone", "状态", "Leader Zone", "Leader 节点", "Leader LS", "Leader Tablet"}
-	}
 	detailSub := ""
 	if tenantFilter != "" {
 		detailSub = fmt.Sprintf("已按关键字 %q 过滤", params["tenant_filter"])
 	}
 	resp.Tables = []protocol.InspectTable{
-		{Title: "Zone / 节点 Leader 汇总", Columns: nodeCols, Rows: nodeRows, TotalRows: len(nodeRows)},
-		{Title: "业务租户 Leader 分布明细", Subtitle: detailSub, Columns: detailCols, Rows: detailRows, Truncated: distOut.Truncated, TotalRows: len(detailRows)},
+		{Title: "Zone / 节点容量与副本汇总", Columns: nodeCols, Align: nodeAlign, Rows: nodeRows, TotalRows: len(nodeRows)},
+		{Title: "业务租户跨节点副本分布明细", Subtitle: detailSub, Columns: detailCols, Align: detailAlign, Rows: detailRows, TotalRows: len(detailRows)},
 	}
 	resp.Duration = time.Since(start).Round(time.Millisecond).String()
 	return resp, nil
@@ -492,10 +904,10 @@ func newTenantTopTablesScenario() BuiltinScenario {
 		Name:           "TOP 大表统计",
 		Scope:          "tenant",
 		Category:       "存储容量",
-		Description:    "按物理占用空间排序统计租户 TOP 大表的数据量、分配空间与分区/Tablet 数（兼容 OB 3.x / 4.x 双模式）",
+		Description:    "按业务主表粒度归并数据、索引与 LOB 物理占用及估算行数，附全范围汇总与按库分布（兼容 OB 3.x / 4.x 双模式）",
 		Channel:        "sys",
 		Consistency:    "weak",
-		TimeoutSeconds: DefaultTimeoutSeconds,
+		TimeoutSeconds: StorageTimeoutSeconds,
 		MaxRows:        DefaultMaxRows,
 		DefaultRoles:   []string{"admin", "operator", "viewer"},
 		Params: []protocol.InspectParamSpec{
@@ -515,70 +927,109 @@ func newTenantTopTablesScenario() BuiltinScenario {
 				Type:        "string",
 				Required:    false,
 				Default:     "",
-				Description: "按库名或 Oracle Schema 模糊筛选，留空统计全租户",
+				Description: "按库名或 Oracle Schema 模糊筛选，留空统计全租户并附按库汇总",
 			},
 		},
 		PreviewSQL: func(target TargetContext) []protocol.InspectSQLPreviewItem {
 			return []protocol.InspectSQLPreviewItem{
 				{
-					Title:          "OB 4.x sys 通道（全小版本通用）",
+					Title:          "OB 4.x sys 通道（主表粒度归并数据/索引/LOB）",
 					OBVersionRange: "4.x",
 					CompatMode:     "all",
 					Channel:        "sys",
-					SQL: `SELECT loc.DATABASE_NAME, loc.TABLE_NAME, loc.TABLE_TYPE,
-       COUNT(DISTINCT loc.TABLET_ID) AS TABLET_CNT,
-       COALESCE(SUM(r.DATA_SIZE), 0) AS DATA_BYTES,
-       COALESCE(SUM(r.REQUIRED_SIZE), 0) AS REQUIRED_BYTES
-FROM oceanbase.CDB_OB_TABLE_LOCATIONS loc
-JOIN oceanbase.CDB_OB_TABLET_REPLICAS r
-  ON loc.TENANT_ID = r.TENANT_ID AND loc.TABLET_ID = r.TABLET_ID
- AND loc.SVR_IP = r.SVR_IP AND loc.SVR_PORT = r.SVR_PORT AND loc.LS_ID = r.LS_ID
-WHERE loc.TENANT_ID = <tenant_id> AND loc.ROLE = 'LEADER'
-  AND loc.TABLE_TYPE IN ('USER TABLE', 'INDEX', 'LOB AUX TABLE')
-GROUP BY loc.DATABASE_NAME, loc.TABLE_NAME, loc.TABLE_TYPE
-ORDER BY REQUIRED_BYTES DESC, DATA_BYTES DESC
-LIMIT 20`,
+					Notes:          "以 COALESCE(DATA_TABLE_ID, TABLE_ID) 将索引与 LOB 归并至主表；LOB 计入数据占用；另查 CDB_TABLES 补齐 Top N 估算行数",
+					SQL: `SELECT main_table_id,
+       MAX(CASE WHEN TABLE_TYPE = 'USER TABLE' THEN DATABASE_NAME END) AS DB_NAME,
+       MAX(CASE WHEN TABLE_TYPE = 'USER TABLE' THEN TABLE_NAME END) AS TBL_NAME,
+       COUNT(DISTINCT TABLET_ID) AS TABLET_CNT,
+       COALESCE(SUM(CASE WHEN TABLE_TYPE IN ('USER TABLE', 'LOB AUX TABLE') THEN REQUIRED_SIZE ELSE 0 END), 0) AS DATA_REQ_BYTES,
+       COALESCE(SUM(CASE WHEN TABLE_TYPE = 'INDEX' THEN REQUIRED_SIZE ELSE 0 END), 0) AS IDX_REQ_BYTES,
+       COALESCE(SUM(REQUIRED_SIZE), 0) AS TOTAL_REQ_BYTES,
+       COALESCE(SUM(DATA_SIZE), 0) AS TOTAL_DATA_BYTES
+FROM (
+  SELECT COALESCE(loc.DATA_TABLE_ID, loc.TABLE_ID) AS main_table_id,
+         loc.DATABASE_NAME, loc.TABLE_NAME, loc.TABLE_TYPE,
+         loc.TABLET_ID, r.DATA_SIZE, r.REQUIRED_SIZE
+  FROM oceanbase.CDB_OB_TABLE_LOCATIONS loc
+  JOIN oceanbase.CDB_OB_TABLET_REPLICAS r
+    ON loc.TENANT_ID = r.TENANT_ID AND loc.TABLET_ID = r.TABLET_ID
+   AND loc.SVR_IP = r.SVR_IP AND loc.SVR_PORT = r.SVR_PORT AND loc.LS_ID = r.LS_ID
+  WHERE loc.TENANT_ID = <tenant_id> AND loc.ROLE = 'LEADER'
+    AND loc.TABLE_TYPE IN ('USER TABLE', 'INDEX', 'LOB AUX TABLE')
+) obj
+GROUP BY main_table_id
+HAVING MAX(CASE WHEN TABLE_TYPE = 'USER TABLE' THEN TABLE_NAME END) IS NOT NULL
+ORDER BY TOTAL_REQ_BYTES DESC, TOTAL_DATA_BYTES DESC
+LIMIT 2000`,
 				},
 				{
-					Title:          "OB 4.x MySQL/Oracle 租户降级通道",
+					Title:          "OB 4.x Top N 表估算行数补充 (CDB_TABLES / DBA_TAB_STATISTICS)",
 					OBVersionRange: "4.x",
-					CompatMode:     "mysql/oracle",
-					Channel:        "tenant_admin",
-					Notes:          "MySQL 用 oceanbase.DBA_*，Oracle 用 SYS.DBA_* 并以 ROWNUM 限制行数",
-					SQL: `SELECT loc.DATABASE_NAME, loc.TABLE_NAME, loc.TABLE_TYPE,
-       COUNT(DISTINCT loc.TABLET_ID) AS TABLET_CNT,
-       COALESCE(SUM(r.DATA_SIZE), 0) AS DATA_BYTES,
-       COALESCE(SUM(r.REQUIRED_SIZE), 0) AS REQUIRED_BYTES
-FROM oceanbase.DBA_OB_TABLE_LOCATIONS loc
-JOIN oceanbase.DBA_OB_TABLET_REPLICAS r
-  ON loc.TABLET_ID = r.TABLET_ID AND loc.SVR_IP = r.SVR_IP
- AND loc.SVR_PORT = r.SVR_PORT AND loc.LS_ID = r.LS_ID
-WHERE loc.ROLE = 'LEADER' AND loc.TABLE_TYPE IN ('USER TABLE', 'INDEX', 'LOB AUX TABLE')
-GROUP BY loc.DATABASE_NAME, loc.TABLE_NAME, loc.TABLE_TYPE
-ORDER BY REQUIRED_BYTES DESC, DATA_BYTES DESC
-LIMIT 20`,
+					CompatMode:     "all",
+					Channel:        "sys",
+					Notes:          "仅对 Top N 张表查询统计信息行数 NUM_ROWS；无 sys 凭证时 MySQL 租户走 oceanbase.DBA_TAB_STATISTICS(OBJECT_TYPE='TABLE')、Oracle 租户走 SYS.DBA_TABLES，失败或未收集统计信息时显示为 -",
+					SQL: `SELECT OWNER, TABLE_NAME, NUM_ROWS
+FROM oceanbase.CDB_TABLES
+WHERE CON_ID = <tenant_id> AND OWNER IN (...) AND TABLE_NAME IN (...)`,
 				},
 				{
-					Title:          "OB 3.x sys 通道（含估算行数）",
+					Title:          "OB 3.x sys 通道（主表+索引归并及估算行数）",
 					OBVersionRange: "3.x",
 					CompatMode:     "all",
 					Channel:        "sys",
-					SQL: `SELECT t.database_name, t.table_name,
-       COUNT(DISTINCT p.partition_id) AS PART_CNT,
-       COALESCE(SUM(p.row_count), 0) AS ROW_CNT,
-       COALESCE(SUM(p.data_size), 0) AS DATA_BYTES,
-       COALESCE(SUM(p.required_size), 0) AS REQUIRED_BYTES
-FROM oceanbase.gv$table t
-JOIN oceanbase.gv$partition p ON t.tenant_id = p.tenant_id AND t.table_id = p.table_id
-WHERE t.tenant_id = <tenant_id> AND t.table_type = 3 AND p.role = 1
-GROUP BY t.database_name, t.table_name
-ORDER BY REQUIRED_BYTES DESC, DATA_BYTES DESC
-LIMIT 20`,
+					Notes:          "通过索引表名 __idx_<table_id>_* 将索引空间归并至对应主表",
+					SQL: `SELECT main_table_id,
+       MAX(CASE WHEN table_type = 3 THEN database_name END) AS db_name,
+       MAX(CASE WHEN table_type = 3 THEN table_name END) AS tbl_name,
+       COUNT(DISTINCT CASE WHEN table_type = 3 THEN partition_id END) AS part_cnt,
+       COALESCE(SUM(CASE WHEN table_type = 3 THEN row_count ELSE 0 END), 0) AS row_cnt,
+       COALESCE(SUM(CASE WHEN table_type = 3 THEN required_size ELSE 0 END), 0) AS data_req_bytes,
+       COALESCE(SUM(CASE WHEN table_type = 5 THEN required_size ELSE 0 END), 0) AS idx_req_bytes,
+       COALESCE(SUM(required_size), 0) AS total_req_bytes,
+       COALESCE(SUM(data_size), 0) AS total_data_bytes
+FROM (
+  SELECT CASE
+           WHEN t.table_type = 5 AND LEFT(t.table_name, 6) = '__idx_'
+             THEN CAST(SUBSTRING_INDEX(SUBSTRING(t.table_name, 7), '_', 1) AS UNSIGNED)
+           ELSE t.table_id
+         END AS main_table_id,
+         t.table_type, t.database_name, t.table_name,
+         p.partition_id, p.row_count, p.data_size, p.required_size
+  FROM oceanbase.gv$table t
+  JOIN oceanbase.gv$partition p ON t.tenant_id = p.tenant_id AND t.table_id = p.table_id
+  WHERE t.tenant_id = <tenant_id> AND t.table_type IN (3, 5) AND p.role = 1
+) obj
+GROUP BY main_table_id
+HAVING MAX(CASE WHEN table_type = 3 THEN table_name END) IS NOT NULL
+ORDER BY total_req_bytes DESC, total_data_bytes DESC
+LIMIT 2000`,
 				},
 			}
 		},
 		Run: runTenantTopTables,
 	}
+}
+
+type tableSpaceItem struct {
+	dbName         string
+	tblName        string
+	unitCnt        int64
+	rowCount       int64
+	hasRowCount    bool
+	dataReqBytes   int64
+	idxReqBytes    int64
+	totalReqBytes  int64
+	totalDataBytes int64
+	extraType      string // used only in OB3 oracle DBA_SEGMENTS fallback
+}
+
+type dbSpaceSummary struct {
+	dbName         string
+	tableCount     int64
+	dataReqBytes   int64
+	idxReqBytes    int64
+	totalReqBytes  int64
+	totalDataBytes int64
 }
 
 func runTenantTopTables(ctx context.Context, target TargetContext, params map[string]string, runner Runner) (*protocol.InspectRunResp, error) {
@@ -588,6 +1039,12 @@ func runTenantTopTables(ctx context.Context, target TargetContext, params map[st
 		topN = 20
 	}
 	dbFilter := strings.TrimSpace(params["db_name"])
+	if dbFilter != "" {
+		if err := ValidateSafeParamString("db_name", dbFilter); err != nil {
+			return nil, err
+		}
+	}
+	timeoutSec := ResolveQueryTimeout(target, StorageTimeoutSeconds)
 
 	resp := &protocol.InspectRunResp{
 		ScenarioKey:  "tenant_top_tables",
@@ -619,86 +1076,126 @@ func runTenantTopTables(ctx context.Context, target TargetContext, params map[st
 
 	if !ob3 {
 		mode = "ob4_phys"
+		havingDB := ""
+		if dbFilter != "" {
+			havingDB = fmt.Sprintf(" AND UPPER(MAX(CASE WHEN TABLE_TYPE = 'USER TABLE' THEN DATABASE_NAME END)) LIKE UPPER('%%%s%%')", dbFilter)
+		}
 		if useSys {
 			ch = "sys"
-			dbClause := ""
-			if dbFilter != "" {
-				dbClause = fmt.Sprintf(" AND UPPER(loc.DATABASE_NAME) LIKE UPPER('%%%s%%')", dbFilter)
-			}
-			sqlStr = fmt.Sprintf(`SELECT loc.DATABASE_NAME, loc.TABLE_NAME, loc.TABLE_TYPE,
-       COUNT(DISTINCT loc.TABLET_ID) AS TABLET_CNT,
-       COALESCE(SUM(r.DATA_SIZE), 0) AS DATA_BYTES,
-       COALESCE(SUM(r.REQUIRED_SIZE), 0) AS REQUIRED_BYTES
-FROM oceanbase.CDB_OB_TABLE_LOCATIONS loc
-JOIN oceanbase.CDB_OB_TABLET_REPLICAS r
-  ON loc.TENANT_ID = r.TENANT_ID AND loc.TABLET_ID = r.TABLET_ID
- AND loc.SVR_IP = r.SVR_IP AND loc.SVR_PORT = r.SVR_PORT AND loc.LS_ID = r.LS_ID
-WHERE loc.TENANT_ID = %d AND loc.ROLE = 'LEADER'
-  AND loc.TABLE_TYPE IN ('USER TABLE', 'INDEX', 'LOB AUX TABLE')%s
-GROUP BY loc.DATABASE_NAME, loc.TABLE_NAME, loc.TABLE_TYPE
-ORDER BY REQUIRED_BYTES DESC, DATA_BYTES DESC
-LIMIT %d`, target.OBTenantID, dbClause, topN)
+			sqlStr = fmt.Sprintf(`SELECT main_table_id,
+       MAX(CASE WHEN TABLE_TYPE = 'USER TABLE' THEN DATABASE_NAME END) AS DB_NAME,
+       MAX(CASE WHEN TABLE_TYPE = 'USER TABLE' THEN TABLE_NAME END) AS TBL_NAME,
+       COUNT(DISTINCT TABLET_ID) AS TABLET_CNT,
+       COALESCE(SUM(CASE WHEN TABLE_TYPE IN ('USER TABLE', 'LOB AUX TABLE') THEN REQUIRED_SIZE ELSE 0 END), 0) AS DATA_REQ_BYTES,
+       COALESCE(SUM(CASE WHEN TABLE_TYPE = 'INDEX' THEN REQUIRED_SIZE ELSE 0 END), 0) AS IDX_REQ_BYTES,
+       COALESCE(SUM(REQUIRED_SIZE), 0) AS TOTAL_REQ_BYTES,
+       COALESCE(SUM(DATA_SIZE), 0) AS TOTAL_DATA_BYTES
+FROM (
+  SELECT COALESCE(loc.DATA_TABLE_ID, loc.TABLE_ID) AS main_table_id,
+         loc.DATABASE_NAME, loc.TABLE_NAME, loc.TABLE_TYPE,
+         loc.TABLET_ID, r.DATA_SIZE, r.REQUIRED_SIZE
+  FROM oceanbase.CDB_OB_TABLE_LOCATIONS loc
+  JOIN oceanbase.CDB_OB_TABLET_REPLICAS r
+    ON loc.TENANT_ID = r.TENANT_ID AND loc.TABLET_ID = r.TABLET_ID
+   AND loc.SVR_IP = r.SVR_IP AND loc.SVR_PORT = r.SVR_PORT AND loc.LS_ID = r.LS_ID
+  WHERE loc.TENANT_ID = %d AND loc.ROLE = 'LEADER'
+    AND loc.TABLE_TYPE IN ('USER TABLE', 'INDEX', 'LOB AUX TABLE')
+) obj
+GROUP BY main_table_id
+HAVING MAX(CASE WHEN TABLE_TYPE = 'USER TABLE' THEN TABLE_NAME END) IS NOT NULL%s
+ORDER BY TOTAL_REQ_BYTES DESC, TOTAL_DATA_BYTES DESC
+LIMIT %d`, target.OBTenantID, havingDB, MaxMaxRows)
 		} else {
 			ch = preferredTenantChannel(runner)
 			resp.Warnings = append(resp.Warnings, "当前集群未配置 sys 凭证，已降级走租户内视图查询")
-			dbClause := ""
-			if dbFilter != "" {
-				dbClause = fmt.Sprintf(" AND UPPER(loc.DATABASE_NAME) LIKE UPPER('%%%s%%')", dbFilter)
-			}
 			if oracle {
 				sqlStr = fmt.Sprintf(`SELECT * FROM (
-  SELECT loc.DATABASE_NAME, loc.TABLE_NAME, loc.TABLE_TYPE,
-         COUNT(DISTINCT loc.TABLET_ID) AS TABLET_CNT,
-         COALESCE(SUM(r.DATA_SIZE), 0) AS DATA_BYTES,
-         COALESCE(SUM(r.REQUIRED_SIZE), 0) AS REQUIRED_BYTES
-  FROM SYS.DBA_OB_TABLE_LOCATIONS loc
-  JOIN SYS.DBA_OB_TABLET_REPLICAS r
+  SELECT main_table_id,
+         MAX(CASE WHEN TABLE_TYPE = 'USER TABLE' THEN DATABASE_NAME END) AS DB_NAME,
+         MAX(CASE WHEN TABLE_TYPE = 'USER TABLE' THEN TABLE_NAME END) AS TBL_NAME,
+         COUNT(DISTINCT TABLET_ID) AS TABLET_CNT,
+         COALESCE(SUM(CASE WHEN TABLE_TYPE IN ('USER TABLE', 'LOB AUX TABLE') THEN REQUIRED_SIZE ELSE 0 END), 0) AS DATA_REQ_BYTES,
+         COALESCE(SUM(CASE WHEN TABLE_TYPE = 'INDEX' THEN REQUIRED_SIZE ELSE 0 END), 0) AS IDX_REQ_BYTES,
+         COALESCE(SUM(REQUIRED_SIZE), 0) AS TOTAL_REQ_BYTES,
+         COALESCE(SUM(DATA_SIZE), 0) AS TOTAL_DATA_BYTES
+  FROM (
+    SELECT COALESCE(loc.DATA_TABLE_ID, loc.TABLE_ID) AS main_table_id,
+           loc.DATABASE_NAME, loc.TABLE_NAME, loc.TABLE_TYPE,
+           loc.TABLET_ID, r.DATA_SIZE, r.REQUIRED_SIZE
+    FROM SYS.DBA_OB_TABLE_LOCATIONS loc
+    JOIN SYS.DBA_OB_TABLET_REPLICAS r
+      ON loc.TABLET_ID = r.TABLET_ID AND loc.SVR_IP = r.SVR_IP
+     AND loc.SVR_PORT = r.SVR_PORT AND loc.LS_ID = r.LS_ID
+    WHERE loc.ROLE = 'LEADER'
+      AND loc.TABLE_TYPE IN ('USER TABLE', 'INDEX', 'LOB AUX TABLE')
+  ) obj
+  GROUP BY main_table_id
+  HAVING MAX(CASE WHEN TABLE_TYPE = 'USER TABLE' THEN TABLE_NAME END) IS NOT NULL%s
+  ORDER BY TOTAL_REQ_BYTES DESC, TOTAL_DATA_BYTES DESC
+) WHERE ROWNUM <= %d`, havingDB, MaxMaxRows)
+			} else {
+				sqlStr = fmt.Sprintf(`SELECT main_table_id,
+       MAX(CASE WHEN TABLE_TYPE = 'USER TABLE' THEN DATABASE_NAME END) AS DB_NAME,
+       MAX(CASE WHEN TABLE_TYPE = 'USER TABLE' THEN TABLE_NAME END) AS TBL_NAME,
+       COUNT(DISTINCT TABLET_ID) AS TABLET_CNT,
+       COALESCE(SUM(CASE WHEN TABLE_TYPE IN ('USER TABLE', 'LOB AUX TABLE') THEN REQUIRED_SIZE ELSE 0 END), 0) AS DATA_REQ_BYTES,
+       COALESCE(SUM(CASE WHEN TABLE_TYPE = 'INDEX' THEN REQUIRED_SIZE ELSE 0 END), 0) AS IDX_REQ_BYTES,
+       COALESCE(SUM(REQUIRED_SIZE), 0) AS TOTAL_REQ_BYTES,
+       COALESCE(SUM(DATA_SIZE), 0) AS TOTAL_DATA_BYTES
+FROM (
+  SELECT COALESCE(loc.DATA_TABLE_ID, loc.TABLE_ID) AS main_table_id,
+         loc.DATABASE_NAME, loc.TABLE_NAME, loc.TABLE_TYPE,
+         loc.TABLET_ID, r.DATA_SIZE, r.REQUIRED_SIZE
+  FROM oceanbase.DBA_OB_TABLE_LOCATIONS loc
+  JOIN oceanbase.DBA_OB_TABLET_REPLICAS r
     ON loc.TABLET_ID = r.TABLET_ID AND loc.SVR_IP = r.SVR_IP
    AND loc.SVR_PORT = r.SVR_PORT AND loc.LS_ID = r.LS_ID
   WHERE loc.ROLE = 'LEADER'
-    AND loc.TABLE_TYPE IN ('USER TABLE', 'INDEX', 'LOB AUX TABLE')%s
-  GROUP BY loc.DATABASE_NAME, loc.TABLE_NAME, loc.TABLE_TYPE
-  ORDER BY REQUIRED_BYTES DESC, DATA_BYTES DESC
-) WHERE ROWNUM <= %d`, dbClause, topN)
-			} else {
-				sqlStr = fmt.Sprintf(`SELECT loc.DATABASE_NAME, loc.TABLE_NAME, loc.TABLE_TYPE,
-       COUNT(DISTINCT loc.TABLET_ID) AS TABLET_CNT,
-       COALESCE(SUM(r.DATA_SIZE), 0) AS DATA_BYTES,
-       COALESCE(SUM(r.REQUIRED_SIZE), 0) AS REQUIRED_BYTES
-FROM oceanbase.DBA_OB_TABLE_LOCATIONS loc
-JOIN oceanbase.DBA_OB_TABLET_REPLICAS r
-  ON loc.TABLET_ID = r.TABLET_ID AND loc.SVR_IP = r.SVR_IP
- AND loc.SVR_PORT = r.SVR_PORT AND loc.LS_ID = r.LS_ID
-WHERE loc.ROLE = 'LEADER'
-  AND loc.TABLE_TYPE IN ('USER TABLE', 'INDEX', 'LOB AUX TABLE')%s
-GROUP BY loc.DATABASE_NAME, loc.TABLE_NAME, loc.TABLE_TYPE
-ORDER BY REQUIRED_BYTES DESC, DATA_BYTES DESC
-LIMIT %d`, dbClause, topN)
+    AND loc.TABLE_TYPE IN ('USER TABLE', 'INDEX', 'LOB AUX TABLE')
+) obj
+GROUP BY main_table_id
+HAVING MAX(CASE WHEN TABLE_TYPE = 'USER TABLE' THEN TABLE_NAME END) IS NOT NULL%s
+ORDER BY TOTAL_REQ_BYTES DESC, TOTAL_DATA_BYTES DESC
+LIMIT %d`, havingDB, MaxMaxRows)
 			}
 		}
 	} else if useSys {
 		mode = "ob3_sys"
 		ch = "sys"
-		dbClause := ""
+		havingDB := ""
 		if dbFilter != "" {
-			dbClause = fmt.Sprintf(" AND UPPER(t.database_name) LIKE UPPER('%%%s%%')", dbFilter)
+			havingDB = fmt.Sprintf(" AND UPPER(MAX(CASE WHEN table_type = 3 THEN database_name END)) LIKE UPPER('%%%s%%')", dbFilter)
 		}
-		sqlStr = fmt.Sprintf(`SELECT t.database_name, t.table_name,
-       COUNT(DISTINCT p.partition_id) AS PART_CNT,
-       COALESCE(SUM(p.row_count), 0) AS ROW_CNT,
-       COALESCE(SUM(p.data_size), 0) AS DATA_BYTES,
-       COALESCE(SUM(p.required_size), 0) AS REQUIRED_BYTES
-FROM oceanbase.gv$table t
-JOIN oceanbase.gv$partition p ON t.tenant_id = p.tenant_id AND t.table_id = p.table_id
-WHERE t.tenant_id = %d AND t.table_type = 3 AND p.role = 1%s
-GROUP BY t.database_name, t.table_name
-ORDER BY REQUIRED_BYTES DESC, DATA_BYTES DESC
-LIMIT %d`, target.OBTenantID, dbClause, topN)
+		sqlStr = fmt.Sprintf(`SELECT main_table_id,
+       MAX(CASE WHEN table_type = 3 THEN database_name END) AS db_name,
+       MAX(CASE WHEN table_type = 3 THEN table_name END) AS tbl_name,
+       COUNT(DISTINCT CASE WHEN table_type = 3 THEN partition_id END) AS part_cnt,
+       COALESCE(SUM(CASE WHEN table_type = 3 THEN row_count ELSE 0 END), 0) AS row_cnt,
+       COALESCE(SUM(CASE WHEN table_type = 3 THEN required_size ELSE 0 END), 0) AS data_req_bytes,
+       COALESCE(SUM(CASE WHEN table_type = 5 THEN required_size ELSE 0 END), 0) AS idx_req_bytes,
+       COALESCE(SUM(required_size), 0) AS total_req_bytes,
+       COALESCE(SUM(data_size), 0) AS total_data_bytes
+FROM (
+  SELECT CASE
+           WHEN t.table_type = 5 AND LEFT(t.table_name, 6) = '__idx_'
+             THEN CAST(SUBSTRING_INDEX(SUBSTRING(t.table_name, 7), '_', 1) AS UNSIGNED)
+           ELSE t.table_id
+         END AS main_table_id,
+         t.table_type, t.database_name, t.table_name,
+         p.partition_id, p.row_count, p.data_size, p.required_size
+  FROM oceanbase.gv$table t
+  JOIN oceanbase.gv$partition p ON t.tenant_id = p.tenant_id AND t.table_id = p.table_id
+  WHERE t.tenant_id = %d AND t.table_type IN (3, 5) AND p.role = 1
+) obj
+GROUP BY main_table_id
+HAVING MAX(CASE WHEN table_type = 3 THEN table_name END) IS NOT NULL%s
+ORDER BY total_req_bytes DESC, total_data_bytes DESC
+LIMIT %d`, target.OBTenantID, havingDB, MaxMaxRows)
 	} else {
 		ch = preferredTenantChannel(runner)
 		if oracle {
 			mode = "ob3_oracle_seg"
-			resp.Warnings = append(resp.Warnings, "当前 OB 3.x 集群未配置 sys 凭证，已降级走租户内 DBA_SEGMENTS（仅展示段空间，无行数指标）")
+			resp.Warnings = append(resp.Warnings, "当前 OB 3.x 集群未配置 sys 凭证，已降级走租户内 DBA_SEGMENTS（按段对象展示，无法拆主表/索引或取行数）")
 			dbClause := ""
 			if dbFilter != "" {
 				dbClause = fmt.Sprintf(" WHERE UPPER(OWNER) LIKE UPPER('%%%s%%')", dbFilter)
@@ -708,7 +1205,7 @@ LIMIT %d`, target.OBTenantID, dbClause, topN)
   FROM DBA_SEGMENTS%s
   GROUP BY OWNER, SEGMENT_NAME, SEGMENT_TYPE
   ORDER BY TOTAL_BYTES DESC
-) WHERE ROWNUM <= %d`, dbClause, topN)
+) WHERE ROWNUM <= %d`, dbClause, MaxMaxRows)
 		} else {
 			mode = "ob3_mysql_is"
 			resp.Warnings = append(resp.Warnings, "当前 OB 3.x 集群未配置 sys 凭证，已降级走 information_schema.TABLES（不含宏块分配空间 REQUIRED_SIZE）")
@@ -716,18 +1213,20 @@ LIMIT %d`, target.OBTenantID, dbClause, topN)
 			if dbFilter != "" {
 				dbClause = fmt.Sprintf(" AND UPPER(TABLE_SCHEMA) LIKE UPPER('%%%s%%')", dbFilter)
 			}
-			sqlStr = fmt.Sprintf(`SELECT TABLE_SCHEMA, TABLE_NAME, TABLE_TYPE,
+			sqlStr = fmt.Sprintf(`SELECT TABLE_SCHEMA, TABLE_NAME,
        COALESCE(TABLE_ROWS, 0) AS ROW_CNT,
-       COALESCE(DATA_LENGTH, 0) AS DATA_BYTES
+       COALESCE(DATA_LENGTH, 0) AS DATA_BYTES,
+       COALESCE(INDEX_LENGTH, 0) AS IDX_BYTES,
+       COALESCE(DATA_LENGTH, 0) + COALESCE(INDEX_LENGTH, 0) AS TOTAL_BYTES
 FROM information_schema.TABLES
 WHERE TABLE_SCHEMA NOT IN ('information_schema', 'oceanbase', 'mysql', 'SYS', 'performance_schema')%s
-ORDER BY DATA_BYTES DESC, ROW_CNT DESC
-LIMIT %d`, dbClause, topN)
+ORDER BY TOTAL_BYTES DESC, ROW_CNT DESC
+LIMIT %d`, dbClause, MaxMaxRows)
 		}
 	}
 
 	out, err := runner.Query(ctx, QueryOptions{
-		Channel: ch, Consistency: "weak", TimeoutSec: DefaultTimeoutSeconds, MaxRows: DefaultMaxRows, Op: "inspect_tenant_top_tables",
+		Channel: ch, Consistency: "weak", TimeoutSec: timeoutSec, MaxRows: MaxMaxRows, Op: "inspect_tenant_top_tables",
 	}, sqlStr)
 	if err != nil {
 		return nil, err
@@ -735,1277 +1234,487 @@ LIMIT %d`, dbClause, topN)
 	resp.ExecutedChannel = out.ExecutedChannel
 	resp.ReadConsistency = out.ReadConsistency
 
+	items := make([]tableSpaceItem, 0, len(out.Rows))
+	for _, r := range out.Rows {
+		switch mode {
+		case "ob4_phys":
+			items = append(items, tableSpaceItem{
+				dbName:         cellAt(r, 1),
+				tblName:        cellAt(r, 2),
+				unitCnt:        parseInt64Safe(cellAt(r, 3)),
+				dataReqBytes:   parseInt64Safe(cellAt(r, 4)),
+				idxReqBytes:    parseInt64Safe(cellAt(r, 5)),
+				totalReqBytes:  parseInt64Safe(cellAt(r, 6)),
+				totalDataBytes: parseInt64Safe(cellAt(r, 7)),
+			})
+		case "ob3_sys":
+			items = append(items, tableSpaceItem{
+				dbName:         cellAt(r, 1),
+				tblName:        cellAt(r, 2),
+				unitCnt:        parseInt64Safe(cellAt(r, 3)),
+				rowCount:       parseInt64Safe(cellAt(r, 4)),
+				hasRowCount:    true,
+				dataReqBytes:   parseInt64Safe(cellAt(r, 5)),
+				idxReqBytes:    parseInt64Safe(cellAt(r, 6)),
+				totalReqBytes:  parseInt64Safe(cellAt(r, 7)),
+				totalDataBytes: parseInt64Safe(cellAt(r, 8)),
+			})
+		case "ob3_mysql_is":
+			dataB := parseInt64Safe(cellAt(r, 3))
+			idxB := parseInt64Safe(cellAt(r, 4))
+			totB := parseInt64Safe(cellAt(r, 5))
+			items = append(items, tableSpaceItem{
+				dbName:         cellAt(r, 0),
+				tblName:        cellAt(r, 1),
+				rowCount:       parseInt64Safe(cellAt(r, 2)),
+				hasRowCount:    true,
+				dataReqBytes:   dataB,
+				idxReqBytes:    idxB,
+				totalReqBytes:  totB,
+				totalDataBytes: totB,
+			})
+		case "ob3_oracle_seg":
+			b := parseInt64Safe(cellAt(r, 4))
+			items = append(items, tableSpaceItem{
+				dbName:         cellAt(r, 0),
+				tblName:        cellAt(r, 1),
+				extraType:      cellAt(r, 2),
+				unitCnt:        parseInt64Safe(cellAt(r, 3)),
+				dataReqBytes:   b,
+				totalReqBytes:  b,
+				totalDataBytes: b,
+			})
+		}
+	}
+
+	// Scope-level summary & per-DB rollup computed across all returned tables (and exact DB rollup query if truncated at MaxMaxRows).
+	scopeTruncated := out.Truncated || len(items) >= MaxMaxRows
+	var (
+		scopeTableCount  int64
+		scopeDataReq     int64
+		scopeIdxReq      int64
+		scopeTotalReq    int64
+		scopeTotalData   int64
+		dbSummaryMap     = make(map[string]*dbSpaceSummary)
+		exactScopeTotals = !scopeTruncated
+	)
+	for _, it := range items {
+		scopeTableCount++
+		scopeDataReq += it.dataReqBytes
+		scopeIdxReq += it.idxReqBytes
+		scopeTotalReq += it.totalReqBytes
+		scopeTotalData += it.totalDataBytes
+		ds := dbSummaryMap[it.dbName]
+		if ds == nil {
+			ds = &dbSpaceSummary{dbName: it.dbName}
+			dbSummaryMap[it.dbName] = ds
+		}
+		ds.tableCount++
+		ds.dataReqBytes += it.dataReqBytes
+		ds.idxReqBytes += it.idxReqBytes
+		ds.totalReqBytes += it.totalReqBytes
+		ds.totalDataBytes += it.totalDataBytes
+	}
+
+	if scopeTruncated {
+		if exactDBs, rollupTruncated, derr := fetchExactDBRollup(ctx, mode, useSys, oracle, target, dbFilter, ch, timeoutSec, runner); derr == nil && len(exactDBs) > 0 {
+			exactScopeTotals = !rollupTruncated
+			scopeTableCount, scopeDataReq, scopeIdxReq, scopeTotalReq, scopeTotalData = 0, 0, 0, 0, 0
+			dbSummaryMap = make(map[string]*dbSpaceSummary, len(exactDBs))
+			for _, d := range exactDBs {
+				cp := d
+				dbSummaryMap[d.dbName] = &cp
+				scopeTableCount += d.tableCount
+				scopeDataReq += d.dataReqBytes
+				scopeIdxReq += d.idxReqBytes
+				scopeTotalReq += d.totalReqBytes
+				scopeTotalData += d.totalDataBytes
+			}
+			if rollupTruncated {
+				resp.Warnings = append(resp.Warnings, fmt.Sprintf("该范围内库/Schema 数量超过 %d 个，摘要汇总仅统计前 %d 个大库", DefaultMaxRows, DefaultMaxRows))
+			}
+		} else {
+			resp.Warnings = append(resp.Warnings, fmt.Sprintf("该范围内业务表数量超过 %d 张，摘要汇总与库分布基于前 %d 张大表统计", MaxMaxRows, len(items)))
+		}
+	}
+
+	topItems := items
+	if len(topItems) > topN {
+		topItems = topItems[:topN]
+	}
+
+	// For OB 4.x, fetch optimizer NUM_ROWS only for the Top N tables (fast, non-blocking).
+	if mode == "ob4_phys" && len(topItems) > 0 {
+		if rowMap, rerr := fetchOB4TopTableRowCounts(ctx, useSys, oracle, target, topItems, ch, timeoutSec, runner); rerr != nil {
+			resp.Warnings = append(resp.Warnings, "补充估算行数 (CDB_TABLES/DBA_TAB_STATISTICS/DBA_TABLES) 失败（估算行数已降级显示为 -）: "+rerr.Error())
+		} else {
+			missingStats := 0
+			for i := range topItems {
+				exactKey := topItems[i].dbName + "|" + topItems[i].tblName
+				lowerKey := strings.ToLower(exactKey)
+				if rc, ok := rowMap[exactKey]; ok {
+					topItems[i].rowCount = rc
+					topItems[i].hasRowCount = true
+				} else if rc, ok := rowMap[lowerKey]; ok {
+					topItems[i].rowCount = rc
+					topItems[i].hasRowCount = true
+				} else {
+					missingStats++
+				}
+			}
+			if missingStats > 0 {
+				resp.Warnings = append(resp.Warnings, fmt.Sprintf("Top %d 中有 %d 张表暂无优化器统计信息行数，对应估算行数显示为 -", len(topItems), missingStats))
+			}
+		}
+	}
+
+	// Build Top N table rows & top-N share.
 	var (
 		cols          []string
+		align         []string
 		rows          [][]string
-		totalData     int64
-		totalRequired int64
+		topTotalBytes int64
 	)
+	for _, it := range topItems {
+		topTotalBytes += it.totalReqBytes
+	}
 
 	switch mode {
 	case "ob4_phys":
-		cols = []string{"排名", "库/Schema", "表/对象名", "类型", "Tablet 数", "数据大小", "占用磁盘(REQUIRED)"}
-		for i, r := range out.Rows {
-			dbName, tblName, tblType := cellAt(r, 0), cellAt(r, 1), cellAt(r, 2)
-			tabletCnt := cellAt(r, 3)
-			dataB := parseInt64Safe(cellAt(r, 4))
-			reqB := parseInt64Safe(cellAt(r, 5))
-			totalData += dataB
-			totalRequired += reqB
+		cols = []string{"排名", "库/Schema", "表名", "估算行数", "数据占用(磁盘)", "索引占用(磁盘)", "总占用(磁盘)", "压缩数据量", "Tablet 数"}
+		align = []string{"right", "left", "left", "right", "right", "right", "right", "right", "right"}
+		for i, it := range topItems {
+			rowDisp := "-"
+			if it.hasRowCount {
+				rowDisp = FormatCount(it.rowCount)
+			}
 			rows = append(rows, []string{
-				strconv.Itoa(i + 1), dbName, tblName, tblType, tabletCnt,
-				FormatBytes(dataB), FormatBytes(reqB),
+				strconv.Itoa(i + 1), it.dbName, it.tblName, rowDisp,
+				FormatBytes(it.dataReqBytes), FormatBytes(it.idxReqBytes),
+				FormatBytes(it.totalReqBytes), FormatBytes(it.totalDataBytes),
+				strconv.FormatInt(it.unitCnt, 10),
 			})
 		}
 	case "ob3_sys":
-		cols = []string{"排名", "库/Schema", "表名", "分区数", "估算行数", "数据大小", "占用磁盘(REQUIRED)"}
-		for i, r := range out.Rows {
-			dbName, tblName, partCnt, rowCnt := cellAt(r, 0), cellAt(r, 1), cellAt(r, 2), cellAt(r, 3)
-			dataB := parseInt64Safe(cellAt(r, 4))
-			reqB := parseInt64Safe(cellAt(r, 5))
-			totalData += dataB
-			totalRequired += reqB
+		cols = []string{"排名", "库/Schema", "表名", "估算行数", "数据占用(磁盘)", "索引占用(磁盘)", "总占用(磁盘)", "压缩数据量", "分区数"}
+		align = []string{"right", "left", "left", "right", "right", "right", "right", "right", "right"}
+		for i, it := range topItems {
 			rows = append(rows, []string{
-				strconv.Itoa(i + 1), dbName, tblName, partCnt, rowCnt,
-				FormatBytes(dataB), FormatBytes(reqB),
+				strconv.Itoa(i + 1), it.dbName, it.tblName, FormatCount(it.rowCount),
+				FormatBytes(it.dataReqBytes), FormatBytes(it.idxReqBytes),
+				FormatBytes(it.totalReqBytes), FormatBytes(it.totalDataBytes),
+				strconv.FormatInt(it.unitCnt, 10),
 			})
 		}
 	case "ob3_mysql_is":
-		cols = []string{"排名", "库名", "表名", "类型", "估算行数", "数据大小(DATA_LENGTH)"}
-		for i, r := range out.Rows {
-			dataB := parseInt64Safe(cellAt(r, 4))
-			totalData += dataB
-			totalRequired += dataB
+		cols = []string{"排名", "库名", "表名", "估算行数", "数据大小", "索引大小", "总大小"}
+		align = []string{"right", "left", "left", "right", "right", "right", "right"}
+		for i, it := range topItems {
 			rows = append(rows, []string{
-				strconv.Itoa(i + 1), cellAt(r, 0), cellAt(r, 1), cellAt(r, 2), cellAt(r, 3),
-				FormatBytes(dataB),
+				strconv.Itoa(i + 1), it.dbName, it.tblName, FormatCount(it.rowCount),
+				FormatBytes(it.dataReqBytes), FormatBytes(it.idxReqBytes), FormatBytes(it.totalReqBytes),
 			})
 		}
 	case "ob3_oracle_seg":
 		cols = []string{"排名", "Schema", "对象名", "段类型", "段数", "空间占用(BYTES)"}
-		for i, r := range out.Rows {
-			bytesVal := parseInt64Safe(cellAt(r, 4))
-			totalData += bytesVal
-			totalRequired += bytesVal
+		align = []string{"right", "left", "left", "left", "right", "right"}
+		for i, it := range topItems {
 			rows = append(rows, []string{
-				strconv.Itoa(i + 1), cellAt(r, 0), cellAt(r, 1), cellAt(r, 2), cellAt(r, 3),
-				FormatBytes(bytesVal),
+				strconv.Itoa(i + 1), it.dbName, it.tblName, it.extraType,
+				strconv.FormatInt(it.unitCnt, 10), FormatBytes(it.totalReqBytes),
 			})
 		}
 	}
 
-	resp.Summary = []protocol.InspectKV{
-		{Label: "返回对象", Value: fmt.Sprintf("Top %d / 实得 %d", topN, len(rows))},
-		{Label: "汇总数据量", Value: FormatBytes(totalData)},
-		{Label: "汇总占用空间", Value: FormatBytes(totalRequired)},
-	}
-	sub := ""
+	scopeLabel := "全租户"
 	if dbFilter != "" {
-		sub = fmt.Sprintf("筛选条件: 库/Schema 含 %q", dbFilter)
+		scopeLabel = fmt.Sprintf("库匹配 %q", dbFilter)
 	}
-	resp.Tables = []protocol.InspectTable{
-		{Title: fmt.Sprintf("TOP %d 大表空间排行", topN), Subtitle: sub, Columns: cols, Rows: rows, Truncated: out.Truncated, TotalRows: len(rows)},
+	tableCountText := fmt.Sprintf("%d 张（展示 Top %d）", scopeTableCount, len(topItems))
+	if !exactScopeTotals {
+		tableCountText = fmt.Sprintf(">= %d 张（展示 Top %d）", scopeTableCount, len(topItems))
 	}
-	resp.Duration = time.Since(start).Round(time.Millisecond).String()
-	return resp, nil
-}
-
-// ============================================================================
-// Scenario 3: tenant_ddl_progress (租户 · 建索引与 DDL 任务进度)
-// ============================================================================
-
-func newTenantDDLProgressScenario() BuiltinScenario {
-	return BuiltinScenario{
-		Key:            "tenant_ddl_progress",
-		Name:           "建索引与 DDL 任务进度",
-		Scope:          "tenant",
-		Category:       "DDL进度",
-		Description:    "查看当前进行中的建索引与 DDL 任务阶段、行数进度与耗时（按 r 可持续刷新，兼容 OB 3.x / 4.x）",
-		Channel:        "sys",
-		Consistency:    "strong",
-		TimeoutSeconds: DefaultTimeoutSeconds,
-		MaxRows:        DefaultMaxRows,
-		DefaultRoles:   []string{"admin", "operator", "viewer"},
-		PreviewSQL: func(target TargetContext) []protocol.InspectSQLPreviewItem {
-			return []protocol.InspectSQLPreviewItem{
-				{
-					Title:          "OB 4.x DDL/建索引实时进度 (GV$SESSION_LONGOPS)",
-					OBVersionRange: "4.x",
-					CompatMode:     "all",
-					Channel:        "sys",
-					Notes:          "服务端自动按 MESSAGE 中的 TENANT_ID 精确匹配目标租户并解析任务阶段与行数进度",
-					SQL: `SELECT SID, TRACE_ID, OPNAME, TARGET, SVR_IP, SVR_PORT,
-       START_TIME, ELAPSED_SECONDS, TIME_REMAINING, LAST_UPDATE_TIME, MESSAGE
-FROM oceanbase.GV$SESSION_LONGOPS
-ORDER BY START_TIME DESC
-LIMIT 500`,
-				},
-				{
-					Title:          "OB 3.x 长操作进度 (gv$session_longops)",
-					OBVersionRange: "3.x",
-					CompatMode:     "all",
-					Channel:        "sys",
-					SQL: `SELECT SID, OPNAME, TARGET, SVR_IP, SVR_PORT,
-       START_TIME, ELAPSED_SECONDS, TIME_REMAINING, LAST_UPDATE_TIME, MESSAGE
-FROM oceanbase.gv$session_longops
-ORDER BY START_TIME DESC
-LIMIT 200`,
-				},
-				{
-					Title:          "OB 3.x 全局索引构建状态 (__all_index_build_stat)",
-					OBVersionRange: "3.x",
-					CompatMode:     "all",
-					Channel:        "sys",
-					SQL: `SELECT gmt_create, gmt_modified, data_table_id, index_table_id, status, snapshot, schema_version
-FROM oceanbase.__all_index_build_stat
-WHERE tenant_id = <tenant_id>
-ORDER BY gmt_modified DESC
-LIMIT 200`,
-				},
-			}
-		},
-		Run: runTenantDDLProgress,
-	}
-}
-
-func runTenantDDLProgress(ctx context.Context, target TargetContext, _ map[string]string, runner Runner) (*protocol.InspectRunResp, error) {
-	start := time.Now()
-	resp := &protocol.InspectRunResp{
-		ScenarioKey:  "tenant_ddl_progress",
-		ScenarioName: "建索引与 DDL 任务进度",
-		Scope:        "tenant",
-		Source:       "builtin",
-		ClusterName:  target.ClusterName,
-		TenantName:   target.TenantName,
-		OBVersion:    target.OBVersion,
-		CompatMode:   target.CompatMode,
-		ExecutedAt:   time.Now().UTC(),
+	topPct := "-"
+	if scopeTotalReq > 0 {
+		topPct = fmt.Sprintf("%.1f%%", float64(topTotalBytes)*100.0/float64(scopeTotalReq))
+	} else if len(topItems) == 0 {
+		topPct = "0.0%"
 	}
 
-	ob3 := isOB3(target)
-	oracle := isOracle(target)
-	useSys := runner.HasSysCred()
-	if useSys {
-		if err := ensureTenantIDForSys(ctx, &target, runner); err != nil {
-			useSys = false
-			resp.Warnings = append(resp.Warnings, err.Error()+"，已尝试降级走租户内通道")
+	if mode == "ob3_oracle_seg" {
+		resp.Summary = []protocol.InspectKV{
+			{Label: "统计范围", Value: scopeLabel},
+			{Label: "范围对象数", Value: tableCountText},
+			{Label: "范围总占用", Value: FormatBytes(scopeTotalReq)},
+			{Label: fmt.Sprintf("Top %d 占比", len(topItems)), Value: topPct},
+		}
+	} else {
+		resp.Summary = []protocol.InspectKV{
+			{Label: "统计范围", Value: scopeLabel},
+			{Label: "范围总表数", Value: tableCountText},
+			{Label: "总磁盘占用", Value: fmt.Sprintf("%s（数据 %s / 索引 %s）", FormatBytes(scopeTotalReq), FormatBytes(scopeDataReq), FormatBytes(scopeIdxReq))},
+			{Label: "总压缩数据量", Value: FormatBytes(scopeTotalData)},
+			{Label: fmt.Sprintf("Top %d 占比", len(topItems)), Value: topPct},
 		}
 	}
 
-	if !ob3 {
-		ch := "sys"
-		sqlStr := `SELECT SID, TRACE_ID, OPNAME, TARGET, SVR_IP, SVR_PORT,
-       START_TIME, ELAPSED_SECONDS, TIME_REMAINING, LAST_UPDATE_TIME, MESSAGE
-FROM oceanbase.GV$SESSION_LONGOPS
-ORDER BY START_TIME DESC
-LIMIT 500`
-		if !useSys {
-			ch = preferredTenantChannel(runner)
-			resp.Warnings = append(resp.Warnings, "当前集群未配置 sys 凭证，已降级走租户内 GV$SESSION_LONGOPS")
-			if oracle {
-				sqlStr = `SELECT * FROM (
-  SELECT SID, TRACE_ID, OPNAME, TARGET, SVR_IP, SVR_PORT,
-         START_TIME, ELAPSED_SECONDS, TIME_REMAINING, LAST_UPDATE_TIME, MESSAGE
-  FROM SYS.GV$SESSION_LONGOPS
-  ORDER BY START_TIME DESC
-) WHERE ROWNUM <= 500`
-			}
-		}
+	sub := "按总磁盘占用(REQUIRED_SIZE)倒序，LOB 辅助表已归并至数据占用"
+	if mode == "ob3_mysql_is" {
+		sub = "按 DATA_LENGTH + INDEX_LENGTH 倒序"
+	} else if mode == "ob3_oracle_seg" {
+		sub = "按 DBA_SEGMENTS.BYTES 倒序"
+	}
+	if dbFilter != "" {
+		sub += fmt.Sprintf(" · 筛选条件: 库/Schema 含 %q", dbFilter)
+	}
+	resp.Tables = append(resp.Tables, protocol.InspectTable{
+		Title:     fmt.Sprintf("TOP %d 大表空间排行", topN),
+		Subtitle:  sub,
+		Columns:   cols,
+		Align:     align,
+		Rows:      rows,
+		TotalRows: len(rows),
+	})
 
-		out, err := runner.Query(ctx, QueryOptions{
-			Channel: ch, Consistency: "strong", TimeoutSec: DefaultTimeoutSeconds, MaxRows: DefaultMaxRows, Op: "inspect_tenant_ddl_progress",
-		}, sqlStr)
-		if err != nil {
-			if !useSys && oracle {
-				return nil, fmt.Errorf("Oracle 模式租户内访问 GV$SESSION_LONGOPS 失败（部分 OB 4.3+/4.4 需经 sys 通道查看），请管理员为集群 %s 配置 sys 凭证: %w", target.ClusterName, err)
-			}
-			return nil, err
+	// When querying the whole tenant (no db_name filter), append a per-DB/Schema space distribution table.
+	if dbFilter == "" && len(dbSummaryMap) > 0 {
+		var dbList []dbSpaceSummary
+		for _, v := range dbSummaryMap {
+			dbList = append(dbList, *v)
 		}
-		resp.ExecutedChannel = out.ExecutedChannel
-		resp.ReadConsistency = out.ReadConsistency
-
-		tidStr := strconv.FormatInt(target.OBTenantID, 10)
-		var rows [][]string
-		for _, r := range out.Rows {
-			msg := cellAt(r, 10)
-			if useSys && target.OBTenantID > 0 {
-				m := reLongopsTenantID.FindStringSubmatch(msg)
-				if len(m) < 2 || m[1] != tidStr {
-					continue
+		sort.Slice(dbList, func(i, j int) bool {
+			if dbList[i].totalReqBytes != dbList[j].totalReqBytes {
+				return dbList[i].totalReqBytes > dbList[j].totalReqBytes
+			}
+			return dbList[i].dbName < dbList[j].dbName
+		})
+		if len(dbList) > 50 {
+			dbList = dbList[:50]
+		}
+		var dbCols, dbAlign []string
+		var dbRows [][]string
+		if mode == "ob3_oracle_seg" {
+			dbCols = []string{"Schema", "段对象数", "总占用(BYTES)", "占比"}
+			dbAlign = []string{"left", "right", "right", "right"}
+			for _, d := range dbList {
+				pct := "0.0%"
+				if scopeTotalReq > 0 {
+					pct = fmt.Sprintf("%.1f%%", float64(d.totalReqBytes)*100.0/float64(scopeTotalReq))
+				}
+				dbRows = append(dbRows, []string{
+					fallbackDash(d.dbName), strconv.FormatInt(d.tableCount, 10),
+					FormatBytes(d.totalReqBytes), pct,
+				})
+			}
+		} else {
+			dbCols = []string{"库/Schema", "表数", "数据占用(磁盘)", "索引占用(磁盘)", "总占用(磁盘)", "压缩数据量", "空间占比"}
+			dbAlign = []string{"left", "right", "right", "right", "right", "right", "right"}
+			if mode == "ob3_mysql_is" {
+				dbCols = []string{"库名", "表数", "数据大小", "索引大小", "总大小", "空间占比"}
+				dbAlign = []string{"left", "right", "right", "right", "right", "right"}
+			}
+			for _, d := range dbList {
+				pct := "0.0%"
+				if scopeTotalReq > 0 {
+					pct = fmt.Sprintf("%.1f%%", float64(d.totalReqBytes)*100.0/float64(scopeTotalReq))
+				}
+				if mode == "ob3_mysql_is" {
+					dbRows = append(dbRows, []string{
+						fallbackDash(d.dbName), strconv.FormatInt(d.tableCount, 10),
+						FormatBytes(d.dataReqBytes), FormatBytes(d.idxReqBytes),
+						FormatBytes(d.totalReqBytes), pct,
+					})
+				} else {
+					dbRows = append(dbRows, []string{
+						fallbackDash(d.dbName), strconv.FormatInt(d.tableCount, 10),
+						FormatBytes(d.dataReqBytes), FormatBytes(d.idxReqBytes),
+						FormatBytes(d.totalReqBytes), FormatBytes(d.totalDataBytes), pct,
+					})
 				}
 			}
-			taskID, phase, progress := parseLongopsMessage(msg)
-			elapsed := FormatSeconds(parseFloat64Safe(cellAt(r, 7)))
-			remainRaw := cellAt(r, 8)
-			remain := "-"
-			if remainRaw != "" && parseFloat64Safe(remainRaw) >= 0 {
-				remain = FormatSeconds(parseFloat64Safe(remainRaw))
-			}
-			rows = append(rows, []string{
-				fallbackDash(taskID),
-				cellAt(r, 2), // OPNAME
-				cellAt(r, 3), // TARGET
-				fallbackDash(phase),
-				fallbackDash(progress),
-				elapsed,
-				remain,
-				cellAt(r, 4), // SVR_IP
-				cellAt(r, 6), // START_TIME
-				TruncateSingleLine(msg, 96),
-			})
 		}
-
-		tone := "ok"
-		if len(rows) > 0 {
-			tone = "warn"
-		}
-		resp.Summary = []protocol.InspectKV{
-			{Label: "进行中 DDL/长操作", Value: fmt.Sprintf("%d 项", len(rows)), Tone: tone},
-			{Label: "视图来源", Value: "GV$SESSION_LONGOPS"},
-		}
-		resp.Warnings = append(resp.Warnings, "OB 4.x GV$SESSION_LONGOPS 仅展示当前活跃/进行中的 DDL 与长操作任务，按 r 可刷新观察进度")
-		resp.Tables = []protocol.InspectTable{
-			{
-				Title:     "进行中建索引与 DDL 任务",
-				Columns:   []string{"任务ID", "操作类型", "目标对象", "当前阶段", "处理进度", "已耗时", "预计剩余", "节点", "开始时间", "原始详情"},
-				Rows:      rows,
-				Truncated: out.Truncated,
-				TotalRows: len(rows),
-			},
-		}
-		resp.Duration = time.Since(start).Round(time.Millisecond).String()
-		return resp, nil
-	}
-
-	// OB 3.x path
-	if !useSys && oracle {
-		return nil, fmt.Errorf("OB 3.x Oracle 租户未开放租户内 DDL 进度视图，请管理员为集群 %s 配置 sys 凭证", target.ClusterName)
-	}
-	ch := "sys"
-	if !useSys {
-		ch = preferredTenantChannel(runner)
-		resp.Warnings = append(resp.Warnings, "当前 OB 3.x 集群未配置 sys 凭证，仅查询租户内 gv$session_longops（无法查询全局索引构建表与后台任务表）")
-	}
-
-	longSQL := `SELECT SID, OPNAME, TARGET, SVR_IP, SVR_PORT,
-       START_TIME, ELAPSED_SECONDS, TIME_REMAINING, LAST_UPDATE_TIME, MESSAGE
-FROM oceanbase.gv$session_longops
-ORDER BY START_TIME DESC
-LIMIT 200`
-	longOut, err := runner.Query(ctx, QueryOptions{
-		Channel: ch, Consistency: "strong", TimeoutSec: DefaultTimeoutSeconds, MaxRows: DefaultMaxRows, Op: "inspect_tenant_ddl_progress",
-	}, longSQL)
-	if err != nil {
-		return nil, err
-	}
-	resp.ExecutedChannel = longOut.ExecutedChannel
-	resp.ReadConsistency = longOut.ReadConsistency
-
-	tidStr := strconv.FormatInt(target.OBTenantID, 10)
-	var longRows [][]string
-	for _, r := range longOut.Rows {
-		msg := cellAt(r, 9)
-		if useSys && target.OBTenantID > 0 {
-			if m := reLongopsTenantID.FindStringSubmatch(msg); len(m) >= 2 && m[1] != tidStr {
-				continue
-			}
-		}
-		_, phase, progress := parseLongopsMessage(msg)
-		startDisp := cellAt(r, 5)
-		if ts, ok := parseOBTimestamp(startDisp); ok {
-			startDisp = ts.Local().Format("2006-01-02 15:04:05")
-		}
-		longRows = append(longRows, []string{
-			cellAt(r, 0), // SID
-			cellAt(r, 1), // OPNAME
-			cellAt(r, 2), // TARGET
-			fallbackDash(phase),
-			fallbackDash(progress),
-			FormatSeconds(parseFloat64Safe(cellAt(r, 6))),
-			cellAt(r, 3), // SVR_IP
-			startDisp,
-			TruncateSingleLine(msg, 96),
+		resp.Tables = append(resp.Tables, protocol.InspectTable{
+			Title:     "库 / Schema 空间分布汇总",
+			Columns:   dbCols,
+			Align:     dbAlign,
+			Rows:      dbRows,
+			TotalRows: len(dbRows),
 		})
 	}
 
-	var idxRows [][]string
-	var sysTaskRows [][]string
-	if useSys {
-		idxSQL := fmt.Sprintf(`SELECT gmt_create, gmt_modified, data_table_id, index_table_id, status, snapshot, schema_version
-FROM oceanbase.__all_index_build_stat
-WHERE tenant_id = %d
-ORDER BY gmt_modified DESC
-LIMIT 200`, target.OBTenantID)
-		if idxOut, ierr := runner.Query(ctx, QueryOptions{
-			Channel: "sys", Consistency: "strong", TimeoutSec: 15, MaxRows: DefaultMaxRows, Op: "inspect_tenant_ddl_idx3",
-		}, idxSQL); ierr == nil {
-			for _, r := range idxOut.Rows {
-				idxRows = append(idxRows, []string{
-					cellAt(r, 2), cellAt(r, 3), cellAt(r, 4), cellAt(r, 5), cellAt(r, 6), cellAt(r, 0), cellAt(r, 1),
-				})
-			}
-		} else {
-			resp.Warnings = append(resp.Warnings, "查询 __all_index_build_stat 失败: "+ierr.Error())
-		}
-
-		sysTaskSQL := fmt.Sprintf(`SELECT start_time, task_type, task_id, svr_ip, svr_port, comment, is_cancel
-FROM oceanbase.__all_virtual_sys_task_status
-WHERE tenant_id = %d
-ORDER BY start_time DESC
-LIMIT 200`, target.OBTenantID)
-		if stOut, serr := runner.Query(ctx, QueryOptions{
-			Channel: "sys", Consistency: "strong", TimeoutSec: 15, MaxRows: DefaultMaxRows, Op: "inspect_tenant_ddl_systask3",
-		}, sysTaskSQL); serr == nil {
-			for _, r := range stOut.Rows {
-				sysTaskRows = append(sysTaskRows, []string{
-					cellAt(r, 2), cellAt(r, 1), cellAt(r, 3), cellAt(r, 0), cellAt(r, 6), TruncateSingleLine(cellAt(r, 5), 80),
-				})
-			}
-		} else {
-			resp.Warnings = append(resp.Warnings, "查询 __all_virtual_sys_task_status 失败: "+serr.Error())
-		}
-	}
-
-	resp.Summary = []protocol.InspectKV{
-		{Label: "长操作进度", Value: fmt.Sprintf("%d 项", len(longRows))},
-		{Label: "全局索引构建记录", Value: fmt.Sprintf("%d 项", len(idxRows))},
-		{Label: "后台系统任务", Value: fmt.Sprintf("%d 项", len(sysTaskRows))},
-	}
-	resp.Tables = append(resp.Tables, protocol.InspectTable{
-		Title:     "长操作进度 (gv$session_longops)",
-		Columns:   []string{"SID", "操作类型", "目标对象", "阶段", "进度", "已耗时", "节点", "开始时间", "详情"},
-		Rows:      longRows,
-		Truncated: longOut.Truncated,
-		TotalRows: len(longRows),
-	})
-	if useSys {
-		resp.Tables = append(resp.Tables,
-			protocol.InspectTable{
-				Title:     "全局索引构建状态 (__all_index_build_stat)",
-				Columns:   []string{"主表ID", "索引表ID", "状态", "快照", "Schema版本", "创建时间", "更新时间"},
-				Rows:      idxRows,
-				TotalRows: len(idxRows),
-			},
-			protocol.InspectTable{
-				Title:     "租户后台系统任务 (__all_virtual_sys_task_status)",
-				Columns:   []string{"任务ID", "任务类型", "节点", "开始时间", "已取消", "说明"},
-				Rows:      sysTaskRows,
-				TotalRows: len(sysTaskRows),
-			},
-		)
-	}
 	resp.Duration = time.Since(start).Round(time.Millisecond).String()
 	return resp, nil
 }
 
-func parseLongopsMessage(msg string) (taskID, phase, progress string) {
-	if m := reLongopsTaskID.FindStringSubmatch(msg); len(m) >= 2 {
-		taskID = strings.TrimSpace(m[1])
+func fetchOB4TopTableRowCounts(
+	ctx context.Context,
+	useSys, oracle bool,
+	target TargetContext,
+	topItems []tableSpaceItem,
+	ch string,
+	timeoutSec int,
+	runner Runner,
+) (map[string]int64, error) {
+	owners := make([]string, 0, len(topItems))
+	tables := make([]string, 0, len(topItems))
+	for _, it := range topItems {
+		if it.dbName != "" {
+			owners = append(owners, it.dbName)
+		}
+		if it.tblName != "" {
+			tables = append(tables, it.tblName)
+		}
 	}
-	if m := reLongopsStatus.FindStringSubmatch(msg); len(m) >= 2 {
-		phase = strings.TrimSpace(m[1])
-	}
-	var parts []string
-	if m := reLongopsScanned.FindStringSubmatch(msg); len(m) >= 2 {
-		parts = append(parts, "扫描:"+m[1])
-	}
-	if m := reLongopsSorted.FindStringSubmatch(msg); len(m) >= 2 {
-		parts = append(parts, "排序:"+m[1])
-	}
-	if m := reLongopsInserted.FindStringSubmatch(msg); len(m) >= 2 {
-		parts = append(parts, "写入:"+m[1])
-	}
-	if m := reLongopsSSTable.FindStringSubmatch(msg); len(m) >= 2 {
-		parts = append(parts, "SSTable:"+strings.TrimSpace(m[1]))
-	}
-	if m := reLongopsPendingTx.FindStringSubmatch(msg); len(m) >= 2 {
-		parts = append(parts, "等待事务:"+m[1])
-	}
-	progress = strings.Join(parts, " ")
-	return taskID, phase, progress
-}
-
-// ============================================================================
-// Scenario 4: tenant_active_sessions (租户 · 活跃会话与长事务速查)
-// ============================================================================
-
-func newTenantActiveSessionsScenario() BuiltinScenario {
-	return BuiltinScenario{
-		Key:            "tenant_active_sessions",
-		Name:           "活跃会话与长事务速查",
-		Scope:          "tenant",
-		Category:       "会话事务",
-		Description:    "过滤空闲会话，按耗时定位慢 SQL、长事务与悬挂事务（兼容 OB 3.x / 4.x 双模式）",
-		Channel:        "sys",
-		Consistency:    "strong",
-		TimeoutSeconds: DefaultTimeoutSeconds,
-		MaxRows:        DefaultMaxRows,
-		DefaultRoles:   []string{"admin", "operator", "viewer"},
-		Params: []protocol.InspectParamSpec{
-			{
-				Name:        "min_seconds",
-				Label:       "活跃会话最低耗时（秒）",
-				Type:        "int",
-				Required:    false,
-				Default:     "0",
-				Min:         0,
-				Max:         86400,
-				Description: "默认 0 展示全部非 Sleep 活跃会话",
-			},
-			{
-				Name:        "long_tx_seconds",
-				Label:       "长事务判定阈值（秒）",
-				Type:        "int",
-				Required:    false,
-				Default:     "60",
-				Min:         1,
-				Max:         86400,
-				Description: "超过该时长的事务或处于悬挂状态的事务均会被标出",
-			},
-			{
-				Name:        "top_n",
-				Label:       "每表最多返回行数",
-				Type:        "int",
-				Required:    false,
-				Default:     "50",
-				Min:         1,
-				Max:         500,
-				Description: "默认 50，最大 500",
-			},
-		},
-		PreviewSQL: func(target TargetContext) []protocol.InspectSQLPreviewItem {
-			return []protocol.InspectSQLPreviewItem{
-				{
-					Title:          "OB 4.x 活跃会话 (GV$OB_PROCESSLIST)",
-					OBVersionRange: "4.x",
-					CompatMode:     "all",
-					Channel:        "sys",
-					Notes:          "Oracle 租户内通道使用 SYS.GV$OB_PROCESSLIST 并对 \"USER\" 列加双引号",
-					SQL: `SELECT ID, USER, DB, HOST, USER_CLIENT_IP, SVR_IP, COMMAND, STATE,
-       TIME, TOTAL_TIME, TRANS_ID, TRANS_STATE, SQL_ID, INFO
-FROM oceanbase.GV$OB_PROCESSLIST
-WHERE TENANT = '<tenant_name>' AND COMMAND <> 'Sleep' AND TIME >= 0
-ORDER BY TIME DESC
-LIMIT 50`,
-				},
-				{
-					Title:          "OB 4.x 活跃/长事务 (GV$OB_TRANSACTION_PARTICIPANTS)",
-					OBVersionRange: "4.x",
-					CompatMode:     "all",
-					Channel:        "sys",
-					SQL: `SELECT TX_ID, SESSION_ID, SVR_IP, LS_ID, STATE, ACTION,
-       CTX_CREATE_TIME, TX_EXPIRED_TIME, LAST_REQUEST_TIME, PENDING_LOG_SIZE, FLUSHED_LOG_SIZE
-FROM oceanbase.GV$OB_TRANSACTION_PARTICIPANTS
-WHERE TENANT_ID = <tenant_id>
-ORDER BY CTX_CREATE_TIME ASC
-LIMIT 50`,
-				},
-				{
-					Title:          "OB 3.x 活跃会话与事务 (sys 通道)",
-					OBVersionRange: "3.x",
-					CompatMode:     "all",
-					Channel:        "sys",
-					SQL: `SELECT id, user, db, host, user_client_ip, svr_ip, command, state,
-       time, total_time, trans_id, trans_state, sql_id, info
-FROM oceanbase.__all_virtual_processlist
-WHERE tenant = '<tenant_name>' AND command <> 'Sleep' AND time >= 0
-ORDER BY time DESC
-LIMIT 50`,
-				},
-			}
-		},
-		Run: runTenantActiveSessions,
-	}
-}
-
-func runTenantActiveSessions(ctx context.Context, target TargetContext, params map[string]string, runner Runner) (*protocol.InspectRunResp, error) {
-	start := time.Now()
-	if err := ValidateSafeParamString("tenant_name", target.TenantName); err != nil {
-		return nil, err
-	}
-	minSec := int(parseInt64Safe(params["min_seconds"]))
-	longTxSec := int(parseInt64Safe(params["long_tx_seconds"]))
-	if longTxSec <= 0 {
-		longTxSec = 60
-	}
-	topN := int(parseInt64Safe(params["top_n"]))
-	if topN <= 0 {
-		topN = 50
+	ownerIn := sqlInSafeStringList(owners, 200)
+	tableIn := sqlInSafeStringList(tables, 200)
+	if ownerIn == "" || tableIn == "" {
+		return map[string]int64{}, nil
 	}
 
-	resp := &protocol.InspectRunResp{
-		ScenarioKey:  "tenant_active_sessions",
-		ScenarioName: "活跃会话与长事务速查",
-		Scope:        "tenant",
-		Source:       "builtin",
-		ClusterName:  target.ClusterName,
-		TenantName:   target.TenantName,
-		OBVersion:    target.OBVersion,
-		CompatMode:   target.CompatMode,
-		ExecutedAt:   time.Now().UTC(),
-	}
-
-	ob3 := isOB3(target)
-	oracle := isOracle(target)
-	useSys := runner.HasSysCred()
+	var rowSQL string
 	if useSys {
-		if err := ensureTenantIDForSys(ctx, &target, runner); err != nil {
-			useSys = false
-			resp.Warnings = append(resp.Warnings, err.Error()+"，已降级走租户内通道")
-		}
-	}
-
-	var (
-		sessSQL string
-		txSQL   string
-		ch      string
-		minimal bool
-	)
-
-	if !ob3 {
-		if useSys {
-			ch = "sys"
-			sessSQL = fmt.Sprintf(`SELECT ID, USER, DB, HOST, USER_CLIENT_IP, SVR_IP, COMMAND, STATE,
-       TIME, TOTAL_TIME, TRANS_ID, TRANS_STATE, SQL_ID, INFO
-FROM oceanbase.GV$OB_PROCESSLIST
-WHERE TENANT = '%s' AND COMMAND <> 'Sleep' AND TIME >= %d
-ORDER BY TIME DESC
-LIMIT %d`, target.TenantName, minSec, topN)
-			txSQL = fmt.Sprintf(`SELECT TX_ID, SESSION_ID, SVR_IP, LS_ID, STATE, ACTION,
-       CTX_CREATE_TIME, TX_EXPIRED_TIME, LAST_REQUEST_TIME, PENDING_LOG_SIZE, FLUSHED_LOG_SIZE
-FROM oceanbase.GV$OB_TRANSACTION_PARTICIPANTS
-WHERE TENANT_ID = %d
-ORDER BY CTX_CREATE_TIME ASC
-LIMIT %d`, target.OBTenantID, topN)
-		} else {
-			ch = preferredTenantChannel(runner)
-			resp.Warnings = append(resp.Warnings, "当前集群未配置 sys 凭证，已降级走租户内视图查询")
-			if oracle {
-				sessSQL = fmt.Sprintf(`SELECT * FROM (
-  SELECT ID, "USER", DB, HOST, USER_CLIENT_IP, SVR_IP, COMMAND, STATE,
-         TIME, TOTAL_TIME, TRANS_ID, TRANS_STATE, SQL_ID, INFO
-  FROM SYS.GV$OB_PROCESSLIST
-  WHERE COMMAND <> 'Sleep' AND TIME >= %d
-  ORDER BY TIME DESC
-) WHERE ROWNUM <= %d`, minSec, topN)
-				txSQL = fmt.Sprintf(`SELECT * FROM (
-  SELECT TX_ID, SESSION_ID, SVR_IP, LS_ID, STATE, ACTION,
-         CTX_CREATE_TIME, TX_EXPIRED_TIME, LAST_REQUEST_TIME, PENDING_LOG_SIZE, FLUSHED_LOG_SIZE
-  FROM SYS.GV$OB_TRANSACTION_PARTICIPANTS
-  ORDER BY CTX_CREATE_TIME ASC
-) WHERE ROWNUM <= %d`, topN)
-			} else {
-				sessSQL = fmt.Sprintf(`SELECT ID, USER, DB, HOST, USER_CLIENT_IP, SVR_IP, COMMAND, STATE,
-       TIME, TOTAL_TIME, TRANS_ID, TRANS_STATE, SQL_ID, INFO
-FROM oceanbase.GV$OB_PROCESSLIST
-WHERE COMMAND <> 'Sleep' AND TIME >= %d
-ORDER BY TIME DESC
-LIMIT %d`, minSec, topN)
-				txSQL = fmt.Sprintf(`SELECT TX_ID, SESSION_ID, SVR_IP, LS_ID, STATE, ACTION,
-       CTX_CREATE_TIME, TX_EXPIRED_TIME, LAST_REQUEST_TIME, PENDING_LOG_SIZE, FLUSHED_LOG_SIZE
-FROM oceanbase.GV$OB_TRANSACTION_PARTICIPANTS
-ORDER BY CTX_CREATE_TIME ASC
-LIMIT %d`, topN)
-			}
-		}
-	} else if useSys {
-		ch = "sys"
-		sessSQL = fmt.Sprintf(`SELECT id, user, db, host, user_client_ip, svr_ip, command, state,
-       time, total_time, trans_id, trans_state, sql_id, info
-FROM oceanbase.__all_virtual_processlist
-WHERE tenant = '%s' AND command <> 'Sleep' AND time >= %d
-ORDER BY time DESC
-LIMIT %d`, target.TenantName, minSec, topN)
-		txSQL = fmt.Sprintf(`SELECT trans_id, session_id, svr_ip, state, part_trans_action,
-       ctx_create_time, expired_time, pending_log_size, flushed_log_size
-FROM oceanbase.__all_virtual_trans_stat
-WHERE tenant_id = %d
-ORDER BY ctx_create_time ASC
-LIMIT %d`, target.OBTenantID, topN)
+		rowSQL = fmt.Sprintf(`SELECT OWNER, TABLE_NAME, NUM_ROWS
+FROM oceanbase.CDB_TABLES
+WHERE CON_ID = %d AND OWNER IN (%s) AND TABLE_NAME IN (%s)`, target.OBTenantID, ownerIn, tableIn)
+	} else if oracle {
+		rowSQL = fmt.Sprintf(`SELECT OWNER, TABLE_NAME, NUM_ROWS
+FROM SYS.DBA_TABLES
+WHERE OWNER IN (%s) AND TABLE_NAME IN (%s)`, ownerIn, tableIn)
 	} else {
-		ch = preferredTenantChannel(runner)
-		resp.Warnings = append(resp.Warnings, "当前 OB 3.x 集群未配置 sys 凭证，长事务视图 (__all_virtual_trans_stat) 仅 sys 租户可用，本次仅展示活跃会话")
-		if oracle {
-			sessSQL = fmt.Sprintf(`SELECT * FROM (
-  SELECT ID, "USER", DB, HOST, USER_CLIENT_IP, SVR_IP, COMMAND, STATE,
-         TIME, TIME AS TOTAL_TIME, TRANS_ID, TRANS_STATE, SQL_ID, INFO
-  FROM GV$OB_SESSION
-  WHERE COMMAND <> 'Sleep' AND TIME >= %d
-  ORDER BY TIME DESC
-) WHERE ROWNUM <= %d`, minSec, topN)
-		} else {
-			minimal = true
-			sessSQL = fmt.Sprintf(`SELECT ID, USER, DB, HOST, COMMAND, STATE, TIME, INFO
-FROM information_schema.PROCESSLIST
-WHERE COMMAND <> 'Sleep' AND TIME >= %d
-ORDER BY TIME DESC
-LIMIT %d`, minSec, topN)
-		}
+		// oceanbase.DBA_TABLES was only introduced in OB 4.4.2; DBA_TAB_STATISTICS exists from OB 4.0.0+.
+		rowSQL = fmt.Sprintf(`SELECT OWNER, TABLE_NAME, NUM_ROWS
+FROM oceanbase.DBA_TAB_STATISTICS
+WHERE OBJECT_TYPE = 'TABLE' AND OWNER IN (%s) AND TABLE_NAME IN (%s)`, ownerIn, tableIn)
 	}
 
-	sessOut, err := runner.Query(ctx, QueryOptions{
-		Channel: ch, Consistency: "strong", TimeoutSec: DefaultTimeoutSeconds, MaxRows: DefaultMaxRows, Op: "inspect_tenant_active_sessions",
-	}, sessSQL)
+	qTimeout := timeoutSec
+	if qTimeout > 20 {
+		qTimeout = 20
+	}
+	out, err := runner.Query(ctx, QueryOptions{
+		Channel: ch, Consistency: "weak", TimeoutSec: qTimeout, MaxRows: MaxMaxRows, Op: "inspect_top_tables_rows",
+	}, rowSQL)
 	if err != nil {
-		if ob3 && oracle && !useSys {
-			return nil, fmt.Errorf("OB 3.x Oracle 租户内访问 GV$OB_SESSION 失败（需 V3.2.4 BP5+），建议管理员为集群 %s 配置 sys 凭证: %w", target.ClusterName, err)
-		}
 		return nil, err
 	}
-	resp.ExecutedChannel = sessOut.ExecutedChannel
-	resp.ReadConsistency = sessOut.ReadConsistency
-
-	var sessRows [][]string
-	var maxSessSec float64
-	for _, r := range sessOut.Rows {
-		info := ""
-		if minimal {
-			info = cellAt(r, 7)
-		} else {
-			info = cellAt(r, 13)
-		}
-		if strings.Contains(info, "/* obx:inspect_") {
+	res := make(map[string]int64, len(out.Rows)*2)
+	for _, r := range out.Rows {
+		owner, tbl, rawRows := cellAt(r, 0), cellAt(r, 1), cellAt(r, 2)
+		if owner == "" || tbl == "" || rawRows == "" {
 			continue
 		}
-		if minimal {
-			tSec := parseFloat64Safe(cellAt(r, 6))
-			if tSec > maxSessSec {
-				maxSessSec = tSec
-			}
-			sessRows = append(sessRows, []string{
-				cellAt(r, 0), cellAt(r, 1), fallbackDash(cellAt(r, 2)), cellAt(r, 3),
-				cellAt(r, 4), fallbackDash(cellAt(r, 5)), FormatSeconds(tSec),
-				TruncateSingleLine(info, 88),
-			})
-		} else {
-			tSec := parseFloat64Safe(cellAt(r, 8))
-			if tSec > maxSessSec {
-				maxSessSec = tSec
-			}
-			clientIP := cellAt(r, 4)
-			if clientIP == "" {
-				clientIP = cellAt(r, 3)
-			}
-			sessRows = append(sessRows, []string{
-				cellAt(r, 0), cellAt(r, 1), fallbackDash(cellAt(r, 2)), clientIP, cellAt(r, 5),
-				cellAt(r, 6), fallbackDash(cellAt(r, 7)), FormatSeconds(tSec),
-				fallbackDash(cellAt(r, 10)), fallbackDash(cellAt(r, 11)), fallbackDash(cellAt(r, 12)),
-				TruncateSingleLine(info, 88),
-			})
+		if v, perr := strconv.ParseInt(rawRows, 10, 64); perr == nil && v >= 0 {
+			res[owner+"|"+tbl] = v
+			res[strings.ToLower(owner+"|"+tbl)] = v
 		}
 	}
-
-	var txRows [][]string
-	longTxCount := 0
-	hangingTxCount := 0
-	now := time.Now()
-
-	if txSQL != "" {
-		txOut, terr := runner.Query(ctx, QueryOptions{
-			Channel: ch, Consistency: "strong", TimeoutSec: DefaultTimeoutSeconds, MaxRows: DefaultMaxRows, Op: "inspect_tenant_long_tx",
-		}, txSQL)
-		if terr != nil {
-			resp.Warnings = append(resp.Warnings, "查询事务视图失败（已保留活跃会话结果）: "+terr.Error())
-		} else {
-			for _, r := range txOut.Rows {
-				var txID, sid, svrIP, state, action, createRaw, expireRaw string
-				var pendLog, flushLog int64
-				if !ob3 {
-					txID, sid, svrIP, state, action = cellAt(r, 0), cellAt(r, 1), cellAt(r, 2), cellAt(r, 4), cellAt(r, 5)
-					createRaw, expireRaw = cellAt(r, 6), cellAt(r, 7)
-					pendLog, flushLog = parseInt64Safe(cellAt(r, 9)), parseInt64Safe(cellAt(r, 10))
-				} else {
-					txID, sid, svrIP, state, action = cellAt(r, 0), cellAt(r, 1), cellAt(r, 2), cellAt(r, 3), cellAt(r, 4)
-					createRaw, expireRaw = cellAt(r, 5), cellAt(r, 6)
-					pendLog, flushLog = parseInt64Safe(cellAt(r, 7)), parseInt64Safe(cellAt(r, 8))
-				}
-				upperSt := strings.ToUpper(state)
-				isHanging := upperSt == "PREPARE" || upperSt == "REDO COMPLETE" || upperSt == "PRECOMMIT"
-				var durSec float64 = -1
-				if ts, ok := parseOBTimestamp(createRaw); ok {
-					durSec = now.Sub(ts).Seconds()
-					if durSec < 0 {
-						durSec = 0
-					}
-				}
-				isLong := durSec >= float64(longTxSec)
-				if !isLong && !isHanging {
-					continue
-				}
-				if isLong {
-					longTxCount++
-				}
-				if isHanging {
-					hangingTxCount++
-				}
-				tag := "长事务"
-				if isHanging {
-					tag = "悬挂事务"
-				}
-				txRows = append(txRows, []string{
-					TruncateSingleLine(txID, 32),
-					fallbackDash(sid),
-					svrIP,
-					tag,
-					fallbackDash(state),
-					fallbackDash(action),
-					FormatSeconds(durSec),
-					createRaw,
-					fallbackDash(expireRaw),
-					FormatBytes(pendLog + flushLog),
-				})
-			}
-		}
-	}
-
-	sessTone := "ok"
-	if len(sessRows) > 0 && maxSessSec >= 10 {
-		sessTone = "warn"
-	}
-	txTone := "ok"
-	if longTxCount > 0 || hangingTxCount > 0 {
-		txTone = "warn"
-	}
-	if hangingTxCount > 0 {
-		txTone = "err"
-	}
-	resp.Summary = []protocol.InspectKV{
-		{Label: "活跃会话", Value: fmt.Sprintf("%d 个（最长 %s）", len(sessRows), FormatSeconds(maxSessSec)), Tone: sessTone},
-		{Label: fmt.Sprintf("长事务(>=%ds)", longTxSec), Value: fmt.Sprintf("%d 个", longTxCount), Tone: txTone},
-		{Label: "悬挂事务", Value: fmt.Sprintf("%d 个", hangingTxCount), Tone: txTone},
-	}
-
-	sessCols := []string{"会话ID", "用户", "库/Schema", "客户端IP", "节点", "命令", "状态", "耗时", "事务ID", "事务状态", "SQL_ID", "当前SQL摘要"}
-	if minimal {
-		sessCols = []string{"会话ID", "用户", "库名", "客户端", "命令", "状态", "耗时", "当前SQL摘要"}
-	}
-	resp.Tables = append(resp.Tables, protocol.InspectTable{
-		Title:     "活跃会话明细（已排除空闲与本工具自身查询）",
-		Columns:   sessCols,
-		Rows:      sessRows,
-		Truncated: sessOut.Truncated,
-		TotalRows: len(sessRows),
-	})
-	if txSQL != "" {
-		resp.Tables = append(resp.Tables, protocol.InspectTable{
-			Title:     fmt.Sprintf("长事务与悬挂事务（阈值 >= %ds）", longTxSec),
-			Columns:   []string{"事务ID", "会话ID", "节点", "风险类型", "状态", "动作", "持续时长", "创建时间", "过期时间", "日志体积"},
-			Rows:      txRows,
-			TotalRows: len(txRows),
-		})
-	}
-	resp.Duration = time.Since(start).Round(time.Millisecond).String()
-	return resp, nil
+	return res, nil
 }
 
-// ============================================================================
-// Scenario 5: tenant_lock_waits (租户 · 锁等待与阻塞链排查)
-// ============================================================================
-
-func newTenantLockWaitsScenario() BuiltinScenario {
-	return BuiltinScenario{
-		Key:            "tenant_lock_waits",
-		Name:           "锁等待与阻塞链排查",
-		Scope:          "tenant",
-		Category:       "锁与阻塞",
-		Description:    "识别当前行锁/事务锁冲突、拼装等待者到持锁根阻塞源的完整链路（兼容 OB 3.x / 4.x 双模式）",
-		Channel:        "sys",
-		Consistency:    "strong",
-		TimeoutSeconds: DefaultTimeoutSeconds,
-		MaxRows:        DefaultMaxRows,
-		DefaultRoles:   []string{"admin", "operator", "viewer"},
-		Params: []protocol.InspectParamSpec{
-			{
-				Name:        "top_n",
-				Label:       "最多返回条数",
-				Type:        "int",
-				Required:    false,
-				Default:     "50",
-				Min:         1,
-				Max:         500,
-				Description: "默认 50，最大 500",
-			},
-		},
-		PreviewSQL: func(target TargetContext) []protocol.InspectSQLPreviewItem {
-			return []protocol.InspectSQLPreviewItem{
-				{
-					Title:          "OB 4.x 锁等待 (GV$OB_LOCKS, V4.2.0+ 通用基线列)",
-					OBVersionRange: "4.x",
-					CompatMode:     "all",
-					Channel:        "sys",
-					Notes:          "OB 中 BLOCK=1 表示被阻塞；TYPE='TX' 时 ID1 为持锁事务 ID，服务端自动关联事务与会话拼装阻塞链",
-					SQL: `SELECT SVR_IP, SVR_PORT, TRANS_ID, TYPE, ID1, LMODE, REQUEST, CTIME, BLOCK
-FROM oceanbase.GV$OB_LOCKS
-WHERE TENANT_ID = <tenant_id> AND BLOCK = 1
-ORDER BY CTIME DESC
-LIMIT 50`,
-				},
-				{
-					Title:          "OB 3.x 行锁等待与持锁关联 (sys 通道)",
-					OBVersionRange: "3.x",
-					CompatMode:     "all",
-					Channel:        "sys",
-					SQL: `SELECT w.svr_ip, w.table_id, w.session_id AS waiter_sid, w.block_session_id,
-       w.try_lock_times, w.time_after_recv,
-       h.session_id AS holder_sid, h.trans_id AS holder_tx_id, h.ctx_create_time
-FROM oceanbase.__all_virtual_lock_wait_stat w
-JOIN oceanbase.__all_virtual_trans_lock_stat h
-  ON w.table_id = h.table_id AND w.rowkey = h.rowkey
-WHERE h.tenant_id = <tenant_id> AND w.need_wait = 1
-ORDER BY w.time_after_recv DESC
-LIMIT 50`,
-				},
-			}
-		},
-		Run: runTenantLockWaits,
-	}
-}
-
-func runTenantLockWaits(ctx context.Context, target TargetContext, params map[string]string, runner Runner) (*protocol.InspectRunResp, error) {
-	start := time.Now()
-	if err := ValidateSafeParamString("tenant_name", target.TenantName); err != nil {
-		return nil, err
-	}
-	topN := int(parseInt64Safe(params["top_n"]))
-	if topN <= 0 {
-		topN = 50
-	}
-
-	resp := &protocol.InspectRunResp{
-		ScenarioKey:  "tenant_lock_waits",
-		ScenarioName: "锁等待与阻塞链排查",
-		Scope:        "tenant",
-		Source:       "builtin",
-		ClusterName:  target.ClusterName,
-		TenantName:   target.TenantName,
-		OBVersion:    target.OBVersion,
-		CompatMode:   target.CompatMode,
-		ExecutedAt:   time.Now().UTC(),
-	}
-
-	ob3 := isOB3(target)
-	oracle := isOracle(target)
-	useSys := runner.HasSysCred()
-	if useSys {
-		if err := ensureTenantIDForSys(ctx, &target, runner); err != nil {
-			useSys = false
-			resp.Warnings = append(resp.Warnings, err.Error()+"，已降级走租户内通道")
-		}
-	}
-
-	if !ob3 {
-		return runOB4LockWaits(ctx, target, topN, useSys, oracle, runner, resp, start)
-	}
-	return runOB3LockWaits(ctx, target, topN, useSys, oracle, runner, resp, start)
-}
-
-type sessBrief struct {
-	user  string
-	host  string
-	state string
-	time  string
-	sql   string
-}
-
-type txBrief struct {
-	sessionID string
-	state     string
-	createdAt string
-}
-
-func runOB4LockWaits(
+func fetchExactDBRollup(
 	ctx context.Context,
-	target TargetContext,
-	topN int,
+	mode string,
 	useSys, oracle bool,
-	runner Runner,
-	resp *protocol.InspectRunResp,
-	start time.Time,
-) (*protocol.InspectRunResp, error) {
-	ch := "sys"
-	var lockSQL, txSQL, sessSQL string
-	if useSys {
-		lockSQL = fmt.Sprintf(`SELECT SVR_IP, SVR_PORT, TRANS_ID, TYPE, ID1, LMODE, REQUEST, CTIME, BLOCK
-FROM oceanbase.GV$OB_LOCKS
-WHERE TENANT_ID = %d AND BLOCK = 1
-ORDER BY CTIME DESC
-LIMIT %d`, target.OBTenantID, topN)
-		txSQL = fmt.Sprintf(`SELECT TX_ID, SESSION_ID, STATE, CTX_CREATE_TIME
-FROM oceanbase.GV$OB_TRANSACTION_PARTICIPANTS
-WHERE TENANT_ID = %d
-LIMIT 500`, target.OBTenantID)
-		sessSQL = fmt.Sprintf(`SELECT ID, USER, HOST, STATE, TIME, TRANS_ID, INFO
-FROM oceanbase.GV$OB_PROCESSLIST
-WHERE TENANT = '%s'
-LIMIT 500`, target.TenantName)
-	} else {
-		ch = preferredTenantChannel(runner)
-		resp.Warnings = append(resp.Warnings, "当前集群未配置 sys 凭证，已降级走租户内视图查询")
-		if oracle {
-			lockSQL = fmt.Sprintf(`SELECT * FROM (
-  SELECT SVR_IP, SVR_PORT, TRANS_ID, TYPE, ID1, LMODE, REQUEST, CTIME, BLOCK
-  FROM SYS.GV$OB_LOCKS
-  WHERE BLOCK = 1
-  ORDER BY CTIME DESC
-) WHERE ROWNUM <= %d`, topN)
-			txSQL = `SELECT * FROM (SELECT TX_ID, SESSION_ID, STATE, CTX_CREATE_TIME FROM SYS.GV$OB_TRANSACTION_PARTICIPANTS) WHERE ROWNUM <= 500`
-			sessSQL = `SELECT * FROM (SELECT ID, "USER", HOST, STATE, TIME, TRANS_ID, INFO FROM SYS.GV$OB_PROCESSLIST) WHERE ROWNUM <= 500`
-		} else {
-			lockSQL = fmt.Sprintf(`SELECT SVR_IP, SVR_PORT, TRANS_ID, TYPE, ID1, LMODE, REQUEST, CTIME, BLOCK
-FROM oceanbase.GV$OB_LOCKS
-WHERE BLOCK = 1
-ORDER BY CTIME DESC
-LIMIT %d`, topN)
-			txSQL = `SELECT TX_ID, SESSION_ID, STATE, CTX_CREATE_TIME FROM oceanbase.GV$OB_TRANSACTION_PARTICIPANTS LIMIT 500`
-			sessSQL = `SELECT ID, USER, HOST, STATE, TIME, TRANS_ID, INFO FROM oceanbase.GV$OB_PROCESSLIST LIMIT 500`
-		}
-	}
-
-	lockOut, err := runner.Query(ctx, QueryOptions{
-		Channel: ch, Consistency: "strong", TimeoutSec: DefaultTimeoutSeconds, MaxRows: DefaultMaxRows, Op: "inspect_tenant_lock_waits",
-	}, lockSQL)
-	if err != nil {
-		return nil, err
-	}
-	resp.ExecutedChannel = lockOut.ExecutedChannel
-	resp.ReadConsistency = lockOut.ReadConsistency
-
-	if len(lockOut.Rows) == 0 {
-		resp.Summary = []protocol.InspectKV{
-			{Label: "当前锁等待", Value: "0 条（无阻塞）", Tone: "ok"},
-			{Label: "根阻塞源", Value: "0 个", Tone: "ok"},
-		}
-		resp.Tables = []protocol.InspectTable{
-			{
-				Title:   "阻塞链分析",
-				Columns: []string{"等待事务", "等待会话", "等待用户", "等待时长", "锁类型/请求", "阻塞源事务", "阻塞源会话", "阻塞源用户", "阻塞源状态", "等待SQL摘要", "阻塞源SQL摘要"},
-				Rows:    nil,
-			},
-		}
-		resp.Duration = time.Since(start).Round(time.Millisecond).String()
-		return resp, nil
-	}
-
-	txMap := make(map[string]txBrief)
-	if txOut, terr := runner.Query(ctx, QueryOptions{
-		Channel: ch, Consistency: "strong", TimeoutSec: 15, MaxRows: DefaultMaxRows, Op: "inspect_lock_tx",
-	}, txSQL); terr == nil {
-		for _, r := range txOut.Rows {
-			txID := cellAt(r, 0)
-			if txID != "" {
-				txMap[txID] = txBrief{sessionID: cellAt(r, 1), state: cellAt(r, 2), createdAt: cellAt(r, 3)}
-			}
-		}
-	} else {
-		resp.Warnings = append(resp.Warnings, "关联事务参与者视图失败，仅展示原始锁信息: "+terr.Error())
-	}
-
-	sessByID := make(map[string]sessBrief)
-	sessByTx := make(map[string]sessBrief)
-	if sessOut, serr := runner.Query(ctx, QueryOptions{
-		Channel: ch, Consistency: "strong", TimeoutSec: 15, MaxRows: DefaultMaxRows, Op: "inspect_lock_sess",
-	}, sessSQL); serr == nil {
-		for _, r := range sessOut.Rows {
-			b := sessBrief{
-				user: cellAt(r, 1), host: cellAt(r, 2), state: cellAt(r, 3),
-				time: cellAt(r, 4), sql: TruncateSingleLine(cellAt(r, 6), 64),
-			}
-			if sid := cellAt(r, 0); sid != "" {
-				sessByID[sid] = b
-			}
-			if txID := cellAt(r, 5); txID != "" && txID != "0" {
-				sessByTx[txID] = b
-			}
-		}
-	} else {
-		resp.Warnings = append(resp.Warnings, "关联会话视图失败，仅展示事务级阻塞关系: "+serr.Error())
-	}
-
-	lookupSess := func(txID string) (string, sessBrief, string) {
-		tb := txMap[txID]
-		sid := tb.sessionID
-		if sb, ok := sessByID[sid]; ok && sid != "" {
-			return sid, sb, tb.state
-		}
-		if sb, ok := sessByTx[txID]; ok {
-			return sid, sb, tb.state
-		}
-		return sid, sessBrief{}, tb.state
-	}
-
-	waiterTxSet := make(map[string]bool)
-	holderTxSet := make(map[string]bool)
-	var maxWaitSec float64
-	var chainRows [][]string
-	var rawRows [][]string
-
-	for _, r := range lockOut.Rows {
-		svrIP := cellAt(r, 0)
-		waiterTx := cellAt(r, 2)
-		lockType := strings.ToUpper(cellAt(r, 3))
-		id1 := cellAt(r, 4)
-		lmode := cellAt(r, 5)
-		reqMode := cellAt(r, 6)
-		waitSec := parseFloat64Safe(cellAt(r, 7)) / 1_000_000.0
-		if waitSec > maxWaitSec {
-			maxWaitSec = waitSec
-		}
-		if waiterTx != "" {
-			waiterTxSet[waiterTx] = true
-		}
-
-		rawRows = append(rawRows, []string{
-			svrIP, waiterTx, lockType, id1, fallbackDash(lmode), fallbackDash(reqMode), FormatSeconds(waitSec),
-		})
-
-		if lockType == "TX" {
-			holderTx := id1
-			if holderTx != "" {
-				holderTxSet[holderTx] = true
-			}
-			wSID, wSess, _ := lookupSess(waiterTx)
-			hSID, hSess, hTxState := lookupSess(holderTx)
-			hState := hSess.state
-			if hTxState != "" {
-				if hState != "" {
-					hState += "/" + hTxState
-				} else {
-					hState = hTxState
-				}
-			}
-			chainRows = append(chainRows, []string{
-				waiterTx, fallbackDash(wSID), fallbackDash(wSess.user), FormatSeconds(waitSec),
-				fmt.Sprintf("%s(%s)", lockType, fallbackDash(reqMode)),
-				fallbackDash(holderTx), fallbackDash(hSID), fallbackDash(hSess.user), fallbackDash(hState),
-				fallbackDash(wSess.sql), fallbackDash(hSess.sql),
-			})
-		}
-	}
-
-	rootBlockers := 0
-	for h := range holderTxSet {
-		if !waiterTxSet[h] {
-			rootBlockers++
-		}
-	}
-
-	resp.Summary = []protocol.InspectKV{
-		{Label: "锁等待条目", Value: fmt.Sprintf("%d 条", len(rawRows)), Tone: "warn"},
-		{Label: "受阻事务", Value: fmt.Sprintf("%d 个", len(waiterTxSet)), Tone: "warn"},
-		{Label: "根阻塞源", Value: fmt.Sprintf("%d 个", rootBlockers), Tone: "err"},
-		{Label: "最长等待", Value: FormatSeconds(maxWaitSec), Tone: "err"},
-	}
-	if len(chainRows) > 0 {
-		resp.Tables = append(resp.Tables, protocol.InspectTable{
-			Title:     "事务锁阻塞链分析 (TYPE=TX)",
-			Columns:   []string{"等待事务", "等待会话", "等待用户", "等待时长", "锁请求", "阻塞源事务", "阻塞源会话", "阻塞源用户", "阻塞源状态", "等待SQL摘要", "阻塞源SQL摘要"},
-			Rows:      chainRows,
-			TotalRows: len(chainRows),
-		})
-	}
-	resp.Tables = append(resp.Tables, protocol.InspectTable{
-		Title:     "原始锁等待明细 (GV$OB_LOCKS)",
-		Columns:   []string{"节点", "等待事务", "锁类型", "ID1(持锁事务/Tablet)", "持锁模式", "请求模式", "等待时长"},
-		Rows:      rawRows,
-		Truncated: lockOut.Truncated,
-		TotalRows: len(rawRows),
-	})
-	resp.Duration = time.Since(start).Round(time.Millisecond).String()
-	return resp, nil
-}
-
-func runOB3LockWaits(
-	ctx context.Context,
 	target TargetContext,
-	topN int,
-	useSys, oracle bool,
+	dbFilter, ch string,
+	timeoutSec int,
 	runner Runner,
-	resp *protocol.InspectRunResp,
-	start time.Time,
-) (*protocol.InspectRunResp, error) {
-	if useSys {
-		waitSQL := fmt.Sprintf(`SELECT w.svr_ip, w.table_id, w.session_id AS waiter_sid, w.block_session_id,
-       w.try_lock_times, w.time_after_recv,
-       h.session_id AS holder_sid, h.trans_id AS holder_tx_id, h.ctx_create_time
-FROM oceanbase.__all_virtual_lock_wait_stat w
-JOIN oceanbase.__all_virtual_trans_lock_stat h
-  ON w.table_id = h.table_id AND w.rowkey = h.rowkey
-WHERE h.tenant_id = %d AND w.need_wait = 1
-ORDER BY w.time_after_recv DESC
-LIMIT %d`, target.OBTenantID, topN)
-		out, err := runner.Query(ctx, QueryOptions{
-			Channel: "sys", Consistency: "strong", TimeoutSec: DefaultTimeoutSeconds, MaxRows: DefaultMaxRows, Op: "inspect_tenant_lock_waits3",
-		}, waitSQL)
-		if err != nil {
-			return nil, err
+) ([]dbSpaceSummary, bool, error) {
+	var rollupSQL string
+	switch mode {
+	case "ob4_phys":
+		havingDB := ""
+		if dbFilter != "" {
+			havingDB = fmt.Sprintf(" AND UPPER(MAX(CASE WHEN TABLE_TYPE = 'USER TABLE' THEN DATABASE_NAME END)) LIKE UPPER('%%%s%%')", dbFilter)
 		}
-		resp.ExecutedChannel = out.ExecutedChannel
-		resp.ReadConsistency = out.ReadConsistency
-
-		if len(out.Rows) == 0 {
-			resp.Summary = []protocol.InspectKV{
-				{Label: "当前锁等待", Value: "0 条（无阻塞）", Tone: "ok"},
-				{Label: "根阻塞源", Value: "0 个", Tone: "ok"},
-			}
-			resp.Tables = []protocol.InspectTable{
-				{
-					Title:   "OB 3.x 行锁阻塞链",
-					Columns: []string{"节点", "表ID", "等待会话", "等待用户", "等待时长", "重试次数", "阻塞源会话", "阻塞源用户", "阻塞源事务", "等待SQL摘要", "阻塞源SQL摘要"},
-					Rows:    nil,
-				},
-			}
-			resp.Duration = time.Since(start).Round(time.Millisecond).String()
-			return resp, nil
-		}
-
-		sessMap := make(map[string]sessBrief)
-		sessSQL := fmt.Sprintf(`SELECT id, user, host, state, time, info FROM oceanbase.__all_virtual_processlist WHERE tenant = '%s' LIMIT 500`, target.TenantName)
-		if sOut, serr := runner.Query(ctx, QueryOptions{
-			Channel: "sys", Consistency: "strong", TimeoutSec: 15, MaxRows: DefaultMaxRows, Op: "inspect_lock_sess3",
-		}, sessSQL); serr == nil {
-			for _, r := range sOut.Rows {
-				if sid := cellAt(r, 0); sid != "" {
-					sessMap[sid] = sessBrief{
-						user: cellAt(r, 1), host: cellAt(r, 2), state: cellAt(r, 3),
-						time: cellAt(r, 4), sql: TruncateSingleLine(cellAt(r, 5), 64),
-					}
-				}
+		locView, repView, tenantCond := "oceanbase.CDB_OB_TABLE_LOCATIONS", "oceanbase.CDB_OB_TABLET_REPLICAS", fmt.Sprintf("loc.TENANT_ID = %d AND ", target.OBTenantID)
+		joinTenant := "loc.TENANT_ID = r.TENANT_ID AND "
+		if !useSys {
+			tenantCond = ""
+			joinTenant = ""
+			if oracle {
+				locView, repView = "SYS.DBA_OB_TABLE_LOCATIONS", "SYS.DBA_OB_TABLET_REPLICAS"
+			} else {
+				locView, repView = "oceanbase.DBA_OB_TABLE_LOCATIONS", "oceanbase.DBA_OB_TABLET_REPLICAS"
 			}
 		}
-
-		waiters := make(map[string]bool)
-		holders := make(map[string]bool)
-		var maxWaitSec float64
-		var rows [][]string
-		for _, r := range out.Rows {
-			svrIP, tblID, wSID := cellAt(r, 0), cellAt(r, 1), cellAt(r, 2)
-			tryCnt := cellAt(r, 4)
-			waitSec := parseFloat64Safe(cellAt(r, 5)) / 1_000_000.0
-			if waitSec > maxWaitSec {
-				maxWaitSec = waitSec
-			}
-			hSID, hTx := cellAt(r, 6), cellAt(r, 7)
-			if wSID != "" {
-				waiters[wSID] = true
-			}
-			if hSID != "" {
-				holders[hSID] = true
-			}
-			wS := sessMap[wSID]
-			hS := sessMap[hSID]
-			rows = append(rows, []string{
-				svrIP, tblID, wSID, fallbackDash(wS.user), FormatSeconds(waitSec), tryCnt,
-				hSID, fallbackDash(hS.user), TruncateSingleLine(hTx, 32),
-				fallbackDash(wS.sql), fallbackDash(hS.sql),
-			})
+		rollupSQL = fmt.Sprintf(`SELECT DB_NAME, COUNT(*) AS TBL_CNT,
+       COALESCE(SUM(DATA_REQ_BYTES), 0) AS DATA_REQ,
+       COALESCE(SUM(IDX_REQ_BYTES), 0) AS IDX_REQ,
+       COALESCE(SUM(TOTAL_REQ_BYTES), 0) AS TOTAL_REQ,
+       COALESCE(SUM(TOTAL_DATA_BYTES), 0) AS TOTAL_DATA
+FROM (
+  SELECT main_table_id,
+         MAX(CASE WHEN TABLE_TYPE = 'USER TABLE' THEN DATABASE_NAME END) AS DB_NAME,
+         COALESCE(SUM(CASE WHEN TABLE_TYPE IN ('USER TABLE', 'LOB AUX TABLE') THEN REQUIRED_SIZE ELSE 0 END), 0) AS DATA_REQ_BYTES,
+         COALESCE(SUM(CASE WHEN TABLE_TYPE = 'INDEX' THEN REQUIRED_SIZE ELSE 0 END), 0) AS IDX_REQ_BYTES,
+         COALESCE(SUM(REQUIRED_SIZE), 0) AS TOTAL_REQ_BYTES,
+         COALESCE(SUM(DATA_SIZE), 0) AS TOTAL_DATA_BYTES
+  FROM (
+    SELECT COALESCE(loc.DATA_TABLE_ID, loc.TABLE_ID) AS main_table_id,
+           loc.DATABASE_NAME, loc.TABLE_NAME, loc.TABLE_TYPE, r.DATA_SIZE, r.REQUIRED_SIZE
+    FROM %s loc
+    JOIN %s r
+      ON %sloc.TABLET_ID = r.TABLET_ID AND loc.SVR_IP = r.SVR_IP
+     AND loc.SVR_PORT = r.SVR_PORT AND loc.LS_ID = r.LS_ID
+    WHERE %sloc.ROLE = 'LEADER' AND loc.TABLE_TYPE IN ('USER TABLE', 'INDEX', 'LOB AUX TABLE')
+  ) obj
+  GROUP BY main_table_id
+  HAVING MAX(CASE WHEN TABLE_TYPE = 'USER TABLE' THEN TABLE_NAME END) IS NOT NULL%s
+) agg
+GROUP BY DB_NAME
+ORDER BY TOTAL_REQ DESC`, locView, repView, joinTenant, tenantCond, havingDB)
+	case "ob3_sys":
+		havingDB := ""
+		if dbFilter != "" {
+			havingDB = fmt.Sprintf(" AND UPPER(MAX(CASE WHEN table_type = 3 THEN database_name END)) LIKE UPPER('%%%s%%')", dbFilter)
 		}
-		roots := 0
-		for h := range holders {
-			if !waiters[h] {
-				roots++
-			}
-		}
-		resp.Summary = []protocol.InspectKV{
-			{Label: "锁等待条目", Value: fmt.Sprintf("%d 条", len(rows)), Tone: "warn"},
-			{Label: "受阻会话", Value: fmt.Sprintf("%d 个", len(waiters)), Tone: "warn"},
-			{Label: "根阻塞源", Value: fmt.Sprintf("%d 个", roots), Tone: "err"},
-			{Label: "最长等待", Value: FormatSeconds(maxWaitSec), Tone: "err"},
-		}
-		resp.Tables = []protocol.InspectTable{
-			{
-				Title:     "OB 3.x 行锁阻塞链",
-				Columns:   []string{"节点", "表ID", "等待会话", "等待用户", "等待时长", "重试次数", "阻塞源会话", "阻塞源用户", "阻塞源事务", "等待SQL摘要", "阻塞源SQL摘要"},
-				Rows:      rows,
-				Truncated: out.Truncated,
-				TotalRows: len(rows),
-			},
-		}
-		resp.Duration = time.Since(start).Round(time.Millisecond).String()
-		return resp, nil
+		rollupSQL = fmt.Sprintf(`SELECT db_name, COUNT(*) AS tbl_cnt,
+       COALESCE(SUM(data_req_bytes), 0), COALESCE(SUM(idx_req_bytes), 0),
+       COALESCE(SUM(total_req_bytes), 0), COALESCE(SUM(total_data_bytes), 0)
+FROM (
+  SELECT main_table_id,
+         MAX(CASE WHEN table_type = 3 THEN database_name END) AS db_name,
+         COALESCE(SUM(CASE WHEN table_type = 3 THEN required_size ELSE 0 END), 0) AS data_req_bytes,
+         COALESCE(SUM(CASE WHEN table_type = 5 THEN required_size ELSE 0 END), 0) AS idx_req_bytes,
+         COALESCE(SUM(required_size), 0) AS total_req_bytes,
+         COALESCE(SUM(data_size), 0) AS total_data_bytes
+  FROM (
+    SELECT CASE
+             WHEN t.table_type = 5 AND LEFT(t.table_name, 6) = '__idx_'
+               THEN CAST(SUBSTRING_INDEX(SUBSTRING(t.table_name, 7), '_', 1) AS UNSIGNED)
+             ELSE t.table_id
+           END AS main_table_id,
+           t.table_type, t.database_name, t.table_name, p.data_size, p.required_size
+    FROM oceanbase.gv$table t
+    JOIN oceanbase.gv$partition p ON t.tenant_id = p.tenant_id AND t.table_id = p.table_id
+    WHERE t.tenant_id = %d AND t.table_type IN (3, 5) AND p.role = 1
+  ) obj
+  GROUP BY main_table_id
+  HAVING MAX(CASE WHEN table_type = 3 THEN table_name END) IS NOT NULL%s
+) agg
+GROUP BY db_name
+ORDER BY 5 DESC`, target.OBTenantID, havingDB)
+	default:
+		return nil, false, fmt.Errorf("skip exact rollup for fallback mode")
 	}
 
-	// OB 3.x fallback without sys credentials
-	ch := preferredTenantChannel(runner)
-	resp.Warnings = append(resp.Warnings, "当前 OB 3.x 集群未配置 sys 凭证，已降级走租户内锁视图（配置 sys 凭证可查看完整阻塞链与 SQL 详情）")
-	if oracle {
-		sqlStr := fmt.Sprintf(`SELECT * FROM (
-  SELECT SVR_IP, TABLE_ID, SID, TYPE, LMODE, CTIME, BLOCK
-  FROM GV$LOCK
-  WHERE BLOCK IS NOT NULL AND BLOCK <> 0
-  ORDER BY CTIME DESC
-) WHERE ROWNUM <= %d`, topN)
-		out, err := runner.Query(ctx, QueryOptions{
-			Channel: ch, Consistency: "strong", TimeoutSec: DefaultTimeoutSeconds, MaxRows: DefaultMaxRows, Op: "inspect_tenant_lock_waits3_ora",
-		}, sqlStr)
-		if err != nil {
-			return nil, err
-		}
-		resp.ExecutedChannel = out.ExecutedChannel
-		resp.ReadConsistency = out.ReadConsistency
-		tone := "ok"
-		if len(out.Rows) > 0 {
-			tone = "warn"
-		}
-		resp.Summary = []protocol.InspectKV{
-			{Label: "阻塞锁记录", Value: fmt.Sprintf("%d 条", len(out.Rows)), Tone: tone},
-		}
-		resp.Tables = []protocol.InspectTable{
-			{
-				Title:     "锁冲突明细 (GV$LOCK)",
-				Columns:   []string{"节点", "表ID", "持锁会话(SID)", "锁类型", "锁模式", "持锁耗时", "首个被阻塞会话(BLOCK)"},
-				Rows:      out.Rows,
-				Truncated: out.Truncated,
-				TotalRows: len(out.Rows),
-			},
-		}
-		resp.Duration = time.Since(start).Round(time.Millisecond).String()
-		return resp, nil
-	}
-
-	sqlStr := fmt.Sprintf(`SELECT SVR_IP, TABLE_ID, TABLE_NAME, SESSION_ID, TRY_LOCK_TIMES, TIME_AFTER_RECV
-FROM oceanbase.gv$lock_wait_stat
-WHERE NEED_WAIT = 1
-ORDER BY TIME_AFTER_RECV DESC
-LIMIT %d`, topN)
 	out, err := runner.Query(ctx, QueryOptions{
-		Channel: ch, Consistency: "strong", TimeoutSec: DefaultTimeoutSeconds, MaxRows: DefaultMaxRows, Op: "inspect_tenant_lock_waits3_my",
-	}, sqlStr)
+		Channel: ch, Consistency: "weak", TimeoutSec: timeoutSec, MaxRows: DefaultMaxRows, Op: "inspect_top_tables_db_rollup",
+	}, rollupSQL)
 	if err != nil {
-		return nil, err
+		return nil, false, err
 	}
-	resp.ExecutedChannel = out.ExecutedChannel
-	resp.ReadConsistency = out.ReadConsistency
-
-	var rows [][]string
+	res := make([]dbSpaceSummary, 0, len(out.Rows))
 	for _, r := range out.Rows {
-		waitSec := parseFloat64Safe(cellAt(r, 5)) / 1_000_000.0
-		rows = append(rows, []string{
-			cellAt(r, 0), cellAt(r, 1), fallbackDash(cellAt(r, 2)), cellAt(r, 3), cellAt(r, 4), FormatSeconds(waitSec),
+		res = append(res, dbSpaceSummary{
+			dbName:         cellAt(r, 0),
+			tableCount:     parseInt64Safe(cellAt(r, 1)),
+			dataReqBytes:   parseInt64Safe(cellAt(r, 2)),
+			idxReqBytes:    parseInt64Safe(cellAt(r, 3)),
+			totalReqBytes:  parseInt64Safe(cellAt(r, 4)),
+			totalDataBytes: parseInt64Safe(cellAt(r, 5)),
 		})
 	}
-	tone := "ok"
-	if len(rows) > 0 {
-		tone = "warn"
-	}
-	resp.Summary = []protocol.InspectKV{
-		{Label: "行锁等待条目", Value: fmt.Sprintf("%d 条", len(rows)), Tone: tone},
-	}
-	resp.Tables = []protocol.InspectTable{
-		{
-			Title:     "行锁等待明细 (gv$lock_wait_stat)",
-			Columns:   []string{"节点", "表ID", "表名", "等待会话", "重试次数", "等待时长"},
-			Rows:      rows,
-			Truncated: out.Truncated,
-			TotalRows: len(rows),
-		},
-	}
-	resp.Duration = time.Since(start).Round(time.Millisecond).String()
-	return resp, nil
-}
-
-func fallbackDash(s string) string {
-	if strings.TrimSpace(s) == "" {
-		return "-"
-	}
-	return s
+	return res, out.Truncated, nil
 }

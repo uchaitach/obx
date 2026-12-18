@@ -2,8 +2,12 @@ package inspect
 
 import (
 	"context"
+	"errors"
 	"strings"
 	"testing"
+	"time"
+
+	"github.com/charmbracelet/lipgloss"
 
 	"obtool/internal/protocol"
 	"obtool/internal/store"
@@ -190,6 +194,7 @@ type fakeInspectRunner struct {
 	hasTenantAdmin bool
 	resolvedTID    int64
 	queries        []string
+	optsLog        []QueryOptions
 	handler        func(opts QueryOptions, sqlStr string) (*QueryOutcome, error)
 }
 
@@ -203,6 +208,7 @@ func (f *fakeInspectRunner) Query(_ context.Context, opts QueryOptions, sqlStr s
 		return nil, err
 	}
 	f.queries = append(f.queries, sqlStr)
+	f.optsLog = append(f.optsLog, opts)
 	return f.handler(opts, sqlStr)
 }
 
@@ -218,35 +224,61 @@ func TestBuiltinClusterLeaderDistOB4AndOB3(t *testing.T) {
 		t.Fatal("expected error when sys cred is missing")
 	}
 
-	// OB 4.x happy path
+	// OB 4.x multi-Zone happy path: must NOT touch slow CDB_OB_TABLE_LOCATIONS, renders ASCII topology grid
 	r4 := &fakeInspectRunner{
 		hasSys: true,
 		handler: func(opts QueryOptions, sqlStr string) (*QueryOutcome, error) {
+			if strings.Contains(sqlStr, "CDB_OB_TABLE_LOCATIONS") {
+				t.Fatalf("cluster_leader_dist must not scan slow CDB_OB_TABLE_LOCATIONS")
+			}
 			switch {
+			case strings.Contains(sqlStr, "DBA_OB_ZONES"):
+				return &QueryOutcome{
+					ExecutedChannel: "sys_ro", ReadConsistency: "STRONG",
+					Rows: [][]string{
+						{"zone1", "region1", "ACTIVE"},
+						{"zone2", "region1", "ACTIVE"},
+					},
+				}, nil
 			case strings.Contains(sqlStr, "DBA_OB_SERVERS"):
 				return &QueryOutcome{
 					ExecutedChannel: "sys_ro", ReadConsistency: "STRONG",
 					Rows: [][]string{
-						{"zone1", "10.0.0.1", "2882", "ACTIVE", "YES"},
-						{"zone2", "10.0.0.2", "2882", "ACTIVE", "NO"},
+						{"zone1", "10.0.0.1", "2882", "ACTIVE", "YES", "32", "16", "137438953472", "68719476736", "1099511627776", "439804651110", "536870912000", "107374182400"},
+						{"zone2", "10.0.0.2", "2882", "ACTIVE", "NO", "32", "16", "137438953472", "68719476736", "1099511627776", "418381529088", "536870912000", "107374182400"},
+					},
+				}, nil
+			case strings.Contains(sqlStr, "DBA_OB_TENANTS"):
+				return &QueryOutcome{
+					ExecutedChannel: "sys_ro", ReadConsistency: "STRONG",
+					Rows: [][]string{
+						{"1004", "t_pay", "MYSQL", "zone1;zone2", "NORMAL"},
+						{"1006", "t_crm", "ORACLE", "RANDOM", "NORMAL"},
+					},
+				}, nil
+			case strings.Contains(sqlStr, "GV$OB_UNITS"):
+				return &QueryOutcome{
+					ExecutedChannel: "sys_ro", ReadConsistency: "STRONG",
+					Rows: [][]string{
+						{"1004", "zone1", "10.0.0.1", "2882", "1", "4", "4", "8589934592"},
+						{"1004", "zone2", "10.0.0.2", "2882", "1", "4", "4", "8589934592"},
+						{"1006", "zone1", "10.0.0.1", "2882", "1", "2", "2", "4294967296"},
+						{"1006", "zone2", "10.0.0.2", "2882", "1", "2", "2", "4294967296"},
 					},
 				}, nil
 			case strings.Contains(sqlStr, "CDB_OB_LS_LOCATIONS"):
 				return &QueryOutcome{
 					ExecutedChannel: "sys_ro", ReadConsistency: "STRONG",
 					Rows: [][]string{
-						{"1004", "t_pay", "MYSQL", "zone1;zone2", "NORMAL", "zone1", "10.0.0.1", "2"},
-						{"1006", "t_crm", "ORACLE", "RANDOM", "NORMAL", "zone2", "10.0.0.2", "1"},
+						{"1004", "zone1", "10.0.0.1", "2882", "LEADER", "2"},
+						{"1004", "zone2", "10.0.0.2", "2882", "FOLLOWER", "2"},
+						{"1006", "zone1", "10.0.0.1", "2882", "FOLLOWER", "1"},
+						{"1006", "zone2", "10.0.0.2", "2882", "LEADER", "1"},
 					},
 				}, nil
 			default:
-				return &QueryOutcome{
-					ExecutedChannel: "sys_ro", ReadConsistency: "STRONG",
-					Rows: [][]string{
-						{"t_pay", "zone1", "10.0.0.1", "42"},
-						{"t_crm", "zone2", "10.0.0.2", "18"},
-					},
-				}, nil
+				t.Fatalf("unexpected OB4 SQL: %s", sqlStr)
+				return nil, nil
 			}
 		},
 	}
@@ -254,68 +286,287 @@ func TestBuiltinClusterLeaderDistOB4AndOB3(t *testing.T) {
 	if err != nil {
 		t.Fatalf("OB4 cluster_leader_dist failed: %v", err)
 	}
-	if len(resp4.Tables) != 2 || len(resp4.Tables[0].Rows) != 2 || len(resp4.Tables[1].Rows) != 2 {
+	if len(resp4.Sections) != 1 || !strings.Contains(resp4.Sections[0].Body, "region1 / zone1") || !strings.Contains(resp4.Sections[0].Body, "region1 / zone2") {
+		t.Fatalf("expected Region/Zone topology grid section, got: %+v", resp4.Sections)
+	}
+	if !strings.Contains(resp4.Sections[0].Body, "[L]") || !strings.Contains(resp4.Sections[0].Body, "[F]") || !strings.Contains(resp4.Sections[0].Body, "4C/8G") {
+		t.Fatalf("expected L/F badges and unit spec in topology grid:\n%s", resp4.Sections[0].Body)
+	}
+	if len(resp4.Tables) != 2 || len(resp4.Tables[0].Rows) != 2 || len(resp4.Tables[1].Rows) != 4 {
 		t.Fatalf("unexpected OB4 tables: %+v", resp4.Tables)
 	}
 	if len(resp4.Warnings) == 0 || !strings.Contains(resp4.Warnings[0], "RANDOM") {
-		t.Fatalf("expected RANDOM primary_zone warning, got %+v", resp4.Warnings)
+		t.Fatalf("expected RANDOM primary_zone warning in multi-zone cluster, got %+v", resp4.Warnings)
 	}
 
-	// OB 3.x path (role = 1, compatibility_mode 0/1)
+	// Single-Zone cluster with PRIMARY_ZONE=RANDOM must NOT emit RANDOM warning, and degraded replica view shows "-" not "0"
+	rSingle := &fakeInspectRunner{
+		hasSys: true,
+		handler: func(opts QueryOptions, sqlStr string) (*QueryOutcome, error) {
+			switch {
+			case strings.Contains(sqlStr, "DBA_OB_ZONES"):
+				return &QueryOutcome{ExecutedChannel: "sys_ro", ReadConsistency: "STRONG", Rows: [][]string{{"zone1", "region1", "ACTIVE"}}}, nil
+			case strings.Contains(sqlStr, "DBA_OB_SERVERS"):
+				return &QueryOutcome{ExecutedChannel: "sys_ro", ReadConsistency: "STRONG", Rows: [][]string{{"zone1", "10.0.0.1", "2882", "ACTIVE", "YES", "16", "4", "68719476736", "17179869184", "0", "0", "0", "0"}}}, nil
+			case strings.Contains(sqlStr, "DBA_OB_TENANTS"):
+				return &QueryOutcome{ExecutedChannel: "sys_ro", ReadConsistency: "STRONG", Rows: [][]string{{"1004", "t_single", "MYSQL", "RANDOM", "NORMAL"}}}, nil
+			case strings.Contains(sqlStr, "GV$OB_UNITS"):
+				return &QueryOutcome{ExecutedChannel: "sys_ro", ReadConsistency: "STRONG", Rows: [][]string{{"1004", "zone1", "10.0.0.1", "2882", "1", "2", "2", "4294967296"}}}, nil
+			case strings.Contains(sqlStr, "CDB_OB_LS_LOCATIONS"):
+				return nil, errors.New("timeout")
+			default:
+				return &QueryOutcome{}, nil
+			}
+		},
+	}
+	respSingle, err := sc.Run(context.Background(), TargetContext{ClusterName: "single", OBVersion: "4.3.5", OBMajor: 4}, map[string]string{}, rSingle)
+	if err != nil {
+		t.Fatalf("single-zone cluster_leader_dist failed: %v", err)
+	}
+	for _, w := range respSingle.Warnings {
+		if strings.Contains(w, "RANDOM") {
+			t.Fatalf("single-zone cluster should NOT warn on PRIMARY_ZONE=RANDOM, got: %+v", respSingle.Warnings)
+		}
+	}
+	if respSingle.Tables[0].Rows[0][9] != "-" || respSingle.Tables[0].Rows[0][10] != "-" {
+		t.Fatalf("expected degraded replica counts to show '-', got: %+v", respSingle.Tables[0].Rows[0])
+	}
+
+	// Dual auxiliary failure (!hasUnits && !hasReplicas) must render "-" for tenant count too
+	rDualFail := &fakeInspectRunner{
+		hasSys: true,
+		handler: func(opts QueryOptions, sqlStr string) (*QueryOutcome, error) {
+			switch {
+			case strings.Contains(sqlStr, "DBA_OB_ZONES"):
+				return &QueryOutcome{ExecutedChannel: "sys_ro", ReadConsistency: "STRONG", Rows: [][]string{{"zone1", "region1", "ACTIVE"}}}, nil
+			case strings.Contains(sqlStr, "DBA_OB_SERVERS"):
+				return &QueryOutcome{ExecutedChannel: "sys_ro", ReadConsistency: "STRONG", Rows: [][]string{{"zone1", "10.0.0.1", "2882", "ACTIVE", "YES", "16", "4", "68719476736", "17179869184", "0", "0", "0", "0"}}}, nil
+			case strings.Contains(sqlStr, "DBA_OB_TENANTS"):
+				return &QueryOutcome{ExecutedChannel: "sys_ro", ReadConsistency: "STRONG", Rows: [][]string{{"1004", "t_single", "MYSQL", "RANDOM", "NORMAL"}}}, nil
+			case strings.Contains(sqlStr, "GV$OB_UNITS"), strings.Contains(sqlStr, "CDB_OB_LS_LOCATIONS"):
+				return nil, errors.New("timeout")
+			default:
+				return &QueryOutcome{}, nil
+			}
+		},
+	}
+	respDualFail, err := sc.Run(context.Background(), TargetContext{ClusterName: "dual_fail", OBVersion: "4.3.5", OBMajor: 4}, map[string]string{}, rDualFail)
+	if err != nil {
+		t.Fatalf("dual-fail cluster_leader_dist failed: %v", err)
+	}
+	if respDualFail.Tables[0].Rows[0][8] != "-" || respDualFail.Tables[0].Rows[0][9] != "-" || respDualFail.Tables[0].Rows[0][10] != "-" {
+		t.Fatalf("expected '-' for tenant/leader/follower counts when both units and replicas fail, got: %+v", respDualFail.Tables[0].Rows[0])
+	}
+
+	// OB 3.x path (region + __all_virtual_server_stat + gv$unit + gv$partition L/F)
 	r3 := &fakeInspectRunner{
 		hasSys: true,
 		handler: func(opts QueryOptions, sqlStr string) (*QueryOutcome, error) {
-			if strings.Contains(sqlStr, "__all_server") {
+			switch {
+			case strings.Contains(sqlStr, "__all_zone"):
+				return &QueryOutcome{ExecutedChannel: "sys_admin", ReadConsistency: "STRONG", Rows: [][]string{{"z1", "region", "reg_sh"}}}, nil
+			case strings.Contains(sqlStr, "__all_server"):
 				return &QueryOutcome{
 					ExecutedChannel: "sys_admin", ReadConsistency: "STRONG",
-					Rows: [][]string{{"z1", "10.0.1.1", "2882", "ACTIVE", "1"}},
+					Rows: [][]string{{"z1", "10.0.1.1", "2882", "ACTIVE", "1", "64", "16", "137438953472", "34359738368"}},
 				}, nil
+			case strings.Contains(sqlStr, "__all_tenant"):
+				return &QueryOutcome{
+					ExecutedChannel: "sys_admin", ReadConsistency: "STRONG",
+					Rows: [][]string{{"1002", "t_old", "1", "z1", "TENANT_STATUS_NORMAL"}},
+				}, nil
+			case strings.Contains(sqlStr, "gv$unit"):
+				return &QueryOutcome{
+					ExecutedChannel: "sys_admin", ReadConsistency: "STRONG",
+					Rows: [][]string{{"1002", "z1", "10.0.1.1", "2882", "1", "4", "4", "8589934592"}},
+				}, nil
+			case strings.Contains(sqlStr, "gv$partition"):
+				return &QueryOutcome{
+					ExecutedChannel: "sys_admin", ReadConsistency: "STRONG",
+					Rows: [][]string{
+						{"1002", "z1", "10.0.1.1", "2882", "1", "35"},
+						{"1002", "z1", "10.0.1.1", "2882", "2", "5"},
+					},
+				}, nil
+			default:
+				t.Fatalf("unexpected OB3 SQL: %s", sqlStr)
+				return nil, nil
 			}
-			return &QueryOutcome{
-				ExecutedChannel: "sys_admin", ReadConsistency: "STRONG",
-				Rows: [][]string{{"1002", "t_old", "1", "z1", "TENANT_STATUS_NORMAL", "z1", "10.0.1.1", "35"}},
-			}, nil
 		},
 	}
 	resp3, err := sc.Run(context.Background(), TargetContext{ClusterName: "ob3", OBVersion: "3.2.4", OBMajor: 3}, map[string]string{}, r3)
 	if err != nil {
 		t.Fatalf("OB3 cluster_leader_dist failed: %v", err)
 	}
-	if resp3.Tables[1].Rows[0][1] != "ORACLE" || resp3.Tables[1].Rows[0][6] != "35" {
+	if len(resp3.Sections) != 1 || !strings.Contains(resp3.Sections[0].Body, "reg_sh / z1") || !strings.Contains(resp3.Sections[0].Body, "[L+F]") {
+		t.Fatalf("expected OB3 topology grid with region and [L+F], got: %+v", resp3.Sections)
+	}
+	if resp3.Tables[1].Rows[0][1] != "ORACLE" || resp3.Tables[1].Rows[0][8] != "35" || resp3.Tables[1].Rows[0][9] != "5" {
 		t.Fatalf("unexpected OB3 row mapping: %+v", resp3.Tables[1].Rows)
 	}
 }
 
+func TestBuildClusterTopologyGridAlignment(t *testing.T) {
+	cols := []topoZoneColumn{
+		{
+			region: "华东一区",
+			zone:   "zone1",
+			servers: []topoServerCard{
+				{
+					region: "华东一区", zone: "zone1", addr: "10.0.0.1:2882", status: "ACTIVE", isRS: true,
+					hasCap: true, cpuCap: 32, cpuAssigned: 12, memCap: 128 << 30, memAssigned: 48 << 30,
+					hasDataDisk: true, dataDiskCap: 1000 << 30, dataDiskInUse: 420 << 30,
+					replicas: []topoTenantReplica{
+						{tenantName: "very_long_business_tenant_name_01", maxCPU: 4, memBytes: 8 << 30, hasUnit: true, leaderCnt: 2, followerCnt: 0, hasReplicas: true},
+					},
+				},
+			},
+		},
+		{
+			region: "华东一区",
+			zone:   "zone2",
+			servers: []topoServerCard{
+				{
+					region: "华东一区", zone: "zone2", addr: "10.0.0.2:2882", status: "ACTIVE",
+					hasCap: false,
+					replicas: []topoTenantReplica{
+						{tenantName: "t_short", maxCPU: 2, memBytes: 4 << 30, hasUnit: true, leaderCnt: 0, followerCnt: 2, hasReplicas: true},
+					},
+				},
+			},
+		},
+	}
+	grid := buildClusterTopologyGrid(cols, "日志流 LS", "")
+	lines := strings.Split(grid, "\n")
+	// All box lines (excluding trailing legend line) should have consistent width across the top/bottom borders.
+	topW := lipgloss.Width(lines[0])
+	botW := lipgloss.Width(lines[len(lines)-2])
+	if topW != botW {
+		t.Fatalf("topology grid border width mismatch: top=%d bot=%d\n%s", topW, botW, grid)
+	}
+}
+
 func TestBuiltinTopTablesDDLAndLockWaits(t *testing.T) {
-	// 1. Top tables OB 4.x Oracle fallback without sys
+	// 1. Top tables OB 4.x Oracle fallback without sys: table-level rollup + NUM_ROWS + DB rollup + 60s default timeout
 	topSc, _ := FindBuiltin("tenant_top_tables")
+	if topSc.TimeoutSeconds != StorageTimeoutSeconds {
+		t.Fatalf("expected tenant_top_tables default timeout=%d, got %d", StorageTimeoutSeconds, topSc.TimeoutSeconds)
+	}
 	rTop := &fakeInspectRunner{
 		hasSys: false, hasTenantAdmin: true,
 		handler: func(opts QueryOptions, sqlStr string) (*QueryOutcome, error) {
-			if !strings.Contains(sqlStr, "SYS.DBA_OB_TABLE_LOCATIONS") || !strings.Contains(sqlStr, "ROWNUM <= 10") {
-				t.Errorf("expected OB4 Oracle DBA_* fallback with ROWNUM, got: %s", sqlStr)
+			if strings.Contains(sqlStr, "SYS.DBA_TABLES") {
+				return &QueryOutcome{
+					ExecutedChannel: "tenant_admin", ReadConsistency: "WEAK",
+					Rows: [][]string{
+						{"APP", "ORDERS", "1250000"},
+					},
+				}, nil
+			}
+			if !strings.Contains(sqlStr, "SYS.DBA_OB_TABLE_LOCATIONS") || !strings.Contains(sqlStr, "COALESCE(loc.DATA_TABLE_ID, loc.TABLE_ID)") || !strings.Contains(sqlStr, "ROWNUM <= 2000") {
+				t.Errorf("expected OB4 Oracle table-level rollup with DATA_TABLE_ID & ROWNUM, got: %s", sqlStr)
 			}
 			return &QueryOutcome{
 				ExecutedChannel: "tenant_admin", ReadConsistency: "WEAK",
-				Rows: [][]string{{"APP", "ORDERS", "USER TABLE", "8", "1048576", "2097152"}},
+				Rows: [][]string{
+					{"500001", "APP", "ORDERS", "8", "4194304", "2097152", "6291456", "3145728"},
+					{"500002", "LOGDB", "AUDIT_LOG", "4", "2097152", "0", "2097152", "1048576"},
+				},
 			}, nil
 		},
 	}
 	topResp, err := topSc.Run(context.Background(), TargetContext{
 		Scope: "tenant", ClusterName: "c1", TenantName: "t_ora", CompatMode: "oracle", OBVersion: "4.2.5", OBMajor: 4,
-	}, map[string]string{"top_n": "10"}, rTop)
+	}, map[string]string{"top_n": "1"}, rTop)
 	if err != nil {
 		t.Fatalf("tenant_top_tables failed: %v", err)
 	}
-	if topResp.Tables[0].Rows[0][5] != "1.00 MiB" || topResp.Tables[0].Rows[0][6] != "2.00 MiB" {
-		t.Fatalf("unexpected byte formatting: %+v", topResp.Tables[0].Rows[0])
+	if rTop.optsLog[0].TimeoutSec != StorageTimeoutSeconds {
+		t.Fatalf("expected 60s query timeout, got %d", rTop.optsLog[0].TimeoutSec)
+	}
+	// Must have 2 tables: TOP 1 table + DB/Schema summary table (since db_name filter is empty)
+	if len(topResp.Tables) != 2 || len(topResp.Tables[0].Rows) != 1 || len(topResp.Tables[1].Rows) != 2 {
+		t.Fatalf("expected Top 1 table + 2-DB rollup table, got %+v", topResp.Tables)
+	}
+	row0 := topResp.Tables[0].Rows[0]
+	// [排名, 库/Schema, 表名, 估算行数, 数据占用(磁盘), 索引占用(磁盘), 总占用(磁盘), 压缩数据量, Tablet 数]
+	if row0[2] != "ORDERS" || row0[3] != "1,250,000" || row0[4] != "4.00 MiB" || row0[5] != "2.00 MiB" || row0[6] != "6.00 MiB" || row0[7] != "3.00 MiB" {
+		t.Fatalf("unexpected OB4 top table row: %+v", row0)
+	}
+	// Scope total = 6MiB + 2MiB = 8MiB, Top 1 = 6MiB -> 75.0%
+	if !strings.Contains(topResp.Summary[2].Value, "8.00 MiB") || topResp.Summary[4].Value != "75.0%" {
+		t.Fatalf("unexpected scope summary: %+v", topResp.Summary)
 	}
 
-	// 2. DDL progress OB 4.x exact TENANT_ID parsing (1004 must NOT match 10040)
+	// 1b. OB 4.x MySQL fallback without sys MUST use oceanbase.DBA_TAB_STATISTICS (V4.0.0+), NOT DBA_TABLES (V4.4.2+ only)
+	rTopMy4 := &fakeInspectRunner{
+		hasSys: false, hasTenantAdmin: true,
+		handler: func(opts QueryOptions, sqlStr string) (*QueryOutcome, error) {
+			if strings.Contains(sqlStr, "DBA_TABLES") {
+				t.Errorf("OB 4.x MySQL fallback must not query DBA_TABLES (missing on 4.2/4.3), got: %s", sqlStr)
+			}
+			if strings.Contains(sqlStr, "DBA_TAB_STATISTICS") {
+				if !strings.Contains(sqlStr, "OBJECT_TYPE = 'TABLE'") {
+					t.Errorf("expected OBJECT_TYPE = 'TABLE' on DBA_TAB_STATISTICS, got: %s", sqlStr)
+				}
+				return &QueryOutcome{
+					ExecutedChannel: "tenant_admin", ReadConsistency: "WEAK",
+					Rows: [][]string{{"shop", "orders", "88000"}},
+				}, nil
+			}
+			return &QueryOutcome{
+				ExecutedChannel: "tenant_admin", ReadConsistency: "WEAK",
+				Rows: [][]string{{"500010", "shop", "orders", "4", "4194304", "1048576", "5242880", "2097152"}},
+			}, nil
+		},
+	}
+	topMy4Resp, err := topSc.Run(context.Background(), TargetContext{
+		Scope: "tenant", ClusterName: "c4", TenantName: "t_my4", CompatMode: "mysql", OBVersion: "4.3.5", OBMajor: 4,
+	}, map[string]string{"top_n": "10"}, rTopMy4)
+	if err != nil {
+		t.Fatalf("OB4 MySQL fallback tenant_top_tables failed: %v", err)
+	}
+	if topMy4Resp.Tables[0].Rows[0][3] != "88,000" {
+		t.Fatalf("expected NUM_ROWS from DBA_TAB_STATISTICS, got: %+v", topMy4Resp.Tables[0].Rows[0])
+	}
+
+	// 1c. OB 3.x sys channel merges index space via LEFT(table_name, 6) = '__idx_' and respects TimeoutSeconds override
+	rTop3 := &fakeInspectRunner{
+		hasSys: true, resolvedTID: 1002,
+		handler: func(opts QueryOptions, sqlStr string) (*QueryOutcome, error) {
+			if !strings.Contains(sqlStr, "table_type IN (3, 5)") || !strings.Contains(sqlStr, "LEFT(t.table_name, 6) = '__idx_'") {
+				t.Errorf("expected OB3 index-to-table merge SQL using LEFT(), got: %s", sqlStr)
+			}
+			return &QueryOutcome{
+				ExecutedChannel: "sys_ro", ReadConsistency: "WEAK",
+				Rows: [][]string{
+					{"110001", "biz", "t_orders", "4", "50000", "4194304", "1048576", "5242880", "2097152"},
+				},
+			}, nil
+		},
+	}
+	top3Resp, err := topSc.Run(context.Background(), TargetContext{
+		Scope: "tenant", ClusterName: "c3", TenantName: "t_my3", CompatMode: "mysql", OBVersion: "3.2.4", OBMajor: 3, TimeoutSeconds: 95,
+	}, map[string]string{"top_n": "10", "db_name": "biz"}, rTop3)
+	if err != nil {
+		t.Fatalf("OB3 tenant_top_tables failed: %v", err)
+	}
+	if rTop3.optsLog[0].TimeoutSec != 95 {
+		t.Fatalf("expected timeout override 95s, got %d", rTop3.optsLog[0].TimeoutSec)
+	}
+	// With db_name filter set, DB rollup table is omitted
+	if len(top3Resp.Tables) != 1 || top3Resp.Tables[0].Rows[0][3] != "50,000" || top3Resp.Tables[0].Rows[0][5] != "1.00 MiB" {
+		t.Fatalf("unexpected OB3 top table output: %+v", top3Resp.Tables)
+	}
+
+	// 2. DDL progress OB 4.x pushes TENANT_ID filter down to SQL and keeps exact client-side filtering (1004 != 10040)
 	ddlSc, _ := FindBuiltin("tenant_ddl_progress")
 	rDDL := &fakeInspectRunner{
 		hasSys: true, resolvedTID: 1004,
 		handler: func(opts QueryOptions, sqlStr string) (*QueryOutcome, error) {
+			if !strings.Contains(sqlStr, "TENANT_ID: 1004") {
+				t.Errorf("expected TENANT_ID pushdown in OB4 DDL query, got: %s", sqlStr)
+			}
 			return &QueryOutcome{
 				ExecutedChannel: "sys_ro", ReadConsistency: "STRONG",
 				Rows: [][]string{
@@ -337,11 +588,24 @@ func TestBuiltinTopTablesDDLAndLockWaits(t *testing.T) {
 		t.Fatalf("expected exact TENANT_ID=1004 match only, got %+v", ddlResp.Tables[0].Rows)
 	}
 
-	// 3. Active sessions filters out self query and detects hanging tx
+	oldTxTime := time.Now().Add(-10 * time.Minute).Format("2006-01-02 15:04:05")
+	skewTxTime := time.Now().Add(2 * time.Hour).Format("2006-01-02 15:04:05")
+	expTxTime := time.Now().Add(1 * time.Hour).Format("2006-01-02 15:04:05")
+
+	// 3. Active sessions aggregates exact total active sessions, filters out self query, and prioritizes hanging tx in SQL
 	sessSc, _ := FindBuiltin("tenant_active_sessions")
 	rSess := &fakeInspectRunner{
 		hasSys: true,
 		handler: func(opts QueryOptions, sqlStr string) (*QueryOutcome, error) {
+			if strings.Contains(sqlStr, "GROUP BY USER") {
+				return &QueryOutcome{
+					ExecutedChannel: "sys_ro", ReadConsistency: "STRONG",
+					Rows: [][]string{
+						{"app", "12", "45"},
+						{"report", "3", "18"},
+					},
+				}, nil
+			}
 			if strings.Contains(sqlStr, "GV$OB_PROCESSLIST") {
 				return &QueryOutcome{
 					ExecutedChannel: "sys_ro", ReadConsistency: "STRONG",
@@ -351,10 +615,13 @@ func TestBuiltinTopTablesDDLAndLockWaits(t *testing.T) {
 					},
 				}, nil
 			}
+			if !strings.Contains(sqlStr, "UPPER(STATE) IN ('PREPARE', 'REDO COMPLETE', 'PRECOMMIT')") {
+				t.Errorf("expected hanging tx SQL filter/priority, got: %s", sqlStr)
+			}
 			return &QueryOutcome{
 				ExecutedChannel: "sys_ro", ReadConsistency: "STRONG",
 				Rows: [][]string{
-					{"501", "101", "10.0.0.1", "1001", "PREPARE", "NONE", "2026-12-18 09:00:00", "2026-12-18 11:00:00", "2026-12-18 09:00:01", "1024", "2048"},
+					{"501", "101", "10.0.0.1", "1001", "PREPARE", "NONE", oldTxTime, expTxTime, oldTxTime, "1024", "2048"},
 				},
 			}, nil
 		},
@@ -365,6 +632,9 @@ func TestBuiltinTopTablesDDLAndLockWaits(t *testing.T) {
 	if err != nil {
 		t.Fatalf("tenant_active_sessions failed: %v", err)
 	}
+	if !strings.Contains(sessResp.Summary[0].Value, "共 15 个") {
+		t.Fatalf("expected exact active session count 15 in summary, got: %+v", sessResp.Summary)
+	}
 	if len(sessResp.Tables[0].Rows) != 1 || sessResp.Tables[0].Rows[0][0] != "101" {
 		t.Fatalf("expected self query filtered out, got %+v", sessResp.Tables[0].Rows)
 	}
@@ -372,7 +642,78 @@ func TestBuiltinTopTablesDDLAndLockWaits(t *testing.T) {
 		t.Fatalf("expected hanging tx detected, got %+v", sessResp.Tables[1].Rows)
 	}
 
-	// 4. Lock waits OB 4.x stitches blocking chain and counts root blocker
+	// 3b. Active sessions OB 4.x Oracle fallback uses TO_CHAR on timestamps and preserves non-hanging long txs
+	// even under jumpbox/DB timezone skew or unparsed NLS formats (never silently dropped).
+	rSessOra := &fakeInspectRunner{
+		hasSys: false, hasTenantAdmin: true,
+		handler: func(opts QueryOptions, sqlStr string) (*QueryOutcome, error) {
+			if strings.Contains(sqlStr, "GROUP BY") {
+				return &QueryOutcome{ExecutedChannel: "tenant_admin", ReadConsistency: "STRONG", Rows: [][]string{{"APP", "1", "120"}}}, nil
+			}
+			if strings.Contains(sqlStr, "GV$OB_PROCESSLIST") {
+				return &QueryOutcome{
+					ExecutedChannel: "tenant_admin", ReadConsistency: "STRONG",
+					Rows: [][]string{{"201", "APP", "APP", "10.0.0.9", "10.0.0.9", "10.0.0.1", "Query", "ACTIVE", "120", "120", "801", "ACTIVE", "s1", "UPDATE orders SET st=1"}},
+				}, nil
+			}
+			if !strings.Contains(sqlStr, "TO_CHAR(CTX_CREATE_TIME, 'YYYY-MM-DD HH24:MI:SS')") {
+				t.Errorf("expected Oracle txSQL to format CTX_CREATE_TIME with TO_CHAR, got: %s", sqlStr)
+			}
+			return &QueryOutcome{
+				ExecutedChannel: "tenant_admin", ReadConsistency: "STRONG",
+				Rows: [][]string{
+					{"801", "201", "10.0.0.1", "1001", "ACTIVE", "NONE", oldTxTime, expTxTime, oldTxTime, "1024", "0"},
+					{"802", "202", "10.0.0.1", "1001", "ACTIVE", "NONE", "26-MAR-25 03.26.35.414104 PM", "", "", "512", "0"},
+					{"803", "203", "10.0.0.1", "1001", "ACTIVE", "NONE", skewTxTime, "", "", "256", "0"},
+				},
+			}, nil
+		},
+	}
+	sessOraResp, err := sessSc.Run(context.Background(), TargetContext{
+		Scope: "tenant", ClusterName: "c1", TenantName: "t_ora", CompatMode: "oracle", OBVersion: "4.3.5", OBMajor: 4,
+	}, map[string]string{"min_seconds": "0", "long_tx_seconds": "60", "top_n": "50"}, rSessOra)
+	if err != nil {
+		t.Fatalf("OB4 Oracle tenant_active_sessions failed: %v", err)
+	}
+	if len(sessOraResp.Tables[1].Rows) != 3 || sessOraResp.Summary[1].Value != "3 个" {
+		t.Fatalf("expected formatted, unparsed, and timezone-skewed Oracle long txs preserved, got summary=%+v rows=%+v", sessOraResp.Summary, sessOraResp.Tables[1].Rows)
+	}
+	if sessOraResp.Tables[1].Rows[2][6] != "-" {
+		t.Fatalf("expected timezone-skewed tx duration to render '-', got: %+v", sessOraResp.Tables[1].Rows[2])
+	}
+
+	// 3c. Active sessions OB 3.x sys channel uses integer enums (state <> 0 OR part_trans_action = 3) for hanging tx
+	rSess3 := &fakeInspectRunner{
+		hasSys: true,
+		handler: func(opts QueryOptions, sqlStr string) (*QueryOutcome, error) {
+			if strings.Contains(sqlStr, "GROUP BY user") {
+				return &QueryOutcome{ExecutedChannel: "sys_ro", ReadConsistency: "STRONG", Rows: nil}, nil
+			}
+			if strings.Contains(sqlStr, "__all_virtual_processlist") {
+				return &QueryOutcome{ExecutedChannel: "sys_ro", ReadConsistency: "STRONG", Rows: nil}, nil
+			}
+			if !strings.Contains(sqlStr, "state <> 0 OR part_trans_action = 3") {
+				t.Errorf("expected OB3 integer enum hanging-tx predicate, got: %s", sqlStr)
+			}
+			return &QueryOutcome{
+				ExecutedChannel: "sys_ro", ReadConsistency: "STRONG",
+				Rows: [][]string{
+					{"tx_hang_3", "301", "10.0.1.1", "1", "3", oldTxTime, expTxTime, "2048", "4096"},
+				},
+			}, nil
+		},
+	}
+	sess3Resp, err := sessSc.Run(context.Background(), TargetContext{
+		Scope: "tenant", ClusterName: "c3", TenantName: "t_old", OBTenantID: 1002, CompatMode: "mysql", OBVersion: "3.2.4", OBMajor: 3,
+	}, map[string]string{"min_seconds": "0", "long_tx_seconds": "60", "top_n": "50"}, rSess3)
+	if err != nil {
+		t.Fatalf("OB3 tenant_active_sessions failed: %v", err)
+	}
+	if len(sess3Resp.Tables[1].Rows) != 1 || sess3Resp.Tables[1].Rows[0][3] != "悬挂事务" || sess3Resp.Summary[2].Value != "1 个" {
+		t.Fatalf("expected OB3 integer-enum hanging tx detected, got summary=%+v rows=%+v", sess3Resp.Summary, sess3Resp.Tables[1].Rows)
+	}
+
+	// 4. Lock waits OB 4.x uses targeted IN (...) lookups for TX and PROCESSLIST instead of blind LIMIT 500
 	lockSc, _ := FindBuiltin("tenant_lock_waits")
 	rLock := &fakeInspectRunner{
 		hasSys: true,
@@ -387,6 +728,9 @@ func TestBuiltinTopTablesDDLAndLockWaits(t *testing.T) {
 					},
 				}, nil
 			case strings.Contains(sqlStr, "GV$OB_TRANSACTION_PARTICIPANTS"):
+				if !strings.Contains(sqlStr, "TX_ID IN (9002, 9001, 9003)") {
+					t.Errorf("expected priority-ordered targeted TX_ID IN (...) lookup, got: %s", sqlStr)
+				}
 				return &QueryOutcome{
 					ExecutedChannel: "sys_ro", ReadConsistency: "STRONG",
 					Rows: [][]string{
@@ -396,10 +740,13 @@ func TestBuiltinTopTablesDDLAndLockWaits(t *testing.T) {
 					},
 				}, nil
 			default:
+				if !strings.Contains(sqlStr, "ID IN (11, 12, 13)") || !strings.Contains(sqlStr, "TRANS_ID IN (9002, 9001, 9003)") {
+					t.Errorf("expected targeted PROCESSLIST IN (...) lookup, got: %s", sqlStr)
+				}
 				return &QueryOutcome{
 					ExecutedChannel: "sys_ro", ReadConsistency: "STRONG",
 					Rows: [][]string{
-						{"11", "app_rw", "10.0.0.5", "ACTIVE", "10", "9001", "UPDATE acct SET bal=bal-1 WHERE id=1"},
+						{"11", "app_rw", "10.0.0.5", "SLEEP", "10", "9001", "UPDATE acct SET bal=bal-1 WHERE id=1"},
 						{"12", "app_rw", "10.0.0.6", "ACTIVE", "5", "9002", "UPDATE acct SET bal=bal+1 WHERE id=1"},
 						{"13", "app_rw", "10.0.0.7", "ACTIVE", "2", "9003", "UPDATE acct SET bal=bal+2 WHERE id=1"},
 					},
@@ -416,6 +763,40 @@ func TestBuiltinTopTablesDDLAndLockWaits(t *testing.T) {
 	// Root blocker is 9001 only (9002 is both waiter and holder) -> 1 root blocker
 	if lockResp.Summary[2].Value != "1 个" || len(lockResp.Tables) != 2 || len(lockResp.Tables[0].Rows) != 2 {
 		t.Fatalf("unexpected lock chain summary/tables: summary=%+v tables=%+v", lockResp.Summary, lockResp.Tables)
+	}
+
+	// 4b. Lock waits OB 3.x uses targeted id IN (...) lookup for __all_virtual_processlist
+	rLock3 := &fakeInspectRunner{
+		hasSys: true,
+		handler: func(opts QueryOptions, sqlStr string) (*QueryOutcome, error) {
+			if strings.Contains(sqlStr, "__all_virtual_lock_wait_stat") {
+				return &QueryOutcome{
+					ExecutedChannel: "sys_ro", ReadConsistency: "STRONG",
+					Rows: [][]string{
+						{"10.0.1.1", "500001", "201", "200", "3", "3500000", "200", "tx_root", "2026-12-18 10:00:00"},
+					},
+				}, nil
+			}
+			if !strings.Contains(sqlStr, "id IN (201, 200)") {
+				t.Errorf("expected OB3 priority-ordered id IN (201, 200) lookup, got: %s", sqlStr)
+			}
+			return &QueryOutcome{
+				ExecutedChannel: "sys_ro", ReadConsistency: "STRONG",
+				Rows: [][]string{
+					{"200", "root_holder", "10.0.1.9", "Sleep", "20", "UPDATE t SET v=1"},
+					{"201", "app_waiter", "10.0.1.8", "Query", "3", "UPDATE t SET v=2"},
+				},
+			}, nil
+		},
+	}
+	lock3Resp, err := lockSc.Run(context.Background(), TargetContext{
+		Scope: "tenant", ClusterName: "c3", TenantName: "t_old", OBTenantID: 1002, CompatMode: "mysql", OBVersion: "3.2.4", OBMajor: 3,
+	}, map[string]string{"top_n": "50"}, rLock3)
+	if err != nil {
+		t.Fatalf("OB3 tenant_lock_waits failed: %v", err)
+	}
+	if len(lock3Resp.Tables[0].Rows) != 1 || lock3Resp.Tables[0].Rows[0][7] != "root_holder" {
+		t.Fatalf("unexpected OB3 lock chain row: %+v", lock3Resp.Tables[0].Rows)
 	}
 }
 

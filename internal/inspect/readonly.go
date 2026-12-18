@@ -12,6 +12,7 @@ import (
 
 const (
 	DefaultTimeoutSeconds = 30
+	StorageTimeoutSeconds = 60
 	MinTimeoutSeconds     = 1
 	MaxTimeoutSeconds     = 120
 

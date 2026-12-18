@@ -14,16 +14,36 @@ import (
 
 // TargetContext carries normalized execution target metadata into builtin and custom scenarios.
 type TargetContext struct {
-	Env         string // prod | test
-	Role        string // admin | operator | viewer
-	OSUser      string
-	Scope       string // cluster | tenant
-	ClusterName string
-	OBVersion   string
-	OBMajor     int
-	TenantName  string
-	OBTenantID  int64
-	CompatMode  string // mysql | oracle (empty for cluster scope)
+	Env            string // prod | test
+	Role           string // admin | operator | viewer
+	OSUser         string
+	Scope          string // cluster | tenant
+	ClusterName    string
+	OBVersion      string
+	OBMajor        int
+	TenantName     string
+	OBTenantID     int64
+	CompatMode     string // mysql | oracle (empty for cluster scope)
+	TimeoutSeconds int    // optional per-run timeout override (1..MaxTimeoutSeconds); 0 uses scenario default
+}
+
+// ResolveQueryTimeout returns the effective timeout in seconds for a scenario query,
+// honoring any per-run override while enforcing [MinTimeoutSeconds, MaxTimeoutSeconds].
+func ResolveQueryTimeout(target TargetContext, scenarioDefault int) int {
+	sec := target.TimeoutSeconds
+	if sec <= 0 {
+		sec = scenarioDefault
+	}
+	if sec <= 0 {
+		sec = DefaultTimeoutSeconds
+	}
+	if sec < MinTimeoutSeconds {
+		sec = MinTimeoutSeconds
+	}
+	if sec > MaxTimeoutSeconds {
+		sec = MaxTimeoutSeconds
+	}
+	return sec
 }
 
 // QueryOptions controls how a single read-only SQL statement is executed by the daemon runner.
@@ -229,7 +249,7 @@ func RunCustomScenario(
 		outcome, err := runner.Query(ctx, QueryOptions{
 			Channel:     ch,
 			Consistency: rec.Consistency,
-			TimeoutSec:  rec.TimeoutSeconds,
+			TimeoutSec:  ResolveQueryTimeout(target, rec.TimeoutSeconds),
 			MaxRows:     rec.MaxRows,
 			Op:          "inspect_" + rec.Key,
 		}, sqlText)
@@ -296,6 +316,60 @@ func FormatBytes(b int64) string {
 	default:
 		return fmt.Sprintf("%d B", b)
 	}
+}
+
+// FormatCompactBytes formats a byte count into a short unit suitable for compact topology cards.
+func FormatCompactBytes(b int64) string {
+	if b < 0 {
+		return "-"
+	}
+	const (
+		kib = 1024.0
+		mib = kib * 1024
+		gib = mib * 1024
+		tib = gib * 1024
+	)
+	f := float64(b)
+	trim := func(val float64, unit string) string {
+		s := fmt.Sprintf("%.1f", val)
+		s = strings.TrimSuffix(s, ".0")
+		return s + unit
+	}
+	switch {
+	case f >= tib:
+		return trim(f/tib, "T")
+	case f >= gib:
+		return trim(f/gib, "G")
+	case f >= mib:
+		return trim(f/mib, "M")
+	case f >= kib:
+		return trim(f/kib, "K")
+	default:
+		return fmt.Sprintf("%dB", b)
+	}
+}
+
+// FormatCount formats a non-negative integer with comma thousands separators.
+func FormatCount(n int64) string {
+	if n < 0 {
+		return "-"
+	}
+	s := strconv.FormatInt(n, 10)
+	if len(s) <= 3 {
+		return s
+	}
+	var out strings.Builder
+	rem := len(s) % 3
+	if rem > 0 {
+		out.WriteString(s[:rem])
+	}
+	for i := rem; i < len(s); i += 3 {
+		if out.Len() > 0 {
+			out.WriteByte(',')
+		}
+		out.WriteString(s[i : i+3])
+	}
+	return out.String()
 }
 
 // FormatSeconds formats seconds into a compact human-readable duration.

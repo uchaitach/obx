@@ -517,14 +517,20 @@ func (s *Server) handleInspectRun(w http.ResponseWriter, r *http.Request) {
 		tenantRec = t
 	}
 
+	if req.TimeoutSeconds < 0 || req.TimeoutSeconds > inspect.MaxTimeoutSeconds {
+		writeError(w, http.StatusBadRequest, fmt.Sprintf("查询超时必须在 1 ~ %d 秒之间", inspect.MaxTimeoutSeconds))
+		return
+	}
+
 	target := inspect.TargetContext{
-		Env:         s.cfg.Env,
-		Role:        string(pc.Role),
-		OSUser:      pc.Identity.Username,
-		Scope:       info.Scope,
-		ClusterName: clusterRec.ClusterName,
-		OBVersion:   clusterRec.OBVersion,
-		OBMajor:     ob.ParseMajorVersion(clusterRec.OBVersion),
+		Env:            s.cfg.Env,
+		Role:           string(pc.Role),
+		OSUser:         pc.Identity.Username,
+		Scope:          info.Scope,
+		ClusterName:    clusterRec.ClusterName,
+		OBVersion:      clusterRec.OBVersion,
+		OBMajor:        ob.ParseMajorVersion(clusterRec.OBVersion),
+		TimeoutSeconds: req.TimeoutSeconds,
 	}
 	if tenantRec != nil {
 		target.TenantName = tenantRec.TenantName
@@ -795,12 +801,15 @@ func (r *daemonInspectRunner) Query(ctx context.Context, opts inspect.QueryOptio
 	}
 	defer sess.Close()
 
-	// Enforce database-level read-only session guard in addition to static read-only validation.
+	// Enforce database-level read-only session guard and synchronize ob_query_timeout
+	// (OceanBase defaults ob_query_timeout to 10s, which would otherwise prematurely abort 30s/60s queries).
 	// Tag the SQL before prepending Oracle session statements so self-query filtering works in Oracle mode too.
+	timeoutUS := int64(timeoutSec) * 1_000_000
 	taggedSQL := ob.TagReadOnlySQL(cleanedSQL, op, r.pc.Identity.Username)
 	querySQL := taggedSQL
 	if ob.IsOracleCompat(compatMode) {
 		var pre []string
+		pre = append(pre, fmt.Sprintf("SET ob_query_timeout = %d;", timeoutUS))
 		if weakRead {
 			pre = append(pre, "SET ob_read_consistency = 'WEAK';")
 		}
@@ -809,6 +818,9 @@ func (r *daemonInspectRunner) Query(ctx context.Context, opts inspect.QueryOptio
 	} else {
 		if _, roErr := sess.Exec(qctx, `SET SESSION transaction_read_only = 1`); roErr != nil {
 			return nil, fmt.Errorf("启用数据库只读会话保护失败: %w", roErr)
+		}
+		if _, toErr := sess.Exec(qctx, fmt.Sprintf(`SET SESSION ob_query_timeout = %d`, timeoutUS)); toErr != nil {
+			return nil, fmt.Errorf("同步数据库会话查询超时 (ob_query_timeout) 失败: %w", toErr)
 		}
 		if weakRead {
 			if _, weakErr := sess.Exec(qctx, `SET SESSION ob_read_consistency = 'WEAK'`); weakErr != nil {
