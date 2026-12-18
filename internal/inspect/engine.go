@@ -393,6 +393,23 @@ func FormatSeconds(sec float64) string {
 	return fmt.Sprintf("%dm%ds", m, s)
 }
 
+// FormatMicros formats microseconds into a compact human-readable duration (us/ms/s/m/h).
+func FormatMicros(us float64) string {
+	if math.IsNaN(us) || math.IsInf(us, 0) || us < 0 {
+		return "-"
+	}
+	if us < 1000 {
+		return fmt.Sprintf("%.0fus", us)
+	}
+	if us < 1_000_000 {
+		return fmt.Sprintf("%.1fms", us/1000.0)
+	}
+	if us < 60_000_000 {
+		return fmt.Sprintf("%.2fs", us/1_000_000.0)
+	}
+	return FormatSeconds(us / 1_000_000.0)
+}
+
 // TruncateSingleLine collapses whitespace/newlines and truncates long SQL snippets cleanly.
 func TruncateSingleLine(s string, maxRunes int) string {
 	collapsed := strings.Join(strings.Fields(s), " ")

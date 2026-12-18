@@ -534,18 +534,28 @@ func renderInspectResultText(resp *protocol.InspectRunResp) (title, subtitle, bo
 			sb.WriteString("  ! " + w + "\n")
 		}
 	}
-	for _, sec := range resp.Sections {
+	writeSection := func(sec protocol.InspectTextSection) {
 		sb.WriteString("\n")
 		sb.WriteString(fmt.Sprintf("【%s】\n", sec.Title))
 		if sec.Subtitle != "" {
 			sb.WriteString("  " + sec.Subtitle + "\n")
 		}
 		if sec.Body != "" {
-			sb.WriteString(sec.Body)
-			if !strings.HasSuffix(sec.Body, "\n") {
+			bodyText := sec.Body
+			if sec.Position == "after_tables" {
+				bodyText = formatAfterTablesSectionBodyForDisplay(sec.Body, 100)
+			}
+			sb.WriteString(bodyText)
+			if !strings.HasSuffix(bodyText, "\n") {
 				sb.WriteString("\n")
 			}
 		}
+	}
+	for _, sec := range resp.Sections {
+		if sec.Position == "after_tables" {
+			continue
+		}
+		writeSection(sec)
 	}
 	for _, tbl := range resp.Tables {
 		sb.WriteString("\n")
@@ -563,6 +573,12 @@ func renderInspectResultText(resp *protocol.InspectRunResp) (title, subtitle, bo
 			continue
 		}
 		sb.WriteString(renderAlignedInspectTable(tbl.Columns, tbl.Rows, tbl.Align))
+	}
+	for _, sec := range resp.Sections {
+		if sec.Position != "after_tables" {
+			continue
+		}
+		writeSection(sec)
 	}
 	return title, subtitle, sb.String()
 }
@@ -684,6 +700,88 @@ func renderAlignedInspectTable(cols []string, rows [][]string, align []string) s
 	return sb.String()
 }
 
+func formatAfterTablesSectionBodyForDisplay(body string, maxWidth int) string {
+	trimmed := strings.TrimSpace(body)
+	if trimmed == "" {
+		return ""
+	}
+	blocks := strings.Split(trimmed, "\n\n")
+	structured := len(blocks) > 0
+	for _, b := range blocks {
+		lines := strings.Split(strings.TrimSpace(b), "\n")
+		if len(lines) < 2 || !strings.HasPrefix(strings.TrimSpace(lines[0]), "#") {
+			structured = false
+			break
+		}
+	}
+	if !structured {
+		return body
+	}
+	outBlocks := make([]string, 0, len(blocks))
+	for _, b := range blocks {
+		lines := strings.Split(strings.TrimSpace(b), "\n")
+		var rendered []string
+		rendered = append(rendered, strings.TrimSpace(lines[0]))
+		for _, line := range lines[1:] {
+			rendered = append(rendered, wrapInspectDisplayLine(line, maxWidth, "  "))
+		}
+		outBlocks = append(outBlocks, strings.Join(rendered, "\n"))
+	}
+	return strings.Join(outBlocks, "\n\n")
+}
+
+// wrapInspectDisplayLine wraps one logical line at maxWidth terminal columns for TUI display only.
+func wrapInspectDisplayLine(text string, maxWidth int, indent string) string {
+	text = strings.TrimRight(text, " \t")
+	if strings.TrimSpace(text) == "" {
+		return indent + "-"
+	}
+	if maxWidth < 20 {
+		maxWidth = 20
+	}
+	limit := maxWidth - tui.DisplayWidth(indent)
+	if limit < 16 {
+		limit = 16
+	}
+	runes := []rune(text)
+	var lines []string
+	start := 0
+	for start < len(runes) {
+		if start > 0 {
+			for start < len(runes) && runes[start] == ' ' {
+				start++
+			}
+			if start >= len(runes) {
+				break
+			}
+		}
+		w := 0
+		end := start
+		lastBreak := -1
+		for end < len(runes) {
+			rw := tui.DisplayWidth(string(runes[end]))
+			if w+rw > limit && end > start {
+				break
+			}
+			w += rw
+			if runes[end] == ' ' || runes[end] == ',' {
+				lastBreak = end
+			}
+			end++
+		}
+		if end < len(runes) && lastBreak > start+(end-start)/3 {
+			if runes[lastBreak] == ',' {
+				end = lastBreak + 1
+			} else {
+				end = lastBreak
+			}
+		}
+		lines = append(lines, indent+strings.TrimRight(string(runes[start:end]), " "))
+		start = end
+	}
+	return strings.Join(lines, "\n")
+}
+
 func promptAndExportInspectResult(resp *protocol.InspectRunResp) (string, error) {
 	fmtSel, err := tui.Select(tui.SelectConfig{
 		Title:    "选择导出格式",
@@ -782,6 +880,50 @@ func exportInspectResultToFile(resp *protocol.InspectRunResp, outPath, explicitF
 			Columns:    t.Columns,
 			Rows:       qRows,
 		})
+	}
+	for _, sec := range resp.Sections {
+		if sec.Position != "after_tables" || strings.TrimSpace(sec.Body) == "" {
+			continue
+		}
+		blocks := strings.Split(strings.TrimSpace(sec.Body), "\n\n")
+		structured := len(blocks) > 0
+		for _, b := range blocks {
+			lines := strings.Split(strings.TrimSpace(b), "\n")
+			if len(lines) < 2 || !strings.HasPrefix(strings.TrimSpace(lines[0]), "#") {
+				structured = false
+				break
+			}
+		}
+		if structured {
+			qRows := make([][]quickexport.CellValue, 0, len(blocks))
+			for _, b := range blocks {
+				lines := strings.Split(strings.TrimSpace(b), "\n")
+				hdr := strings.TrimSpace(lines[0])
+				// Preserve exact raw SQL lines without injecting spaces at artificial wrap boundaries.
+				rawBody := strings.Join(lines[1:], "\n")
+				qRows = append(qRows, []quickexport.CellValue{
+					{Text: hdr},
+					{Text: rawBody},
+				})
+			}
+			tables = append(tables, quickexport.TableResult{
+				Name:       sec.Title,
+				CompatMode: resp.CompatMode,
+				Columns:    []string{"条目摘要", "完整内容"},
+				Rows:       qRows,
+			})
+		} else {
+			qRows := make([][]quickexport.CellValue, 0, len(blocks))
+			for _, b := range blocks {
+				qRows = append(qRows, []quickexport.CellValue{{Text: strings.TrimSpace(b)}})
+			}
+			tables = append(tables, quickexport.TableResult{
+				Name:       sec.Title,
+				CompatMode: resp.CompatMode,
+				Columns:    []string{"内容"},
+				Rows:       qRows,
+			})
+		}
 	}
 	if len(tables) == 0 {
 		tables = append(tables, quickexport.TableResult{

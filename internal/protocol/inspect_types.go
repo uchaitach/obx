@@ -63,11 +63,12 @@ type InspectRunReq struct {
 	TimeoutSeconds int               `json:"timeout_seconds,omitempty"` // optional per-run override (1..120)
 }
 
-// InspectTextSection is a preformatted visual text section (e.g., cluster topology grid).
+// InspectTextSection is a preformatted visual text section (e.g., cluster topology grid or full SQL appendix).
 type InspectTextSection struct {
 	Title    string `json:"title"`
 	Subtitle string `json:"subtitle,omitempty"`
 	Body     string `json:"body"`
+	Position string `json:"position,omitempty"` // "" | "before_tables" | "after_tables"
 }
 
 // InspectKV is one summary metric item rendered at the top of an inspect result.

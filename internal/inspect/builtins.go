@@ -36,6 +36,8 @@ func init() {
 		newTenantDDLProgressScenario(),
 		newTenantActiveSessionsScenario(),
 		newTenantLockWaitsScenario(),
+		newTenantResourceLoadScenario(),
+		newTenantSlowSQLScenario(),
 	}
 	builtinScenarioMap = make(map[string]BuiltinScenario, len(builtinScenarioList))
 	for _, sc := range builtinScenarioList {
@@ -367,6 +369,9 @@ func runTenantTopTables(ctx context.Context, target TargetContext, params map[st
 	useSys := runner.HasSysCred()
 	if useSys {
 		if err := ensureTenantIDForSys(ctx, &target, runner); err != nil {
+			if ctx.Err() != nil {
+				return nil, ctx.Err()
+			}
 			useSys = false
 			resp.Warnings = append(resp.Warnings, err.Error()+"，已自动降级走租户内通道")
 		}
@@ -620,6 +625,8 @@ LIMIT %d`, dbClause, MaxMaxRows)
 		ds.totalDataBytes += it.totalDataBytes
 	}
 
+	rollupDegraded := false
+	rowCountDegraded := false
 	if scopeTruncated {
 		if exactDBs, rollupTruncated, derr := fetchExactDBRollup(ctx, mode, useSys, oracle, target, dbFilter, ch, timeoutSec, runner); derr == nil && len(exactDBs) > 0 {
 			exactScopeTotals = !rollupTruncated
@@ -638,6 +645,10 @@ LIMIT %d`, dbClause, MaxMaxRows)
 				resp.Warnings = append(resp.Warnings, fmt.Sprintf("该范围内库/Schema 数量超过 %d 个，摘要汇总仅统计前 %d 个大库", DefaultMaxRows, DefaultMaxRows))
 			}
 		} else {
+			if ctx.Err() != nil {
+				return nil, ctx.Err()
+			}
+			rollupDegraded = true
 			resp.Warnings = append(resp.Warnings, fmt.Sprintf("该范围内业务表数量超过 %d 张，摘要汇总与库分布基于前 %d 张大表统计", MaxMaxRows, len(items)))
 		}
 	}
@@ -650,6 +661,10 @@ LIMIT %d`, dbClause, MaxMaxRows)
 	// For OB 4.x, fetch optimizer NUM_ROWS only for the Top N tables (fast, non-blocking).
 	if mode == "ob4_phys" && len(topItems) > 0 {
 		if rowMap, rerr := fetchOB4TopTableRowCounts(ctx, useSys, oracle, target, topItems, ch, timeoutSec, runner); rerr != nil {
+			if ctx.Err() != nil {
+				return nil, ctx.Err()
+			}
+			rowCountDegraded = true
 			resp.Warnings = append(resp.Warnings, "补充估算行数 (CDB_TABLES/DBA_TAB_STATISTICS/DBA_TABLES) 失败（估算行数已降级显示为 -）: "+rerr.Error())
 		} else {
 			missingStats := 0
@@ -844,6 +859,26 @@ LIMIT %d`, dbClause, MaxMaxRows)
 			Rows:      dbRows,
 			TotalRows: len(dbRows),
 		})
+	}
+
+	topTableNote := "无业务表"
+	if len(topItems) > 0 {
+		topTableNote = fmt.Sprintf("最大表 %s.%s (%s)", fallbackDash(topItems[0].dbName), topItems[0].tblName, FormatBytes(topItems[0].totalReqBytes))
+	}
+	storageStatus := "ok"
+	storageSummary := fmt.Sprintf("%s · %s · %s", scopeLabel, tableCountText, topTableNote)
+	if rollupDegraded || rowCountDegraded {
+		storageStatus = "warn"
+		storageSummary += "（部分辅助汇总/估算行数降级）"
+	}
+	resp.HealthChecks = []protocol.InspectHealthCheck{
+		{
+			Key:     "tenant_storage_top",
+			Label:   "租户空间容量",
+			Status:  storageStatus,
+			Value:   FormatBytes(scopeTotalReq),
+			Summary: storageSummary,
+		},
 	}
 
 	resp.Duration = time.Since(start).Round(time.Millisecond).String()

@@ -149,3 +149,107 @@ func TestInspectTimeoutHelpers(t *testing.T) {
 		t.Fatalf("unexpected retry timeout progression")
 	}
 }
+
+func TestRenderAndExportAfterTablesSection(t *testing.T) {
+	longToken := strings.Repeat("Z", 120)
+	commaList := "IN(1,2,3,4,5,6,7,8,9,10,11,12,13,14,15,16,17,18,19,20,21,22,23,24,25,26,27,28,29,30,31,32,33,34,35)"
+	fullSQL := "-- biz query\nSELECT id, amount, remark FROM pay.orders WHERE token = '" + longToken + "' AND id " + commaList
+	resp := &protocol.InspectRunResp{
+		ScenarioKey:     "tenant_slow_sql",
+		ScenarioName:    "慢 SQL 与高频报错 SQL TOP 榜",
+		Scope:           "tenant",
+		Source:          "builtin",
+		ClusterName:     "c4",
+		TenantName:      "t_pay",
+		OBVersion:       "4.3.5.3",
+		CompatMode:      "mysql",
+		ExecutedChannel: "sys_ro",
+		ReadConsistency: "WEAK",
+		ExecutedAt:      time.Date(2026, 12, 18, 12, 0, 0, 0, time.UTC),
+		Duration:        "80ms",
+		Summary:         []protocol.InspectKV{{Label: "统计范围", Value: "近 15 分钟 · 按总耗时"}},
+		Tables: []protocol.InspectTable{
+			{
+				Title:   "SQL TOP 20 排行（按总耗时）",
+				Columns: []string{"#", "SQL_ID", "SQL 摘要"},
+				Rows:    [][]string{{"#1", "SQLID_001", "SELECT id, amount..."}},
+			},
+		},
+		Sections: []protocol.InspectTextSection{
+			{
+				Title:    "Top SQL 完整文本清单",
+				Subtitle: "按榜单 #序号 与 SQL_ID 对应",
+				Position: "after_tables",
+				Body:     "#1 [SQLID_001] · 库:pay · 执行:50\n" + fullSQL,
+			},
+		},
+	}
+
+	_, _, body := renderInspectResultText(resp)
+	tblIdx := strings.Index(body, "【SQL TOP 20 排行（按总耗时）】")
+	secIdx := strings.Index(body, "【Top SQL 完整文本清单】")
+	if tblIdx < 0 || secIdx < 0 || secIdx <= tblIdx {
+		t.Fatalf("expected after_tables section rendered after tables, tblIdx=%d secIdx=%d\n%s", tblIdx, secIdx, body)
+	}
+	// Display rendering should wrap long SQL lines to ~100 columns with 2-space indent.
+	secPart := body[secIdx:]
+	for _, line := range strings.Split(secPart, "\n") {
+		if strings.HasPrefix(line, "  ") && tui.DisplayWidth(line) > 100 {
+			t.Fatalf("expected wrapped SQL line <= 100 display cols, got width=%d line=%q", tui.DisplayWidth(line), line)
+		}
+	}
+
+	dir := t.TempDir()
+	// Export must preserve exact raw SQL without injecting spaces into long tokens or comma lists.
+	for _, ext := range []string{"csv", "txt"} {
+		p := filepath.Join(dir, "slow."+ext)
+		if err := exportInspectResultToFile(resp, p, ""); err != nil {
+			t.Fatalf("export %s: %v", ext, err)
+		}
+		b, err := os.ReadFile(p)
+		if err != nil {
+			t.Fatal(err)
+		}
+		content := string(b)
+		if !strings.Contains(content, longToken) || !strings.Contains(content, commaList) || !strings.Contains(content, "#1 [SQLID_001]") {
+			t.Fatalf("expected exact unbroken long token & comma list preserved in %s export, got:\n%s", ext, content)
+		}
+	}
+	mdPath := filepath.Join(dir, "slow.md")
+	if err := exportInspectResultToFile(resp, mdPath, ""); err != nil {
+		t.Fatalf("export md: %v", err)
+	}
+	mdb, err := os.ReadFile(mdPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !strings.Contains(string(mdb), longToken) || !strings.Contains(string(mdb), commaList) {
+		t.Fatalf("expected exact unbroken long token & comma list in md export, got:\n%s", string(mdb))
+	}
+
+	jsonPath := filepath.Join(dir, "slow.json")
+	if err := exportInspectResultToFile(resp, jsonPath, ""); err != nil {
+		t.Fatalf("export json: %v", err)
+	}
+	jb, err := os.ReadFile(jsonPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var decoded protocol.InspectRunResp
+	if err := json.Unmarshal(jb, &decoded); err != nil {
+		t.Fatalf("invalid json: %v", err)
+	}
+	if len(decoded.Sections) != 1 || !strings.Contains(decoded.Sections[0].Body, fullSQL) {
+		t.Fatalf("expected raw unbroken SQL preserved in json export, got: %+v", decoded.Sections)
+	}
+
+	xlsxPath := filepath.Join(dir, "slow.xlsx")
+	if err := exportInspectResultToFile(resp, xlsxPath, ""); err != nil {
+		t.Fatalf("export xlsx: %v", err)
+	}
+	zr, err := zip.OpenReader(xlsxPath)
+	if err != nil {
+		t.Fatalf("invalid xlsx: %v", err)
+	}
+	_ = zr.Close()
+}
