@@ -2272,8 +2272,8 @@ func TestTopTablesRound1RegressionsBINIndexRollupTruncationAndStrictIntEnum(t *t
 			if _, verr := ValidateReadOnlySQL(sqlStr); verr != nil {
 				t.Errorf("OB3 Oracle SQL failed ValidateReadOnlySQL: %v", verr)
 			}
-			if !strings.Contains(sqlStr, "BIN$") || !strings.Contains(sqlStr, "COALESCE(OWNER, ' ')") || !strings.Contains(sqlStr, "COALESCE(SEGMENT_NAME, ' ')") {
-				t.Errorf("expected OB3 Oracle DBA_SEGMENTS to exclude BIN$ and use COALESCE(..., ' '), got: %s", sqlStr)
+			if !strings.Contains(sqlStr, "BIN$") || !strings.Contains(sqlStr, "UPPER(SUBSTR(COALESCE(OWNER, ' '), 1, 12)) <> '__RECYCLE_$_'") || !strings.Contains(sqlStr, "COALESCE(SEGMENT_NAME, ' ')") {
+				t.Errorf("expected OB3 Oracle DBA_SEGMENTS to exclude dropped DB/table recyclebin and use COALESCE(..., ' '), got: %s", sqlStr)
 			}
 			if strings.Contains(sqlStr, "COALESCE(OWNER, '')") || strings.Contains(sqlStr, "COALESCE(SEGMENT_NAME, '')") {
 				t.Errorf("OB3 Oracle DBA_SEGMENTS must not use COALESCE(..., ''): %s", sqlStr)
@@ -2302,8 +2302,10 @@ func TestTopTablesRound1RegressionsBINIndexRollupTruncationAndStrictIntEnum(t *t
 			}
 			switch opts.Op {
 			case "inspect_tenant_top_tables":
-				if !strings.Contains(sqlStr, "BIN$") {
-					t.Errorf("expected BIN$ exclusion in OB 4.2.5 main query: %s", sqlStr)
+				for _, want := range []string{"BIN$", "UPPER(LEFT(COALESCE(loc.DATABASE_NAME, ''), 12)) <> '__RECYCLE_$_'"} {
+					if !strings.Contains(sqlStr, want) {
+						t.Errorf("expected %q in OB 4.2.5 main query: %s", want, sqlStr)
+					}
 				}
 				return &QueryOutcome{
 					ExecutedChannel: "sys_ro", ReadConsistency: "WEAK", Truncated: true,
@@ -2313,7 +2315,7 @@ func TestTopTablesRound1RegressionsBINIndexRollupTruncationAndStrictIntEnum(t *t
 				}, nil
 			case "inspect_top_tables_ob4_idx":
 				sawOB4IdxSQL = true
-				for _, want := range []string{"tl.ls_id = r.LS_ID", "BIN$", "ORDER BY IDX_REQ_BYTES DESC", "LIMIT 2000"} {
+				for _, want := range []string{"tl.ls_id = r.LS_ID", "BIN$", "UPPER(LEFT(COALESCE(db.database_name, ''), 12)) <> '__RECYCLE_$_'", "ORDER BY IDX_REQ_BYTES DESC", "LIMIT 2000"} {
 					if !strings.Contains(sqlStr, want) {
 						t.Errorf("expected %q in OB4 index supplement SQL: %s", want, sqlStr)
 					}
@@ -2385,8 +2387,10 @@ func TestTopTablesRound1RegressionsBINIndexRollupTruncationAndStrictIntEnum(t *t
 			}
 			switch opts.Op {
 			case "inspect_tenant_top_tables":
-				if !strings.Contains(sqlStr, "BIN$") {
-					t.Errorf("expected BIN$ exclusion in OB3 main query: %s", sqlStr)
+				for _, want := range []string{"BIN$", "UPPER(LEFT(COALESCE(t.database_name, ''), 12)) <> '__RECYCLE_$_'"} {
+					if !strings.Contains(sqlStr, want) {
+						t.Errorf("expected %q in OB3 main query: %s", want, sqlStr)
+					}
 				}
 				return &QueryOutcome{
 					ExecutedChannel: "sys_ro", ReadConsistency: "WEAK", Truncated: true,
@@ -2396,7 +2400,7 @@ func TestTopTablesRound1RegressionsBINIndexRollupTruncationAndStrictIntEnum(t *t
 				}, nil
 			case "inspect_top_tables_ob3_idx":
 				sawOB3IdxSQL = true
-				for _, want := range []string{"st.table_id IN (idx.data_table_id, idx.table_id)", "BIN$", "ORDER BY idx_req_bytes DESC", "LIMIT 2000"} {
+				for _, want := range []string{"st.table_id IN (idx.data_table_id, idx.table_id)", "BIN$", "UPPER(LEFT(COALESCE(base.database_name, ''), 12)) <> '__RECYCLE_$_'", "ORDER BY idx_req_bytes DESC", "LIMIT 2000"} {
 					if !strings.Contains(sqlStr, want) {
 						t.Errorf("expected %q in OB3 index supplement SQL: %s", want, sqlStr)
 					}

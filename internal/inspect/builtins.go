@@ -260,9 +260,16 @@ func resolveTopTablesSort(raw string) (topTablesSortSpec, error) {
 func recyclebinExcludeCond(dbCol, tblCol string, oracle bool) string {
 	if oracle {
 		// In OceanBase Oracle mode '' equals NULL; coalesce to a single space so <> never yields UNKNOWN.
-		return fmt.Sprintf("UPPER(COALESCE(%s, ' ')) <> '__RECYCLEBIN' AND UPPER(SUBSTR(COALESCE(%s, ' '), 1, 12)) <> '__RECYCLE_$_' AND UPPER(SUBSTR(COALESCE(%s, ' '), 1, 10)) <> 'RECYCLE_$_' AND UPPER(SUBSTR(COALESCE(%s, ' '), 1, 4)) <> 'BIN$'", dbCol, tblCol, tblCol, tblCol)
+		// Check both dbCol (dropped databases renamed to __recycle_$_<ts>_<id> / __RECYCLEBIN) and tblCol (dropped tables/indexes).
+		return fmt.Sprintf(
+			"UPPER(COALESCE(%s, ' ')) <> '__RECYCLEBIN' AND UPPER(SUBSTR(COALESCE(%s, ' '), 1, 12)) <> '__RECYCLE_$_' AND UPPER(SUBSTR(COALESCE(%s, ' '), 1, 10)) <> 'RECYCLE_$_' AND UPPER(SUBSTR(COALESCE(%s, ' '), 1, 4)) <> 'BIN$' AND UPPER(SUBSTR(COALESCE(%s, ' '), 1, 12)) <> '__RECYCLE_$_' AND UPPER(SUBSTR(COALESCE(%s, ' '), 1, 10)) <> 'RECYCLE_$_' AND UPPER(SUBSTR(COALESCE(%s, ' '), 1, 4)) <> 'BIN$'",
+			dbCol, dbCol, dbCol, dbCol, tblCol, tblCol, tblCol,
+		)
 	}
-	return fmt.Sprintf("UPPER(COALESCE(%s, '')) <> '__RECYCLEBIN' AND UPPER(LEFT(COALESCE(%s, ''), 12)) <> '__RECYCLE_$_' AND UPPER(LEFT(COALESCE(%s, ''), 10)) <> 'RECYCLE_$_' AND UPPER(LEFT(COALESCE(%s, ''), 4)) <> 'BIN$'", dbCol, tblCol, tblCol, tblCol)
+	return fmt.Sprintf(
+		"UPPER(COALESCE(%s, '')) <> '__RECYCLEBIN' AND UPPER(LEFT(COALESCE(%s, ''), 12)) <> '__RECYCLE_$_' AND UPPER(LEFT(COALESCE(%s, ''), 10)) <> 'RECYCLE_$_' AND UPPER(LEFT(COALESCE(%s, ''), 4)) <> 'BIN$' AND UPPER(LEFT(COALESCE(%s, ''), 12)) <> '__RECYCLE_$_' AND UPPER(LEFT(COALESCE(%s, ''), 10)) <> 'RECYCLE_$_' AND UPPER(LEFT(COALESCE(%s, ''), 4)) <> 'BIN$'",
+		dbCol, dbCol, dbCol, dbCol, tblCol, tblCol, tblCol,
+	)
 }
 
 func newTenantTopTablesScenario() BuiltinScenario {
@@ -346,6 +353,9 @@ FROM (
   FROM oceanbase.CDB_OB_TABLE_SPACE_USAGE
   WHERE TENANT_ID = <tenant_id>
     AND UPPER(COALESCE(DATABASE_NAME, '')) <> '__RECYCLEBIN'
+    AND UPPER(LEFT(COALESCE(DATABASE_NAME, ''), 12)) <> '__RECYCLE_$_'
+    AND UPPER(LEFT(COALESCE(DATABASE_NAME, ''), 10)) <> 'RECYCLE_$_'
+    AND UPPER(LEFT(COALESCE(DATABASE_NAME, ''), 4)) <> 'BIN$'
     AND UPPER(LEFT(COALESCE(TABLE_NAME, ''), 12)) <> '__RECYCLE_$_'
     AND UPPER(LEFT(COALESCE(TABLE_NAME, ''), 10)) <> 'RECYCLE_$_'
     AND UPPER(LEFT(COALESCE(TABLE_NAME, ''), 4)) <> 'BIN$'
@@ -360,11 +370,15 @@ LIMIT 2000`,
 					OBVersionRange: "4.0~4.3.3",
 					CompatMode:     "all",
 					Channel:        "sys",
-					Notes:          "排除回收站对象；因 CDB_OB_TABLE_LOCATIONS 仅稳定含全局索引，sys 通道另查 __all_virtual_table(table_type=5)+__all_virtual_tablet_to_ls+CDB_OB_TABLET_REPLICAS 补齐全部本地/全局索引物理空间",
+					Notes:          "排除回收站库与表对象；因 CDB_OB_TABLE_LOCATIONS 仅稳定含全局索引，sys 通道另查 __all_virtual_table(table_type=5)+__all_virtual_tablet_to_ls+CDB_OB_TABLET_REPLICAS 补齐全部本地/全局索引物理空间",
 					SQL: `SELECT t.data_table_id AS main_table_id,
        COALESCE(SUM(r.REQUIRED_SIZE), 0) AS IDX_REQ_BYTES,
        COALESCE(SUM(r.DATA_SIZE), 0) AS IDX_DATA_BYTES
 FROM oceanbase.__all_virtual_table t
+JOIN oceanbase.__all_virtual_table base
+  ON t.tenant_id = base.tenant_id AND t.data_table_id = base.table_id
+JOIN oceanbase.__all_virtual_database db
+  ON base.tenant_id = db.tenant_id AND base.database_id = db.database_id
 JOIN oceanbase.__all_virtual_tablet_to_ls tl
   ON t.tenant_id = tl.tenant_id AND t.table_id = tl.table_id
 JOIN oceanbase.CDB_OB_TABLET_REPLICAS r
@@ -372,7 +386,14 @@ JOIN oceanbase.CDB_OB_TABLET_REPLICAS r
 JOIN oceanbase.CDB_OB_LS_LOCATIONS ls
   ON r.TENANT_ID = ls.TENANT_ID AND r.LS_ID = ls.LS_ID
  AND r.SVR_IP = ls.SVR_IP AND r.SVR_PORT = ls.SVR_PORT
-WHERE t.tenant_id = <tenant_id> AND t.table_type = 5 AND ls.ROLE = 'LEADER'
+WHERE t.tenant_id = <tenant_id> AND t.table_type = 5 AND base.table_type = 3 AND ls.ROLE = 'LEADER'
+  AND UPPER(COALESCE(db.database_name, '')) <> '__RECYCLEBIN'
+  AND UPPER(LEFT(COALESCE(db.database_name, ''), 12)) <> '__RECYCLE_$_'
+  AND UPPER(LEFT(COALESCE(db.database_name, ''), 10)) <> 'RECYCLE_$_'
+  AND UPPER(LEFT(COALESCE(db.database_name, ''), 4)) <> 'BIN$'
+  AND UPPER(LEFT(COALESCE(base.table_name, ''), 12)) <> '__RECYCLE_$_'
+  AND UPPER(LEFT(COALESCE(base.table_name, ''), 10)) <> 'RECYCLE_$_'
+  AND UPPER(LEFT(COALESCE(base.table_name, ''), 4)) <> 'BIN$'
   AND UPPER(LEFT(COALESCE(t.table_name, ''), 12)) <> '__RECYCLE_$_'
   AND UPPER(LEFT(COALESCE(t.table_name, ''), 10)) <> 'RECYCLE_$_'
   AND UPPER(LEFT(COALESCE(t.table_name, ''), 4)) <> 'BIN$'
@@ -395,11 +416,13 @@ WHERE CON_ID = <tenant_id> AND OWNER IN (...) AND TABLE_NAME IN (...)`,
 					OBVersionRange: "3.x",
 					CompatMode:     "all",
 					Channel:        "sys",
-					Notes:          "主表与行数取自 gv$table(table_type=3)+gv$partition(role=1) 并排除回收站；另查 __all_virtual_table(table_type=5)+__all_virtual_storage_stat(role=1, store_type=1, 最新 major_version) 补齐全部索引 MAJOR SSTable 占用",
+					Notes:          "主表与行数取自 gv$table(table_type=3)+gv$partition(role=1) 并排除回收站库与表；另查 __all_virtual_table(table_type=5)+__all_virtual_storage_stat(role=1, store_type=1, 最新 major_version) 补齐全部索引 MAJOR SSTable 占用",
 					SQL: `SELECT idx.data_table_id AS main_table_id,
        COALESCE(SUM(st.used_size), 0) AS idx_req_bytes,
        COALESCE(SUM(st.occupy_size), 0) AS idx_data_bytes
 FROM oceanbase.__all_virtual_table idx
+JOIN oceanbase.gv$table base
+  ON idx.tenant_id = base.tenant_id AND idx.data_table_id = base.table_id
 JOIN oceanbase.__all_virtual_storage_stat st
   ON idx.tenant_id = st.tenant_id AND st.table_id IN (idx.data_table_id, idx.table_id) AND idx.table_id = st.sstable_id
 JOIN (
@@ -410,7 +433,14 @@ JOIN (
 ) mv
   ON st.table_id = mv.table_id AND st.sstable_id = mv.sstable_id
  AND st.partition_id = mv.partition_id AND st.major_version = mv.max_mv
-WHERE idx.tenant_id = <tenant_id> AND idx.table_type = 5 AND st.role = 1 AND st.store_type = 1
+WHERE idx.tenant_id = <tenant_id> AND idx.table_type = 5 AND base.table_type = 3 AND st.role = 1 AND st.store_type = 1
+  AND UPPER(COALESCE(base.database_name, '')) <> '__RECYCLEBIN'
+  AND UPPER(LEFT(COALESCE(base.database_name, ''), 12)) <> '__RECYCLE_$_'
+  AND UPPER(LEFT(COALESCE(base.database_name, ''), 10)) <> 'RECYCLE_$_'
+  AND UPPER(LEFT(COALESCE(base.database_name, ''), 4)) <> 'BIN$'
+  AND UPPER(LEFT(COALESCE(base.table_name, ''), 12)) <> '__RECYCLE_$_'
+  AND UPPER(LEFT(COALESCE(base.table_name, ''), 10)) <> 'RECYCLE_$_'
+  AND UPPER(LEFT(COALESCE(base.table_name, ''), 4)) <> 'BIN$'
   AND UPPER(LEFT(COALESCE(idx.table_name, ''), 12)) <> '__RECYCLE_$_'
   AND UPPER(LEFT(COALESCE(idx.table_name, ''), 10)) <> 'RECYCLE_$_'
   AND UPPER(LEFT(COALESCE(idx.table_name, ''), 4)) <> 'BIN$'
@@ -628,6 +658,10 @@ func fetchOB4SysIndexSpaces(ctx context.Context, tenantID int64, timeoutSec int,
        COALESCE(SUM(r.REQUIRED_SIZE), 0) AS IDX_REQ_BYTES,
        COALESCE(SUM(r.DATA_SIZE), 0) AS IDX_DATA_BYTES
 FROM oceanbase.__all_virtual_table t
+JOIN oceanbase.__all_virtual_table base
+  ON t.tenant_id = base.tenant_id AND t.data_table_id = base.table_id
+JOIN oceanbase.__all_virtual_database db
+  ON base.tenant_id = db.tenant_id AND base.database_id = db.database_id
 JOIN oceanbase.__all_virtual_tablet_to_ls tl
   ON t.tenant_id = tl.tenant_id AND t.table_id = tl.table_id
 JOIN oceanbase.CDB_OB_TABLET_REPLICAS r
@@ -635,13 +669,14 @@ JOIN oceanbase.CDB_OB_TABLET_REPLICAS r
 JOIN oceanbase.CDB_OB_LS_LOCATIONS ls
   ON r.TENANT_ID = ls.TENANT_ID AND r.LS_ID = ls.LS_ID
  AND r.SVR_IP = ls.SVR_IP AND r.SVR_PORT = ls.SVR_PORT
-WHERE t.tenant_id = %d AND t.table_type = 5 AND ls.ROLE = 'LEADER'
+WHERE t.tenant_id = %d AND t.table_type = 5 AND base.table_type = 3 AND ls.ROLE = 'LEADER'
+  AND %s
   AND UPPER(LEFT(COALESCE(t.table_name, ''), 12)) <> '__RECYCLE_$_'
   AND UPPER(LEFT(COALESCE(t.table_name, ''), 10)) <> 'RECYCLE_$_'
   AND UPPER(LEFT(COALESCE(t.table_name, ''), 4)) <> 'BIN$'
 GROUP BY t.data_table_id
 ORDER BY IDX_REQ_BYTES DESC
-LIMIT %d`, tenantID, MaxMaxRows)
+LIMIT %d`, tenantID, recyclebinExcludeCond("db.database_name", "base.table_name", false), MaxMaxRows)
 	out, err := runner.Query(ctx, QueryOptions{
 		Channel: "sys", Consistency: "weak", TimeoutSec: timeoutSec, MaxRows: MaxMaxRows, Op: "inspect_top_tables_ob4_idx",
 	}, idxSQL)
@@ -667,6 +702,8 @@ func fetchOB3SysIndexSpaces(ctx context.Context, tenantID int64, timeoutSec int,
        COALESCE(SUM(st.used_size), 0) AS idx_req_bytes,
        COALESCE(SUM(st.occupy_size), 0) AS idx_data_bytes
 FROM oceanbase.__all_virtual_table idx
+JOIN oceanbase.gv$table base
+  ON idx.tenant_id = base.tenant_id AND idx.data_table_id = base.table_id
 JOIN oceanbase.__all_virtual_storage_stat st
   ON idx.tenant_id = st.tenant_id AND st.table_id IN (idx.data_table_id, idx.table_id) AND idx.table_id = st.sstable_id
 JOIN (
@@ -677,13 +714,14 @@ JOIN (
 ) mv
   ON st.table_id = mv.table_id AND st.sstable_id = mv.sstable_id
  AND st.partition_id = mv.partition_id AND st.major_version = mv.max_mv
-WHERE idx.tenant_id = %d AND idx.table_type = 5 AND st.role = 1 AND st.store_type = 1
+WHERE idx.tenant_id = %d AND idx.table_type = 5 AND base.table_type = 3 AND st.role = 1 AND st.store_type = 1
+  AND %s
   AND UPPER(LEFT(COALESCE(idx.table_name, ''), 12)) <> '__RECYCLE_$_'
   AND UPPER(LEFT(COALESCE(idx.table_name, ''), 10)) <> 'RECYCLE_$_'
   AND UPPER(LEFT(COALESCE(idx.table_name, ''), 4)) <> 'BIN$'
 GROUP BY idx.data_table_id
 ORDER BY idx_req_bytes DESC
-LIMIT %d`, tenantID, tenantID, MaxMaxRows)
+LIMIT %d`, tenantID, tenantID, recyclebinExcludeCond("base.database_name", "base.table_name", false), MaxMaxRows)
 	out, err := runner.Query(ctx, QueryOptions{
 		Channel: "sys", Consistency: "weak", TimeoutSec: timeoutSec, MaxRows: MaxMaxRows, Op: "inspect_top_tables_ob3_idx",
 	}, idxSQL)
@@ -1436,24 +1474,27 @@ func fetchOB4TopRowCountsByOrder(
 	}
 	var rowSQL string
 	if useSys {
+		recCond := recyclebinExcludeCond("OWNER", "TABLE_NAME", false)
 		rowSQL = fmt.Sprintf(`SELECT OWNER, TABLE_NAME, NUM_ROWS
 FROM oceanbase.CDB_TABLES
-WHERE CON_ID = %d AND NUM_ROWS IS NOT NULL%s
+WHERE CON_ID = %d AND NUM_ROWS IS NOT NULL AND %s%s
 ORDER BY NUM_ROWS DESC
-LIMIT %d`, target.OBTenantID, dbClause, MaxMaxRows)
+LIMIT %d`, target.OBTenantID, recCond, dbClause, MaxMaxRows)
 	} else if oracle {
+		recCond := recyclebinExcludeCond("OWNER", "TABLE_NAME", true)
 		rowSQL = fmt.Sprintf(`SELECT * FROM (
   SELECT OWNER, TABLE_NAME, NUM_ROWS
   FROM SYS.DBA_TABLES
-  WHERE NUM_ROWS IS NOT NULL%s
+  WHERE NUM_ROWS IS NOT NULL AND %s%s
   ORDER BY NUM_ROWS DESC
-) WHERE ROWNUM <= %d`, dbClause, MaxMaxRows)
+) WHERE ROWNUM <= %d`, recCond, dbClause, MaxMaxRows)
 	} else {
+		recCond := recyclebinExcludeCond("OWNER", "TABLE_NAME", false)
 		rowSQL = fmt.Sprintf(`SELECT OWNER, TABLE_NAME, NUM_ROWS
 FROM oceanbase.DBA_TAB_STATISTICS
-WHERE OBJECT_TYPE = 'TABLE' AND NUM_ROWS IS NOT NULL%s
+WHERE OBJECT_TYPE = 'TABLE' AND NUM_ROWS IS NOT NULL AND %s%s
 ORDER BY NUM_ROWS DESC
-LIMIT %d`, dbClause, MaxMaxRows)
+LIMIT %d`, recCond, dbClause, MaxMaxRows)
 	}
 	qTimeout := timeoutSec
 	if qTimeout > 25 {
