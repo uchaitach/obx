@@ -601,3 +601,203 @@ func TestSelectorDoubleDigitNumberingAndAlignment(t *testing.T) {
 		t.Fatalf("expected down x9 + enter to select item_10, got selected=%+v quitting=%v", navRes.selected, navRes.quitting)
 	}
 }
+
+func TestFormatTenantAccountsSummaryFiltersAuxiliaryRoles(t *testing.T) {
+	cases := []struct {
+		name     string
+		accs     []protocol.AccountSummary
+		wantText string
+		wantTone CellTone
+	}{
+		{
+			name: "core managed only ignores unmanaged auxiliary roles",
+			accs: []protocol.AccountSummary{
+				{Username: "ro", RoleType: "readonly", CredentialStatus: "managed"},
+				{Username: "app1", RoleType: "biz", CredentialStatus: "managed"},
+				{Username: "app2", RoleType: "biz", CredentialStatus: "managed"},
+				{Username: "root", RoleType: "admin", CredentialStatus: "managed"},
+				{Username: "oms_sync", RoleType: "sync", CredentialStatus: "unmanaged"},
+				{Username: "ob_mon", RoleType: "monitor", CredentialStatus: "unmanaged"},
+				{Username: "ob_arc", RoleType: "archive", CredentialStatus: "managed"},
+			},
+			wantText: "4可用 (管理/业务/只读)",
+			wantTone: ToneSuccess,
+		},
+		{
+			name: "partial core unmanaged warns",
+			accs: []protocol.AccountSummary{
+				{Username: "root", RoleType: "admin", CredentialStatus: "managed"},
+				{Username: "ro", RoleType: "readonly", CredentialStatus: "managed"},
+				{Username: "app", RoleType: "biz", CredentialStatus: "unmanaged"},
+				{Username: "sync1", RoleType: "sync", CredentialStatus: "unmanaged"},
+			},
+			wantText: "2可用 (管理/只读) · 1未纳管",
+			wantTone: ToneWarn,
+		},
+		{
+			name: "zero core managed with core unmanaged",
+			accs: []protocol.AccountSummary{
+				{Username: "root", RoleType: "admin", CredentialStatus: "unmanaged"},
+				{Username: "app", RoleType: "biz", CredentialStatus: "unmanaged"},
+			},
+			wantText: "0可用 · 2未纳管",
+			wantTone: ToneWarn,
+		},
+		{
+			name: "only auxiliary accounts treated as no login accounts",
+			accs: []protocol.AccountSummary{
+				{Username: "oms_sync", RoleType: "sync", CredentialStatus: "managed"},
+				{Username: "ob_mon", RoleType: "monitor", CredentialStatus: "unmanaged"},
+			},
+			wantText: "无可用账号",
+			wantTone: ToneError,
+		},
+		{
+			name:     "empty accounts",
+			accs:     nil,
+			wantText: "无可用账号",
+			wantTone: ToneError,
+		},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			gotText, gotTone := FormatTenantAccountsSummary(tc.accs)
+			if gotText != tc.wantText || gotTone != tc.wantTone {
+				t.Fatalf("FormatTenantAccountsSummary() = (%q, %v), want (%q, %v)", gotText, gotTone, tc.wantText, tc.wantTone)
+			}
+		})
+	}
+}
+
+func TestFormatTenantAccountsPreviewOrderAndWidthBounds(t *testing.T) {
+	accs := []protocol.AccountSummary{
+		{Username: "ob_ro", RoleType: "readonly", IsDefault: true, CredentialStatus: "managed"},
+		{Username: "pay_app2", RoleType: "biz", CredentialStatus: "managed"},
+		{Username: "pay_app", RoleType: "biz", IsDefault: true, CredentialStatus: "managed"},
+		{Username: "root", RoleType: "admin", IsDefault: true, CredentialStatus: "managed"},
+		{Username: "pay_unm", RoleType: "biz", CredentialStatus: "unmanaged"},
+		{Username: "sync_u", RoleType: "sync", CredentialStatus: "managed"},
+		{Username: "mon_u", RoleType: "monitor", CredentialStatus: "unmanaged"},
+	}
+
+	wide := FormatTenantAccountsPreview(accs, 120)
+	wantWide := "当前账号: root*[管理] · pay_app*[业务] · pay_app2[业务] · ob_ro*[只读] | 未纳管: pay_unm[业务]"
+	if wide != wantWide {
+		t.Fatalf("wide preview = %q, want %q", wide, wantWide)
+	}
+	if strings.Contains(wide, "sync_u") || strings.Contains(wide, "mon_u") {
+		t.Fatalf("preview must exclude auxiliary accounts: %q", wide)
+	}
+
+	// Narrow widths must fit strictly within budget, truncate whole entries with ...+N, and keep unmanaged hint.
+	for _, w := range []int{72, 60, 48, 32} {
+		got := FormatTenantAccountsPreview(accs, w)
+		if DisplayWidth(got) > w {
+			t.Fatalf("width %d exceeded: DisplayWidth(%q) = %d", w, got, DisplayWidth(got))
+		}
+		if w >= 48 && !strings.Contains(got, "...+") {
+			t.Fatalf("expected whole-entry truncation marker ...+N at width %d, got %q", w, got)
+		}
+		if w >= 48 && !strings.Contains(got, "未纳管") {
+			t.Fatalf("expected unmanaged summary preserved at width %d, got %q", w, got)
+		}
+	}
+
+	// Only auxiliary accounts -> no core login accounts.
+	onlyAux := FormatTenantAccountsPreview([]protocol.AccountSummary{
+		{Username: "sync_u", RoleType: "sync", CredentialStatus: "managed"},
+	}, 80)
+	if onlyAux != "当前账号: 无可用登录账号" {
+		t.Fatalf("onlyAux preview = %q", onlyAux)
+	}
+}
+
+func TestPickerAndSelectorFixedPreviewHeightStability(t *testing.T) {
+	items := []protocol.TenantSummary{
+		{
+			ClusterName: "ob_prod",
+			TenantName:  "pay_core",
+			CompatMode:  "mysql",
+			OBVersion:   "4.2.5",
+			Alias:       "核心支付",
+			Accounts: []protocol.AccountSummary{
+				{Username: "root", RoleType: "admin", IsDefault: true, CredentialStatus: "managed"},
+				{Username: "pay_app", RoleType: "biz", CredentialStatus: "managed"},
+				{Username: "oms_sync", RoleType: "sync", CredentialStatus: "unmanaged"},
+			},
+		},
+		{
+			ClusterName: "ob_prod",
+			TenantName:  "crm_ro",
+			CompatMode:  "oracle",
+			OBVersion:   "4.2.5",
+			Accounts: []protocol.AccountSummary{
+				{Username: "CRM_RO", RoleType: "readonly", IsDefault: true, CredentialStatus: "unmanaged"},
+			},
+		},
+	}
+
+	pm := NewPickerModel("选择租户", items, "")
+	pm.width = 100
+	pm.height = 24
+	// MatchTenants sorts alphabetically when frecency is tied: crm_ro#ob_prod comes first, then pay_core#ob_prod.
+	view0 := StripANSI(pm.View())
+	if !strings.Contains(view0, "0可用 · 1未纳管") || !strings.Contains(view0, "CRM_RO*[只读]") || strings.Contains(view0, "oms_sync") {
+		t.Fatalf("unexpected initial PickerModel view:\n%s", view0)
+	}
+	lines0 := strings.Count(view0, "\n")
+	if lines0 >= 24 {
+		t.Fatalf("PickerModel exceeded 24-row viewport: %d lines\n%s", lines0, view0)
+	}
+
+	nextPM, _ := pm.Update(tea.KeyMsg{Type: tea.KeyDown})
+	pm = nextPM.(PickerModel)
+	view1 := StripANSI(pm.View())
+	if !strings.Contains(view1, "2可用 (管理/业务)") || !strings.Contains(view1, "root*[管理]") || strings.Contains(view1, "oms_sync") {
+		t.Fatalf("expected preview to follow cursor on PickerModel:\n%s", view1)
+	}
+	if strings.Count(view1, "\n") != lines0 {
+		t.Fatalf("PickerModel height jittered between rows: %d vs %d", lines0, strings.Count(view1, "\n"))
+	}
+
+	// Verify selectorModel keeps constant height between top action placeholder and tenant preview row.
+	opts := []Option{
+		{ID: "action:scan", Label: "+ 扫描集群", Detail: "置顶操作", IsAction: true},
+		{
+			ID:      "tenant:1",
+			Label:   "pay_core#ob_prod",
+			Columns: []string{"pay_core#ob_prod", "mysql", "正常", "v4.2.5", "核心支付", "2可用 (管理/业务)"},
+			PreviewFn: func(maxW int) string {
+				return FormatTenantAccountsPreview(items[0].Accounts, maxW)
+			},
+		},
+	}
+	sm := newSelectorModelConfig(SelectConfig{
+		Title:              "租户管理",
+		Subtitle:           "可见 1 个租户",
+		Headers:            []string{"租户#集群", "模式", "状态", "版本", "别名", "可用账号"},
+		Options:            opts,
+		SearchMode:         SearchImmediate,
+		PreviewPlaceholder: "移动光标至租户行查看账号明细",
+	})
+	sm.width = 100
+	sm.height = 24
+	sView0 := StripANSI(sm.View())
+	if !strings.Contains(sView0, "移动光标至租户行查看账号明细") {
+		t.Fatalf("expected placeholder on top action row:\n%s", sView0)
+	}
+	sLines0 := strings.Count(sView0, "\n")
+	if sLines0 >= 24 {
+		t.Fatalf("selectorModel exceeded 24-row viewport: %d lines\n%s", sLines0, sView0)
+	}
+
+	nextSM, _ := sm.Update(tea.KeyMsg{Type: tea.KeyDown})
+	sm = nextSM.(selectorModel)
+	sView1 := StripANSI(sm.View())
+	if !strings.Contains(sView1, "root*[管理]") {
+		t.Fatalf("expected tenant account preview on cursor row:\n%s", sView1)
+	}
+	if strings.Count(sView1, "\n") != sLines0 {
+		t.Fatalf("selectorModel height jittered between action row and tenant row: %d vs %d", sLines0, strings.Count(sView1, "\n"))
+	}
+}

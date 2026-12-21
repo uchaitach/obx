@@ -2,6 +2,7 @@ package tui
 
 import (
 	"fmt"
+	"sort"
 	"strings"
 	"time"
 
@@ -46,7 +47,7 @@ func NewPickerModel(title string, items []protocol.TenantSummary, initialQuery s
 }
 
 func (m PickerModel) pageSize() int {
-	overhead := 10
+	overhead := 12
 	if RenderContextBar(m.width) != "" {
 		overhead++
 	}
@@ -182,12 +183,13 @@ func tenantRowCells(t protocol.TenantSummary) []string {
 	if alias == "" {
 		alias = "-"
 	}
+	accSummary, _ := FormatTenantAccountsSummary(t.Accounts)
 	return []string{
 		nameCol,
 		t.CompatMode,
 		"v" + t.OBVersion,
 		alias,
-		formatAccountBadges(t.Accounts),
+		accSummary,
 	}
 }
 
@@ -196,17 +198,7 @@ func tenantRowTones(t protocol.TenantSummary) []CellTone {
 	if t.IsSystem {
 		nameTone = ToneInfo
 	}
-	accTone := ToneSuccess
-	if len(t.Accounts) == 0 {
-		accTone = ToneError
-	} else {
-		for _, a := range t.Accounts {
-			if a.CredentialStatus != "managed" {
-				accTone = ToneWarn
-				break
-			}
-		}
-	}
+	_, accTone := FormatTenantAccountsSummary(t.Accounts)
 	return []CellTone{nameTone, ToneMuted, ToneMuted, ToneMuted, accTone}
 }
 
@@ -274,6 +266,14 @@ func (m PickerModel) View() string {
 		}
 	}
 
+	sb.WriteString(div + "\n")
+	if len(m.filtered) > 0 && m.cursor >= 0 && m.cursor < len(m.filtered) {
+		previewText := FormatTenantAccountsPreview(m.filtered[m.cursor].Tenant.Accounts, maxRowW)
+		sb.WriteString("  " + renderPreviewLine(previewText, false, maxRowW, th) + "\n")
+	} else {
+		sb.WriteString("  " + renderPreviewLine("当前账号: -", true, maxRowW, th) + "\n")
+	}
+
 	escHint := "Esc 返回"
 	if m.input.Value() != "" {
 		escHint = "Esc 清空筛选"
@@ -282,19 +282,204 @@ func (m PickerModel) View() string {
 	return sb.String()
 }
 
-func formatAccountBadges(accs []protocol.AccountSummary) string {
-	if len(accs) == 0 {
-		return "无可用账号"
+type coreAccountRoleSpec struct {
+	order int
+	label string
+}
+
+func coreLoginRoleSpec(roleType string) (coreAccountRoleSpec, bool) {
+	switch strings.ToLower(strings.TrimSpace(roleType)) {
+	case "admin":
+		return coreAccountRoleSpec{order: 0, label: "管理"}, true
+	case "biz":
+		return coreAccountRoleSpec{order: 1, label: "业务"}, true
+	case "readonly":
+		return coreAccountRoleSpec{order: 2, label: "只读"}, true
+	default:
+		return coreAccountRoleSpec{}, false
 	}
-	var parts []string
+}
+
+// FormatTenantAccountsSummary returns a compact Chinese summary and semantic tone for interactive
+// tenant tables, counting only core interactive login roles (admin/biz/readonly).
+func FormatTenantAccountsSummary(accs []protocol.AccountSummary) (string, CellTone) {
+	managedCnt := 0
+	unmanagedCnt := 0
+	var hasManagedRole [3]bool
+	roleLabels := [3]string{"管理", "业务", "只读"}
+
 	for _, a := range accs {
-		mark := "已纳管"
-		if a.CredentialStatus != "managed" {
-			mark = "未纳管"
+		spec, ok := coreLoginRoleSpec(a.RoleType)
+		if !ok {
+			continue
 		}
-		parts = append(parts, fmt.Sprintf("%s(%s:%s)", a.Username, a.RoleType, mark))
+		if a.CredentialStatus == "managed" {
+			managedCnt++
+			hasManagedRole[spec.order] = true
+		} else {
+			unmanagedCnt++
+		}
 	}
-	return strings.Join(parts, ", ")
+
+	if managedCnt == 0 && unmanagedCnt == 0 {
+		return "无可用账号", ToneError
+	}
+	if managedCnt == 0 {
+		return fmt.Sprintf("0可用 · %d未纳管", unmanagedCnt), ToneWarn
+	}
+
+	roles := make([]string, 0, 3)
+	for i, present := range hasManagedRole {
+		if present {
+			roles = append(roles, roleLabels[i])
+		}
+	}
+	base := fmt.Sprintf("%d可用 (%s)", managedCnt, strings.Join(roles, "/"))
+	if unmanagedCnt > 0 {
+		return fmt.Sprintf("%s · %d未纳管", base, unmanagedCnt), ToneWarn
+	}
+	return base, ToneSuccess
+}
+
+type coreAccountEntry struct {
+	order     int
+	isDefault bool
+	username  string
+	token     string
+}
+
+func collectCoreAccountTokens(accs []protocol.AccountSummary) (managed []string, unmanaged []string) {
+	var mEntries, uEntries []coreAccountEntry
+	for _, a := range accs {
+		spec, ok := coreLoginRoleSpec(a.RoleType)
+		if !ok {
+			continue
+		}
+		name := a.Username
+		if a.IsDefault {
+			name += "*"
+		}
+		entry := coreAccountEntry{
+			order:     spec.order,
+			isDefault: a.IsDefault,
+			username:  a.Username,
+			token:     fmt.Sprintf("%s[%s]", name, spec.label),
+		}
+		if a.CredentialStatus == "managed" {
+			mEntries = append(mEntries, entry)
+		} else {
+			uEntries = append(uEntries, entry)
+		}
+	}
+	sortEntries := func(entries []coreAccountEntry) []string {
+		sort.SliceStable(entries, func(i, j int) bool {
+			if entries[i].order != entries[j].order {
+				return entries[i].order < entries[j].order
+			}
+			if entries[i].isDefault != entries[j].isDefault {
+				return entries[i].isDefault
+			}
+			return entries[i].username < entries[j].username
+		})
+		out := make([]string, len(entries))
+		for i, e := range entries {
+			out[i] = e.token
+		}
+		return out
+	}
+	return sortEntries(mEntries), sortEntries(uEntries)
+}
+
+func joinTokensWithinWidth(prefix string, tokens []string, maxWidth int) (text string, allFit bool, fitted int) {
+	if len(tokens) == 0 {
+		return TruncateWidth(prefix, maxWidth), true, 0
+	}
+	full := prefix + strings.Join(tokens, " · ")
+	if DisplayWidth(full) <= maxWidth {
+		return full, true, len(tokens)
+	}
+	for k := len(tokens) - 1; k >= 1; k-- {
+		cand := prefix + strings.Join(tokens[:k], " · ") + fmt.Sprintf(" ...+%d", len(tokens)-k)
+		if DisplayWidth(cand) <= maxWidth {
+			return cand, false, k
+		}
+	}
+	fallback := prefix + tokens[0]
+	if len(tokens) > 1 {
+		fallback += fmt.Sprintf(" ...+%d", len(tokens)-1)
+	}
+	return TruncateWidth(fallback, maxWidth), false, 0
+}
+
+// FormatTenantAccountsPreview formats a fixed single-line account preview for the highlighted
+// tenant row, displaying only core login roles (admin/biz/readonly) and truncating whole entries
+// with "...+N" when exceeding maxWidth.
+func FormatTenantAccountsPreview(accs []protocol.AccountSummary, maxWidth int) string {
+	if maxWidth <= 0 {
+		maxWidth = 80
+	}
+	managed, unmanaged := collectCoreAccountTokens(accs)
+	if len(managed) == 0 && len(unmanaged) == 0 {
+		return TruncateWidth("当前账号: 无可用登录账号", maxWidth)
+	}
+	if len(unmanaged) == 0 {
+		res, _, _ := joinTokensWithinWidth("当前账号: ", managed, maxWidth)
+		return TruncateWidth(res, maxWidth)
+	}
+	if len(managed) == 0 {
+		res, _, _ := joinTokensWithinWidth("当前账号: 无可用 | 未纳管: ", unmanaged, maxWidth)
+		return TruncateWidth(res, maxWidth)
+	}
+
+	const prefix = "当前账号: "
+	const unmPrefix = " | 未纳管: "
+	full := prefix + strings.Join(managed, " · ") + unmPrefix + strings.Join(unmanaged, " · ")
+	if DisplayWidth(full) <= maxWidth {
+		return full
+	}
+
+	unmCompact := fmt.Sprintf(" | 未纳管: %d个", len(unmanaged))
+	managedFull := prefix + strings.Join(managed, " · ")
+	if DisplayWidth(managedFull)+DisplayWidth(unmCompact) <= maxWidth {
+		remWidth := maxWidth - DisplayWidth(managedFull)
+		unmText, _, fitted := joinTokensWithinWidth(unmPrefix, unmanaged, remWidth)
+		if fitted > 0 {
+			return managedFull + unmText
+		}
+		return managedFull + unmCompact
+	}
+
+	leftBudget := maxWidth - DisplayWidth(unmCompact)
+	if leftBudget > DisplayWidth(prefix)+4 {
+		leftText, _, _ := joinTokensWithinWidth(prefix, managed, leftBudget)
+		return TruncateWidth(leftText+unmCompact, maxWidth)
+	}
+	return TruncateWidth(managedFull+unmCompact, maxWidth)
+}
+
+func renderPreviewLine(text string, isPlaceholder bool, maxWidth int, th themeStyles) string {
+	clipped := TruncateWidth(text, maxWidth)
+	if isPlaceholder {
+		return th.dim.Render(clipped)
+	}
+	const prefix = "当前账号: "
+	if !strings.HasPrefix(clipped, prefix) {
+		return clipped
+	}
+	rest := strings.TrimPrefix(clipped, prefix)
+	if rest == "无可用登录账号" {
+		return th.dim.Render(prefix) + th.err.Render(rest)
+	}
+	const unmSep = " | 未纳管: "
+	if idx := strings.Index(rest, unmSep); idx >= 0 {
+		left := rest[:idx]
+		right := rest[idx:]
+		if left == "无可用" {
+			return th.dim.Render(prefix) + th.warn.Render(left) + th.warn.Render(right)
+		}
+		return th.dim.Render(prefix) + left + th.warn.Render(right)
+	}
+	return th.dim.Render(prefix) + rest
 }
 
 func tenantPickerOption(i int, t protocol.TenantSummary) Option {

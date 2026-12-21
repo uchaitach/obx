@@ -78,21 +78,23 @@ type Option struct {
 	ColumnTones []CellTone // optional per-column semantic tones (applied only on unselected rows)
 	LabelTone   CellTone   // optional semantic tone for non-table label (applied only on unselected rows)
 	SearchText  string
-	IsAction    bool // highlights [+ / ▶ / ✓] action rows
+	PreviewFn   func(maxWidth int) string // optional fixed single-line footer preview rendered for the highlighted row in TUI mode
+	IsAction    bool                      // highlights [+ / ▶ / ✓] action rows
 }
 
 // SelectConfig configures the unified inline TUI / shell selector.
 type SelectConfig struct {
-	Title        string
-	Subtitle     string
-	Headers      []string
-	Options      []Option
-	SearchMode   SearchMode
-	DefaultID    string  // Explicit business default: highlighted in TUI and chosen on empty Enter in Shell mode
-	CursorID     string  // Last-visited cursor memory: restored in TUI and sets initial page in Shell mode without changing empty-Enter back behavior
-	AllowRefresh bool    // Enables manual refresh via 'r' (browse) / Ctrl+R (search) / 'r' (shell), returning RefreshActionID
-	Notice       *Notice // Optional explicit inline flash notice; if nil, automatically consumes SetNextNotice()
-	Paged        bool    // Automatically paginates long lists in Shell mode when true
+	Title              string
+	Subtitle           string
+	Headers            []string
+	Options            []Option
+	SearchMode         SearchMode
+	DefaultID          string  // Explicit business default: highlighted in TUI and chosen on empty Enter in Shell mode
+	CursorID           string  // Last-visited cursor memory: restored in TUI and sets initial page in Shell mode without changing empty-Enter back behavior
+	AllowRefresh       bool    // Enables manual refresh via 'r' (browse) / Ctrl+R (search) / 'r' (shell), returning RefreshActionID
+	Notice             *Notice // Optional explicit inline flash notice; if nil, automatically consumes SetNextNotice()
+	Paged              bool    // Automatically paginates long lists in Shell mode when true
+	PreviewPlaceholder string  // Optional muted placeholder shown in the fixed preview line when the highlighted option has no PreviewFn
 }
 
 var leadingNumPrefixRe = regexp.MustCompile(`^[0-9]+\.\s+`)
@@ -511,9 +513,11 @@ type selectorModel struct {
 	filtered     []Option
 	searchMode   SearchMode
 	searching    bool
-	allowRefresh bool
-	notice       *Notice
-	input        textinput.Model
+	allowRefresh       bool
+	notice             *Notice
+	hasPreview         bool
+	previewPlaceholder string
+	input              textinput.Model
 	cursor       int
 	offset       int
 	width        int
@@ -552,19 +556,30 @@ func newSelectorModelConfig(cfg SelectConfig) selectorModel {
 	if searching {
 		ti.Focus()
 	}
+	hasPreview := cfg.PreviewPlaceholder != ""
+	if !hasPreview {
+		for _, o := range cfg.Options {
+			if o.PreviewFn != nil {
+				hasPreview = true
+				break
+			}
+		}
+	}
 	m := selectorModel{
-		title:        cfg.Title,
-		subtitle:     cfg.Subtitle,
-		headers:      cfg.Headers,
-		all:          cfg.Options,
-		filtered:     cfg.Options,
-		searchMode:   cfg.SearchMode,
-		searching:    searching,
-		allowRefresh: cfg.AllowRefresh,
-		notice:       cfg.Notice,
-		input:        ti,
-		width:        TerminalWidth(),
-		height:       TerminalHeight(),
+		title:              cfg.Title,
+		subtitle:           cfg.Subtitle,
+		headers:            cfg.Headers,
+		all:                cfg.Options,
+		filtered:           cfg.Options,
+		searchMode:         cfg.SearchMode,
+		searching:          searching,
+		allowRefresh:       cfg.AllowRefresh,
+		notice:             cfg.Notice,
+		hasPreview:         hasPreview,
+		previewPlaceholder: cfg.PreviewPlaceholder,
+		input:              ti,
+		width:              TerminalWidth(),
+		height:             TerminalHeight(),
 	}
 	focusID := cfg.CursorID
 	if focusID == "" {
@@ -595,6 +610,9 @@ func (m selectorModel) pageSize() int {
 	}
 	if m.searching || m.input.Value() != "" {
 		overhead++
+	}
+	if m.hasPreview {
+		overhead += 2
 	}
 	return ComputePageSize(m.height, overhead, 4, 16)
 }
@@ -930,6 +948,20 @@ func (m selectorModel) View() string {
 			sb.WriteString(th.dim.Render(fmt.Sprintf("  显示 %d-%d / 共 %d 项 (PgUp/PgDn 翻页)", m.offset+1, end, len(m.filtered))) + "\n")
 		} else if m.searching && m.input.Value() != "" && len(m.filtered) == 1 {
 			sb.WriteString(RenderTone(ToneSuccess, "  仅 1 项匹配，按 Enter 直达") + "\n")
+		}
+	}
+
+	if m.hasPreview {
+		sb.WriteString(div + "\n")
+		if len(m.filtered) > 0 && m.cursor >= 0 && m.cursor < len(m.filtered) && m.filtered[m.cursor].PreviewFn != nil {
+			previewText := m.filtered[m.cursor].PreviewFn(maxRowW)
+			sb.WriteString("  " + renderPreviewLine(previewText, false, maxRowW, th) + "\n")
+		} else {
+			placeholder := m.previewPlaceholder
+			if placeholder == "" {
+				placeholder = "当前账号: -"
+			}
+			sb.WriteString("  " + renderPreviewLine(placeholder, true, maxRowW, th) + "\n")
 		}
 	}
 

@@ -859,20 +859,7 @@ func runTenantLedgerMenuWithOps(
 				nameCol = "系统租户 " + nameCol
 				nameTone = tui.ToneInfo
 			}
-			var accParts []string
-			accTone := tui.ToneSuccess
-			for _, a := range t.Accounts {
-				mark, _ := credentialStatusLabelAndTone(a.CredentialStatus == "managed")
-				if a.CredentialStatus != "managed" {
-					accTone = tui.ToneWarn
-				}
-				accParts = append(accParts, fmt.Sprintf("%s(%s:%s)", a.Username, a.RoleType, mark))
-			}
-			accSummary := strings.Join(accParts, ", ")
-			if accSummary == "" {
-				accSummary = "无可用账号"
-				accTone = tui.ToneError
-			}
+			accSummary, accTone := tui.FormatTenantAccountsSummary(t.Accounts)
 			alias := t.Alias
 			if alias == "" {
 				alias = "-"
@@ -885,6 +872,7 @@ func runTenantLedgerMenuWithOps(
 			id := tenantStableOptionID(t)
 			byID[id] = t
 			validIDs[id] = true
+			accounts := t.Accounts
 			opts = append(opts, tui.Option{
 				ID:    id,
 				Label: nameCol,
@@ -905,6 +893,9 @@ func runTenantLedgerMenuWithOps(
 					accTone,
 				},
 				SearchText: tenantref.Legacy(t.ClusterName, t.TenantName) + " " + t.Alias + " " + t.CompatMode + " " + t.Tags,
+				PreviewFn: func(maxWidth int) string {
+					return tui.FormatTenantAccountsPreview(accounts, maxWidth)
+				},
 			})
 		}
 		if len(opts) == 0 {
@@ -926,14 +917,15 @@ func runTenantLedgerMenuWithOps(
 		subtitle := fmt.Sprintf("可见 %d 个租户 · 身份 %s (%s)", len(tenants), prof.OSUser, prof.Role)
 		headers := []string{"租户#集群", "模式", "状态", "版本", "别名", "可用账号"}
 		sel, err := selectMenuFn(tui.SelectConfig{
-			Title:        title,
-			Subtitle:     subtitle,
-			Headers:      headers,
-			Options:      opts,
-			SearchMode:   tui.SearchImmediate,
-			CursorID:     lastID,
-			AllowRefresh: true,
-			Paged:        true,
+			Title:              title,
+			Subtitle:           subtitle,
+			Headers:            headers,
+			Options:            opts,
+			SearchMode:         tui.SearchImmediate,
+			CursorID:           lastID,
+			AllowRefresh:       true,
+			Paged:              true,
+			PreviewPlaceholder: "移动光标至租户行查看账号明细",
 		})
 		if err != nil {
 			return anyMutated, err

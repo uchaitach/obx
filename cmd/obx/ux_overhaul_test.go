@@ -326,15 +326,15 @@ func TestTenantLedgerSnapshotReuseMutationRefreshDeletionAndRetry(t *testing.T) 
 			if listCalls != 2 {
 				t.Fatalf("mutated detail return should trigger parent ListTenants refresh; got listCalls=%d", listCalls)
 			}
-			// Verify updated account badge reflected in parent snapshot.
+			// Verify updated account summary and preview reflected in parent snapshot.
 			foundManaged := false
 			for _, o := range cfg.Options {
-				if o.ID == "tenant:101" && strings.Contains(strings.Join(o.Columns, " "), "app(biz:已纳管)") {
+				if o.ID == "tenant:101" && strings.Contains(strings.Join(o.Columns, " "), "1可用 (业务)") && o.PreviewFn != nil && strings.Contains(o.PreviewFn(100), "app[业务]") {
 					foundManaged = true
 				}
 			}
 			if !foundManaged {
-				t.Fatalf("expected parent list to show updated managed account for tenant:101: %+v", cfg.Options)
+				t.Fatalf("expected parent list to show updated managed account summary and preview for tenant:101: %+v", cfg.Options)
 			}
 			return &tui.Option{ID: "tenant:101"}, nil
 		case 4:
