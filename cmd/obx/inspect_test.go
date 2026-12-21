@@ -214,6 +214,9 @@ func TestRenderAndExportAfterTablesSection(t *testing.T) {
 		if !strings.Contains(content, longToken) || !strings.Contains(content, commaList) || !strings.Contains(content, "#1 [SQLID_001]") {
 			t.Fatalf("expected exact unbroken long token & comma list preserved in %s export, got:\n%s", ext, content)
 		}
+		if ext == "txt" && !strings.Contains(content, "-- biz query\nSELECT id, amount") {
+			t.Fatalf("expected .txt export to preserve multiline SQL & single-line comment newline, got:\n%s", content)
+		}
 	}
 	mdPath := filepath.Join(dir, "slow.md")
 	if err := exportInspectResultToFile(resp, mdPath, ""); err != nil {
@@ -252,4 +255,66 @@ func TestRenderAndExportAfterTablesSection(t *testing.T) {
 		t.Fatalf("invalid xlsx: %v", err)
 	}
 	_ = zr.Close()
+}
+
+func TestInspectConditionsSubtitleCandidatesAndTargetSwitchReset(t *testing.T) {
+	specs := []protocol.InspectParamSpec{
+		{Name: "minutes", Label: "回溯时间窗（分钟）", Type: "int", Default: "15", AllowCustom: true, Options: []protocol.InspectParamOption{{Value: "15", Label: "近 15 分钟"}}},
+		{Name: "sort_by", Label: "排序维度", Type: "string", Default: "total_time", Options: []protocol.InspectParamOption{
+			{Value: "total_time", Label: "总耗时"},
+			{Value: "max_time", Label: "最大单次耗时"},
+		}},
+		{Name: "db_name", Label: "库名", Type: "string"},
+		{Name: "user_name", Label: "用户", Type: "string"},
+	}
+	resp := &protocol.InspectRunResp{
+		ScenarioKey:            "tenant_slow_sql",
+		ScenarioName:           "慢 SQL 与高频报错 SQL TOP 榜",
+		ClusterName:            "c4",
+		TenantName:             "t_pay",
+		OBVersion:              "4.3.5.3",
+		CompatMode:             "oracle",
+		ExecutedChannel:        "sys_ro",
+		ReadConsistency:        "WEAK",
+		ExecutedAt:             time.Date(2026, 12, 21, 2, 0, 0, 0, time.UTC),
+		Duration:               "90ms",
+		Cached:                 true,
+		CacheAgeSeconds:        2,
+		RefreshCooldownSeconds: 3,
+		Tables: []protocol.InspectTable{
+			{
+				Title:   "SQL TOP 20 排行",
+				Columns: []string{"#", "SQL_ID", "库/用户"},
+				Rows: [][]string{
+					{"#1", "S1", "AML/APP_RO"},
+					{"#2", "S2", "AML/BATCH_USR"},
+					{"#3", "S3", "FIN/APP_RO"},
+				},
+			},
+		},
+	}
+
+	_, sub, _ := renderInspectResultTextWithParams(resp, specs, map[string]string{"sort_by": "max_time", "user_name": "APP_RO"})
+	if !strings.Contains(sub, "刷新冷却中(复用 2s 前快照，3s 后可实时刷新)") {
+		t.Fatalf("expected cooldown status in subtitle, got: %s", sub)
+	}
+	if !strings.Contains(sub, "当前条件: 时间窗:近 15 分钟 · 排序:最大单次耗时 · 库:全部 · 用户:APP_RO") {
+		t.Fatalf("expected active conditions line in subtitle, got: %s", sub)
+	}
+
+	dbCands := extractInspectParamCandidates("tenant_slow_sql", "db_name", resp)
+	if len(dbCands) != 2 || dbCands[0].Value != "AML" || dbCands[1].Value != "FIN" {
+		t.Fatalf("unexpected db candidates: %+v", dbCands)
+	}
+	userCands := extractInspectParamCandidates("tenant_slow_sql", "user_name", resp)
+	if len(userCands) != 2 || userCands[0].Value != "APP_RO" || userCands[1].Value != "BATCH_USR" {
+		t.Fatalf("unexpected user candidates: %+v", userCands)
+	}
+
+	// Target switch keeps universal params and clears target-specific filters
+	p := map[string]string{"minutes": "30", "sort_by": "errors", "db_name": "AML", "user_name": "APP_RO", "tenant_filter": "t1"}
+	clearTargetSpecificInspectParams(p)
+	if p["minutes"] != "30" || p["sort_by"] != "errors" || p["db_name"] != "" || p["user_name"] != "" || p["tenant_filter"] != "" {
+		t.Fatalf("unexpected params after target switch reset: %+v", p)
+	}
 }

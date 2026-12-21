@@ -943,6 +943,13 @@ func newTenantSlowSQLScenario() BuiltinScenario {
 				Min:         1,
 				Max:         60,
 				Description: "强制短窗口防扫全量审计内存，默认 15 分钟，最大 60 分钟",
+				AllowCustom: true,
+				Options: []protocol.InspectParamOption{
+					{Value: "5", Label: "近 5 分钟", Description: "聚焦当前突发慢查或报错"},
+					{Value: "15", Label: "近 15 分钟", Description: "默认窗口，兼顾覆盖面与性能"},
+					{Value: "30", Label: "近 30 分钟", Description: "排查半小时内波动"},
+					{Value: "60", Label: "近 60 分钟", Description: "最大安全窗口上限"},
+				},
 			},
 			{
 				Name:        "sort_by",
@@ -950,7 +957,31 @@ func newTenantSlowSQLScenario() BuiltinScenario {
 				Type:        "string",
 				Required:    false,
 				Default:     "total_time",
-				Description: "total_time(总耗时) / avg_time(平均耗时) / executions(执行次数) / errors(报错次数) / queue_time(排队耗时)",
+				Description: "total_time(总耗时) / avg_time(平均耗时) / max_time(最大单次耗时) / executions(执行次数) / errors(报错次数) / queue_time(排队耗时)",
+				Options: []protocol.InspectParamOption{
+					{Value: "total_time", Label: "总耗时", Description: "按窗口内累计执行耗时倒序，优先定位最耗资源 SQL"},
+					{Value: "avg_time", Label: "平均耗时", Description: "按单次平均耗时倒序，定位单次慢 SQL"},
+					{Value: "max_time", Label: "最大单次耗时", Description: "按单次峰值耗时倒序，定位偶发长尾毛刺"},
+					{Value: "executions", Label: "执行次数", Description: "按执行频次倒序，定位热点高频 SQL"},
+					{Value: "errors", Label: "报错次数", Description: "仅看出现报错的 SQL，按报错次数倒序"},
+					{Value: "queue_time", Label: "排队耗时", Description: "仅看出现排队的 SQL，按累计排队耗时倒序"},
+				},
+			},
+			{
+				Name:        "db_name",
+				Label:       "库名/Schema 关键字（可选）",
+				Type:        "string",
+				Required:    false,
+				Default:     "",
+				Description: "按库名或 Oracle Schema 模糊筛选，留空统计全租户",
+			},
+			{
+				Name:        "user_name",
+				Label:       "数据库用户关键字（可选）",
+				Type:        "string",
+				Required:    false,
+				Default:     "",
+				Description: "按执行 SQL 的数据库用户名模糊筛选，留空统计全部用户",
 			},
 			{
 				Name:        "top_n",
@@ -961,14 +992,6 @@ func newTenantSlowSQLScenario() BuiltinScenario {
 				Min:         1,
 				Max:         50,
 				Description: "默认 20，最大 50",
-			},
-			{
-				Name:        "db_name",
-				Label:       "库名/Schema 关键字（可选）",
-				Type:        "string",
-				Required:    false,
-				Default:     "",
-				Description: "按库名或 Oracle Schema 模糊筛选，留空统计全租户",
 			},
 		},
 		PreviewSQL: func(target TargetContext) []protocol.InspectSQLPreviewItem {
@@ -1048,6 +1071,8 @@ func resolveSlowSQLSort(raw string) (slowSQLSortSpec, error) {
 		return slowSQLSortSpec{key: "total_time", label: "总耗时", orderBy: "TOTAL_ELAPSED_US DESC, EXEC_CNT DESC"}, nil
 	case "avg_time":
 		return slowSQLSortSpec{key: "avg_time", label: "平均耗时", orderBy: "AVG_ELAPSED_US DESC, TOTAL_ELAPSED_US DESC"}, nil
+	case "max_time":
+		return slowSQLSortSpec{key: "max_time", label: "最大单次耗时", orderBy: "MAX_ELAPSED_US DESC, TOTAL_ELAPSED_US DESC"}, nil
 	case "executions":
 		return slowSQLSortSpec{key: "executions", label: "执行次数", orderBy: "EXEC_CNT DESC, TOTAL_ELAPSED_US DESC"}, nil
 	case "errors":
@@ -1065,7 +1090,7 @@ func resolveSlowSQLSort(raw string) (slowSQLSortSpec, error) {
 			havingCond: "HAVING COALESCE(SUM(QUEUE_TIME), 0) > 0",
 		}, nil
 	default:
-		return slowSQLSortSpec{}, fmt.Errorf("参数 sort_by 值 %q 非法，仅支持 total_time / avg_time / executions / errors / queue_time", raw)
+		return slowSQLSortSpec{}, fmt.Errorf("参数 sort_by 值 %q 非法，仅支持 total_time / avg_time / max_time / executions / errors / queue_time", raw)
 	}
 }
 
@@ -1094,6 +1119,12 @@ func runTenantSlowSQL(ctx context.Context, target TargetContext, params map[stri
 	dbFilter := strings.TrimSpace(params["db_name"])
 	if dbFilter != "" {
 		if err := ValidateSafeParamString("db_name", dbFilter); err != nil {
+			return nil, err
+		}
+	}
+	userFilter := strings.TrimSpace(params["user_name"])
+	if userFilter != "" {
+		if err := ValidateSafeParamString("user_name", userFilter); err != nil {
 			return nil, err
 		}
 	}
@@ -1150,6 +1181,9 @@ func runTenantSlowSQL(ctx context.Context, target TargetContext, params map[stri
 	}
 	if dbFilter != "" {
 		whereParts = append(whereParts, fmt.Sprintf("UPPER(DB_NAME) LIKE UPPER('%%%s%%')", dbFilter))
+	}
+	if userFilter != "" {
+		whereParts = append(whereParts, fmt.Sprintf("UPPER(USER_NAME) LIKE UPPER('%%%s%%')", userFilter))
 	}
 	whereClause := strings.Join(whereParts, " AND ")
 
@@ -1356,7 +1390,7 @@ WHERE %s`, viewName, whereClause)
 	} else if topMaxAvgUS >= 1_000_000 || effectiveMaxUS >= 5_000_000 {
 		slowTone = "warn"
 		slowNote = fmt.Sprintf("存在较慢 SQL（最高均耗 %s / 最长单次 %s）", FormatMicros(topMaxAvgUS), FormatMicros(effectiveMaxUS))
-	} else if !overviewOK && sortSpec.havingCond != "" {
+	} else if !overviewOK && (sortSpec.havingCond != "" || sortSpec.key == "executions") {
 		slowTone = "warn"
 		slowNote = "窗口总览降级，无法确认全窗口慢 SQL 延迟"
 	}
@@ -1411,6 +1445,9 @@ WHERE %s`, viewName, whereClause)
 	scopeText := fmt.Sprintf("近 %d 分钟 · 按%s", minutes, sortSpec.label)
 	if dbFilter != "" {
 		scopeText += fmt.Sprintf(" · 库含 %q", dbFilter)
+	}
+	if userFilter != "" {
+		scopeText += fmt.Sprintf(" · 用户含 %q", userFilter)
 	}
 	resp.Summary = []protocol.InspectKV{
 		{Label: "统计范围", Value: scopeText},

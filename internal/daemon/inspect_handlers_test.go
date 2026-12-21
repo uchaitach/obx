@@ -3,7 +3,9 @@ package daemon
 import (
 	"context"
 	"errors"
+	"strconv"
 	"strings"
+	"sync"
 	"sync/atomic"
 	"testing"
 	"time"
@@ -408,12 +410,16 @@ func TestInspectRBACVaultGateAndSysFallback(t *testing.T) {
 	}
 
 	// Once admin authorizes cluster_leader_dist for viewer, viewer sees targets and can run it
+	// Viewer must NOT receive admin-only OBProxyHost/OBProxyPort, while still getting TenantCount.
 	if err := stViewer.UpsertInspectBuiltinOverride("cluster_leader_dist", true, []string{"admin", "viewer"}); err != nil {
 		t.Fatal(err)
 	}
 	targetsAfter, err := cliViewer.ListInspectTargets(ctx)
 	if err != nil || len(targetsAfter.Clusters) != 1 || targetsAfter.Clusters[0].ClusterName != "ob_prod_01" {
 		t.Fatalf("expected viewer to see desensitized cluster target after authorization, got %+v err=%v", targetsAfter, err)
+	}
+	if targetsAfter.Clusters[0].OBProxyHost != "" || targetsAfter.Clusters[0].OBProxyPort != 0 {
+		t.Fatalf("viewer must not receive OBProxy endpoint in inspect targets, got: %+v", targetsAfter.Clusters[0])
 	}
 }
 
@@ -634,5 +640,187 @@ func TestInspectDebounceCacheAndClusterConcurrencyLimit(t *testing.T) {
 	}
 	if rAfterCancel.Cached || len(rAfterCancel.Tables) == 0 || rAfterCancel.Tables[0].Rows[0][0] != "fresh" {
 		t.Fatalf("cancelled request must never populate debounce cache, got cached=%v tables=%+v", rAfterCancel.Cached, rAfterCancel.Tables)
+	}
+}
+
+func TestInspectForceRefreshCooldownUserRateLimitAndTargets(t *testing.T) {
+	srv, cli, st, _ := startTestServer(t, "admin", false)
+	srv.cfg.Env = config.EnvProd
+	ctx := context.Background()
+
+	ctSys, nonceSys, err := srv.vault.Encrypt([]byte("SysPass#1"), vault.ClusterSysAAD("ob_rl_01", "root"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	cid, err := st.UpsertCluster(store.ClusterRecord{
+		ClusterName: "ob_rl_01", SourceType: "direct", OBVersion: "4.3.5.3",
+		OBProxyHost: "10.10.1.5", OBProxyPort: 2883,
+		SysUser: "root", SysPwdCiphertext: ctSys, SysPwdNonce: nonceSys,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := st.UpsertTenant(store.TenantRecord{
+		ClusterID: cid, TenantName: "t_biz", OBTenantID: 1002, CompatMode: "mysql", Status: "active",
+	}); err != nil {
+		t.Fatal(err)
+	}
+
+	// 1. ListInspectTargets must expose OBProxyHost, OBProxyPort, and TenantCount for searchable cluster picker
+	targets, err := cli.ListInspectTargets(ctx)
+	if err != nil || targets == nil || len(targets.Clusters) != 1 {
+		t.Fatalf("ListInspectTargets failed: %v %+v", err, targets)
+	}
+	tc := targets.Clusters[0]
+	if tc.OBProxyHost != "10.10.1.5" || tc.OBProxyPort != 2883 || tc.TenantCount != 1 {
+		t.Fatalf("expected proxy & tenant_count in inspect targets, got: %+v", tc)
+	}
+
+	// Deterministic clock for inspectGuard
+	fakeNow := time.Date(2026, 12, 21, 10, 0, 0, 0, time.UTC)
+	srv.inspectGuard.nowFn = func() time.Time { return fakeNow }
+	srv.inspectGuard.cacheTTL = 10 * time.Second
+
+	if _, err := cli.UpsertInspectScenario(ctx, protocol.InspectUpsertScenarioReq{
+		Key: "custom_rl_check", Name: "冷却频控测试", Scope: "cluster", Channel: "sys", Consistency: "strong",
+		AllowedRoles: []string{"admin"},
+		Params:       []protocol.InspectParamSpec{{Name: "seq", Label: "序号", Type: "int", Default: "1", Min: 1, Max: 100}},
+		Variants:     []protocol.InspectSQLVariant{{Title: "v1", OBVersionRange: "4.x", CompatMode: "all", SQL: "SELECT {{seq}} AS ok"}},
+	}); err != nil {
+		t.Fatalf("UpsertInspectScenario: %v", err)
+	}
+
+	origOpen := openInspectSession
+	t.Cleanup(func() { openInspectSession = origOpen })
+	var dbCalls int64
+	openInspectSession = func(_ context.Context, cfg ob.ConnConfig) (ob.Session, error) {
+		n := atomic.AddInt64(&dbCalls, 1)
+		return &fakeInspectDBSession{
+			onQuery: func(sqlStr string) ([]string, [][]ob.Cell, error) {
+				return []string{"call"}, [][]ob.Cell{{{Valid: true, Text: strings.TrimSpace(time.Duration(n).String())}}}, nil
+			},
+		}, nil
+	}
+
+	// 2. Prod ForceRefresh min cooldown = 5s
+	r1, err := cli.RunInspectScenario(ctx, protocol.InspectRunReq{ScenarioKey: "custom_rl_check", ClusterName: "ob_rl_01"})
+	if err != nil || r1.Cached || atomic.LoadInt64(&dbCalls) != 1 {
+		t.Fatalf("first run failed: cached=%v calls=%d err=%v", r1 != nil && r1.Cached, atomic.LoadInt64(&dbCalls), err)
+	}
+	fakeNow = fakeNow.Add(3 * time.Second)
+	rCooldown, err := cli.RunInspectScenario(ctx, protocol.InspectRunReq{
+		ScenarioKey: "custom_rl_check", ClusterName: "ob_rl_01", ForceRefresh: true,
+	})
+	if err != nil || !rCooldown.Cached || rCooldown.RefreshCooldownSeconds != 2 || atomic.LoadInt64(&dbCalls) != 1 {
+		t.Fatalf("expected ForceRefresh within 5s prod cooldown to return cached with remain=2s, got cached=%v cooldown=%d calls=%d err=%v",
+			rCooldown != nil && rCooldown.Cached, rCooldown.RefreshCooldownSeconds, atomic.LoadInt64(&dbCalls), err)
+	}
+	fakeNow = fakeNow.Add(3 * time.Second) // total age = 6s >= 5s
+	rFresh, err := cli.RunInspectScenario(ctx, protocol.InspectRunReq{
+		ScenarioKey: "custom_rl_check", ClusterName: "ob_rl_01", ForceRefresh: true,
+	})
+	if err != nil || rFresh.Cached || rFresh.RefreshCooldownSeconds != 0 || atomic.LoadInt64(&dbCalls) != 2 {
+		t.Fatalf("expected ForceRefresh after 5s prod cooldown to hit DB (calls=2), got cached=%v cooldown=%d calls=%d err=%v",
+			rFresh != nil && rFresh.Cached, rFresh.RefreshCooldownSeconds, atomic.LoadInt64(&dbCalls), err)
+	}
+
+	// 3. Test env ForceRefresh min cooldown = 2s
+	srv.cfg.Env = config.EnvTest
+	fakeNow = fakeNow.Add(2 * time.Second)
+	rTestFresh, err := cli.RunInspectScenario(ctx, protocol.InspectRunReq{
+		ScenarioKey: "custom_rl_check", ClusterName: "ob_rl_01", ForceRefresh: true,
+	})
+	if err != nil || rTestFresh.Cached || atomic.LoadInt64(&dbCalls) != 3 {
+		t.Fatalf("expected ForceRefresh after 2s test cooldown to hit DB (calls=3), got cached=%v calls=%d err=%v",
+			rTestFresh != nil && rTestFresh.Cached, atomic.LoadInt64(&dbCalls), err)
+	}
+
+	// 4. Prod per-user + per-cluster sliding 1-minute rate limit = 12 real DB hits (cache hits excluded)
+	srv.cfg.Env = config.EnvProd
+	fakeNow = fakeNow.Add(2 * time.Minute)
+	srv.inspectGuard.ClearCache()
+	beforeCalls := atomic.LoadInt64(&dbCalls)
+	for i := 1; i <= 12; i++ {
+		if _, err := cli.RunInspectScenario(ctx, protocol.InspectRunReq{
+			ScenarioKey: "custom_rl_check", ClusterName: "ob_rl_01",
+			Params: map[string]string{"seq": strconv.Itoa(i)},
+			// Use distinct timeout to ensure 12 distinct cache misses
+			TimeoutSeconds: 10 + i,
+		}); err != nil {
+			t.Fatalf("expected real DB run #%d/12 to succeed, got: %v", i, err)
+		}
+	}
+	if atomic.LoadInt64(&dbCalls)-beforeCalls != 12 {
+		t.Fatalf("expected 12 real DB calls, got %d", atomic.LoadInt64(&dbCalls)-beforeCalls)
+	}
+	// Cached hit must still succeed without consuming rate quota
+	if cachedHit, err := cli.RunInspectScenario(ctx, protocol.InspectRunReq{
+		ScenarioKey: "custom_rl_check", ClusterName: "ob_rl_01",
+		Params: map[string]string{"seq": "1"}, TimeoutSeconds: 11,
+	}); err != nil || !cachedHit.Cached {
+		t.Fatalf("expected cached hit to bypass rate limit, got cached=%v err=%v", cachedHit != nil && cachedHit.Cached, err)
+	}
+	// 13th real DB run within 60s must be rejected with rate-limit message
+	if _, err := cli.RunInspectScenario(ctx, protocol.InspectRunReq{
+		ScenarioKey: "custom_rl_check", ClusterName: "ob_rl_01",
+		TimeoutSeconds: 50,
+	}); err == nil || !strings.Contains(err.Error(), "实时快查已达上限") {
+		t.Fatalf("expected 13th real DB run in 60s to be rate-limited, got: %v", err)
+	}
+	// After 61s window slides, real DB runs succeed again
+	fakeNow = fakeNow.Add(61 * time.Second)
+	if _, err := cli.RunInspectScenario(ctx, protocol.InspectRunReq{
+		ScenarioKey: "custom_rl_check", ClusterName: "ob_rl_01",
+		TimeoutSeconds: 50,
+	}); err != nil {
+		t.Fatalf("expected run after 60s sliding window reset to succeed, got: %v", err)
+	}
+}
+
+func TestInspectGuardConcurrencyEvictionAndClockSkew(t *testing.T) {
+	g := newInspectGuard()
+	base := time.Date(2026, 12, 21, 12, 0, 0, 0, time.UTC)
+	var curNano int64 = base.UnixNano()
+	g.nowFn = func() time.Time { return time.Unix(0, atomic.LoadInt64(&curNano)) }
+
+	// 1. Concurrent access under -race must enforce exact limit and never race on nowFn / maps
+	var allowedCount int64
+	var wg sync.WaitGroup
+	for i := 0; i < 32; i++ {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			if ok, _ := g.CheckAndRecordUserClusterRun("alice", "prod_c1", 12, 60*time.Second); ok {
+				atomic.AddInt64(&allowedCount, 1)
+			}
+		}()
+	}
+	wg.Wait()
+	if got := atomic.LoadInt64(&allowedCount); got != 12 {
+		t.Fatalf("expected exactly 12 allowed runs under concurrency, got %d", got)
+	}
+
+	// 2. Clock skew backward must clamp retryAfter to <= window (60s)
+	atomic.StoreInt64(&curNano, base.Add(-10*time.Minute).UnixNano())
+	ok, retryAfter := g.CheckAndRecordUserClusterRun("alice", "prod_c1", 12, 60*time.Second)
+	if ok || retryAfter < 1 || retryAfter > 60 {
+		t.Fatalf("expected rate-limited with retryAfter clamped to [1,60], got ok=%v retryAfter=%d", ok, retryAfter)
+	}
+
+	// 3. Full active bucket map (> maxRateLimitBuckets within window) strictly bounds memory via stalest-bucket eviction
+	g2 := newInspectGuard()
+	tCur := base
+	g2.nowFn = func() time.Time { return tCur }
+	for i := 0; i < maxRateLimitBuckets+50; i++ {
+		tCur = tCur.Add(10 * time.Millisecond)
+		if ok, _ := g2.CheckAndRecordUserClusterRun("u_"+strconv.Itoa(i), "prod_c1", 12, 60*time.Second); !ok {
+			t.Fatalf("expected bucket #%d to be allowed", i)
+		}
+	}
+	g2.mu.Lock()
+	bucketLen := len(g2.userClusterHits)
+	g2.mu.Unlock()
+	if bucketLen > maxRateLimitBuckets {
+		t.Fatalf("expected userClusterHits strictly bounded <= %d, got %d", maxRateLimitBuckets, bucketLen)
 	}
 }

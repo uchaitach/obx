@@ -445,10 +445,38 @@ func ValidateAndResolveParams(specs []protocol.InspectParamSpec, provided map[st
 					return nil, fmt.Errorf("参数 %s 不能大于 %d", sp.Name, sp.Max)
 				}
 			}
+			if len(sp.Options) > 0 && !sp.AllowCustom {
+				canonical := strconv.Itoa(v)
+				matched := false
+				allowed := make([]string, 0, len(sp.Options))
+				for _, opt := range sp.Options {
+					allowed = append(allowed, opt.Value)
+					if opt.Value == canonical {
+						matched = true
+					}
+				}
+				if !matched {
+					return nil, fmt.Errorf("参数 %s 值 %q 非法，仅支持 %s", sp.Name, raw, strings.Join(allowed, " / "))
+				}
+			}
 			resolved[sp.Name] = strconv.Itoa(v)
 		case "string":
 			if err := ValidateSafeParamString(sp.Name, raw); err != nil {
 				return nil, err
+			}
+			if len(sp.Options) > 0 && !sp.AllowCustom {
+				matched := ""
+				allowed := make([]string, 0, len(sp.Options))
+				for _, opt := range sp.Options {
+					allowed = append(allowed, opt.Value)
+					if strings.EqualFold(opt.Value, raw) {
+						matched = opt.Value
+					}
+				}
+				if matched == "" {
+					return nil, fmt.Errorf("参数 %s 值 %q 非法，仅支持 %s", sp.Name, raw, strings.Join(allowed, " / "))
+				}
+				raw = matched
 			}
 			resolved[sp.Name] = raw
 		default:

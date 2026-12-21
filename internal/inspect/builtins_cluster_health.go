@@ -1118,14 +1118,25 @@ func newClusterRecentEventsScenario() BuiltinScenario {
 				Min:         1,
 				Max:         72,
 				Description: "默认 24 小时，上限 72 小时（强制时间窗与倒序限流，避免扫描 7 天全表）",
+				AllowCustom: true,
+				Options: []protocol.InspectParamOption{
+					{Value: "1", Label: "近 1 小时", Description: "聚焦刚发生的故障/切主事件"},
+					{Value: "6", Label: "近 6 小时", Description: "排查半天内集群异常与变更"},
+					{Value: "24", Label: "近 24 小时", Description: "默认窗口，覆盖完整一日变更"},
+					{Value: "72", Label: "近 72 小时", Description: "最大安全窗口上限（3 天）"},
+				},
 			},
 			{
 				Name:        "only_critical",
-				Label:       "筛选级别（all / critical）",
+				Label:       "事件筛选级别",
 				Type:        "string",
 				Required:    false,
 				Default:     "all",
 				Description: "all=高危与关键变更（已排除噪声）；critical=仅展示高危异常事件",
+				Options: []protocol.InspectParamOption{
+					{Value: "all", Label: "全部关键事件", Description: "高危异常 + 关键运维变更（已自动降噪）"},
+					{Value: "critical", Label: "仅高危异常", Description: "只看切主、离线、磁盘/日志告警及失败事件"},
+				},
 			},
 		},
 		PreviewSQL: func(target TargetContext) []protocol.InspectSQLPreviewItem {

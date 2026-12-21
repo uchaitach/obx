@@ -8,6 +8,7 @@ import (
 	"os"
 	"path/filepath"
 	"regexp"
+	"sort"
 	"strconv"
 	"strings"
 
@@ -169,7 +170,7 @@ func runInspectForClusterMenu(ctx context.Context, cli *client.Client, prof *pro
 		}
 		sel, err := tui.Select(tui.SelectConfig{
 			Title:    "集群运维快查 · " + clusterName,
-			Subtitle: fmt.Sprintf("目标集群 %s · 共 %d 个适用场景", clusterName, len(scenarios)),
+			Subtitle: fmt.Sprintf("目标集群 %s · 共 %d 个适用场景（%s）", clusterName, len(scenarios), tui.PromptHint("按 / 搜索，Esc 返回", "输入 /词 过滤，0 返回")),
 			Headers:  []string{"场景名称", "分类", "来源", "说明"},
 			Options:  opts,
 			CursorID: lastID,
@@ -221,7 +222,7 @@ func runInspectForTenantMenu(ctx context.Context, cli *client.Client, prof *prot
 		}
 		sel, err := tui.Select(tui.SelectConfig{
 			Title:    "租户运维快查 · " + targetKey,
-			Subtitle: fmt.Sprintf("模式 %s · 版本 v%s · 共 %d 个适用场景", t.CompatMode, t.OBVersion, len(scenarios)),
+			Subtitle: fmt.Sprintf("模式 %s · 版本 v%s · 共 %d 个适用场景（%s）", t.CompatMode, t.OBVersion, len(scenarios), tui.PromptHint("按 / 搜索，Esc 返回", "输入 /词 过滤，0 返回")),
 			Headers:  []string{"场景名称", "分类", "来源", "说明"},
 			Options:  opts,
 			CursorID: lastID,
@@ -267,20 +268,7 @@ func runInspectScenarioInteractiveFlow(
 		if presetTenant != nil {
 			t = presetTenant
 		} else {
-			tenants, err := cli.ListTenants(ctx)
-			if err != nil {
-				return err
-			}
-			var active []protocol.TenantSummary
-			for _, item := range tenants {
-				if !item.IsSystem && !strings.EqualFold(item.Status, "missing") {
-					active = append(active, item)
-				}
-			}
-			if len(active) == 0 {
-				return fmt.Errorf("暂无可用的已纳管业务租户")
-			}
-			picked, err := tui.PickTenantInteractive("选择目标租户 · "+sc.Name, active, "")
+			picked, err := pickInspectTenant(ctx, cli, sc.Name)
 			if err != nil || picked == nil {
 				return err
 			}
@@ -290,39 +278,42 @@ func runInspectScenarioInteractiveFlow(
 		req.TenantName = t.TenantName
 	}
 
-	// Prompt optional/required scenario params (Enter accepts default immediately).
-	if len(sc.Params) > 0 {
-		for _, p := range sc.Params {
-			sub := p.Description
-			if p.Default != "" {
-				if sub != "" {
-					sub += " · "
-				}
-				sub += fmt.Sprintf("直接回车使用默认值 %s", p.Default)
-			} else if !p.Required {
-				if sub != "" {
-					sub += " · "
-				}
-				sub += "可选，直接回车留空"
-			}
-			spec := p
-			val, cancelled, err := askInput(sc.Name+" · "+p.Label, sub, p.Default, p.Default, func(raw string) error {
-				_, verr := inspect.ValidateAndResolveParams([]protocol.InspectParamSpec{spec}, map[string]string{spec.Name: raw})
-				return verr
-			})
-			if err != nil {
-				return err
-			}
-			if cancelled {
-				return tui.ErrCancelled
-			}
-			if strings.TrimSpace(val) != "" {
-				req.Params[p.Name] = strings.TrimSpace(val)
-			}
+	// Streamlined entry: skip all optional or defaulted params (they can be adjusted in-place on the result screen via 'f' / 'o').
+	// Only prompt upfront for mandatory custom-scenario params that have no default value.
+	for _, p := range sc.Params {
+		if !p.Required || strings.TrimSpace(p.Default) != "" {
+			continue
+		}
+		val, cancelled, err := promptSingleInspectParamValue(sc.Name, p, "", nil)
+		if err != nil {
+			return err
+		}
+		if cancelled {
+			return tui.ErrCancelled
+		}
+		if strings.TrimSpace(val) != "" {
+			req.Params[p.Name] = strings.TrimSpace(val)
 		}
 	}
 
-	return executeAndShowInspectResult(ctx, cli, prof, req, sc.TimeoutSeconds)
+	return executeAndShowInspectResult(ctx, cli, prof, sc, req)
+}
+
+func pickInspectTenant(ctx context.Context, cli *client.Client, scenarioName string) (*protocol.TenantSummary, error) {
+	tenants, err := cli.ListTenants(ctx)
+	if err != nil {
+		return nil, err
+	}
+	var active []protocol.TenantSummary
+	for _, item := range tenants {
+		if !item.IsSystem && !strings.EqualFold(item.Status, "missing") {
+			active = append(active, item)
+		}
+	}
+	if len(active) == 0 {
+		return nil, fmt.Errorf("暂无可用的已纳管业务租户")
+	}
+	return tui.PickTenantInteractive("选择目标租户 · "+scenarioName, active, "")
 }
 
 func pickInspectCluster(ctx context.Context, cli *client.Client, scenarioName string) (string, error) {
@@ -341,19 +332,35 @@ func pickInspectCluster(ctx context.Context, cli *client.Client, scenarioName st
 			sysBadge = "sys 未纳管"
 			tone = tui.ToneWarn
 		}
+		ep := "-"
+		if strings.TrimSpace(c.OBProxyHost) != "" && c.OBProxyPort > 0 {
+			ep = fmt.Sprintf("%s:%d", c.OBProxyHost, c.OBProxyPort)
+		} else if strings.TrimSpace(c.OBProxyHost) != "" {
+			ep = c.OBProxyHost
+		}
+		tenantDisp := strconv.Itoa(c.TenantCount)
+		verDisp := "v" + c.OBVersion
+		if strings.TrimSpace(c.OBVersion) == "" {
+			verDisp = "-"
+		}
 		opts = append(opts, tui.Option{
 			ID:          c.ClusterName,
 			Label:       c.ClusterName,
-			Detail:      fmt.Sprintf("OB v%s · %s", c.OBVersion, sysBadge),
-			Columns:     []string{c.ClusterName, "v" + c.OBVersion, sysBadge},
-			ColumnTones: []tui.CellTone{tui.ToneDefault, tui.ToneMuted, tone},
+			Detail:      fmt.Sprintf("OB %s · %s · %d 租户 · %s", verDisp, ep, c.TenantCount, sysBadge),
+			Columns:     []string{c.ClusterName, verDisp, ep, tenantDisp, sysBadge},
+			ColumnTones: []tui.CellTone{tui.ToneDefault, tui.ToneMuted, tui.ToneMuted, tui.ToneInfo, tone},
+			SearchText:  strings.Join([]string{c.ClusterName, c.OBVersion, ep, sysBadge}, " "),
 		})
 	}
+	sub := fmt.Sprintf("共 %d 个已纳管集群（%s）",
+		len(targets.Clusters), tui.PromptHint("直接输入关键字搜索，↑/↓ 选择，Esc 返回", "直接输入关键字过滤，输入编号选择，0 返回"))
 	sel, err := tui.Select(tui.SelectConfig{
-		Title:   "选择目标集群 · " + scenarioName,
-		Headers: []string{"集群名", "OB 版本", "sys 凭证"},
-		Options: opts,
-		Paged:   true,
+		Title:      "选择目标集群 · " + scenarioName,
+		Subtitle:   sub,
+		Headers:    []string{"集群名", "OB 版本", "OBProxy 接入", "租户", "sys 凭证"},
+		Options:    opts,
+		SearchMode: tui.SearchImmediate,
+		Paged:      true,
 	})
 	if err != nil || sel == nil {
 		return "", err
@@ -389,37 +396,70 @@ func nextInspectRetryTimeout(cur int) int {
 	return 0
 }
 
-func executeAndShowInspectResult(ctx context.Context, cli *client.Client, prof *protocol.SessionProfile, req protocol.InspectRunReq, defaultTimeoutSec int) error {
+func findInspectSortParam(params []protocol.InspectParamSpec) *protocol.InspectParamSpec {
+	for i := range params {
+		if params[i].Name == "sort_by" && len(params[i].Options) > 0 {
+			return &params[i]
+		}
+	}
+	return nil
+}
+
+func cloneInspectParams(src map[string]string) map[string]string {
+	dst := make(map[string]string, len(src))
+	for k, v := range src {
+		if strings.TrimSpace(v) != "" {
+			dst[k] = strings.TrimSpace(v)
+		}
+	}
+	return dst
+}
+
+// clearTargetSpecificInspectParams resets target-scoped filters (db/user/tenant) when switching target cluster/tenant,
+// while keeping universal settings such as time window, sort_by, top_n, and thresholds.
+func clearTargetSpecificInspectParams(params map[string]string) {
+	delete(params, "db_name")
+	delete(params, "user_name")
+	delete(params, "tenant_filter")
+}
+
+func executeAndShowInspectResult(ctx context.Context, cli *client.Client, prof *protocol.SessionProfile, sc protocol.InspectScenarioInfo, req protocol.InspectRunReq) error {
+	defaultTimeoutSec := sc.TimeoutSeconds
 	if defaultTimeoutSec <= 0 {
 		defaultTimeoutSec = inspect.DefaultTimeoutSeconds
 	}
+	if req.Params == nil {
+		req.Params = make(map[string]string)
+	}
 	var resp *protocol.InspectRunResp
-	runOnce := func() error {
-		return tui.RunWithSpinner(ctx, "正在执行运维快查...", func(sctx context.Context) error {
-			r, err := cli.RunInspectScenario(sctx, req)
+	runOnce := func(runReq protocol.InspectRunReq) (*protocol.InspectRunResp, error) {
+		var out *protocol.InspectRunResp
+		err := tui.RunWithSpinner(ctx, "正在执行运维快查...", func(sctx context.Context) error {
+			r, err := cli.RunInspectScenario(sctx, runReq)
 			if err != nil {
 				return err
 			}
-			resp = r
+			out = r
 			return nil
 		})
+		return out, err
 	}
-	runWithTimeoutRetry := func() error {
+	runWithTimeoutRetry := func(runReq *protocol.InspectRunReq) (*protocol.InspectRunResp, error) {
 		for {
-			err := runOnce()
+			r, err := runOnce(*runReq)
 			if err == nil {
-				return nil
+				return r, nil
 			}
 			if !isInspectTimeoutError(err) {
-				return err
+				return nil, err
 			}
-			cur := req.TimeoutSeconds
+			cur := runReq.TimeoutSeconds
 			if cur <= 0 {
 				cur = defaultTimeoutSec
 			}
 			next := nextInspectRetryTimeout(cur)
 			if next <= cur {
-				return err
+				return nil, err
 			}
 			ok, cancelled, cerr := askConfirm(
 				fmt.Sprintf("查询超时（当前 %ds），是否临时调大超时至 %ds 立即重试？", cur, next),
@@ -427,35 +467,145 @@ func executeAndShowInspectResult(ctx context.Context, cli *client.Client, prof *
 				true,
 			)
 			if cerr != nil || cancelled || !ok {
-				return err
+				return nil, err
 			}
-			req.TimeoutSeconds = next
+			runReq.TimeoutSeconds = next
 		}
 	}
 
-	if err := runWithTimeoutRetry(); err != nil {
+	firstResp, err := runWithTimeoutRetry(&req)
+	if err != nil {
 		return err
 	}
+	resp = firstResp
 
-	actions := []tui.DetailAction{
-		{Key: "r", ID: "refresh", Label: "刷新重跑"},
-		{Key: "e", ID: "export", Label: "导出文件"},
+	sortParam := findInspectSortParam(sc.Params)
+	var actions []tui.DetailAction
+	if len(sc.Params) > 0 {
+		actions = append(actions, tui.DetailAction{Key: "f", ID: "filter", Label: "筛选/条件"})
 	}
+	if sortParam != nil {
+		actions = append(actions, tui.DetailAction{Key: "o", ID: "sort", Label: "切换排序"})
+	}
+	if sc.Scope == "cluster" {
+		actions = append(actions, tui.DetailAction{Key: "t", ID: "target", Label: "切换集群"})
+	} else {
+		actions = append(actions, tui.DetailAction{Key: "t", ID: "target", Label: "切换租户"})
+	}
+	actions = append(actions,
+		tui.DetailAction{Key: "r", ID: "refresh", Label: "刷新重跑"},
+		tui.DetailAction{Key: "e", ID: "export", Label: "导出文件"},
+	)
 	if prof.Role == auth.RoleAdmin {
 		actions = append(actions, tui.DetailAction{Key: "s", ID: "sql", Label: "查看底层SQL"})
 	}
 
 	for {
-		title, subtitle, body := renderInspectResultText(resp)
+		title, subtitle, body := renderInspectResultTextWithParams(resp, sc.Params, req.Params)
 		actID, err := tui.ShowDetailWithActions(title, subtitle, body, actions)
 		if err != nil {
 			return err
 		}
 		switch actID {
-		case "refresh":
-			if err := runWithTimeoutRetry(); err != nil {
-				notifyErr(err)
+		case "filter":
+			nextParams, apply, ferr := promptInspectFiltersPanel(sc, req.Params, resp)
+			if ferr != nil {
+				if !errors.Is(ferr, tui.ErrCancelled) {
+					notifyErr(ferr)
+				}
+				continue
 			}
+			if !apply {
+				continue
+			}
+			tryReq := req
+			tryReq.Params = nextParams
+			tryReq.ForceRefresh = false
+			nextResp, rerr := runWithTimeoutRetry(&tryReq)
+			if rerr != nil {
+				notifyErr(rerr)
+				continue
+			}
+			req = tryReq
+			resp = nextResp
+
+		case "sort":
+			if sortParam == nil {
+				continue
+			}
+			curSort := effectiveInspectParamValue(*sortParam, req.Params)
+			nextSort, changed, serr := promptInspectSortQuickPick(sc.Name, *sortParam, curSort)
+			if serr != nil {
+				if !errors.Is(serr, tui.ErrCancelled) {
+					notifyErr(serr)
+				}
+				continue
+			}
+			if !changed {
+				continue
+			}
+			tryReq := req
+			tryReq.Params = cloneInspectParams(req.Params)
+			tryReq.Params[sortParam.Name] = nextSort
+			tryReq.ForceRefresh = false
+			nextResp, rerr := runWithTimeoutRetry(&tryReq)
+			if rerr != nil {
+				notifyErr(rerr)
+				continue
+			}
+			req = tryReq
+			resp = nextResp
+
+		case "target":
+			tryReq := req
+			tryReq.Params = cloneInspectParams(req.Params)
+			tryReq.ForceRefresh = false
+			if sc.Scope == "cluster" {
+				picked, perr := pickInspectCluster(ctx, cli, sc.Name)
+				if perr != nil {
+					if !errors.Is(perr, tui.ErrCancelled) {
+						notifyErr(perr)
+					}
+					continue
+				}
+				if picked == "" || picked == req.ClusterName {
+					continue
+				}
+				tryReq.ClusterName = picked
+			} else {
+				picked, perr := pickInspectTenant(ctx, cli, sc.Name)
+				if perr != nil {
+					if !errors.Is(perr, tui.ErrCancelled) {
+						notifyErr(perr)
+					}
+					continue
+				}
+				if picked == nil || (picked.ClusterName == req.ClusterName && picked.TenantName == req.TenantName) {
+					continue
+				}
+				tryReq.ClusterName = picked.ClusterName
+				tryReq.TenantName = picked.TenantName
+			}
+			clearTargetSpecificInspectParams(tryReq.Params)
+			nextResp, rerr := runWithTimeoutRetry(&tryReq)
+			if rerr != nil {
+				notifyErr(rerr)
+				continue
+			}
+			req = tryReq
+			resp = nextResp
+
+		case "refresh":
+			tryReq := req
+			tryReq.ForceRefresh = true
+			nextResp, rerr := runWithTimeoutRetry(&tryReq)
+			if rerr != nil {
+				notifyErr(rerr)
+				continue
+			}
+			req.TimeoutSeconds = tryReq.TimeoutSeconds
+			resp = nextResp
+
 		case "export":
 			if outPath, err := promptAndExportInspectResult(resp); err != nil {
 				if !errors.Is(err, tui.ErrCancelled) {
@@ -464,12 +614,545 @@ func executeAndShowInspectResult(ctx context.Context, cli *client.Client, prof *
 			} else if outPath != "" {
 				notifyOK("已导出快查结果至 %s", outPath)
 			}
+
 		case "sql":
 			if err := showInspectSQLPreview(ctx, cli, req.ScenarioKey); err != nil {
 				notifyErr(err)
 			}
+
 		default:
 			return nil
+		}
+	}
+}
+
+type inspectParamCandidate struct {
+	Value  string
+	Detail string
+}
+
+func effectiveInspectParamValue(p protocol.InspectParamSpec, active map[string]string) string {
+	if v := strings.TrimSpace(active[p.Name]); v != "" {
+		return v
+	}
+	return strings.TrimSpace(p.Default)
+}
+
+func shortInspectParamLabel(p protocol.InspectParamSpec) string {
+	switch p.Name {
+	case "minutes", "hours":
+		return "时间窗"
+	case "sort_by":
+		return "排序"
+	case "db_name":
+		return "库"
+	case "user_name":
+		return "用户"
+	case "top_n":
+		return "条数"
+	case "tenant_filter":
+		return "租户"
+	case "only_critical":
+		return "级别"
+	case "min_seconds":
+		return "最低耗时"
+	case "long_tx_seconds":
+		return "长事务阈值"
+	default:
+		return p.Label
+	}
+}
+
+func formatInspectParamDisplayValue(p protocol.InspectParamSpec, rawVal string) string {
+	val := strings.TrimSpace(rawVal)
+	if val == "" {
+		val = strings.TrimSpace(p.Default)
+	}
+	if val == "" {
+		return "全部"
+	}
+	for _, opt := range p.Options {
+		if strings.EqualFold(opt.Value, val) {
+			return opt.Label
+		}
+	}
+	switch p.Name {
+	case "minutes":
+		return "近 " + val + " 分钟"
+	case "hours":
+		return "近 " + val + " 小时"
+	case "min_seconds", "long_tx_seconds":
+		return val + "s"
+	default:
+		return val
+	}
+}
+
+func formatActiveInspectConditions(specs []protocol.InspectParamSpec, active map[string]string) string {
+	if len(specs) == 0 {
+		return ""
+	}
+	parts := make([]string, 0, len(specs))
+	for _, p := range specs {
+		parts = append(parts, fmt.Sprintf("%s:%s", shortInspectParamLabel(p), formatInspectParamDisplayValue(p, active[p.Name])))
+	}
+	return "当前条件: " + strings.Join(parts, " · ")
+}
+
+func extractInspectParamCandidates(scenarioKey, paramName string, resp *protocol.InspectRunResp) []inspectParamCandidate {
+	if resp == nil {
+		return nil
+	}
+	switch paramName {
+	case "db_name":
+		return extractInspectDBCandidates(scenarioKey, resp)
+	case "user_name":
+		return extractInspectUserCandidates(scenarioKey, resp)
+	case "tenant_filter":
+		return extractInspectTenantCandidates(resp)
+	default:
+		return nil
+	}
+}
+
+func extractInspectDBCandidates(scenarioKey string, resp *protocol.InspectRunResp) []inspectParamCandidate {
+	var out []inspectParamCandidate
+	seen := make(map[string]bool)
+	add := func(val, detail string) {
+		v := strings.TrimSpace(val)
+		if v == "" || v == "-" {
+			return
+		}
+		k := strings.ToLower(v)
+		if seen[k] {
+			return
+		}
+		seen[k] = true
+		out = append(out, inspectParamCandidate{Value: v, Detail: detail})
+	}
+	switch scenarioKey {
+	case "tenant_top_tables":
+		for _, tbl := range resp.Tables {
+			if strings.Contains(tbl.Title, "空间分布汇总") {
+				for _, r := range tbl.Rows {
+					if len(r) >= 5 {
+						add(r[0], fmt.Sprintf("%s 张表 · 总占用 %s", r[1], r[4]))
+					} else if len(r) >= 3 {
+						add(r[0], fmt.Sprintf("%s 对象 · 总占用 %s", r[1], r[2]))
+					}
+				}
+			}
+		}
+		if len(out) == 0 && len(resp.Tables) > 0 {
+			counts := make(map[string]int)
+			var order []string
+			for _, r := range resp.Tables[0].Rows {
+				if len(r) > 1 {
+					v := strings.TrimSpace(r[1])
+					if v != "" && v != "-" {
+						if counts[v] == 0 {
+							order = append(order, v)
+						}
+						counts[v]++
+					}
+				}
+			}
+			for _, v := range order {
+				add(v, fmt.Sprintf("当前榜单出现 %d 张表", counts[v]))
+			}
+		}
+	case "tenant_slow_sql":
+		if len(resp.Tables) > 0 {
+			counts := make(map[string]int)
+			var order []string
+			for _, r := range resp.Tables[0].Rows {
+				if len(r) > 2 {
+					parts := strings.SplitN(r[2], "/", 2)
+					db := strings.TrimSpace(parts[0])
+					if db != "" && db != "-" {
+						if counts[db] == 0 {
+							order = append(order, db)
+						}
+						counts[db]++
+					}
+				}
+			}
+			for _, v := range order {
+				add(v, fmt.Sprintf("当前榜单出现 %d 条", counts[v]))
+			}
+		}
+	case "tenant_active_sessions":
+		if len(resp.Tables) > 0 {
+			counts := make(map[string]int)
+			var order []string
+			for _, r := range resp.Tables[0].Rows {
+				if len(r) > 2 {
+					db := strings.TrimSpace(r[2])
+					if db != "" && db != "-" {
+						if counts[db] == 0 {
+							order = append(order, db)
+						}
+						counts[db]++
+					}
+				}
+			}
+			for _, v := range order {
+				add(v, fmt.Sprintf("当前活跃会话 %d 个", counts[v]))
+			}
+		}
+	}
+	return out
+}
+
+func extractInspectUserCandidates(scenarioKey string, resp *protocol.InspectRunResp) []inspectParamCandidate {
+	var out []inspectParamCandidate
+	seen := make(map[string]bool)
+	add := func(val, detail string) {
+		v := strings.TrimSpace(val)
+		if v == "" || v == "-" {
+			return
+		}
+		k := strings.ToLower(v)
+		if seen[k] {
+			return
+		}
+		seen[k] = true
+		out = append(out, inspectParamCandidate{Value: v, Detail: detail})
+	}
+	switch scenarioKey {
+	case "tenant_slow_sql":
+		if len(resp.Tables) > 0 {
+			counts := make(map[string]int)
+			var order []string
+			for _, r := range resp.Tables[0].Rows {
+				if len(r) > 2 {
+					parts := strings.SplitN(r[2], "/", 2)
+					if len(parts) == 2 {
+						u := strings.TrimSpace(parts[1])
+						if u != "" && u != "-" {
+							if counts[u] == 0 {
+								order = append(order, u)
+							}
+							counts[u]++
+						}
+					}
+				}
+			}
+			for _, v := range order {
+				add(v, fmt.Sprintf("当前榜单出现 %d 条", counts[v]))
+			}
+		}
+	case "tenant_active_sessions":
+		if len(resp.Tables) > 0 {
+			counts := make(map[string]int)
+			var order []string
+			for _, r := range resp.Tables[0].Rows {
+				if len(r) > 1 {
+					u := strings.TrimSpace(r[1])
+					if u != "" && u != "-" {
+						if counts[u] == 0 {
+							order = append(order, u)
+						}
+						counts[u]++
+					}
+				}
+			}
+			for _, v := range order {
+				add(v, fmt.Sprintf("当前活跃会话 %d 个", counts[v]))
+			}
+		}
+		for _, kv := range resp.Summary {
+			if kv.Label == "活跃用户分布" {
+				for _, seg := range strings.Split(kv.Value, "·") {
+					seg = strings.TrimSpace(seg)
+					if idx := strings.LastIndex(seg, ":"); idx > 0 {
+						add(seg[:idx], fmt.Sprintf("活跃会话 %s 个", strings.TrimSpace(seg[idx+1:])))
+					}
+				}
+			}
+		}
+	}
+	return out
+}
+
+func extractInspectTenantCandidates(resp *protocol.InspectRunResp) []inspectParamCandidate {
+	var out []inspectParamCandidate
+	seen := make(map[string]bool)
+	for _, tbl := range resp.Tables {
+		if len(tbl.Columns) == 0 || tbl.Columns[0] != "租户名" {
+			continue
+		}
+		for _, r := range tbl.Rows {
+			if len(r) == 0 {
+				continue
+			}
+			name := strings.TrimSpace(r[0])
+			if name == "" || name == "-" {
+				continue
+			}
+			k := strings.ToLower(name)
+			if seen[k] {
+				continue
+			}
+			seen[k] = true
+			detail := ""
+			if len(r) >= 4 {
+				detail = fmt.Sprintf("%s · Primary Zone: %s · %s", r[1], r[3], r[2])
+			} else if len(r) >= 2 {
+				detail = r[1]
+			}
+			out = append(out, inspectParamCandidate{Value: name, Detail: detail})
+		}
+	}
+	sort.SliceStable(out, func(i, j int) bool {
+		return strings.ToLower(out[i].Value) < strings.ToLower(out[j].Value)
+	})
+	return out
+}
+
+func promptInspectSortQuickPick(scenarioName string, sortSpec protocol.InspectParamSpec, currentVal string) (string, bool, error) {
+	opts := make([]tui.Option, 0, len(sortSpec.Options))
+	for _, o := range sortSpec.Options {
+		lbl := o.Label
+		if strings.EqualFold(o.Value, currentVal) {
+			lbl += " (当前)"
+		}
+		opts = append(opts, tui.Option{
+			ID:     o.Value,
+			Label:  lbl,
+			Detail: o.Description,
+		})
+	}
+	sel, err := tui.Select(tui.SelectConfig{
+		Title:     "切换排序维度 · " + scenarioName,
+		Subtitle:  tui.PromptHint("回车选中后立即按新排序重新查询；Esc 取消返回原结果", "输入编号选中后立即按新排序重新查询；0 取消返回原结果"),
+		Options:   opts,
+		DefaultID: currentVal,
+	})
+	if err != nil {
+		return "", false, err
+	}
+	if sel == nil {
+		return "", false, nil
+	}
+	return sel.ID, !strings.EqualFold(sel.ID, currentVal), nil
+}
+
+func promptSingleInspectParamValue(scenarioName string, p protocol.InspectParamSpec, currentVal string, candidates []inspectParamCandidate) (string, bool, error) {
+	effVal := strings.TrimSpace(currentVal)
+	if effVal == "" {
+		effVal = strings.TrimSpace(p.Default)
+	}
+
+	// 1. Strict enum or preset selector
+	if len(p.Options) > 0 {
+		opts := make([]tui.Option, 0, len(p.Options)+1)
+		for _, o := range p.Options {
+			lbl := o.Label
+			if strings.EqualFold(o.Value, effVal) {
+				lbl += " (当前)"
+			}
+			opts = append(opts, tui.Option{
+				ID:     o.Value,
+				Label:  lbl,
+				Detail: o.Description,
+			})
+		}
+		if p.AllowCustom {
+			opts = append(opts, tui.Option{
+				ID:       "__custom__",
+				Label:    "✎ 手动输入自定义值...",
+				Detail:   p.Description,
+				IsAction: true,
+			})
+		}
+		sel, err := tui.Select(tui.SelectConfig{
+			Title:     scenarioName + " · " + p.Label,
+			Subtitle:  p.Description,
+			Options:   opts,
+			DefaultID: effVal,
+		})
+		if err != nil {
+			return "", false, err
+		}
+		if sel == nil {
+			return "", true, nil
+		}
+		if sel.ID != "__custom__" {
+			return sel.ID, false, nil
+		}
+		// Fall through to manual input below
+	} else if !p.Required && p.Type == "string" && (len(candidates) > 0 || p.Name == "db_name" || p.Name == "user_name" || p.Name == "tenant_filter") {
+		// 2. Candidate-assisted searchable selector (with clear-all + manual keyword entry)
+		opts := make([]tui.Option, 0, len(candidates)+2)
+		allLbl := "* 全部（不筛选）"
+		if effVal == "" {
+			allLbl += " (当前)"
+		}
+		opts = append(opts, tui.Option{
+			ID:       "__all__",
+			Label:    allLbl,
+			Detail:   "清空当前筛选条件，查看全范围结果",
+			IsAction: true,
+		})
+		for _, c := range candidates {
+			lbl := c.Value
+			if strings.EqualFold(c.Value, effVal) {
+				lbl += " (当前)"
+			}
+			opts = append(opts, tui.Option{
+				ID:         "cand:" + c.Value,
+				Label:      lbl,
+				Detail:     c.Detail,
+				SearchText: c.Value + " " + c.Detail,
+			})
+		}
+		opts = append(opts, tui.Option{
+			ID:       "__custom__",
+			Label:    "✎ 手动输入关键字...",
+			Detail:   "按关键字模糊匹配（适用于未出现在当前榜单中的对象）",
+			IsAction: true,
+		})
+		sub := p.Description
+		if len(candidates) > 0 {
+			sub = fmt.Sprintf("已从当前结果提取 %d 个候选项（直接输入关键字实时过滤，回车选中）", len(candidates))
+		}
+		sel, err := tui.Select(tui.SelectConfig{
+			Title:      scenarioName + " · " + p.Label,
+			Subtitle:   sub,
+			Options:    opts,
+			SearchMode: tui.SearchImmediate,
+			Paged:      true,
+		})
+		if err != nil {
+			return "", false, err
+		}
+		if sel == nil {
+			return "", true, nil
+		}
+		switch {
+		case sel.ID == "__all__":
+			return "", false, nil
+		case strings.HasPrefix(sel.ID, "cand:"):
+			return strings.TrimPrefix(sel.ID, "cand:"), false, nil
+		}
+		// "__custom__" falls through to manual input
+	}
+
+	sub := p.Description
+	if p.Default != "" {
+		if sub != "" {
+			sub += " · "
+		}
+		sub += fmt.Sprintf("直接回车使用默认值 %s", p.Default)
+	} else if !p.Required {
+		if sub != "" {
+			sub += " · "
+		}
+		sub += "留空并回车表示不筛选"
+	}
+	spec := p
+	val, cancelled, err := askInput(scenarioName+" · "+p.Label, sub, p.Default, effVal, func(raw string) error {
+		_, verr := inspect.ValidateAndResolveParams([]protocol.InspectParamSpec{spec}, map[string]string{spec.Name: raw})
+		return verr
+	})
+	if err != nil {
+		return "", false, err
+	}
+	if cancelled {
+		return "", true, nil
+	}
+	return strings.TrimSpace(val), false, nil
+}
+
+func promptInspectFiltersPanel(sc protocol.InspectScenarioInfo, current map[string]string, resp *protocol.InspectRunResp) (map[string]string, bool, error) {
+	draft := cloneInspectParams(current)
+	lastID := "action:apply"
+	dirty := false
+
+	for {
+		applyDetail := "使用下方条件立即执行查询并刷新结果页"
+		if dirty {
+			applyDetail = "已修改条件，回车立即按新条件一次性重新查询"
+		}
+		opts := []tui.Option{
+			{ID: "action:apply", Label: "▶ 按当前条件重新查询", Detail: applyDetail, IsAction: true},
+		}
+		byName := make(map[string]protocol.InspectParamSpec, len(sc.Params))
+		for _, p := range sc.Params {
+			byName[p.Name] = p
+			valDisp := formatInspectParamDisplayValue(p, draft[p.Name])
+			valTone := tui.ToneDefault
+			if strings.TrimSpace(draft[p.Name]) != "" && !strings.EqualFold(strings.TrimSpace(draft[p.Name]), strings.TrimSpace(p.Default)) {
+				valTone = tui.ToneInfo
+			}
+			opts = append(opts, tui.Option{
+				ID:          "param:" + p.Name,
+				Label:       p.Label,
+				Detail:      fmt.Sprintf("当前: %s · %s", valDisp, p.Description),
+				Columns:     []string{p.Label, valDisp, p.Description},
+				ColumnTones: []tui.CellTone{tui.ToneDefault, valTone, tui.ToneMuted},
+			})
+		}
+		opts = append(opts, tui.Option{
+			ID:       "action:reset",
+			Label:    "↺ 重置为默认条件",
+			Detail:   "恢复全部可选参数默认值（重置后仍需点「▶ 按当前条件重新查询」生效）",
+			IsAction: true,
+		})
+
+		sel, err := tui.Select(tui.SelectConfig{
+			Title:    "调整查询条件 · " + sc.Name,
+			Subtitle: tui.PromptHint("可连续修改多项条件后再选顶部「▶ 按当前条件重新查询」（单次落库查询）；Esc 放弃修改返回原结果", "可连续修改多项条件后再选顶部「▶ 按当前条件重新查询」（单次落库查询）；0 放弃修改返回原结果"),
+			Headers:  []string{"条件项", "当前值", "说明"},
+			Options:  opts,
+			CursorID: lastID,
+			Paged:    true,
+		})
+		if err != nil {
+			return nil, false, err
+		}
+		if sel == nil {
+			return nil, false, nil
+		}
+		switch sel.ID {
+		case "action:apply":
+			return draft, true, nil
+		case "action:reset":
+			for _, p := range sc.Params {
+				if p.Required && strings.TrimSpace(p.Default) == "" {
+					continue
+				}
+				delete(draft, p.Name)
+			}
+			dirty = true
+			lastID = "action:apply"
+			notifyInfo("已重置为默认条件，回车「▶ 按当前条件重新查询」生效")
+		default:
+			if !strings.HasPrefix(sel.ID, "param:") {
+				continue
+			}
+			pname := strings.TrimPrefix(sel.ID, "param:")
+			p, ok := byName[pname]
+			if !ok {
+				continue
+			}
+			cands := extractInspectParamCandidates(sc.Key, p.Name, resp)
+			val, cancelled, perr := promptSingleInspectParamValue(sc.Name, p, draft[p.Name], cands)
+			if perr != nil {
+				notifyErr(perr)
+				continue
+			}
+			if cancelled {
+				continue
+			}
+			if strings.TrimSpace(val) == "" || (p.Default != "" && strings.EqualFold(strings.TrimSpace(val), strings.TrimSpace(p.Default))) {
+				delete(draft, p.Name)
+			} else {
+				draft[p.Name] = strings.TrimSpace(val)
+			}
+			dirty = true
+			lastID = "action:apply"
 		}
 	}
 }
@@ -497,6 +1180,10 @@ func showInspectSQLPreview(ctx context.Context, cli *client.Client, key string) 
 }
 
 func renderInspectResultText(resp *protocol.InspectRunResp) (title, subtitle, body string) {
+	return renderInspectResultTextWithParams(resp, nil, nil)
+}
+
+func renderInspectResultTextWithParams(resp *protocol.InspectRunResp, paramSpecs []protocol.InspectParamSpec, activeParams map[string]string) (title, subtitle, body string) {
 	targetDisp := resp.ClusterName
 	if resp.TenantName != "" {
 		targetDisp = tenantref.Format(resp.ClusterName, resp.TenantName)
@@ -514,10 +1201,15 @@ func renderInspectResultText(resp *protocol.InspectRunResp) (title, subtitle, bo
 		"耗时:"+resp.Duration,
 		"快照时间:"+formatLocalTime(resp.ExecutedAt, "2006-01-02 15:04:05"),
 	)
-	if resp.Cached {
+	if resp.RefreshCooldownSeconds > 0 {
+		metaParts = append(metaParts, fmt.Sprintf("刷新冷却中(复用 %ds 前快照，%ds 后可实时刷新)", resp.CacheAgeSeconds, resp.RefreshCooldownSeconds))
+	} else if resp.Cached {
 		metaParts = append(metaParts, fmt.Sprintf("缓存快照(%ds前)", resp.CacheAgeSeconds))
 	}
 	subtitle = strings.Join(metaParts, " · ")
+	if condLine := formatActiveInspectConditions(paramSpecs, activeParams); condLine != "" {
+		subtitle += "\n" + condLine
+	}
 
 	var sb strings.Builder
 	if len(resp.Summary) > 0 {
@@ -881,8 +1573,15 @@ func exportInspectResultToFile(resp *protocol.InspectRunResp, outPath, explicitF
 			Rows:       qRows,
 		})
 	}
+	var txtAfterSections []protocol.InspectTextSection
 	for _, sec := range resp.Sections {
 		if sec.Position != "after_tables" || strings.TrimSpace(sec.Body) == "" {
+			continue
+		}
+		if format == "txt" {
+			// For .txt exports, append raw multiline SQL blocks directly after ASCII tables so
+			// line breaks and single-line '--' comments are never flattened into single-line cells.
+			txtAfterSections = append(txtAfterSections, sec)
 			continue
 		}
 		blocks := strings.Split(strings.TrimSpace(sec.Body), "\n\n")
@@ -925,7 +1624,7 @@ func exportInspectResultToFile(resp *protocol.InspectRunResp, outPath, explicitF
 			})
 		}
 	}
-	if len(tables) == 0 {
+	if len(tables) == 0 && len(txtAfterSections) == 0 {
 		tables = append(tables, quickexport.TableResult{
 			Name:    resp.ScenarioName,
 			Columns: []string{"状态"},
@@ -936,8 +1635,30 @@ func exportInspectResultToFile(resp *protocol.InspectRunResp, outPath, explicitF
 	if err != nil {
 		return err
 	}
-	defer f.Close()
-	return quickexport.WriteTables(f, format, tables, false)
+	if len(tables) > 0 {
+		if err := quickexport.WriteTables(f, format, tables, false); err != nil {
+			_ = f.Close()
+			return err
+		}
+	}
+	for _, sec := range txtAfterSections {
+		if _, err := fmt.Fprintf(f, "\n=== %s ===\n", sec.Title); err != nil {
+			_ = f.Close()
+			return err
+		}
+		if sec.Subtitle != "" {
+			if _, err := fmt.Fprintf(f, "%s\n", sec.Subtitle); err != nil {
+				_ = f.Close()
+				return err
+			}
+		}
+		raw := strings.TrimRight(sec.Body, "\n") + "\n"
+		if _, err := fmt.Fprint(f, "\n"+raw); err != nil {
+			_ = f.Close()
+			return err
+		}
+	}
+	return f.Close()
 }
 
 func formatInspectTargetLabel(resp *protocol.InspectRunResp) string {

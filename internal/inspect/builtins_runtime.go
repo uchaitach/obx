@@ -399,6 +399,22 @@ func newTenantActiveSessionsScenario() BuiltinScenario {
 		DefaultRoles:   []string{"admin", "operator", "viewer"},
 		Params: []protocol.InspectParamSpec{
 			{
+				Name:        "db_name",
+				Label:       "库名/Schema 关键字（可选）",
+				Type:        "string",
+				Required:    false,
+				Default:     "",
+				Description: "按会话当前库/Schema 模糊筛选，留空统计全租户",
+			},
+			{
+				Name:        "user_name",
+				Label:       "数据库用户关键字（可选）",
+				Type:        "string",
+				Required:    false,
+				Default:     "",
+				Description: "按数据库用户名模糊筛选，留空统计全部用户",
+			},
+			{
 				Name:        "min_seconds",
 				Label:       "活跃会话最低耗时（秒）",
 				Type:        "int",
@@ -512,6 +528,18 @@ func runTenantActiveSessions(ctx context.Context, target TargetContext, params m
 	if topN <= 0 {
 		topN = 50
 	}
+	dbFilter := strings.TrimSpace(params["db_name"])
+	if dbFilter != "" {
+		if err := ValidateSafeParamString("db_name", dbFilter); err != nil {
+			return nil, err
+		}
+	}
+	userFilter := strings.TrimSpace(params["user_name"])
+	if userFilter != "" {
+		if err := ValidateSafeParamString("user_name", userFilter); err != nil {
+			return nil, err
+		}
+	}
 	timeoutSec := ResolveQueryTimeout(target, DefaultTimeoutSeconds)
 
 	resp := &protocol.InspectRunResp{
@@ -547,24 +575,39 @@ func runTenantActiveSessions(ctx context.Context, target TargetContext, params m
 		minimal    bool
 	)
 
+	extraSessFilter := func(userCol, dbCol string) string {
+		var parts []string
+		if dbFilter != "" {
+			parts = append(parts, fmt.Sprintf("UPPER(%s) LIKE UPPER('%%%s%%')", dbCol, dbFilter))
+		}
+		if userFilter != "" {
+			parts = append(parts, fmt.Sprintf("UPPER(%s) LIKE UPPER('%%%s%%')", userCol, userFilter))
+		}
+		if len(parts) == 0 {
+			return ""
+		}
+		return " AND " + strings.Join(parts, " AND ")
+	}
+
 	if !ob3 {
 		if useSys {
 			ch = "sys"
+			fClause := extraSessFilter("USER", "DB")
 			sessAggSQL = fmt.Sprintf(`SELECT USER, COUNT(*) AS TOTAL_CNT,
        SUM(CASE WHEN COMMAND <> 'Sleep' AND TIME >= %d THEN 1 ELSE 0 END) AS ACTIVE_CNT,
        COALESCE(MAX(CASE WHEN COMMAND <> 'Sleep' AND TIME >= %d THEN TIME ELSE 0 END), 0) AS MAX_TIME
 FROM oceanbase.GV$OB_PROCESSLIST
 WHERE TENANT = '%s'
-  AND (INFO IS NULL OR INFO NOT LIKE '%%/* obx:inspect_%%')
+  AND (INFO IS NULL OR INFO NOT LIKE '%%/* obx:inspect_%%')%s
 GROUP BY USER
-ORDER BY ACTIVE_CNT DESC, TOTAL_CNT DESC`, minSec, minSec, target.TenantName)
+ORDER BY ACTIVE_CNT DESC, TOTAL_CNT DESC`, minSec, minSec, target.TenantName, fClause)
 			sessSQL = fmt.Sprintf(`SELECT ID, USER, DB, HOST, USER_CLIENT_IP, SVR_IP, COMMAND, STATE,
        TIME, TOTAL_TIME, TRANS_ID, TRANS_STATE, SQL_ID, INFO
 FROM oceanbase.GV$OB_PROCESSLIST
 WHERE TENANT = '%s' AND COMMAND <> 'Sleep' AND TIME >= %d
-  AND (INFO IS NULL OR INFO NOT LIKE '%%/* obx:inspect_%%')
+  AND (INFO IS NULL OR INFO NOT LIKE '%%/* obx:inspect_%%')%s
 ORDER BY TIME DESC
-LIMIT %d`, target.TenantName, minSec, topN)
+LIMIT %d`, target.TenantName, minSec, fClause, topN)
 			txSQL = fmt.Sprintf(`SELECT TX_ID, SESSION_ID, SVR_IP, LS_ID, STATE, ACTION,
        CTX_CREATE_TIME, TX_EXPIRED_TIME, LAST_REQUEST_TIME, PENDING_LOG_SIZE, FLUSHED_LOG_SIZE
 FROM oceanbase.GV$OB_TRANSACTION_PARTICIPANTS
@@ -578,21 +621,22 @@ LIMIT %d`, target.OBTenantID, longTxSec, topN)
 			ch = preferredTenantChannel(runner)
 			resp.Warnings = append(resp.Warnings, "当前集群未配置 sys 凭证，已降级走租户内视图查询")
 			if oracle {
+				fClause := extraSessFilter(`"USER"`, "DB")
 				sessAggSQL = fmt.Sprintf(`SELECT "USER", COUNT(*) AS TOTAL_CNT,
        SUM(CASE WHEN COMMAND <> 'Sleep' AND TIME >= %d THEN 1 ELSE 0 END) AS ACTIVE_CNT,
        COALESCE(MAX(CASE WHEN COMMAND <> 'Sleep' AND TIME >= %d THEN TIME ELSE 0 END), 0) AS MAX_TIME
 FROM SYS.GV$OB_PROCESSLIST
-WHERE INFO IS NULL OR INFO NOT LIKE '%%/* obx:inspect_%%'
+WHERE (INFO IS NULL OR INFO NOT LIKE '%%/* obx:inspect_%%')%s
 GROUP BY "USER"
-ORDER BY ACTIVE_CNT DESC, TOTAL_CNT DESC`, minSec, minSec)
+ORDER BY ACTIVE_CNT DESC, TOTAL_CNT DESC`, minSec, minSec, fClause)
 				sessSQL = fmt.Sprintf(`SELECT * FROM (
   SELECT ID, "USER", DB, HOST, USER_CLIENT_IP, SVR_IP, COMMAND, STATE,
          TIME, TOTAL_TIME, TRANS_ID, TRANS_STATE, SQL_ID, INFO
   FROM SYS.GV$OB_PROCESSLIST
   WHERE COMMAND <> 'Sleep' AND TIME >= %d
-    AND (INFO IS NULL OR INFO NOT LIKE '%%/* obx:inspect_%%')
+    AND (INFO IS NULL OR INFO NOT LIKE '%%/* obx:inspect_%%')%s
   ORDER BY TIME DESC
-) WHERE ROWNUM <= %d`, minSec, topN)
+) WHERE ROWNUM <= %d`, minSec, fClause, topN)
 				txSQL = fmt.Sprintf(`SELECT * FROM (
   SELECT TX_ID, SESSION_ID, SVR_IP, LS_ID, STATE, ACTION,
          TO_CHAR(CTX_CREATE_TIME, 'YYYY-MM-DD HH24:MI:SS') AS CTX_CREATE_TIME,
@@ -606,20 +650,21 @@ ORDER BY ACTIVE_CNT DESC, TOTAL_CNT DESC`, minSec, minSec)
            CTX_CREATE_TIME ASC
 ) WHERE ROWNUM <= %d`, longTxSec, topN)
 			} else {
+				fClause := extraSessFilter("USER", "DB")
 				sessAggSQL = fmt.Sprintf(`SELECT USER, COUNT(*) AS TOTAL_CNT,
        SUM(CASE WHEN COMMAND <> 'Sleep' AND TIME >= %d THEN 1 ELSE 0 END) AS ACTIVE_CNT,
        COALESCE(MAX(CASE WHEN COMMAND <> 'Sleep' AND TIME >= %d THEN TIME ELSE 0 END), 0) AS MAX_TIME
 FROM oceanbase.GV$OB_PROCESSLIST
-WHERE INFO IS NULL OR INFO NOT LIKE '%%/* obx:inspect_%%'
+WHERE (INFO IS NULL OR INFO NOT LIKE '%%/* obx:inspect_%%')%s
 GROUP BY USER
-ORDER BY ACTIVE_CNT DESC, TOTAL_CNT DESC`, minSec, minSec)
+ORDER BY ACTIVE_CNT DESC, TOTAL_CNT DESC`, minSec, minSec, fClause)
 				sessSQL = fmt.Sprintf(`SELECT ID, USER, DB, HOST, USER_CLIENT_IP, SVR_IP, COMMAND, STATE,
        TIME, TOTAL_TIME, TRANS_ID, TRANS_STATE, SQL_ID, INFO
 FROM oceanbase.GV$OB_PROCESSLIST
 WHERE COMMAND <> 'Sleep' AND TIME >= %d
-  AND (INFO IS NULL OR INFO NOT LIKE '%%/* obx:inspect_%%')
+  AND (INFO IS NULL OR INFO NOT LIKE '%%/* obx:inspect_%%')%s
 ORDER BY TIME DESC
-LIMIT %d`, minSec, topN)
+LIMIT %d`, minSec, fClause, topN)
 				txSQL = fmt.Sprintf(`SELECT TX_ID, SESSION_ID, SVR_IP, LS_ID, STATE, ACTION,
        CTX_CREATE_TIME, TX_EXPIRED_TIME, LAST_REQUEST_TIME, PENDING_LOG_SIZE, FLUSHED_LOG_SIZE
 FROM oceanbase.GV$OB_TRANSACTION_PARTICIPANTS
@@ -632,21 +677,22 @@ LIMIT %d`, longTxSec, topN)
 		}
 	} else if useSys {
 		ch = "sys"
+		fClause := extraSessFilter("user", "db")
 		sessAggSQL = fmt.Sprintf(`SELECT user, COUNT(*) AS total_cnt,
        SUM(CASE WHEN command <> 'Sleep' AND time >= %d THEN 1 ELSE 0 END) AS active_cnt,
        COALESCE(MAX(CASE WHEN command <> 'Sleep' AND time >= %d THEN time ELSE 0 END), 0) AS max_time
 FROM oceanbase.__all_virtual_processlist
 WHERE tenant = '%s'
-  AND (info IS NULL OR info NOT LIKE '%%/* obx:inspect_%%')
+  AND (info IS NULL OR info NOT LIKE '%%/* obx:inspect_%%')%s
 GROUP BY user
-ORDER BY active_cnt DESC, total_cnt DESC`, minSec, minSec, target.TenantName)
+ORDER BY active_cnt DESC, total_cnt DESC`, minSec, minSec, target.TenantName, fClause)
 		sessSQL = fmt.Sprintf(`SELECT id, user, db, host, user_client_ip, svr_ip, command, state,
        time, total_time, trans_id, trans_state, sql_id, info
 FROM oceanbase.__all_virtual_processlist
 WHERE tenant = '%s' AND command <> 'Sleep' AND time >= %d
-  AND (info IS NULL OR info NOT LIKE '%%/* obx:inspect_%%')
+  AND (info IS NULL OR info NOT LIKE '%%/* obx:inspect_%%')%s
 ORDER BY time DESC
-LIMIT %d`, target.TenantName, minSec, topN)
+LIMIT %d`, target.TenantName, minSec, fClause, topN)
 		txSQL = fmt.Sprintf(`SELECT trans_id, session_id, svr_ip, state, part_trans_action,
        ctx_create_time, expired_time, pending_log_size, flushed_log_size
 FROM oceanbase.__all_virtual_trans_stat
@@ -660,36 +706,38 @@ LIMIT %d`, target.OBTenantID, longTxSec, topN)
 		ch = preferredTenantChannel(runner)
 		resp.Warnings = append(resp.Warnings, "当前 OB 3.x 集群未配置 sys 凭证，长事务视图 (__all_virtual_trans_stat) 仅 sys 租户可用，本次仅展示活跃会话")
 		if oracle {
+			fClause := extraSessFilter(`"USER"`, "DB")
 			sessAggSQL = fmt.Sprintf(`SELECT "USER", COUNT(*) AS TOTAL_CNT,
        SUM(CASE WHEN COMMAND <> 'Sleep' AND TIME >= %d THEN 1 ELSE 0 END) AS ACTIVE_CNT,
        COALESCE(MAX(CASE WHEN COMMAND <> 'Sleep' AND TIME >= %d THEN TIME ELSE 0 END), 0) AS MAX_TIME
 FROM GV$OB_SESSION
-WHERE INFO IS NULL OR INFO NOT LIKE '%%/* obx:inspect_%%'
+WHERE (INFO IS NULL OR INFO NOT LIKE '%%/* obx:inspect_%%')%s
 GROUP BY "USER"
-ORDER BY ACTIVE_CNT DESC, TOTAL_CNT DESC`, minSec, minSec)
+ORDER BY ACTIVE_CNT DESC, TOTAL_CNT DESC`, minSec, minSec, fClause)
 			sessSQL = fmt.Sprintf(`SELECT * FROM (
   SELECT ID, "USER", DB, HOST, USER_CLIENT_IP, SVR_IP, COMMAND, STATE,
          TIME, TIME AS TOTAL_TIME, TRANS_ID, TRANS_STATE, SQL_ID, INFO
   FROM GV$OB_SESSION
   WHERE COMMAND <> 'Sleep' AND TIME >= %d
-    AND (INFO IS NULL OR INFO NOT LIKE '%%/* obx:inspect_%%')
+    AND (INFO IS NULL OR INFO NOT LIKE '%%/* obx:inspect_%%')%s
   ORDER BY TIME DESC
-) WHERE ROWNUM <= %d`, minSec, topN)
+) WHERE ROWNUM <= %d`, minSec, fClause, topN)
 		} else {
 			minimal = true
+			fClause := extraSessFilter("USER", "DB")
 			sessAggSQL = fmt.Sprintf(`SELECT USER, COUNT(*) AS TOTAL_CNT,
        SUM(CASE WHEN COMMAND <> 'Sleep' AND TIME >= %d THEN 1 ELSE 0 END) AS ACTIVE_CNT,
        COALESCE(MAX(CASE WHEN COMMAND <> 'Sleep' AND TIME >= %d THEN TIME ELSE 0 END), 0) AS MAX_TIME
 FROM information_schema.PROCESSLIST
-WHERE INFO IS NULL OR INFO NOT LIKE '%%/* obx:inspect_%%'
+WHERE (INFO IS NULL OR INFO NOT LIKE '%%/* obx:inspect_%%')%s
 GROUP BY USER
-ORDER BY ACTIVE_CNT DESC, TOTAL_CNT DESC`, minSec, minSec)
+ORDER BY ACTIVE_CNT DESC, TOTAL_CNT DESC`, minSec, minSec, fClause)
 			sessSQL = fmt.Sprintf(`SELECT ID, USER, DB, HOST, COMMAND, STATE, TIME, INFO
 FROM information_schema.PROCESSLIST
 WHERE COMMAND <> 'Sleep' AND TIME >= %d
-  AND (INFO IS NULL OR INFO NOT LIKE '%%/* obx:inspect_%%')
+  AND (INFO IS NULL OR INFO NOT LIKE '%%/* obx:inspect_%%')%s
 ORDER BY TIME DESC
-LIMIT %d`, minSec, topN)
+LIMIT %d`, minSec, fClause, topN)
 		}
 	}
 
@@ -968,8 +1016,23 @@ LIMIT %d`, minSec, topN)
 		sessCols = []string{"会话ID", "用户", "库名", "客户端", "命令", "状态", "耗时", "当前SQL摘要"}
 		sessAlign = []string{"right", "left", "left", "left", "left", "left", "right", "left"}
 	}
+	var sessSubParts []string
+	if dbFilter != "" {
+		sessSubParts = append(sessSubParts, fmt.Sprintf("库/Schema 含 %q", dbFilter))
+	}
+	if userFilter != "" {
+		sessSubParts = append(sessSubParts, fmt.Sprintf("用户含 %q", userFilter))
+	}
+	if minSec > 0 {
+		sessSubParts = append(sessSubParts, fmt.Sprintf("耗时 >= %ds", minSec))
+	}
+	sessSubtitle := ""
+	if len(sessSubParts) > 0 {
+		sessSubtitle = "筛选条件: " + strings.Join(sessSubParts, " · ")
+	}
 	resp.Tables = append(resp.Tables, protocol.InspectTable{
 		Title:     "活跃会话明细（已排除空闲与本工具自身查询）",
+		Subtitle:  sessSubtitle,
 		Columns:   sessCols,
 		Align:     sessAlign,
 		Rows:      sessRows,

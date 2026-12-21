@@ -249,6 +249,18 @@ func (m detailModel) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 			return m, cmd
 		}
 
+		// Honor caller-registered single-key actions before fallback nav aliases (e.g. 'f' filter vs page-down),
+		// while keeping core exit/search keys ('ctrl+c', 'esc', '/') always intact.
+		if k != "ctrl+c" && k != "esc" && k != "/" {
+			for _, act := range m.actions {
+				if act.Key != "" && k == act.Key {
+					m.triggeredID = act.ID
+					m.quitting = true
+					return m, tea.Quit
+				}
+			}
+		}
+
 		switch k {
 		case "ctrl+c", "q":
 			m.quitting = true
@@ -338,14 +350,6 @@ func (m detailModel) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 				m.clampScroll()
 			}
 			return m, nil
-		default:
-			for _, act := range m.actions {
-				if act.Key != "" && k == act.Key {
-					m.triggeredID = act.ID
-					m.quitting = true
-					return m, tea.Quit
-				}
-			}
 		}
 	}
 	return m, nil

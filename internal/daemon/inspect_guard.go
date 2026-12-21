@@ -2,6 +2,7 @@ package daemon
 
 import (
 	"fmt"
+	"math"
 	"sort"
 	"strings"
 	"sync"
@@ -12,8 +13,13 @@ import (
 
 const (
 	defaultInspectCacheTTL          = 10 * time.Second
+	prodForceRefreshMinCooldown     = 5 * time.Second
+	testForceRefreshMinCooldown     = 2 * time.Second
+	prodUserClusterRateLimit        = 12
+	userClusterRateWindow           = 60 * time.Second
 	maxInspectConcurrencyPerCluster = 2
 	maxInspectCacheEntries          = 256
+	maxRateLimitBuckets             = 512
 )
 
 type inspectCacheEntry struct {
@@ -24,25 +30,38 @@ type inspectCacheEntry struct {
 
 // inspectGuard provides production anti-impact protection for obx inspect:
 // 1. Short-term snapshot debounce cache (default 10s, isolated by role + target + scenario + params)
-// 2. Per-cluster concurrent inspect execution cap (default 2)
+// 2. Explicit force-refresh minimum cooldown (prod 5s / test 2s) so holding 'r' cannot hammer DB
+// 3. Per-user + per-cluster sliding 1-minute rate limit for real DB executions in prod (12/min; cache hits excluded)
+// 4. Per-cluster concurrent inspect execution cap (default 2)
 type inspectGuard struct {
 	mu               sync.Mutex
+	nowFn            func() time.Time
 	cacheTTL         time.Duration
 	maxPerCluster    int
 	globalGen        uint64
 	scenarioGen      map[string]uint64
 	cache            map[string]inspectCacheEntry
 	inFlightClusters map[string]int
+	userClusterHits  map[string][]time.Time
 }
 
 func newInspectGuard() *inspectGuard {
 	return &inspectGuard{
+		nowFn:            time.Now,
 		cacheTTL:         defaultInspectCacheTTL,
 		maxPerCluster:    maxInspectConcurrencyPerCluster,
 		scenarioGen:      make(map[string]uint64),
 		cache:            make(map[string]inspectCacheEntry),
 		inFlightClusters: make(map[string]int),
+		userClusterHits:  make(map[string][]time.Time),
 	}
+}
+
+func (g *inspectGuard) now() time.Time {
+	if g != nil && g.nowFn != nil {
+		return g.nowFn()
+	}
+	return time.Now()
 }
 
 // SnapshotGen captures the current invalidation generations before running a scenario so
@@ -120,23 +139,49 @@ func cloneInspectRunResp(src protocol.InspectRunResp) protocol.InspectRunResp {
 }
 
 func (g *inspectGuard) GetCached(key string) (*protocol.InspectRunResp, bool) {
+	return g.GetCachedWithCooldown(key, false, 0)
+}
+
+// GetCachedWithCooldown returns a cached snapshot when within cacheTTL.
+// When forceRefresh is true, the cache is bypassed once age >= minCooldown;
+// if age < minCooldown, the cached snapshot is returned with RefreshCooldownSeconds populated.
+func (g *inspectGuard) GetCachedWithCooldown(key string, forceRefresh bool, minCooldown time.Duration) (*protocol.InspectRunResp, bool) {
 	if g == nil || g.cacheTTL <= 0 || key == "" {
 		return nil, false
 	}
 	g.mu.Lock()
 	defer g.mu.Unlock()
+	now := g.now()
 	ent, ok := g.cache[key]
 	if !ok {
 		return nil, false
 	}
-	age := time.Since(ent.storedAt)
+	age := now.Sub(ent.storedAt)
+	if age < 0 {
+		age = 0
+	}
 	if age >= g.cacheTTL {
 		delete(g.cache, key)
 		return nil, false
 	}
+	if forceRefresh {
+		if minCooldown <= 0 || age >= minCooldown {
+			return nil, false
+		}
+		remainSec := int(math.Ceil((minCooldown - age).Seconds()))
+		if remainSec < 1 {
+			remainSec = 1
+		}
+		cp := cloneInspectRunResp(ent.resp)
+		cp.Cached = true
+		cp.CacheAgeSeconds = int(age.Seconds())
+		cp.RefreshCooldownSeconds = remainSec
+		return &cp, true
+	}
 	cp := cloneInspectRunResp(ent.resp)
 	cp.Cached = true
 	cp.CacheAgeSeconds = int(age.Seconds())
+	cp.RefreshCooldownSeconds = 0
 	return &cp, true
 }
 
@@ -144,9 +189,9 @@ func (g *inspectGuard) PutCached(key, scenarioKey string, snapGlobal, snapSc uin
 	if g == nil || g.cacheTTL <= 0 || key == "" || resp == nil {
 		return
 	}
-	now := time.Now()
 	g.mu.Lock()
 	defer g.mu.Unlock()
+	now := g.now()
 	// Guard against stale in-flight write-back after concurrent scenario/policy invalidation.
 	if g.globalGen != snapGlobal || g.scenarioGen[scenarioKey] != snapSc {
 		return
@@ -175,11 +220,81 @@ func (g *inspectGuard) PutCached(key, scenarioKey string, snapGlobal, snapSc uin
 	stored := cloneInspectRunResp(*resp)
 	stored.Cached = false
 	stored.CacheAgeSeconds = 0
+	stored.RefreshCooldownSeconds = 0
 	g.cache[key] = inspectCacheEntry{
 		scenarioKey: scenarioKey,
 		storedAt:    now,
 		resp:        stored,
 	}
+}
+
+// CheckAndRecordUserClusterRun enforces a sliding-window rate limit per (osUser, clusterName)
+// for real DB-hitting inspect runs (cache hits never call this method).
+func (g *inspectGuard) CheckAndRecordUserClusterRun(osUser, clusterName string, limit int, window time.Duration) (bool, int) {
+	if g == nil || limit <= 0 || window <= 0 {
+		return true, 0
+	}
+	bucketKey := strings.ToLower(strings.TrimSpace(osUser)) + "|" + strings.ToLower(strings.TrimSpace(clusterName))
+
+	g.mu.Lock()
+	defer g.mu.Unlock()
+	now := g.now()
+	cutoff := now.Add(-window)
+
+	if len(g.userClusterHits) >= maxRateLimitBuckets {
+		for k, ts := range g.userClusterHits {
+			kept := ts[:0]
+			for _, t := range ts {
+				if t.After(cutoff) {
+					kept = append(kept, t)
+				}
+			}
+			if len(kept) == 0 {
+				delete(g.userClusterHits, k)
+			} else {
+				g.userClusterHits[k] = kept
+			}
+		}
+		// Strictly bound map memory when all buckets are active within the window by evicting the stalest bucket.
+		if _, exists := g.userClusterHits[bucketKey]; !exists && len(g.userClusterHits) >= maxRateLimitBuckets {
+			var oldestKey string
+			var oldestLatest time.Time
+			for k, ts := range g.userClusterHits {
+				latest := ts[len(ts)-1]
+				if oldestKey == "" || latest.Before(oldestLatest) {
+					oldestKey = k
+					oldestLatest = latest
+				}
+			}
+			if oldestKey != "" {
+				delete(g.userClusterHits, oldestKey)
+			}
+		}
+	}
+
+	hits := g.userClusterHits[bucketKey]
+	kept := hits[:0]
+	for _, t := range hits {
+		if t.After(cutoff) {
+			kept = append(kept, t)
+		}
+	}
+	if len(kept) >= limit {
+		g.userClusterHits[bucketKey] = kept
+		oldest := kept[0]
+		retryAfter := int(math.Ceil(oldest.Add(window).Sub(now).Seconds()))
+		maxRetry := int(math.Ceil(window.Seconds()))
+		if retryAfter < 1 {
+			retryAfter = 1
+		}
+		if retryAfter > maxRetry {
+			retryAfter = maxRetry
+		}
+		return false, retryAfter
+	}
+	kept = append(kept, now)
+	g.userClusterHits[bucketKey] = kept
+	return true, 0
 }
 
 func (g *inspectGuard) InvalidateScenario(scenarioKey string) {

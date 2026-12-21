@@ -72,6 +72,34 @@ func isOB3(target TargetContext) bool {
 	return strings.HasPrefix(v, "3.") || strings.HasPrefix(v, "2.")
 }
 
+// isOBAtLeast checks whether obVersion is semantically >= major.minor.patch (e.g. 4.3.4).
+func isOBAtLeast(obVersion string, wantMaj, wantMin, wantPatch int) bool {
+	v := strings.TrimPrefix(strings.ToLower(strings.TrimSpace(obVersion)), "v")
+	if v == "" {
+		return false
+	}
+	// Strip any suffix like "-CE" or "_BP1"
+	if idx := strings.IndexAny(v, "-_ "); idx > 0 {
+		v = v[:idx]
+	}
+	parts := strings.Split(v, ".")
+	nums := [3]int{}
+	for i := 0; i < 3 && i < len(parts); i++ {
+		n, err := strconv.Atoi(parts[i])
+		if err != nil {
+			return false
+		}
+		nums[i] = n
+	}
+	if nums[0] != wantMaj {
+		return nums[0] > wantMaj
+	}
+	if nums[1] != wantMin {
+		return nums[1] > wantMin
+	}
+	return nums[2] >= wantPatch
+}
+
 func isOracle(target TargetContext) bool {
 	return strings.EqualFold(strings.TrimSpace(target.CompatMode), "oracle")
 }
@@ -204,19 +232,74 @@ func sqlInSafeStringList(raw []string, limit int) string {
 // Scenario 3: tenant_top_tables (租户 · TOP 大表统计)
 // ============================================================================
 
+type topTablesSortSpec struct {
+	key        string
+	label      string
+	sqlOrderBy string
+}
+
+func resolveTopTablesSort(raw string) (topTablesSortSpec, error) {
+	v := strings.ToLower(strings.TrimSpace(raw))
+	if v == "" {
+		v = "total_size"
+	}
+	switch v {
+	case "total_size":
+		return topTablesSortSpec{key: "total_size", label: "总磁盘占用", sqlOrderBy: "TOTAL_REQ_BYTES DESC, TOTAL_DATA_BYTES DESC"}, nil
+	case "data_size":
+		return topTablesSortSpec{key: "data_size", label: "数据占用", sqlOrderBy: "DATA_REQ_BYTES DESC, TOTAL_REQ_BYTES DESC"}, nil
+	case "index_size":
+		return topTablesSortSpec{key: "index_size", label: "索引占用", sqlOrderBy: "IDX_REQ_BYTES DESC, TOTAL_REQ_BYTES DESC"}, nil
+	case "row_count":
+		return topTablesSortSpec{key: "row_count", label: "估算行数", sqlOrderBy: "TOTAL_REQ_BYTES DESC, TOTAL_DATA_BYTES DESC"}, nil
+	default:
+		return topTablesSortSpec{}, fmt.Errorf("参数 sort_by 值 %q 非法，仅支持 total_size / data_size / index_size / row_count", raw)
+	}
+}
+
+func recyclebinExcludeCond(dbCol, tblCol string, oracle bool) string {
+	if oracle {
+		// In OceanBase Oracle mode '' equals NULL; coalesce to a single space so <> never yields UNKNOWN.
+		return fmt.Sprintf("UPPER(COALESCE(%s, ' ')) <> '__RECYCLEBIN' AND UPPER(SUBSTR(COALESCE(%s, ' '), 1, 12)) <> '__RECYCLE_$_' AND UPPER(SUBSTR(COALESCE(%s, ' '), 1, 10)) <> 'RECYCLE_$_' AND UPPER(SUBSTR(COALESCE(%s, ' '), 1, 4)) <> 'BIN$'", dbCol, tblCol, tblCol, tblCol)
+	}
+	return fmt.Sprintf("UPPER(COALESCE(%s, '')) <> '__RECYCLEBIN' AND UPPER(LEFT(COALESCE(%s, ''), 12)) <> '__RECYCLE_$_' AND UPPER(LEFT(COALESCE(%s, ''), 10)) <> 'RECYCLE_$_' AND UPPER(LEFT(COALESCE(%s, ''), 4)) <> 'BIN$'", dbCol, tblCol, tblCol, tblCol)
+}
+
 func newTenantTopTablesScenario() BuiltinScenario {
 	return BuiltinScenario{
 		Key:            "tenant_top_tables",
 		Name:           "TOP 大表统计",
 		Scope:          "tenant",
 		Category:       "存储容量",
-		Description:    "按业务主表粒度归并数据、索引与 LOB 物理占用及估算行数，附全范围汇总与按库分布（兼容 OB 3.x / 4.x 双模式）",
+		Description:    "按业务主表粒度归并数据、本地/全局索引与 LOB 物理占用及估算行数（自动排除回收站），附按库分布与多维排序（兼容 OB 3.x / 4.x）",
 		Channel:        "sys",
 		Consistency:    "weak",
 		TimeoutSeconds: StorageTimeoutSeconds,
 		MaxRows:        DefaultMaxRows,
 		DefaultRoles:   []string{"admin", "operator", "viewer"},
 		Params: []protocol.InspectParamSpec{
+			{
+				Name:        "sort_by",
+				Label:       "排序维度",
+				Type:        "string",
+				Required:    false,
+				Default:     "total_size",
+				Description: "total_size(总磁盘占用) / data_size(数据占用) / index_size(索引占用) / row_count(估算行数)",
+				Options: []protocol.InspectParamOption{
+					{Value: "total_size", Label: "总磁盘占用", Description: "按数据+索引+LOB 实际磁盘分配空间倒序"},
+					{Value: "data_size", Label: "数据占用", Description: "按主表及 LOB 数据磁盘占用倒序"},
+					{Value: "index_size", Label: "索引占用", Description: "按二级索引（含本地/全局索引）磁盘占用倒序"},
+					{Value: "row_count", Label: "估算行数", Description: "按优化器统计信息或分区估算行数倒序"},
+				},
+			},
+			{
+				Name:        "db_name",
+				Label:       "库名/Schema 关键字（可选）",
+				Type:        "string",
+				Required:    false,
+				Default:     "",
+				Description: "按库名或 Oracle Schema 模糊筛选，留空统计全租户并附按库汇总",
+			},
 			{
 				Name:        "top_n",
 				Label:       "返回前 N 张表",
@@ -227,45 +310,74 @@ func newTenantTopTablesScenario() BuiltinScenario {
 				Max:         200,
 				Description: "默认 20，最大 200",
 			},
-			{
-				Name:        "db_name",
-				Label:       "库名/Schema 关键字（可选）",
-				Type:        "string",
-				Required:    false,
-				Default:     "",
-				Description: "按库名或 Oracle Schema 模糊筛选，留空统计全租户并附按库汇总",
-			},
 		},
 		PreviewSQL: func(target TargetContext) []protocol.InspectSQLPreviewItem {
 			return []protocol.InspectSQLPreviewItem{
 				{
-					Title:          "OB 4.x sys 通道（主表粒度归并数据/索引/LOB）",
-					OBVersionRange: "4.x",
+					Title:          "OB 4.3.4+ 表空间视图主表+全量索引归并 (CDB_OB_TABLE_SPACE_USAGE)",
+					OBVersionRange: "4.3.4+",
 					CompatMode:     "all",
 					Channel:        "sys",
-					Notes:          "以 COALESCE(DATA_TABLE_ID, TABLE_ID) 将索引与 LOB 归并至主表；LOB 计入数据占用；另查 CDB_TABLES 补齐 Top N 估算行数",
+					Notes:          "优先查询 CDB_OB_TABLE_SPACE_USAGE（无 sys 降级 DBA_OB_TABLE_SPACE_USAGE），自动排除回收站对象并将全部本地/全局索引 (__idx_<主表ID>_*) 归并回所属主表",
 					SQL: `SELECT main_table_id,
-       MAX(CASE WHEN TABLE_TYPE = 'USER TABLE' THEN DATABASE_NAME END) AS DB_NAME,
-       MAX(CASE WHEN TABLE_TYPE = 'USER TABLE' THEN TABLE_NAME END) AS TBL_NAME,
-       COUNT(DISTINCT TABLET_ID) AS TABLET_CNT,
-       COALESCE(SUM(CASE WHEN TABLE_TYPE IN ('USER TABLE', 'LOB AUX TABLE') THEN REQUIRED_SIZE ELSE 0 END), 0) AS DATA_REQ_BYTES,
-       COALESCE(SUM(CASE WHEN TABLE_TYPE = 'INDEX' THEN REQUIRED_SIZE ELSE 0 END), 0) AS IDX_REQ_BYTES,
+       MAX(CASE WHEN obj_kind = 0 THEN DATABASE_NAME END) AS DB_NAME,
+       MAX(CASE WHEN obj_kind = 0 THEN TABLE_NAME END) AS TBL_NAME,
+       COALESCE(SUM(CASE WHEN obj_kind IN (0, 2) THEN REQUIRED_SIZE ELSE 0 END), 0) AS DATA_REQ_BYTES,
+       COALESCE(SUM(CASE WHEN obj_kind = 1 THEN REQUIRED_SIZE ELSE 0 END), 0) AS IDX_REQ_BYTES,
        COALESCE(SUM(REQUIRED_SIZE), 0) AS TOTAL_REQ_BYTES,
-       COALESCE(SUM(DATA_SIZE), 0) AS TOTAL_DATA_BYTES
+       COALESCE(SUM(OCCUPY_SIZE), 0) AS TOTAL_DATA_BYTES
 FROM (
-  SELECT COALESCE(loc.DATA_TABLE_ID, loc.TABLE_ID) AS main_table_id,
-         loc.DATABASE_NAME, loc.TABLE_NAME, loc.TABLE_TYPE,
-         loc.TABLET_ID, r.DATA_SIZE, r.REQUIRED_SIZE
-  FROM oceanbase.CDB_OB_TABLE_LOCATIONS loc
-  JOIN oceanbase.CDB_OB_TABLET_REPLICAS r
-    ON loc.TENANT_ID = r.TENANT_ID AND loc.TABLET_ID = r.TABLET_ID
-   AND loc.SVR_IP = r.SVR_IP AND loc.SVR_PORT = r.SVR_PORT AND loc.LS_ID = r.LS_ID
-  WHERE loc.TENANT_ID = <tenant_id> AND loc.ROLE = 'LEADER'
-    AND loc.TABLE_TYPE IN ('USER TABLE', 'INDEX', 'LOB AUX TABLE')
+  SELECT CASE
+           WHEN LEFT(TABLE_NAME, 6) = '__idx_' AND SUBSTRING_INDEX(SUBSTRING(TABLE_NAME, 7), '_', 1) REGEXP '^[0-9]+$'
+             THEN CAST(SUBSTRING_INDEX(SUBSTRING(TABLE_NAME, 7), '_', 1) AS UNSIGNED)
+           WHEN LEFT(TABLE_NAME, 15) = '__aux_lob_meta_' AND SUBSTRING_INDEX(SUBSTRING(TABLE_NAME, 16), '_', 1) REGEXP '^[0-9]+$'
+             THEN CAST(SUBSTRING_INDEX(SUBSTRING(TABLE_NAME, 16), '_', 1) AS UNSIGNED)
+           WHEN LEFT(TABLE_NAME, 16) = '__aux_lob_piece_' AND SUBSTRING_INDEX(SUBSTRING(TABLE_NAME, 17), '_', 1) REGEXP '^[0-9]+$'
+             THEN CAST(SUBSTRING_INDEX(SUBSTRING(TABLE_NAME, 17), '_', 1) AS UNSIGNED)
+           ELSE TABLE_ID
+         END AS main_table_id,
+         CASE
+           WHEN LEFT(TABLE_NAME, 6) = '__idx_' AND SUBSTRING_INDEX(SUBSTRING(TABLE_NAME, 7), '_', 1) REGEXP '^[0-9]+$' THEN 1
+           WHEN LEFT(TABLE_NAME, 15) = '__aux_lob_meta_' AND SUBSTRING_INDEX(SUBSTRING(TABLE_NAME, 16), '_', 1) REGEXP '^[0-9]+$' THEN 2
+           WHEN LEFT(TABLE_NAME, 16) = '__aux_lob_piece_' AND SUBSTRING_INDEX(SUBSTRING(TABLE_NAME, 17), '_', 1) REGEXP '^[0-9]+$' THEN 2
+           ELSE 0
+         END AS obj_kind,
+         DATABASE_NAME, TABLE_NAME, OCCUPY_SIZE, REQUIRED_SIZE
+  FROM oceanbase.CDB_OB_TABLE_SPACE_USAGE
+  WHERE TENANT_ID = <tenant_id>
+    AND UPPER(COALESCE(DATABASE_NAME, '')) <> '__RECYCLEBIN'
+    AND UPPER(LEFT(COALESCE(TABLE_NAME, ''), 12)) <> '__RECYCLE_$_'
+    AND UPPER(LEFT(COALESCE(TABLE_NAME, ''), 10)) <> 'RECYCLE_$_'
+    AND UPPER(LEFT(COALESCE(TABLE_NAME, ''), 4)) <> 'BIN$'
 ) obj
 GROUP BY main_table_id
-HAVING MAX(CASE WHEN TABLE_TYPE = 'USER TABLE' THEN TABLE_NAME END) IS NOT NULL
+HAVING MAX(CASE WHEN obj_kind = 0 THEN TABLE_NAME END) IS NOT NULL
 ORDER BY TOTAL_REQ_BYTES DESC, TOTAL_DATA_BYTES DESC
+LIMIT 2000`,
+				},
+				{
+					Title:          "OB 4.0~4.3.3 主表+LOB 与全量索引补充 (TABLE_LOCATIONS + __all_virtual_table)",
+					OBVersionRange: "4.0~4.3.3",
+					CompatMode:     "all",
+					Channel:        "sys",
+					Notes:          "排除回收站对象；因 CDB_OB_TABLE_LOCATIONS 仅稳定含全局索引，sys 通道另查 __all_virtual_table(table_type=5)+__all_virtual_tablet_to_ls+CDB_OB_TABLET_REPLICAS 补齐全部本地/全局索引物理空间",
+					SQL: `SELECT t.data_table_id AS main_table_id,
+       COALESCE(SUM(r.REQUIRED_SIZE), 0) AS IDX_REQ_BYTES,
+       COALESCE(SUM(r.DATA_SIZE), 0) AS IDX_DATA_BYTES
+FROM oceanbase.__all_virtual_table t
+JOIN oceanbase.__all_virtual_tablet_to_ls tl
+  ON t.tenant_id = tl.tenant_id AND t.table_id = tl.table_id
+JOIN oceanbase.CDB_OB_TABLET_REPLICAS r
+  ON tl.tenant_id = r.TENANT_ID AND tl.tablet_id = r.TABLET_ID AND tl.ls_id = r.LS_ID
+JOIN oceanbase.CDB_OB_LS_LOCATIONS ls
+  ON r.TENANT_ID = ls.TENANT_ID AND r.LS_ID = ls.LS_ID
+ AND r.SVR_IP = ls.SVR_IP AND r.SVR_PORT = ls.SVR_PORT
+WHERE t.tenant_id = <tenant_id> AND t.table_type = 5 AND ls.ROLE = 'LEADER'
+  AND UPPER(LEFT(COALESCE(t.table_name, ''), 12)) <> '__RECYCLE_$_'
+  AND UPPER(LEFT(COALESCE(t.table_name, ''), 10)) <> 'RECYCLE_$_'
+  AND UPPER(LEFT(COALESCE(t.table_name, ''), 4)) <> 'BIN$'
+GROUP BY t.data_table_id
+ORDER BY IDX_REQ_BYTES DESC
 LIMIT 2000`,
 				},
 				{
@@ -273,41 +385,29 @@ LIMIT 2000`,
 					OBVersionRange: "4.x",
 					CompatMode:     "all",
 					Channel:        "sys",
-					Notes:          "仅对 Top N 张表查询统计信息行数 NUM_ROWS；无 sys 凭证时 MySQL 租户走 oceanbase.DBA_TAB_STATISTICS(OBJECT_TYPE='TABLE')、Oracle 租户走 SYS.DBA_TABLES，失败或未收集统计信息时显示为 -",
+					Notes:          "仅对 Top N 张表（按行数排序时拉取 Top 2000）查询统计信息行数 NUM_ROWS；无 sys 凭证时 MySQL 租户走 oceanbase.DBA_TAB_STATISTICS(OBJECT_TYPE='TABLE')、Oracle 租户走 SYS.DBA_TABLES",
 					SQL: `SELECT OWNER, TABLE_NAME, NUM_ROWS
 FROM oceanbase.CDB_TABLES
 WHERE CON_ID = <tenant_id> AND OWNER IN (...) AND TABLE_NAME IN (...)`,
 				},
 				{
-					Title:          "OB 3.x sys 通道（主表+索引归并及估算行数）",
+					Title:          "OB 3.x sys 通道（主表排回收站 + __all_virtual_storage_stat 补齐索引空间）",
 					OBVersionRange: "3.x",
 					CompatMode:     "all",
 					Channel:        "sys",
-					Notes:          "通过索引表名 __idx_<table_id>_* 将索引空间归并至对应主表",
-					SQL: `SELECT main_table_id,
-       MAX(CASE WHEN table_type = 3 THEN database_name END) AS db_name,
-       MAX(CASE WHEN table_type = 3 THEN table_name END) AS tbl_name,
-       COUNT(DISTINCT CASE WHEN table_type = 3 THEN partition_id END) AS part_cnt,
-       COALESCE(SUM(CASE WHEN table_type = 3 THEN row_count ELSE 0 END), 0) AS row_cnt,
-       COALESCE(SUM(CASE WHEN table_type = 3 THEN required_size ELSE 0 END), 0) AS data_req_bytes,
-       COALESCE(SUM(CASE WHEN table_type = 5 THEN required_size ELSE 0 END), 0) AS idx_req_bytes,
-       COALESCE(SUM(required_size), 0) AS total_req_bytes,
-       COALESCE(SUM(data_size), 0) AS total_data_bytes
-FROM (
-  SELECT CASE
-           WHEN t.table_type = 5 AND LEFT(t.table_name, 6) = '__idx_'
-             THEN CAST(SUBSTRING_INDEX(SUBSTRING(t.table_name, 7), '_', 1) AS UNSIGNED)
-           ELSE t.table_id
-         END AS main_table_id,
-         t.table_type, t.database_name, t.table_name,
-         p.partition_id, p.row_count, p.data_size, p.required_size
-  FROM oceanbase.gv$table t
-  JOIN oceanbase.gv$partition p ON t.tenant_id = p.tenant_id AND t.table_id = p.table_id
-  WHERE t.tenant_id = <tenant_id> AND t.table_type IN (3, 5) AND p.role = 1
-) obj
-GROUP BY main_table_id
-HAVING MAX(CASE WHEN table_type = 3 THEN table_name END) IS NOT NULL
-ORDER BY total_req_bytes DESC, total_data_bytes DESC
+					Notes:          "主表与行数取自 gv$table(table_type=3)+gv$partition(role=1) 并排除回收站；另查 __all_virtual_table(table_type=5)+__all_virtual_storage_stat(role=1) 补齐全部索引 SSTable 占用",
+					SQL: `SELECT idx.data_table_id AS main_table_id,
+       COALESCE(SUM(st.used_size), 0) AS idx_req_bytes,
+       COALESCE(SUM(st.occupy_size), 0) AS idx_data_bytes
+FROM oceanbase.__all_virtual_table idx
+JOIN oceanbase.__all_virtual_storage_stat st
+  ON idx.tenant_id = st.tenant_id AND st.table_id IN (idx.data_table_id, idx.table_id) AND idx.table_id = st.sstable_id
+WHERE idx.tenant_id = <tenant_id> AND idx.table_type = 5 AND st.role = 1
+  AND UPPER(LEFT(COALESCE(idx.table_name, ''), 12)) <> '__RECYCLE_$_'
+  AND UPPER(LEFT(COALESCE(idx.table_name, ''), 10)) <> 'RECYCLE_$_'
+  AND UPPER(LEFT(COALESCE(idx.table_name, ''), 4)) <> 'BIN$'
+GROUP BY idx.data_table_id
+ORDER BY idx_req_bytes DESC
 LIMIT 2000`,
 				},
 			}
@@ -317,12 +417,14 @@ LIMIT 2000`,
 }
 
 type tableSpaceItem struct {
+	mainTableID    int64
 	dbName         string
 	tblName        string
 	unitCnt        int64
 	rowCount       int64
 	hasRowCount    bool
 	dataReqBytes   int64
+	dataOccBytes   int64 // base+LOB DATA_SIZE/OCCUPY_SIZE (used to recompute totalDataBytes cleanly when index sizes are supplemented)
 	idxReqBytes    int64
 	totalReqBytes  int64
 	totalDataBytes int64
@@ -338,11 +440,296 @@ type dbSpaceSummary struct {
 	totalDataBytes int64
 }
 
+type indexSpaceEntry struct {
+	reqBytes  int64
+	dataBytes int64
+}
+
+func buildOB4SpaceUsageSQL(useSys, oracle bool, tenantID int64, dbFilter, orderBy string, limit int) string {
+	havingDB := ""
+	if dbFilter != "" {
+		havingDB = fmt.Sprintf(" AND UPPER(MAX(CASE WHEN obj_kind = 0 THEN DATABASE_NAME END)) LIKE UPPER('%%%s%%')", dbFilter)
+	}
+	if !useSys && oracle {
+		recCond := recyclebinExcludeCond("DATABASE_NAME", "TABLE_NAME", true)
+		return fmt.Sprintf(`SELECT * FROM (
+  SELECT main_table_id,
+         MAX(CASE WHEN obj_kind = 0 THEN DATABASE_NAME END) AS DB_NAME,
+         MAX(CASE WHEN obj_kind = 0 THEN TABLE_NAME END) AS TBL_NAME,
+         COALESCE(SUM(CASE WHEN obj_kind IN (0, 2) THEN REQUIRED_SIZE ELSE 0 END), 0) AS DATA_REQ_BYTES,
+         COALESCE(SUM(CASE WHEN obj_kind = 1 THEN REQUIRED_SIZE ELSE 0 END), 0) AS IDX_REQ_BYTES,
+         COALESCE(SUM(REQUIRED_SIZE), 0) AS TOTAL_REQ_BYTES,
+         COALESCE(SUM(OCCUPY_SIZE), 0) AS TOTAL_DATA_BYTES
+  FROM (
+    SELECT CASE
+             WHEN SUBSTR(TABLE_NAME, 1, 6) = '__idx_' AND INSTR(TABLE_NAME, '_', 7) > 7 AND REGEXP_LIKE(SUBSTR(TABLE_NAME, 7, INSTR(TABLE_NAME, '_', 7) - 7), '^[0-9]+$')
+               THEN TO_NUMBER(SUBSTR(TABLE_NAME, 7, INSTR(TABLE_NAME, '_', 7) - 7))
+             WHEN SUBSTR(TABLE_NAME, 1, 15) = '__aux_lob_meta_' AND REGEXP_LIKE(SUBSTR(TABLE_NAME, 16, CASE WHEN INSTR(TABLE_NAME, '_', 16) > 16 THEN INSTR(TABLE_NAME, '_', 16) - 16 ELSE LENGTH(TABLE_NAME) - 15 END), '^[0-9]+$')
+               THEN TO_NUMBER(SUBSTR(TABLE_NAME, 16, CASE WHEN INSTR(TABLE_NAME, '_', 16) > 16 THEN INSTR(TABLE_NAME, '_', 16) - 16 ELSE LENGTH(TABLE_NAME) - 15 END))
+             WHEN SUBSTR(TABLE_NAME, 1, 16) = '__aux_lob_piece_' AND REGEXP_LIKE(SUBSTR(TABLE_NAME, 17, CASE WHEN INSTR(TABLE_NAME, '_', 17) > 17 THEN INSTR(TABLE_NAME, '_', 17) - 17 ELSE LENGTH(TABLE_NAME) - 16 END), '^[0-9]+$')
+               THEN TO_NUMBER(SUBSTR(TABLE_NAME, 17, CASE WHEN INSTR(TABLE_NAME, '_', 17) > 17 THEN INSTR(TABLE_NAME, '_', 17) - 17 ELSE LENGTH(TABLE_NAME) - 16 END))
+             ELSE TABLE_ID
+           END AS main_table_id,
+           CASE
+             WHEN SUBSTR(TABLE_NAME, 1, 6) = '__idx_' AND INSTR(TABLE_NAME, '_', 7) > 7 AND REGEXP_LIKE(SUBSTR(TABLE_NAME, 7, INSTR(TABLE_NAME, '_', 7) - 7), '^[0-9]+$') THEN 1
+             WHEN SUBSTR(TABLE_NAME, 1, 15) = '__aux_lob_meta_' AND REGEXP_LIKE(SUBSTR(TABLE_NAME, 16, CASE WHEN INSTR(TABLE_NAME, '_', 16) > 16 THEN INSTR(TABLE_NAME, '_', 16) - 16 ELSE LENGTH(TABLE_NAME) - 15 END), '^[0-9]+$') THEN 2
+             WHEN SUBSTR(TABLE_NAME, 1, 16) = '__aux_lob_piece_' AND REGEXP_LIKE(SUBSTR(TABLE_NAME, 17, CASE WHEN INSTR(TABLE_NAME, '_', 17) > 17 THEN INSTR(TABLE_NAME, '_', 17) - 17 ELSE LENGTH(TABLE_NAME) - 16 END), '^[0-9]+$') THEN 2
+             ELSE 0
+           END AS obj_kind,
+           DATABASE_NAME, TABLE_NAME, OCCUPY_SIZE, REQUIRED_SIZE
+    FROM SYS.DBA_OB_TABLE_SPACE_USAGE
+    WHERE %s
+  ) obj
+  GROUP BY main_table_id
+  HAVING MAX(CASE WHEN obj_kind = 0 THEN TABLE_NAME END) IS NOT NULL%s
+  ORDER BY %s
+) WHERE ROWNUM <= %d`, recCond, havingDB, orderBy, limit)
+	}
+	viewName := "oceanbase.DBA_OB_TABLE_SPACE_USAGE"
+	tenantCond := ""
+	if useSys {
+		viewName = "oceanbase.CDB_OB_TABLE_SPACE_USAGE"
+		tenantCond = fmt.Sprintf("TENANT_ID = %d AND ", tenantID)
+	}
+	recCond := recyclebinExcludeCond("DATABASE_NAME", "TABLE_NAME", false)
+	return fmt.Sprintf(`SELECT main_table_id,
+       MAX(CASE WHEN obj_kind = 0 THEN DATABASE_NAME END) AS DB_NAME,
+       MAX(CASE WHEN obj_kind = 0 THEN TABLE_NAME END) AS TBL_NAME,
+       COALESCE(SUM(CASE WHEN obj_kind IN (0, 2) THEN REQUIRED_SIZE ELSE 0 END), 0) AS DATA_REQ_BYTES,
+       COALESCE(SUM(CASE WHEN obj_kind = 1 THEN REQUIRED_SIZE ELSE 0 END), 0) AS IDX_REQ_BYTES,
+       COALESCE(SUM(REQUIRED_SIZE), 0) AS TOTAL_REQ_BYTES,
+       COALESCE(SUM(OCCUPY_SIZE), 0) AS TOTAL_DATA_BYTES
+FROM (
+  SELECT CASE
+           WHEN LEFT(TABLE_NAME, 6) = '__idx_' AND SUBSTRING_INDEX(SUBSTRING(TABLE_NAME, 7), '_', 1) REGEXP '^[0-9]+$'
+             THEN CAST(SUBSTRING_INDEX(SUBSTRING(TABLE_NAME, 7), '_', 1) AS UNSIGNED)
+           WHEN LEFT(TABLE_NAME, 15) = '__aux_lob_meta_' AND SUBSTRING_INDEX(SUBSTRING(TABLE_NAME, 16), '_', 1) REGEXP '^[0-9]+$'
+             THEN CAST(SUBSTRING_INDEX(SUBSTRING(TABLE_NAME, 16), '_', 1) AS UNSIGNED)
+           WHEN LEFT(TABLE_NAME, 16) = '__aux_lob_piece_' AND SUBSTRING_INDEX(SUBSTRING(TABLE_NAME, 17), '_', 1) REGEXP '^[0-9]+$'
+             THEN CAST(SUBSTRING_INDEX(SUBSTRING(TABLE_NAME, 17), '_', 1) AS UNSIGNED)
+           ELSE TABLE_ID
+         END AS main_table_id,
+         CASE
+           WHEN LEFT(TABLE_NAME, 6) = '__idx_' AND SUBSTRING_INDEX(SUBSTRING(TABLE_NAME, 7), '_', 1) REGEXP '^[0-9]+$' THEN 1
+           WHEN LEFT(TABLE_NAME, 15) = '__aux_lob_meta_' AND SUBSTRING_INDEX(SUBSTRING(TABLE_NAME, 16), '_', 1) REGEXP '^[0-9]+$' THEN 2
+           WHEN LEFT(TABLE_NAME, 16) = '__aux_lob_piece_' AND SUBSTRING_INDEX(SUBSTRING(TABLE_NAME, 17), '_', 1) REGEXP '^[0-9]+$' THEN 2
+           ELSE 0
+         END AS obj_kind,
+         DATABASE_NAME, TABLE_NAME, OCCUPY_SIZE, REQUIRED_SIZE
+  FROM %s
+  WHERE %s%s
+) obj
+GROUP BY main_table_id
+HAVING MAX(CASE WHEN obj_kind = 0 THEN TABLE_NAME END) IS NOT NULL%s
+ORDER BY %s
+LIMIT %d`, viewName, tenantCond, recCond, havingDB, orderBy, limit)
+}
+
+func buildOB4LocationsSQL(useSys, oracle bool, tenantID int64, dbFilter, orderBy string, limit int) string {
+	havingDB := ""
+	if dbFilter != "" {
+		havingDB = fmt.Sprintf(" AND UPPER(MAX(CASE WHEN TABLE_TYPE = 'USER TABLE' THEN DATABASE_NAME END)) LIKE UPPER('%%%s%%')", dbFilter)
+	}
+	if useSys {
+		recCond := recyclebinExcludeCond("loc.DATABASE_NAME", "loc.TABLE_NAME", false)
+		return fmt.Sprintf(`SELECT main_table_id,
+       MAX(CASE WHEN TABLE_TYPE = 'USER TABLE' THEN DATABASE_NAME END) AS DB_NAME,
+       MAX(CASE WHEN TABLE_TYPE = 'USER TABLE' THEN TABLE_NAME END) AS TBL_NAME,
+       COUNT(DISTINCT TABLET_ID) AS TABLET_CNT,
+       COALESCE(SUM(CASE WHEN TABLE_TYPE IN ('USER TABLE', 'LOB AUX TABLE') THEN REQUIRED_SIZE ELSE 0 END), 0) AS DATA_REQ_BYTES,
+       COALESCE(SUM(CASE WHEN TABLE_TYPE = 'INDEX' THEN REQUIRED_SIZE ELSE 0 END), 0) AS IDX_REQ_BYTES,
+       COALESCE(SUM(REQUIRED_SIZE), 0) AS TOTAL_REQ_BYTES,
+       COALESCE(SUM(DATA_SIZE), 0) AS TOTAL_DATA_BYTES,
+       COALESCE(SUM(CASE WHEN TABLE_TYPE IN ('USER TABLE', 'LOB AUX TABLE') THEN DATA_SIZE ELSE 0 END), 0) AS DATA_OCC_BYTES
+FROM (
+  SELECT COALESCE(loc.DATA_TABLE_ID, loc.TABLE_ID) AS main_table_id,
+         loc.DATABASE_NAME, loc.TABLE_NAME, loc.TABLE_TYPE,
+         loc.TABLET_ID, r.DATA_SIZE, r.REQUIRED_SIZE
+  FROM oceanbase.CDB_OB_TABLE_LOCATIONS loc
+  JOIN oceanbase.CDB_OB_TABLET_REPLICAS r
+    ON loc.TENANT_ID = r.TENANT_ID AND loc.TABLET_ID = r.TABLET_ID
+   AND loc.SVR_IP = r.SVR_IP AND loc.SVR_PORT = r.SVR_PORT AND loc.LS_ID = r.LS_ID
+  WHERE loc.TENANT_ID = %d AND loc.ROLE = 'LEADER'
+    AND loc.TABLE_TYPE IN ('USER TABLE', 'INDEX', 'LOB AUX TABLE')
+    AND %s
+) obj
+GROUP BY main_table_id
+HAVING MAX(CASE WHEN TABLE_TYPE = 'USER TABLE' THEN TABLE_NAME END) IS NOT NULL%s
+ORDER BY %s
+LIMIT %d`, tenantID, recCond, havingDB, orderBy, limit)
+	}
+	if oracle {
+		recCond := recyclebinExcludeCond("loc.DATABASE_NAME", "loc.TABLE_NAME", true)
+		return fmt.Sprintf(`SELECT * FROM (
+  SELECT main_table_id,
+         MAX(CASE WHEN TABLE_TYPE = 'USER TABLE' THEN DATABASE_NAME END) AS DB_NAME,
+         MAX(CASE WHEN TABLE_TYPE = 'USER TABLE' THEN TABLE_NAME END) AS TBL_NAME,
+         COUNT(DISTINCT TABLET_ID) AS TABLET_CNT,
+         COALESCE(SUM(CASE WHEN TABLE_TYPE IN ('USER TABLE', 'LOB AUX TABLE') THEN REQUIRED_SIZE ELSE 0 END), 0) AS DATA_REQ_BYTES,
+         COALESCE(SUM(CASE WHEN TABLE_TYPE = 'INDEX' THEN REQUIRED_SIZE ELSE 0 END), 0) AS IDX_REQ_BYTES,
+         COALESCE(SUM(REQUIRED_SIZE), 0) AS TOTAL_REQ_BYTES,
+         COALESCE(SUM(DATA_SIZE), 0) AS TOTAL_DATA_BYTES,
+         COALESCE(SUM(CASE WHEN TABLE_TYPE IN ('USER TABLE', 'LOB AUX TABLE') THEN DATA_SIZE ELSE 0 END), 0) AS DATA_OCC_BYTES
+  FROM (
+    SELECT COALESCE(loc.DATA_TABLE_ID, loc.TABLE_ID) AS main_table_id,
+           loc.DATABASE_NAME, loc.TABLE_NAME, loc.TABLE_TYPE,
+           loc.TABLET_ID, r.DATA_SIZE, r.REQUIRED_SIZE
+    FROM SYS.DBA_OB_TABLE_LOCATIONS loc
+    JOIN SYS.DBA_OB_TABLET_REPLICAS r
+      ON loc.TABLET_ID = r.TABLET_ID AND loc.SVR_IP = r.SVR_IP
+     AND loc.SVR_PORT = r.SVR_PORT AND loc.LS_ID = r.LS_ID
+    WHERE loc.ROLE = 'LEADER'
+      AND loc.TABLE_TYPE IN ('USER TABLE', 'INDEX', 'LOB AUX TABLE')
+      AND %s
+  ) obj
+  GROUP BY main_table_id
+  HAVING MAX(CASE WHEN TABLE_TYPE = 'USER TABLE' THEN TABLE_NAME END) IS NOT NULL%s
+  ORDER BY %s
+) WHERE ROWNUM <= %d`, recCond, havingDB, orderBy, limit)
+	}
+	recCond := recyclebinExcludeCond("loc.DATABASE_NAME", "loc.TABLE_NAME", false)
+	return fmt.Sprintf(`SELECT main_table_id,
+       MAX(CASE WHEN TABLE_TYPE = 'USER TABLE' THEN DATABASE_NAME END) AS DB_NAME,
+       MAX(CASE WHEN TABLE_TYPE = 'USER TABLE' THEN TABLE_NAME END) AS TBL_NAME,
+       COUNT(DISTINCT TABLET_ID) AS TABLET_CNT,
+       COALESCE(SUM(CASE WHEN TABLE_TYPE IN ('USER TABLE', 'LOB AUX TABLE') THEN REQUIRED_SIZE ELSE 0 END), 0) AS DATA_REQ_BYTES,
+       COALESCE(SUM(CASE WHEN TABLE_TYPE = 'INDEX' THEN REQUIRED_SIZE ELSE 0 END), 0) AS IDX_REQ_BYTES,
+       COALESCE(SUM(REQUIRED_SIZE), 0) AS TOTAL_REQ_BYTES,
+       COALESCE(SUM(DATA_SIZE), 0) AS TOTAL_DATA_BYTES,
+       COALESCE(SUM(CASE WHEN TABLE_TYPE IN ('USER TABLE', 'LOB AUX TABLE') THEN DATA_SIZE ELSE 0 END), 0) AS DATA_OCC_BYTES
+FROM (
+  SELECT COALESCE(loc.DATA_TABLE_ID, loc.TABLE_ID) AS main_table_id,
+         loc.DATABASE_NAME, loc.TABLE_NAME, loc.TABLE_TYPE,
+         loc.TABLET_ID, r.DATA_SIZE, r.REQUIRED_SIZE
+  FROM oceanbase.DBA_OB_TABLE_LOCATIONS loc
+  JOIN oceanbase.DBA_OB_TABLET_REPLICAS r
+    ON loc.TABLET_ID = r.TABLET_ID AND loc.SVR_IP = r.SVR_IP
+   AND loc.SVR_PORT = r.SVR_PORT AND loc.LS_ID = r.LS_ID
+  WHERE loc.ROLE = 'LEADER'
+    AND loc.TABLE_TYPE IN ('USER TABLE', 'INDEX', 'LOB AUX TABLE')
+    AND %s
+) obj
+GROUP BY main_table_id
+HAVING MAX(CASE WHEN TABLE_TYPE = 'USER TABLE' THEN TABLE_NAME END) IS NOT NULL%s
+ORDER BY %s
+LIMIT %d`, recCond, havingDB, orderBy, limit)
+}
+
+func fetchOB4SysIndexSpaces(ctx context.Context, tenantID int64, timeoutSec int, runner Runner) (map[int64]indexSpaceEntry, bool, error) {
+	idxSQL := fmt.Sprintf(`SELECT t.data_table_id AS main_table_id,
+       COALESCE(SUM(r.REQUIRED_SIZE), 0) AS IDX_REQ_BYTES,
+       COALESCE(SUM(r.DATA_SIZE), 0) AS IDX_DATA_BYTES
+FROM oceanbase.__all_virtual_table t
+JOIN oceanbase.__all_virtual_tablet_to_ls tl
+  ON t.tenant_id = tl.tenant_id AND t.table_id = tl.table_id
+JOIN oceanbase.CDB_OB_TABLET_REPLICAS r
+  ON tl.tenant_id = r.TENANT_ID AND tl.tablet_id = r.TABLET_ID AND tl.ls_id = r.LS_ID
+JOIN oceanbase.CDB_OB_LS_LOCATIONS ls
+  ON r.TENANT_ID = ls.TENANT_ID AND r.LS_ID = ls.LS_ID
+ AND r.SVR_IP = ls.SVR_IP AND r.SVR_PORT = ls.SVR_PORT
+WHERE t.tenant_id = %d AND t.table_type = 5 AND ls.ROLE = 'LEADER'
+  AND UPPER(LEFT(COALESCE(t.table_name, ''), 12)) <> '__RECYCLE_$_'
+  AND UPPER(LEFT(COALESCE(t.table_name, ''), 10)) <> 'RECYCLE_$_'
+  AND UPPER(LEFT(COALESCE(t.table_name, ''), 4)) <> 'BIN$'
+GROUP BY t.data_table_id
+ORDER BY IDX_REQ_BYTES DESC
+LIMIT %d`, tenantID, MaxMaxRows)
+	out, err := runner.Query(ctx, QueryOptions{
+		Channel: "sys", Consistency: "weak", TimeoutSec: timeoutSec, MaxRows: MaxMaxRows, Op: "inspect_top_tables_ob4_idx",
+	}, idxSQL)
+	if err != nil {
+		return nil, false, err
+	}
+	res := make(map[int64]indexSpaceEntry, len(out.Rows))
+	for _, r := range out.Rows {
+		tid := parseInt64Safe(cellAt(r, 0))
+		if tid <= 0 {
+			continue
+		}
+		res[tid] = indexSpaceEntry{
+			reqBytes:  parseInt64Safe(cellAt(r, 1)),
+			dataBytes: parseInt64Safe(cellAt(r, 2)),
+		}
+	}
+	return res, out.Truncated || len(out.Rows) >= MaxMaxRows, nil
+}
+
+func fetchOB3SysIndexSpaces(ctx context.Context, tenantID int64, timeoutSec int, runner Runner) (map[int64]indexSpaceEntry, bool, error) {
+	idxSQL := fmt.Sprintf(`SELECT idx.data_table_id AS main_table_id,
+       COALESCE(SUM(st.used_size), 0) AS idx_req_bytes,
+       COALESCE(SUM(st.occupy_size), 0) AS idx_data_bytes
+FROM oceanbase.__all_virtual_table idx
+JOIN oceanbase.__all_virtual_storage_stat st
+  ON idx.tenant_id = st.tenant_id AND st.table_id IN (idx.data_table_id, idx.table_id) AND idx.table_id = st.sstable_id
+WHERE idx.tenant_id = %d AND idx.table_type = 5 AND st.role = 1
+  AND UPPER(LEFT(COALESCE(idx.table_name, ''), 12)) <> '__RECYCLE_$_'
+  AND UPPER(LEFT(COALESCE(idx.table_name, ''), 10)) <> 'RECYCLE_$_'
+  AND UPPER(LEFT(COALESCE(idx.table_name, ''), 4)) <> 'BIN$'
+GROUP BY idx.data_table_id
+ORDER BY idx_req_bytes DESC
+LIMIT %d`, tenantID, MaxMaxRows)
+	out, err := runner.Query(ctx, QueryOptions{
+		Channel: "sys", Consistency: "weak", TimeoutSec: timeoutSec, MaxRows: MaxMaxRows, Op: "inspect_top_tables_ob3_idx",
+	}, idxSQL)
+	if err != nil {
+		return nil, false, err
+	}
+	res := make(map[int64]indexSpaceEntry, len(out.Rows))
+	for _, r := range out.Rows {
+		tid := parseInt64Safe(cellAt(r, 0))
+		if tid <= 0 {
+			continue
+		}
+		res[tid] = indexSpaceEntry{
+			reqBytes:  parseInt64Safe(cellAt(r, 1)),
+			dataBytes: parseInt64Safe(cellAt(r, 2)),
+		}
+	}
+	return res, out.Truncated || len(out.Rows) >= MaxMaxRows, nil
+}
+
+func sortTableSpaceItems(items []tableSpaceItem, sortKey string) {
+	sort.SliceStable(items, func(i, j int) bool {
+		a, b := items[i], items[j]
+		switch sortKey {
+		case "data_size":
+			if a.dataReqBytes != b.dataReqBytes {
+				return a.dataReqBytes > b.dataReqBytes
+			}
+		case "index_size":
+			if a.idxReqBytes != b.idxReqBytes {
+				return a.idxReqBytes > b.idxReqBytes
+			}
+		case "row_count":
+			if a.hasRowCount != b.hasRowCount {
+				return a.hasRowCount
+			}
+			if a.rowCount != b.rowCount {
+				return a.rowCount > b.rowCount
+			}
+		}
+		if a.totalReqBytes != b.totalReqBytes {
+			return a.totalReqBytes > b.totalReqBytes
+		}
+		if a.totalDataBytes != b.totalDataBytes {
+			return a.totalDataBytes > b.totalDataBytes
+		}
+		if a.dbName != b.dbName {
+			return a.dbName < b.dbName
+		}
+		return a.tblName < b.tblName
+	})
+}
+
 func runTenantTopTables(ctx context.Context, target TargetContext, params map[string]string, runner Runner) (*protocol.InspectRunResp, error) {
 	start := time.Now()
 	topN := int(parseInt64Safe(params["top_n"]))
 	if topN <= 0 {
 		topN = 20
+	}
+	sortSpec, err := resolveTopTablesSort(params["sort_by"])
+	if err != nil {
+		return nil, err
 	}
 	dbFilter := strings.TrimSpace(params["db_name"])
 	if dbFilter != "" {
@@ -378,94 +765,47 @@ func runTenantTopTables(ctx context.Context, target TargetContext, params map[st
 	}
 
 	var (
-		sqlStr string
-		ch     string
-		mode   string // "ob4_phys" | "ob3_sys" | "ob3_mysql_is" | "ob3_oracle_seg"
+		out             *QueryOutcome
+		ch              string
+		mode            string // "ob4_space_usage" | "ob4_phys" | "ob3_sys" | "ob3_mysql_is" | "ob3_oracle_seg"
+		indexDegraded   bool
+		rollupDegraded  bool
+		rowCountDegrade bool
 	)
 
 	if !ob3 {
-		mode = "ob4_phys"
-		havingDB := ""
-		if dbFilter != "" {
-			havingDB = fmt.Sprintf(" AND UPPER(MAX(CASE WHEN TABLE_TYPE = 'USER TABLE' THEN DATABASE_NAME END)) LIKE UPPER('%%%s%%')", dbFilter)
-		}
 		if useSys {
 			ch = "sys"
-			sqlStr = fmt.Sprintf(`SELECT main_table_id,
-       MAX(CASE WHEN TABLE_TYPE = 'USER TABLE' THEN DATABASE_NAME END) AS DB_NAME,
-       MAX(CASE WHEN TABLE_TYPE = 'USER TABLE' THEN TABLE_NAME END) AS TBL_NAME,
-       COUNT(DISTINCT TABLET_ID) AS TABLET_CNT,
-       COALESCE(SUM(CASE WHEN TABLE_TYPE IN ('USER TABLE', 'LOB AUX TABLE') THEN REQUIRED_SIZE ELSE 0 END), 0) AS DATA_REQ_BYTES,
-       COALESCE(SUM(CASE WHEN TABLE_TYPE = 'INDEX' THEN REQUIRED_SIZE ELSE 0 END), 0) AS IDX_REQ_BYTES,
-       COALESCE(SUM(REQUIRED_SIZE), 0) AS TOTAL_REQ_BYTES,
-       COALESCE(SUM(DATA_SIZE), 0) AS TOTAL_DATA_BYTES
-FROM (
-  SELECT COALESCE(loc.DATA_TABLE_ID, loc.TABLE_ID) AS main_table_id,
-         loc.DATABASE_NAME, loc.TABLE_NAME, loc.TABLE_TYPE,
-         loc.TABLET_ID, r.DATA_SIZE, r.REQUIRED_SIZE
-  FROM oceanbase.CDB_OB_TABLE_LOCATIONS loc
-  JOIN oceanbase.CDB_OB_TABLET_REPLICAS r
-    ON loc.TENANT_ID = r.TENANT_ID AND loc.TABLET_ID = r.TABLET_ID
-   AND loc.SVR_IP = r.SVR_IP AND loc.SVR_PORT = r.SVR_PORT AND loc.LS_ID = r.LS_ID
-  WHERE loc.TENANT_ID = %d AND loc.ROLE = 'LEADER'
-    AND loc.TABLE_TYPE IN ('USER TABLE', 'INDEX', 'LOB AUX TABLE')
-) obj
-GROUP BY main_table_id
-HAVING MAX(CASE WHEN TABLE_TYPE = 'USER TABLE' THEN TABLE_NAME END) IS NOT NULL%s
-ORDER BY TOTAL_REQ_BYTES DESC, TOTAL_DATA_BYTES DESC
-LIMIT %d`, target.OBTenantID, havingDB, MaxMaxRows)
 		} else {
 			ch = preferredTenantChannel(runner)
 			resp.Warnings = append(resp.Warnings, "当前集群未配置 sys 凭证，已降级走租户内视图查询")
-			if oracle {
-				sqlStr = fmt.Sprintf(`SELECT * FROM (
-  SELECT main_table_id,
-         MAX(CASE WHEN TABLE_TYPE = 'USER TABLE' THEN DATABASE_NAME END) AS DB_NAME,
-         MAX(CASE WHEN TABLE_TYPE = 'USER TABLE' THEN TABLE_NAME END) AS TBL_NAME,
-         COUNT(DISTINCT TABLET_ID) AS TABLET_CNT,
-         COALESCE(SUM(CASE WHEN TABLE_TYPE IN ('USER TABLE', 'LOB AUX TABLE') THEN REQUIRED_SIZE ELSE 0 END), 0) AS DATA_REQ_BYTES,
-         COALESCE(SUM(CASE WHEN TABLE_TYPE = 'INDEX' THEN REQUIRED_SIZE ELSE 0 END), 0) AS IDX_REQ_BYTES,
-         COALESCE(SUM(REQUIRED_SIZE), 0) AS TOTAL_REQ_BYTES,
-         COALESCE(SUM(DATA_SIZE), 0) AS TOTAL_DATA_BYTES
-  FROM (
-    SELECT COALESCE(loc.DATA_TABLE_ID, loc.TABLE_ID) AS main_table_id,
-           loc.DATABASE_NAME, loc.TABLE_NAME, loc.TABLE_TYPE,
-           loc.TABLET_ID, r.DATA_SIZE, r.REQUIRED_SIZE
-    FROM SYS.DBA_OB_TABLE_LOCATIONS loc
-    JOIN SYS.DBA_OB_TABLET_REPLICAS r
-      ON loc.TABLET_ID = r.TABLET_ID AND loc.SVR_IP = r.SVR_IP
-     AND loc.SVR_PORT = r.SVR_PORT AND loc.LS_ID = r.LS_ID
-    WHERE loc.ROLE = 'LEADER'
-      AND loc.TABLE_TYPE IN ('USER TABLE', 'INDEX', 'LOB AUX TABLE')
-  ) obj
-  GROUP BY main_table_id
-  HAVING MAX(CASE WHEN TABLE_TYPE = 'USER TABLE' THEN TABLE_NAME END) IS NOT NULL%s
-  ORDER BY TOTAL_REQ_BYTES DESC, TOTAL_DATA_BYTES DESC
-) WHERE ROWNUM <= %d`, havingDB, MaxMaxRows)
+		}
+		// OB 4.3.4+ (including 4.3.5 / 4.4.x) prefers official CDB/DBA_OB_TABLE_SPACE_USAGE
+		// which covers both local & global indexes (__idx_<main_table_id>_*) in a single lightweight scan.
+		if isOBAtLeast(target.OBVersion, 4, 3, 4) {
+			suSQL := buildOB4SpaceUsageSQL(useSys, oracle, target.OBTenantID, dbFilter, sortSpec.sqlOrderBy, MaxMaxRows)
+			suOut, suErr := runner.Query(ctx, QueryOptions{
+				Channel: ch, Consistency: "weak", TimeoutSec: timeoutSec, MaxRows: MaxMaxRows, Op: "inspect_tenant_top_tables",
+			}, suSQL)
+			if suErr == nil {
+				out = suOut
+				mode = "ob4_space_usage"
 			} else {
-				sqlStr = fmt.Sprintf(`SELECT main_table_id,
-       MAX(CASE WHEN TABLE_TYPE = 'USER TABLE' THEN DATABASE_NAME END) AS DB_NAME,
-       MAX(CASE WHEN TABLE_TYPE = 'USER TABLE' THEN TABLE_NAME END) AS TBL_NAME,
-       COUNT(DISTINCT TABLET_ID) AS TABLET_CNT,
-       COALESCE(SUM(CASE WHEN TABLE_TYPE IN ('USER TABLE', 'LOB AUX TABLE') THEN REQUIRED_SIZE ELSE 0 END), 0) AS DATA_REQ_BYTES,
-       COALESCE(SUM(CASE WHEN TABLE_TYPE = 'INDEX' THEN REQUIRED_SIZE ELSE 0 END), 0) AS IDX_REQ_BYTES,
-       COALESCE(SUM(REQUIRED_SIZE), 0) AS TOTAL_REQ_BYTES,
-       COALESCE(SUM(DATA_SIZE), 0) AS TOTAL_DATA_BYTES
-FROM (
-  SELECT COALESCE(loc.DATA_TABLE_ID, loc.TABLE_ID) AS main_table_id,
-         loc.DATABASE_NAME, loc.TABLE_NAME, loc.TABLE_TYPE,
-         loc.TABLET_ID, r.DATA_SIZE, r.REQUIRED_SIZE
-  FROM oceanbase.DBA_OB_TABLE_LOCATIONS loc
-  JOIN oceanbase.DBA_OB_TABLET_REPLICAS r
-    ON loc.TABLET_ID = r.TABLET_ID AND loc.SVR_IP = r.SVR_IP
-   AND loc.SVR_PORT = r.SVR_PORT AND loc.LS_ID = r.LS_ID
-  WHERE loc.ROLE = 'LEADER'
-    AND loc.TABLE_TYPE IN ('USER TABLE', 'INDEX', 'LOB AUX TABLE')
-) obj
-GROUP BY main_table_id
-HAVING MAX(CASE WHEN TABLE_TYPE = 'USER TABLE' THEN TABLE_NAME END) IS NOT NULL%s
-ORDER BY TOTAL_REQ_BYTES DESC, TOTAL_DATA_BYTES DESC
-LIMIT %d`, havingDB, MaxMaxRows)
+				if ctx.Err() != nil {
+					return nil, ctx.Err()
+				}
+				resp.Warnings = append(resp.Warnings, "表空间视图 (TABLE_SPACE_USAGE) 不可用，已自动回退 TABLE_LOCATIONS 路径: "+suErr.Error())
+			}
+		}
+		if out == nil {
+			mode = "ob4_phys"
+			locSQL := buildOB4LocationsSQL(useSys, oracle, target.OBTenantID, dbFilter, sortSpec.sqlOrderBy, MaxMaxRows)
+			var qerr error
+			out, qerr = runner.Query(ctx, QueryOptions{
+				Channel: ch, Consistency: "weak", TimeoutSec: timeoutSec, MaxRows: MaxMaxRows, Op: "inspect_tenant_top_tables",
+			}, locSQL)
+			if qerr != nil {
+				return nil, qerr
 			}
 		}
 	} else if useSys {
@@ -475,7 +815,17 @@ LIMIT %d`, havingDB, MaxMaxRows)
 		if dbFilter != "" {
 			havingDB = fmt.Sprintf(" AND UPPER(MAX(CASE WHEN table_type = 3 THEN database_name END)) LIKE UPPER('%%%s%%')", dbFilter)
 		}
-		sqlStr = fmt.Sprintf(`SELECT main_table_id,
+		recCond := recyclebinExcludeCond("t.database_name", "t.table_name", false)
+		ob3Order := "total_req_bytes DESC, total_data_bytes DESC"
+		switch sortSpec.key {
+		case "data_size":
+			ob3Order = "data_req_bytes DESC, total_req_bytes DESC"
+		case "index_size":
+			ob3Order = "idx_req_bytes DESC, total_req_bytes DESC"
+		case "row_count":
+			ob3Order = "row_cnt DESC, total_req_bytes DESC"
+		}
+		sqlStr := fmt.Sprintf(`SELECT main_table_id,
        MAX(CASE WHEN table_type = 3 THEN database_name END) AS db_name,
        MAX(CASE WHEN table_type = 3 THEN table_name END) AS tbl_name,
        COUNT(DISTINCT CASE WHEN table_type = 3 THEN partition_id END) AS part_cnt,
@@ -483,10 +833,11 @@ LIMIT %d`, havingDB, MaxMaxRows)
        COALESCE(SUM(CASE WHEN table_type = 3 THEN required_size ELSE 0 END), 0) AS data_req_bytes,
        COALESCE(SUM(CASE WHEN table_type = 5 THEN required_size ELSE 0 END), 0) AS idx_req_bytes,
        COALESCE(SUM(required_size), 0) AS total_req_bytes,
-       COALESCE(SUM(data_size), 0) AS total_data_bytes
+       COALESCE(SUM(data_size), 0) AS total_data_bytes,
+       COALESCE(SUM(CASE WHEN table_type = 3 THEN data_size ELSE 0 END), 0) AS data_occ_bytes
 FROM (
   SELECT CASE
-           WHEN t.table_type = 5 AND LEFT(t.table_name, 6) = '__idx_'
+           WHEN t.table_type = 5 AND LEFT(t.table_name, 6) = '__idx_' AND SUBSTRING_INDEX(SUBSTRING(t.table_name, 7), '_', 1) REGEXP '^[0-9]+$'
              THEN CAST(SUBSTRING_INDEX(SUBSTRING(t.table_name, 7), '_', 1) AS UNSIGNED)
            ELSE t.table_id
          END AS main_table_id,
@@ -495,32 +846,54 @@ FROM (
   FROM oceanbase.gv$table t
   JOIN oceanbase.gv$partition p ON t.tenant_id = p.tenant_id AND t.table_id = p.table_id
   WHERE t.tenant_id = %d AND t.table_type IN (3, 5) AND p.role = 1
+    AND %s
 ) obj
 GROUP BY main_table_id
 HAVING MAX(CASE WHEN table_type = 3 THEN table_name END) IS NOT NULL%s
-ORDER BY total_req_bytes DESC, total_data_bytes DESC
-LIMIT %d`, target.OBTenantID, havingDB, MaxMaxRows)
+ORDER BY %s
+LIMIT %d`, target.OBTenantID, recCond, havingDB, ob3Order, MaxMaxRows)
+		var qerr error
+		out, qerr = runner.Query(ctx, QueryOptions{
+			Channel: ch, Consistency: "weak", TimeoutSec: timeoutSec, MaxRows: MaxMaxRows, Op: "inspect_tenant_top_tables",
+		}, sqlStr)
+		if qerr != nil {
+			return nil, qerr
+		}
 	} else {
 		ch = preferredTenantChannel(runner)
+		var sqlStr string
 		if oracle {
 			mode = "ob3_oracle_seg"
 			resp.Warnings = append(resp.Warnings, "当前 OB 3.x 集群未配置 sys 凭证，已降级走租户内 DBA_SEGMENTS（按段对象展示，无法拆主表/索引或取行数）")
-			dbClause := ""
+			whereParts := []string{
+				recyclebinExcludeCond("OWNER", "SEGMENT_NAME", true),
+			}
 			if dbFilter != "" {
-				dbClause = fmt.Sprintf(" WHERE UPPER(OWNER) LIKE UPPER('%%%s%%')", dbFilter)
+				whereParts = append(whereParts, fmt.Sprintf("UPPER(OWNER) LIKE UPPER('%%%s%%')", dbFilter))
 			}
 			sqlStr = fmt.Sprintf(`SELECT * FROM (
   SELECT OWNER, SEGMENT_NAME, SEGMENT_TYPE, COUNT(*) AS PART_CNT, COALESCE(SUM(BYTES), 0) AS TOTAL_BYTES
-  FROM DBA_SEGMENTS%s
+  FROM DBA_SEGMENTS
+  WHERE %s
   GROUP BY OWNER, SEGMENT_NAME, SEGMENT_TYPE
   ORDER BY TOTAL_BYTES DESC
-) WHERE ROWNUM <= %d`, dbClause, MaxMaxRows)
+) WHERE ROWNUM <= %d`, strings.Join(whereParts, " AND "), MaxMaxRows)
 		} else {
 			mode = "ob3_mysql_is"
-			resp.Warnings = append(resp.Warnings, "当前 OB 3.x 集群未配置 sys 凭证，已降级走 information_schema.TABLES（不含宏块分配空间 REQUIRED_SIZE）")
+			resp.Warnings = append(resp.Warnings, "当前 OB 3.x 集群未配置 sys 凭证，已降级走 information_schema.TABLES（不含宏块分配空间，且 OB 该视图 INDEX_LENGTH 通常为 0）")
+			recCond := recyclebinExcludeCond("TABLE_SCHEMA", "TABLE_NAME", false)
 			dbClause := ""
 			if dbFilter != "" {
 				dbClause = fmt.Sprintf(" AND UPPER(TABLE_SCHEMA) LIKE UPPER('%%%s%%')", dbFilter)
+			}
+			isOrder := "TOTAL_BYTES DESC, ROW_CNT DESC"
+			switch sortSpec.key {
+			case "data_size":
+				isOrder = "DATA_BYTES DESC, TOTAL_BYTES DESC"
+			case "index_size":
+				isOrder = "IDX_BYTES DESC, TOTAL_BYTES DESC"
+			case "row_count":
+				isOrder = "ROW_CNT DESC, TOTAL_BYTES DESC"
 			}
 			sqlStr = fmt.Sprintf(`SELECT TABLE_SCHEMA, TABLE_NAME,
        COALESCE(TABLE_ROWS, 0) AS ROW_CNT,
@@ -528,36 +901,61 @@ LIMIT %d`, target.OBTenantID, havingDB, MaxMaxRows)
        COALESCE(INDEX_LENGTH, 0) AS IDX_BYTES,
        COALESCE(DATA_LENGTH, 0) + COALESCE(INDEX_LENGTH, 0) AS TOTAL_BYTES
 FROM information_schema.TABLES
-WHERE TABLE_SCHEMA NOT IN ('information_schema', 'oceanbase', 'mysql', 'SYS', 'performance_schema')%s
-ORDER BY TOTAL_BYTES DESC, ROW_CNT DESC
-LIMIT %d`, dbClause, MaxMaxRows)
+WHERE TABLE_SCHEMA NOT IN ('information_schema', 'oceanbase', 'mysql', 'SYS', 'performance_schema')
+  AND %s%s
+ORDER BY %s
+LIMIT %d`, recCond, dbClause, isOrder, MaxMaxRows)
+		}
+		var qerr error
+		out, qerr = runner.Query(ctx, QueryOptions{
+			Channel: ch, Consistency: "weak", TimeoutSec: timeoutSec, MaxRows: MaxMaxRows, Op: "inspect_tenant_top_tables",
+		}, sqlStr)
+		if qerr != nil {
+			return nil, qerr
 		}
 	}
 
-	out, err := runner.Query(ctx, QueryOptions{
-		Channel: ch, Consistency: "weak", TimeoutSec: timeoutSec, MaxRows: MaxMaxRows, Op: "inspect_tenant_top_tables",
-	}, sqlStr)
-	if err != nil {
-		return nil, err
-	}
 	resp.ExecutedChannel = out.ExecutedChannel
 	resp.ReadConsistency = out.ReadConsistency
 
 	items := make([]tableSpaceItem, 0, len(out.Rows))
 	for _, r := range out.Rows {
 		switch mode {
-		case "ob4_phys":
+		case "ob4_space_usage":
 			items = append(items, tableSpaceItem{
+				mainTableID:    parseInt64Safe(cellAt(r, 0)),
+				dbName:         cellAt(r, 1),
+				tblName:        cellAt(r, 2),
+				dataReqBytes:   parseInt64Safe(cellAt(r, 3)),
+				idxReqBytes:    parseInt64Safe(cellAt(r, 4)),
+				totalReqBytes:  parseInt64Safe(cellAt(r, 5)),
+				totalDataBytes: parseInt64Safe(cellAt(r, 6)),
+			})
+		case "ob4_phys":
+			dataOcc := parseInt64Safe(cellAt(r, 8))
+			totData := parseInt64Safe(cellAt(r, 7))
+			if len(r) < 9 {
+				dataOcc = totData
+			}
+			items = append(items, tableSpaceItem{
+				mainTableID:    parseInt64Safe(cellAt(r, 0)),
 				dbName:         cellAt(r, 1),
 				tblName:        cellAt(r, 2),
 				unitCnt:        parseInt64Safe(cellAt(r, 3)),
 				dataReqBytes:   parseInt64Safe(cellAt(r, 4)),
 				idxReqBytes:    parseInt64Safe(cellAt(r, 5)),
 				totalReqBytes:  parseInt64Safe(cellAt(r, 6)),
-				totalDataBytes: parseInt64Safe(cellAt(r, 7)),
+				totalDataBytes: totData,
+				dataOccBytes:   dataOcc,
 			})
 		case "ob3_sys":
+			dataOcc := parseInt64Safe(cellAt(r, 9))
+			totData := parseInt64Safe(cellAt(r, 8))
+			if len(r) < 10 {
+				dataOcc = totData
+			}
 			items = append(items, tableSpaceItem{
+				mainTableID:    parseInt64Safe(cellAt(r, 0)),
 				dbName:         cellAt(r, 1),
 				tblName:        cellAt(r, 2),
 				unitCnt:        parseInt64Safe(cellAt(r, 3)),
@@ -566,7 +964,8 @@ LIMIT %d`, dbClause, MaxMaxRows)
 				dataReqBytes:   parseInt64Safe(cellAt(r, 5)),
 				idxReqBytes:    parseInt64Safe(cellAt(r, 6)),
 				totalReqBytes:  parseInt64Safe(cellAt(r, 7)),
-				totalDataBytes: parseInt64Safe(cellAt(r, 8)),
+				totalDataBytes: totData,
+				dataOccBytes:   dataOcc,
 			})
 		case "ob3_mysql_is":
 			dataB := parseInt64Safe(cellAt(r, 3))
@@ -593,6 +992,55 @@ LIMIT %d`, dbClause, MaxMaxRows)
 				totalReqBytes:  b,
 				totalDataBytes: b,
 			})
+		}
+	}
+
+	// Supplement complete local+global index physical sizes when using TABLE_LOCATIONS (OB 4.0~4.3.3) or OB 3.x gv$partition.
+	if mode == "ob4_phys" && len(items) > 0 {
+		if useSys {
+			idxMap, idxTrunc, ierr := fetchOB4SysIndexSpaces(ctx, target.OBTenantID, timeoutSec, runner)
+			if ierr != nil {
+				if ctx.Err() != nil {
+					return nil, ctx.Err()
+				}
+				indexDegraded = true
+				resp.Warnings = append(resp.Warnings, "补充 OB 4.x 本地索引空间 (__all_virtual_table) 失败，当前索引列可能仅含全局索引: "+ierr.Error())
+			} else {
+				for i := range items {
+					if ent, ok := idxMap[items[i].mainTableID]; ok {
+						items[i].idxReqBytes = ent.reqBytes
+						items[i].totalReqBytes = items[i].dataReqBytes + ent.reqBytes
+						items[i].totalDataBytes = items[i].dataOccBytes + ent.dataBytes
+					}
+				}
+				if idxTrunc {
+					indexDegraded = true
+					resp.Warnings = append(resp.Warnings, fmt.Sprintf("该租户带索引的表超过 %d 张，本地索引补查已按索引占用倒序截断，部分小索引表可能未计入", MaxMaxRows))
+				}
+			}
+		} else {
+			resp.Warnings = append(resp.Warnings, "当前 OB 版本低于 4.3.4 且未配置 sys 凭证，DBA_OB_TABLE_LOCATIONS 可能仅覆盖全局索引，局部索引空间需 OB 4.3.4+ 或 sys 通道")
+		}
+	} else if mode == "ob3_sys" && len(items) > 0 {
+		idxMap, idxTrunc, ierr := fetchOB3SysIndexSpaces(ctx, target.OBTenantID, timeoutSec, runner)
+		if ierr != nil {
+			if ctx.Err() != nil {
+				return nil, ctx.Err()
+			}
+			indexDegraded = true
+			resp.Warnings = append(resp.Warnings, "补充 OB 3.x 索引 SSTable 占用 (__all_virtual_storage_stat) 失败，索引占用可能偏低或为 0: "+ierr.Error())
+		} else {
+			for i := range items {
+				if ent, ok := idxMap[items[i].mainTableID]; ok && (ent.reqBytes > 0 || ent.dataBytes > 0) {
+					items[i].idxReqBytes = ent.reqBytes
+					items[i].totalReqBytes = items[i].dataReqBytes + ent.reqBytes
+					items[i].totalDataBytes = items[i].dataOccBytes + ent.dataBytes
+				}
+			}
+			if idxTrunc {
+				indexDegraded = true
+				resp.Warnings = append(resp.Warnings, fmt.Sprintf("该租户带索引的表超过 %d 张，OB 3.x 索引补查已按索引占用倒序截断，部分小索引表可能未计入", MaxMaxRows))
+			}
 		}
 	}
 
@@ -625,10 +1073,8 @@ LIMIT %d`, dbClause, MaxMaxRows)
 		ds.totalDataBytes += it.totalDataBytes
 	}
 
-	rollupDegraded := false
-	rowCountDegraded := false
 	if scopeTruncated {
-		if exactDBs, rollupTruncated, derr := fetchExactDBRollup(ctx, mode, useSys, oracle, target, dbFilter, ch, timeoutSec, runner); derr == nil && len(exactDBs) > 0 {
+		if exactDBs, rollupTruncated, rollupIdxDegraded, derr := fetchExactDBRollup(ctx, mode, useSys, oracle, target, dbFilter, ch, timeoutSec, runner); derr == nil && len(exactDBs) > 0 {
 			exactScopeTotals = !rollupTruncated
 			scopeTableCount, scopeDataReq, scopeIdxReq, scopeTotalReq, scopeTotalData = 0, 0, 0, 0, 0
 			dbSummaryMap = make(map[string]*dbSpaceSummary, len(exactDBs))
@@ -644,6 +1090,10 @@ LIMIT %d`, dbClause, MaxMaxRows)
 			if rollupTruncated {
 				resp.Warnings = append(resp.Warnings, fmt.Sprintf("该范围内库/Schema 数量超过 %d 个，摘要汇总仅统计前 %d 个大库", DefaultMaxRows, DefaultMaxRows))
 			}
+			if rollupIdxDegraded {
+				indexDegraded = true
+				resp.Warnings = append(resp.Warnings, "按库空间汇总补充本地索引占用失败，顶部汇总与按库分布中的索引占用可能偏低")
+			}
 		} else {
 			if ctx.Err() != nil {
 				return nil, ctx.Err()
@@ -651,20 +1101,49 @@ LIMIT %d`, dbClause, MaxMaxRows)
 			rollupDegraded = true
 			resp.Warnings = append(resp.Warnings, fmt.Sprintf("该范围内业务表数量超过 %d 张，摘要汇总与库分布基于前 %d 张大表统计", MaxMaxRows, len(items)))
 		}
+		if sortSpec.key == "row_count" || (mode == "ob4_phys" && sortSpec.key == "index_size") {
+			resp.Warnings = append(resp.Warnings, fmt.Sprintf("该范围内业务表数量超过 %d 张，当前按%s排序仅在前 %d 张大表子集内计算", MaxMaxRows, sortSpec.label, len(items)))
+		}
 	}
+
+	isOB4Mode := mode == "ob4_space_usage" || mode == "ob4_phys"
+	if isOB4Mode && sortSpec.key == "row_count" && len(items) > 0 {
+		// Fetch tenant-wide top row counts before sorting & slicing Top N so row_count sorting is accurate.
+		if rowMap, rerr := fetchOB4TopRowCountsByOrder(ctx, useSys, oracle, target, dbFilter, ch, timeoutSec, runner); rerr != nil {
+			if ctx.Err() != nil {
+				return nil, ctx.Err()
+			}
+			rowCountDegrade = true
+			resp.Warnings = append(resp.Warnings, "按估算行数查询优化器统计信息失败（已按总磁盘占用排序，行数显示为 -）: "+rerr.Error())
+		} else {
+			for i := range items {
+				exactKey := items[i].dbName + "|" + items[i].tblName
+				lowerKey := strings.ToLower(exactKey)
+				if rc, ok := rowMap[exactKey]; ok {
+					items[i].rowCount = rc
+					items[i].hasRowCount = true
+				} else if rc, ok := rowMap[lowerKey]; ok {
+					items[i].rowCount = rc
+					items[i].hasRowCount = true
+				}
+			}
+		}
+	}
+
+	sortTableSpaceItems(items, sortSpec.key)
 
 	topItems := items
 	if len(topItems) > topN {
 		topItems = topItems[:topN]
 	}
 
-	// For OB 4.x, fetch optimizer NUM_ROWS only for the Top N tables (fast, non-blocking).
-	if mode == "ob4_phys" && len(topItems) > 0 {
+	// For OB 4.x non-row_count sorts, fetch optimizer NUM_ROWS only for the Top N tables (fast, non-blocking).
+	if isOB4Mode && sortSpec.key != "row_count" && len(topItems) > 0 {
 		if rowMap, rerr := fetchOB4TopTableRowCounts(ctx, useSys, oracle, target, topItems, ch, timeoutSec, runner); rerr != nil {
 			if ctx.Err() != nil {
 				return nil, ctx.Err()
 			}
-			rowCountDegraded = true
+			rowCountDegrade = true
 			resp.Warnings = append(resp.Warnings, "补充估算行数 (CDB_TABLES/DBA_TAB_STATISTICS/DBA_TABLES) 失败（估算行数已降级显示为 -）: "+rerr.Error())
 		} else {
 			missingStats := 0
@@ -685,6 +1164,16 @@ LIMIT %d`, dbClause, MaxMaxRows)
 				resp.Warnings = append(resp.Warnings, fmt.Sprintf("Top %d 中有 %d 张表暂无优化器统计信息行数，对应估算行数显示为 -", len(topItems), missingStats))
 			}
 		}
+	} else if isOB4Mode && sortSpec.key == "row_count" && !rowCountDegrade && len(topItems) > 0 {
+		missingStats := 0
+		for _, it := range topItems {
+			if !it.hasRowCount {
+				missingStats++
+			}
+		}
+		if missingStats > 0 {
+			resp.Warnings = append(resp.Warnings, fmt.Sprintf("Top %d 中有 %d 张表暂无优化器统计信息行数（按估算行数排序时排在末尾显示为 -）", len(topItems), missingStats))
+		}
 	}
 
 	// Build Top N table rows & top-N share.
@@ -699,6 +1188,20 @@ LIMIT %d`, dbClause, MaxMaxRows)
 	}
 
 	switch mode {
+	case "ob4_space_usage":
+		cols = []string{"排名", "库/Schema", "表名", "估算行数", "数据占用(磁盘)", "索引占用(磁盘)", "总占用(磁盘)", "压缩数据量"}
+		align = []string{"right", "left", "left", "right", "right", "right", "right", "right"}
+		for i, it := range topItems {
+			rowDisp := "-"
+			if it.hasRowCount {
+				rowDisp = FormatCount(it.rowCount)
+			}
+			rows = append(rows, []string{
+				strconv.Itoa(i + 1), it.dbName, it.tblName, rowDisp,
+				FormatBytes(it.dataReqBytes), FormatBytes(it.idxReqBytes),
+				FormatBytes(it.totalReqBytes), FormatBytes(it.totalDataBytes),
+			})
+		}
 	case "ob4_phys":
 		cols = []string{"排名", "库/Schema", "表名", "估算行数", "数据占用(磁盘)", "索引占用(磁盘)", "总占用(磁盘)", "压缩数据量", "Tablet 数"}
 		align = []string{"right", "left", "left", "right", "right", "right", "right", "right", "right"}
@@ -745,9 +1248,9 @@ LIMIT %d`, dbClause, MaxMaxRows)
 		}
 	}
 
-	scopeLabel := "全租户"
+	scopeLabel := "全租户（已排除回收站）"
 	if dbFilter != "" {
-		scopeLabel = fmt.Sprintf("库匹配 %q", dbFilter)
+		scopeLabel = fmt.Sprintf("库匹配 %q（已排除回收站）", dbFilter)
 	}
 	tableCountText := fmt.Sprintf("%d 张（展示 Top %d）", scopeTableCount, len(topItems))
 	if !exactScopeTotals {
@@ -755,7 +1258,11 @@ LIMIT %d`, dbClause, MaxMaxRows)
 	}
 	topPct := "-"
 	if scopeTotalReq > 0 {
-		topPct = fmt.Sprintf("%.1f%%", float64(topTotalBytes)*100.0/float64(scopeTotalReq))
+		pct := float64(topTotalBytes) * 100.0 / float64(scopeTotalReq)
+		if pct > 100.0 {
+			pct = 100.0
+		}
+		topPct = fmt.Sprintf("%.1f%%", pct)
 	} else if len(topItems) == 0 {
 		topPct = "0.0%"
 	}
@@ -777,17 +1284,17 @@ LIMIT %d`, dbClause, MaxMaxRows)
 		}
 	}
 
-	sub := "按总磁盘占用(REQUIRED_SIZE)倒序，LOB 辅助表已归并至数据占用"
+	sub := fmt.Sprintf("按%s倒序 · 已排除回收站对象，本地/全局索引与 LOB 已归并至所属主表", sortSpec.label)
 	if mode == "ob3_mysql_is" {
-		sub = "按 DATA_LENGTH + INDEX_LENGTH 倒序"
+		sub = fmt.Sprintf("按%s倒序 · 来源 information_schema.TABLES（已排除回收站）", sortSpec.label)
 	} else if mode == "ob3_oracle_seg" {
-		sub = "按 DBA_SEGMENTS.BYTES 倒序"
+		sub = "按 DBA_SEGMENTS.BYTES 倒序（已排除回收站）"
 	}
 	if dbFilter != "" {
 		sub += fmt.Sprintf(" · 筛选条件: 库/Schema 含 %q", dbFilter)
 	}
 	resp.Tables = append(resp.Tables, protocol.InspectTable{
-		Title:     fmt.Sprintf("TOP %d 大表空间排行", topN),
+		Title:     fmt.Sprintf("TOP %d 大表空间排行（按%s）", topN, sortSpec.label),
 		Subtitle:  sub,
 		Columns:   cols,
 		Align:     align,
@@ -867,9 +1374,9 @@ LIMIT %d`, dbClause, MaxMaxRows)
 	}
 	storageStatus := "ok"
 	storageSummary := fmt.Sprintf("%s · %s · %s", scopeLabel, tableCountText, topTableNote)
-	if rollupDegraded || rowCountDegraded {
+	if rollupDegraded || rowCountDegrade || indexDegraded {
 		storageStatus = "warn"
-		storageSummary += "（部分辅助汇总/估算行数降级）"
+		storageSummary += "（部分辅助汇总/索引或估算行数降级）"
 	}
 	resp.HealthChecks = []protocol.InspectHealthCheck{
 		{
@@ -883,6 +1390,63 @@ LIMIT %d`, dbClause, MaxMaxRows)
 
 	resp.Duration = time.Since(start).Round(time.Millisecond).String()
 	return resp, nil
+}
+
+func fetchOB4TopRowCountsByOrder(
+	ctx context.Context,
+	useSys, oracle bool,
+	target TargetContext,
+	dbFilter, ch string,
+	timeoutSec int,
+	runner Runner,
+) (map[string]int64, error) {
+	dbClause := ""
+	if dbFilter != "" {
+		dbClause = fmt.Sprintf(" AND UPPER(OWNER) LIKE UPPER('%%%s%%')", dbFilter)
+	}
+	var rowSQL string
+	if useSys {
+		rowSQL = fmt.Sprintf(`SELECT OWNER, TABLE_NAME, NUM_ROWS
+FROM oceanbase.CDB_TABLES
+WHERE CON_ID = %d AND NUM_ROWS IS NOT NULL%s
+ORDER BY NUM_ROWS DESC
+LIMIT %d`, target.OBTenantID, dbClause, MaxMaxRows)
+	} else if oracle {
+		rowSQL = fmt.Sprintf(`SELECT * FROM (
+  SELECT OWNER, TABLE_NAME, NUM_ROWS
+  FROM SYS.DBA_TABLES
+  WHERE NUM_ROWS IS NOT NULL%s
+  ORDER BY NUM_ROWS DESC
+) WHERE ROWNUM <= %d`, dbClause, MaxMaxRows)
+	} else {
+		rowSQL = fmt.Sprintf(`SELECT OWNER, TABLE_NAME, NUM_ROWS
+FROM oceanbase.DBA_TAB_STATISTICS
+WHERE OBJECT_TYPE = 'TABLE' AND NUM_ROWS IS NOT NULL%s
+ORDER BY NUM_ROWS DESC
+LIMIT %d`, dbClause, MaxMaxRows)
+	}
+	qTimeout := timeoutSec
+	if qTimeout > 25 {
+		qTimeout = 25
+	}
+	out, err := runner.Query(ctx, QueryOptions{
+		Channel: ch, Consistency: "weak", TimeoutSec: qTimeout, MaxRows: MaxMaxRows, Op: "inspect_top_tables_rows_order",
+	}, rowSQL)
+	if err != nil {
+		return nil, err
+	}
+	res := make(map[string]int64, len(out.Rows)*2)
+	for _, r := range out.Rows {
+		owner, tbl, rawRows := cellAt(r, 0), cellAt(r, 1), cellAt(r, 2)
+		if owner == "" || tbl == "" || rawRows == "" {
+			continue
+		}
+		if v, perr := strconv.ParseInt(rawRows, 10, 64); perr == nil && v >= 0 {
+			res[owner+"|"+tbl] = v
+			res[strings.ToLower(owner+"|"+tbl)] = v
+		}
+	}
+	return res, nil
 }
 
 func fetchOB4TopTableRowCounts(
@@ -958,9 +1522,99 @@ func fetchExactDBRollup(
 	dbFilter, ch string,
 	timeoutSec int,
 	runner Runner,
-) ([]dbSpaceSummary, bool, error) {
+) ([]dbSpaceSummary, bool, bool, error) {
 	var rollupSQL string
 	switch mode {
+	case "ob4_space_usage":
+		havingDB := ""
+		if dbFilter != "" {
+			havingDB = fmt.Sprintf(" AND UPPER(MAX(CASE WHEN obj_kind = 0 THEN DATABASE_NAME END)) LIKE UPPER('%%%s%%')", dbFilter)
+		}
+		if !useSys && oracle {
+			recCond := recyclebinExcludeCond("DATABASE_NAME", "TABLE_NAME", true)
+			rollupSQL = fmt.Sprintf(`SELECT DB_NAME, COUNT(*) AS TBL_CNT,
+       COALESCE(SUM(DATA_REQ_BYTES), 0) AS DATA_REQ,
+       COALESCE(SUM(IDX_REQ_BYTES), 0) AS IDX_REQ,
+       COALESCE(SUM(TOTAL_REQ_BYTES), 0) AS TOTAL_REQ,
+       COALESCE(SUM(TOTAL_DATA_BYTES), 0) AS TOTAL_DATA
+FROM (
+  SELECT main_table_id,
+         MAX(CASE WHEN obj_kind = 0 THEN DATABASE_NAME END) AS DB_NAME,
+         COALESCE(SUM(CASE WHEN obj_kind IN (0, 2) THEN REQUIRED_SIZE ELSE 0 END), 0) AS DATA_REQ_BYTES,
+         COALESCE(SUM(CASE WHEN obj_kind = 1 THEN REQUIRED_SIZE ELSE 0 END), 0) AS IDX_REQ_BYTES,
+         COALESCE(SUM(REQUIRED_SIZE), 0) AS TOTAL_REQ_BYTES,
+         COALESCE(SUM(OCCUPY_SIZE), 0) AS TOTAL_DATA_BYTES
+  FROM (
+    SELECT CASE
+             WHEN SUBSTR(TABLE_NAME, 1, 6) = '__idx_' AND INSTR(TABLE_NAME, '_', 7) > 7 AND REGEXP_LIKE(SUBSTR(TABLE_NAME, 7, INSTR(TABLE_NAME, '_', 7) - 7), '^[0-9]+$')
+               THEN TO_NUMBER(SUBSTR(TABLE_NAME, 7, INSTR(TABLE_NAME, '_', 7) - 7))
+             WHEN SUBSTR(TABLE_NAME, 1, 15) = '__aux_lob_meta_' AND REGEXP_LIKE(SUBSTR(TABLE_NAME, 16, CASE WHEN INSTR(TABLE_NAME, '_', 16) > 16 THEN INSTR(TABLE_NAME, '_', 16) - 16 ELSE LENGTH(TABLE_NAME) - 15 END), '^[0-9]+$')
+               THEN TO_NUMBER(SUBSTR(TABLE_NAME, 16, CASE WHEN INSTR(TABLE_NAME, '_', 16) > 16 THEN INSTR(TABLE_NAME, '_', 16) - 16 ELSE LENGTH(TABLE_NAME) - 15 END))
+             WHEN SUBSTR(TABLE_NAME, 1, 16) = '__aux_lob_piece_' AND REGEXP_LIKE(SUBSTR(TABLE_NAME, 17, CASE WHEN INSTR(TABLE_NAME, '_', 17) > 17 THEN INSTR(TABLE_NAME, '_', 17) - 17 ELSE LENGTH(TABLE_NAME) - 16 END), '^[0-9]+$')
+               THEN TO_NUMBER(SUBSTR(TABLE_NAME, 17, CASE WHEN INSTR(TABLE_NAME, '_', 17) > 17 THEN INSTR(TABLE_NAME, '_', 17) - 17 ELSE LENGTH(TABLE_NAME) - 16 END))
+             ELSE TABLE_ID
+           END AS main_table_id,
+           CASE
+             WHEN SUBSTR(TABLE_NAME, 1, 6) = '__idx_' AND INSTR(TABLE_NAME, '_', 7) > 7 AND REGEXP_LIKE(SUBSTR(TABLE_NAME, 7, INSTR(TABLE_NAME, '_', 7) - 7), '^[0-9]+$') THEN 1
+             WHEN SUBSTR(TABLE_NAME, 1, 15) = '__aux_lob_meta_' AND REGEXP_LIKE(SUBSTR(TABLE_NAME, 16, CASE WHEN INSTR(TABLE_NAME, '_', 16) > 16 THEN INSTR(TABLE_NAME, '_', 16) - 16 ELSE LENGTH(TABLE_NAME) - 15 END), '^[0-9]+$') THEN 2
+             WHEN SUBSTR(TABLE_NAME, 1, 16) = '__aux_lob_piece_' AND REGEXP_LIKE(SUBSTR(TABLE_NAME, 17, CASE WHEN INSTR(TABLE_NAME, '_', 17) > 17 THEN INSTR(TABLE_NAME, '_', 17) - 17 ELSE LENGTH(TABLE_NAME) - 16 END), '^[0-9]+$') THEN 2
+             ELSE 0
+           END AS obj_kind,
+           DATABASE_NAME, TABLE_NAME, OCCUPY_SIZE, REQUIRED_SIZE
+    FROM SYS.DBA_OB_TABLE_SPACE_USAGE
+    WHERE %s
+  ) obj
+  GROUP BY main_table_id
+  HAVING MAX(CASE WHEN obj_kind = 0 THEN TABLE_NAME END) IS NOT NULL%s
+) agg
+GROUP BY DB_NAME
+ORDER BY TOTAL_REQ DESC`, recCond, havingDB)
+		} else {
+			viewName := "oceanbase.DBA_OB_TABLE_SPACE_USAGE"
+			tenantCond := ""
+			if useSys {
+				viewName = "oceanbase.CDB_OB_TABLE_SPACE_USAGE"
+				tenantCond = fmt.Sprintf("TENANT_ID = %d AND ", target.OBTenantID)
+			}
+			recCond := recyclebinExcludeCond("DATABASE_NAME", "TABLE_NAME", false)
+			rollupSQL = fmt.Sprintf(`SELECT DB_NAME, COUNT(*) AS TBL_CNT,
+       COALESCE(SUM(DATA_REQ_BYTES), 0) AS DATA_REQ,
+       COALESCE(SUM(IDX_REQ_BYTES), 0) AS IDX_REQ,
+       COALESCE(SUM(TOTAL_REQ_BYTES), 0) AS TOTAL_REQ,
+       COALESCE(SUM(TOTAL_DATA_BYTES), 0) AS TOTAL_DATA
+FROM (
+  SELECT main_table_id,
+         MAX(CASE WHEN obj_kind = 0 THEN DATABASE_NAME END) AS DB_NAME,
+         COALESCE(SUM(CASE WHEN obj_kind IN (0, 2) THEN REQUIRED_SIZE ELSE 0 END), 0) AS DATA_REQ_BYTES,
+         COALESCE(SUM(CASE WHEN obj_kind = 1 THEN REQUIRED_SIZE ELSE 0 END), 0) AS IDX_REQ_BYTES,
+         COALESCE(SUM(REQUIRED_SIZE), 0) AS TOTAL_REQ_BYTES,
+         COALESCE(SUM(OCCUPY_SIZE), 0) AS TOTAL_DATA_BYTES
+  FROM (
+    SELECT CASE
+             WHEN LEFT(TABLE_NAME, 6) = '__idx_' AND SUBSTRING_INDEX(SUBSTRING(TABLE_NAME, 7), '_', 1) REGEXP '^[0-9]+$'
+               THEN CAST(SUBSTRING_INDEX(SUBSTRING(TABLE_NAME, 7), '_', 1) AS UNSIGNED)
+             WHEN LEFT(TABLE_NAME, 15) = '__aux_lob_meta_' AND SUBSTRING_INDEX(SUBSTRING(TABLE_NAME, 16), '_', 1) REGEXP '^[0-9]+$'
+               THEN CAST(SUBSTRING_INDEX(SUBSTRING(TABLE_NAME, 16), '_', 1) AS UNSIGNED)
+             WHEN LEFT(TABLE_NAME, 16) = '__aux_lob_piece_' AND SUBSTRING_INDEX(SUBSTRING(TABLE_NAME, 17), '_', 1) REGEXP '^[0-9]+$'
+               THEN CAST(SUBSTRING_INDEX(SUBSTRING(TABLE_NAME, 17), '_', 1) AS UNSIGNED)
+             ELSE TABLE_ID
+           END AS main_table_id,
+           CASE
+             WHEN LEFT(TABLE_NAME, 6) = '__idx_' AND SUBSTRING_INDEX(SUBSTRING(TABLE_NAME, 7), '_', 1) REGEXP '^[0-9]+$' THEN 1
+             WHEN LEFT(TABLE_NAME, 15) = '__aux_lob_meta_' AND SUBSTRING_INDEX(SUBSTRING(TABLE_NAME, 16), '_', 1) REGEXP '^[0-9]+$' THEN 2
+             WHEN LEFT(TABLE_NAME, 16) = '__aux_lob_piece_' AND SUBSTRING_INDEX(SUBSTRING(TABLE_NAME, 17), '_', 1) REGEXP '^[0-9]+$' THEN 2
+             ELSE 0
+           END AS obj_kind,
+           DATABASE_NAME, TABLE_NAME, OCCUPY_SIZE, REQUIRED_SIZE
+    FROM %s
+    WHERE %s%s
+  ) obj
+  GROUP BY main_table_id
+  HAVING MAX(CASE WHEN obj_kind = 0 THEN TABLE_NAME END) IS NOT NULL%s
+) agg
+GROUP BY DB_NAME
+ORDER BY TOTAL_REQ DESC`, viewName, tenantCond, recCond, havingDB)
+		}
 	case "ob4_phys":
 		havingDB := ""
 		if dbFilter != "" {
@@ -968,27 +1622,32 @@ func fetchExactDBRollup(
 		}
 		locView, repView, tenantCond := "oceanbase.CDB_OB_TABLE_LOCATIONS", "oceanbase.CDB_OB_TABLET_REPLICAS", fmt.Sprintf("loc.TENANT_ID = %d AND ", target.OBTenantID)
 		joinTenant := "loc.TENANT_ID = r.TENANT_ID AND "
+		useOracleSyntax := false
 		if !useSys {
 			tenantCond = ""
 			joinTenant = ""
 			if oracle {
 				locView, repView = "SYS.DBA_OB_TABLE_LOCATIONS", "SYS.DBA_OB_TABLET_REPLICAS"
+				useOracleSyntax = true
 			} else {
 				locView, repView = "oceanbase.DBA_OB_TABLE_LOCATIONS", "oceanbase.DBA_OB_TABLET_REPLICAS"
 			}
 		}
+		recCond := recyclebinExcludeCond("loc.DATABASE_NAME", "loc.TABLE_NAME", useOracleSyntax)
 		rollupSQL = fmt.Sprintf(`SELECT DB_NAME, COUNT(*) AS TBL_CNT,
        COALESCE(SUM(DATA_REQ_BYTES), 0) AS DATA_REQ,
        COALESCE(SUM(IDX_REQ_BYTES), 0) AS IDX_REQ,
        COALESCE(SUM(TOTAL_REQ_BYTES), 0) AS TOTAL_REQ,
-       COALESCE(SUM(TOTAL_DATA_BYTES), 0) AS TOTAL_DATA
+       COALESCE(SUM(TOTAL_DATA_BYTES), 0) AS TOTAL_DATA,
+       COALESCE(SUM(DATA_OCC_BYTES), 0) AS DATA_OCC
 FROM (
   SELECT main_table_id,
          MAX(CASE WHEN TABLE_TYPE = 'USER TABLE' THEN DATABASE_NAME END) AS DB_NAME,
          COALESCE(SUM(CASE WHEN TABLE_TYPE IN ('USER TABLE', 'LOB AUX TABLE') THEN REQUIRED_SIZE ELSE 0 END), 0) AS DATA_REQ_BYTES,
          COALESCE(SUM(CASE WHEN TABLE_TYPE = 'INDEX' THEN REQUIRED_SIZE ELSE 0 END), 0) AS IDX_REQ_BYTES,
          COALESCE(SUM(REQUIRED_SIZE), 0) AS TOTAL_REQ_BYTES,
-         COALESCE(SUM(DATA_SIZE), 0) AS TOTAL_DATA_BYTES
+         COALESCE(SUM(DATA_SIZE), 0) AS TOTAL_DATA_BYTES,
+         COALESCE(SUM(CASE WHEN TABLE_TYPE IN ('USER TABLE', 'LOB AUX TABLE') THEN DATA_SIZE ELSE 0 END), 0) AS DATA_OCC_BYTES
   FROM (
     SELECT COALESCE(loc.DATA_TABLE_ID, loc.TABLE_ID) AS main_table_id,
            loc.DATABASE_NAME, loc.TABLE_NAME, loc.TABLE_TYPE, r.DATA_SIZE, r.REQUIRED_SIZE
@@ -997,30 +1656,34 @@ FROM (
       ON %sloc.TABLET_ID = r.TABLET_ID AND loc.SVR_IP = r.SVR_IP
      AND loc.SVR_PORT = r.SVR_PORT AND loc.LS_ID = r.LS_ID
     WHERE %sloc.ROLE = 'LEADER' AND loc.TABLE_TYPE IN ('USER TABLE', 'INDEX', 'LOB AUX TABLE')
+      AND %s
   ) obj
   GROUP BY main_table_id
   HAVING MAX(CASE WHEN TABLE_TYPE = 'USER TABLE' THEN TABLE_NAME END) IS NOT NULL%s
 ) agg
 GROUP BY DB_NAME
-ORDER BY TOTAL_REQ DESC`, locView, repView, joinTenant, tenantCond, havingDB)
+ORDER BY TOTAL_REQ DESC`, locView, repView, joinTenant, tenantCond, recCond, havingDB)
 	case "ob3_sys":
 		havingDB := ""
 		if dbFilter != "" {
 			havingDB = fmt.Sprintf(" AND UPPER(MAX(CASE WHEN table_type = 3 THEN database_name END)) LIKE UPPER('%%%s%%')", dbFilter)
 		}
+		recCond := recyclebinExcludeCond("t.database_name", "t.table_name", false)
 		rollupSQL = fmt.Sprintf(`SELECT db_name, COUNT(*) AS tbl_cnt,
        COALESCE(SUM(data_req_bytes), 0), COALESCE(SUM(idx_req_bytes), 0),
-       COALESCE(SUM(total_req_bytes), 0), COALESCE(SUM(total_data_bytes), 0)
+       COALESCE(SUM(total_req_bytes), 0), COALESCE(SUM(total_data_bytes), 0),
+       COALESCE(SUM(data_occ_bytes), 0)
 FROM (
   SELECT main_table_id,
          MAX(CASE WHEN table_type = 3 THEN database_name END) AS db_name,
          COALESCE(SUM(CASE WHEN table_type = 3 THEN required_size ELSE 0 END), 0) AS data_req_bytes,
          COALESCE(SUM(CASE WHEN table_type = 5 THEN required_size ELSE 0 END), 0) AS idx_req_bytes,
          COALESCE(SUM(required_size), 0) AS total_req_bytes,
-         COALESCE(SUM(data_size), 0) AS total_data_bytes
+         COALESCE(SUM(data_size), 0) AS total_data_bytes,
+         COALESCE(SUM(CASE WHEN table_type = 3 THEN data_size ELSE 0 END), 0) AS data_occ_bytes
   FROM (
     SELECT CASE
-             WHEN t.table_type = 5 AND LEFT(t.table_name, 6) = '__idx_'
+             WHEN t.table_type = 5 AND LEFT(t.table_name, 6) = '__idx_' AND SUBSTRING_INDEX(SUBSTRING(t.table_name, 7), '_', 1) REGEXP '^[0-9]+$'
                THEN CAST(SUBSTRING_INDEX(SUBSTRING(t.table_name, 7), '_', 1) AS UNSIGNED)
              ELSE t.table_id
            END AS main_table_id,
@@ -1028,32 +1691,149 @@ FROM (
     FROM oceanbase.gv$table t
     JOIN oceanbase.gv$partition p ON t.tenant_id = p.tenant_id AND t.table_id = p.table_id
     WHERE t.tenant_id = %d AND t.table_type IN (3, 5) AND p.role = 1
+      AND %s
   ) obj
   GROUP BY main_table_id
   HAVING MAX(CASE WHEN table_type = 3 THEN table_name END) IS NOT NULL%s
 ) agg
 GROUP BY db_name
-ORDER BY 5 DESC`, target.OBTenantID, havingDB)
+ORDER BY 5 DESC`, target.OBTenantID, recCond, havingDB)
 	default:
-		return nil, false, fmt.Errorf("skip exact rollup for fallback mode")
+		return nil, false, false, fmt.Errorf("skip exact rollup for fallback mode")
 	}
 
 	out, err := runner.Query(ctx, QueryOptions{
 		Channel: ch, Consistency: "weak", TimeoutSec: timeoutSec, MaxRows: DefaultMaxRows, Op: "inspect_top_tables_db_rollup",
 	}, rollupSQL)
 	if err != nil {
-		return nil, false, err
+		return nil, false, false, err
 	}
 	res := make([]dbSpaceSummary, 0, len(out.Rows))
+	dataOccByDB := make(map[string]int64, len(out.Rows))
 	for _, r := range out.Rows {
+		dbName := cellAt(r, 0)
+		totData := parseInt64Safe(cellAt(r, 5))
+		dataOcc := totData
+		if len(r) >= 7 {
+			dataOcc = parseInt64Safe(cellAt(r, 6))
+		}
+		dataOccByDB[dbName] = dataOcc
 		res = append(res, dbSpaceSummary{
-			dbName:         cellAt(r, 0),
+			dbName:         dbName,
 			tableCount:     parseInt64Safe(cellAt(r, 1)),
 			dataReqBytes:   parseInt64Safe(cellAt(r, 2)),
 			idxReqBytes:    parseInt64Safe(cellAt(r, 3)),
 			totalReqBytes:  parseInt64Safe(cellAt(r, 4)),
-			totalDataBytes: parseInt64Safe(cellAt(r, 5)),
+			totalDataBytes: totData,
 		})
+	}
+
+	// Merge complete per-DB index sizes when exact rollup came from OB 4.0~4.3.3 TABLE_LOCATIONS or OB 3.x gv$partition.
+	idxDegraded := false
+	if useSys && (mode == "ob4_phys" || mode == "ob3_sys") && len(res) > 0 {
+		dbIdxMap, idxTrunc, idxErr := fetchExactDBIndexRollup(ctx, mode, target.OBTenantID, dbFilter, timeoutSec, runner)
+		if idxErr != nil {
+			if ctx.Err() != nil {
+				return nil, false, false, ctx.Err()
+			}
+			idxDegraded = true
+		} else {
+			if idxTrunc {
+				idxDegraded = true
+			}
+			for i := range res {
+				if ent, ok := dbIdxMap[res[i].dbName]; ok {
+					res[i].idxReqBytes = ent.reqBytes
+					res[i].totalReqBytes = res[i].dataReqBytes + ent.reqBytes
+					res[i].totalDataBytes = dataOccByDB[res[i].dbName] + ent.dataBytes
+				}
+			}
+			sort.Slice(res, func(i, j int) bool {
+				if res[i].totalReqBytes != res[j].totalReqBytes {
+					return res[i].totalReqBytes > res[j].totalReqBytes
+				}
+				return res[i].dbName < res[j].dbName
+			})
+		}
+	}
+	return res, out.Truncated, idxDegraded, nil
+}
+
+func fetchExactDBIndexRollup(
+	ctx context.Context,
+	mode string,
+	tenantID int64,
+	dbFilter string,
+	timeoutSec int,
+	runner Runner,
+) (map[string]indexSpaceEntry, bool, error) {
+	dbClause := ""
+	var sqlStr string
+	switch mode {
+	case "ob4_phys":
+		if dbFilter != "" {
+			dbClause = fmt.Sprintf(" AND UPPER(db.database_name) LIKE UPPER('%%%s%%')", dbFilter)
+		}
+		sqlStr = fmt.Sprintf(`SELECT db.database_name AS DB_NAME,
+       COALESCE(SUM(r.REQUIRED_SIZE), 0) AS IDX_REQ_BYTES,
+       COALESCE(SUM(r.DATA_SIZE), 0) AS IDX_DATA_BYTES
+FROM oceanbase.__all_virtual_table idx
+JOIN oceanbase.__all_virtual_table base
+  ON idx.tenant_id = base.tenant_id AND idx.data_table_id = base.table_id
+JOIN oceanbase.__all_virtual_database db
+  ON base.tenant_id = db.tenant_id AND base.database_id = db.database_id
+JOIN oceanbase.__all_virtual_tablet_to_ls tl
+  ON idx.tenant_id = tl.tenant_id AND idx.table_id = tl.table_id
+JOIN oceanbase.CDB_OB_TABLET_REPLICAS r
+  ON tl.tenant_id = r.TENANT_ID AND tl.tablet_id = r.TABLET_ID AND tl.ls_id = r.LS_ID
+JOIN oceanbase.CDB_OB_LS_LOCATIONS ls
+  ON r.TENANT_ID = ls.TENANT_ID AND r.LS_ID = ls.LS_ID
+ AND r.SVR_IP = ls.SVR_IP AND r.SVR_PORT = ls.SVR_PORT
+WHERE idx.tenant_id = %d AND idx.table_type = 5 AND base.table_type = 3 AND ls.ROLE = 'LEADER'
+  AND %s
+  AND UPPER(LEFT(COALESCE(idx.table_name, ''), 12)) <> '__RECYCLE_$_'
+  AND UPPER(LEFT(COALESCE(idx.table_name, ''), 10)) <> 'RECYCLE_$_'
+  AND UPPER(LEFT(COALESCE(idx.table_name, ''), 4)) <> 'BIN$'%s
+GROUP BY db.database_name
+ORDER BY IDX_REQ_BYTES DESC`, tenantID, recyclebinExcludeCond("db.database_name", "base.table_name", false), dbClause)
+	case "ob3_sys":
+		if dbFilter != "" {
+			dbClause = fmt.Sprintf(" AND UPPER(base.database_name) LIKE UPPER('%%%s%%')", dbFilter)
+		}
+		sqlStr = fmt.Sprintf(`SELECT base.database_name AS db_name,
+       COALESCE(SUM(st.used_size), 0) AS idx_req_bytes,
+       COALESCE(SUM(st.occupy_size), 0) AS idx_data_bytes
+FROM oceanbase.__all_virtual_table idx
+JOIN oceanbase.gv$table base
+  ON idx.tenant_id = base.tenant_id AND idx.data_table_id = base.table_id
+JOIN oceanbase.__all_virtual_storage_stat st
+  ON idx.tenant_id = st.tenant_id AND st.table_id IN (idx.data_table_id, idx.table_id) AND idx.table_id = st.sstable_id
+WHERE idx.tenant_id = %d AND idx.table_type = 5 AND base.table_type = 3 AND st.role = 1
+  AND %s
+  AND UPPER(LEFT(COALESCE(idx.table_name, ''), 12)) <> '__RECYCLE_$_'
+  AND UPPER(LEFT(COALESCE(idx.table_name, ''), 10)) <> 'RECYCLE_$_'
+  AND UPPER(LEFT(COALESCE(idx.table_name, ''), 4)) <> 'BIN$'%s
+GROUP BY base.database_name
+ORDER BY idx_req_bytes DESC`, tenantID, recyclebinExcludeCond("base.database_name", "base.table_name", false), dbClause)
+	default:
+		return nil, false, fmt.Errorf("unsupported exact DB index rollup mode %q", mode)
+	}
+	out, err := runner.Query(ctx, QueryOptions{
+		Channel: "sys", Consistency: "weak", TimeoutSec: timeoutSec, MaxRows: DefaultMaxRows, Op: "inspect_top_tables_db_idx_rollup",
+	}, sqlStr)
+	if err != nil {
+		return nil, false, err
+	}
+	res := make(map[string]indexSpaceEntry, len(out.Rows))
+	for _, r := range out.Rows {
+		dbName := cellAt(r, 0)
+		if dbName == "" {
+			continue
+		}
+		res[dbName] = indexSpaceEntry{
+			reqBytes:  parseInt64Safe(cellAt(r, 1)),
+			dataBytes: parseInt64Safe(cellAt(r, 2)),
+		}
 	}
 	return res, out.Truncated, nil
 }

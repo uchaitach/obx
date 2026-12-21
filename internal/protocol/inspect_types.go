@@ -2,16 +2,25 @@ package protocol
 
 import "time"
 
+// InspectParamOption defines one selectable option or quick preset for a scenario parameter.
+type InspectParamOption struct {
+	Value       string `json:"value"`
+	Label       string `json:"label"`
+	Description string `json:"description,omitempty"`
+}
+
 // InspectParamSpec defines a strongly-typed input parameter for an inspect scenario.
 type InspectParamSpec struct {
-	Name        string `json:"name"`
-	Label       string `json:"label"`
-	Type        string `json:"type"` // int | string
-	Required    bool   `json:"required,omitempty"`
-	Default     string `json:"default,omitempty"`
-	Min         int    `json:"min,omitempty"`
-	Max         int    `json:"max,omitempty"`
-	Description string `json:"description,omitempty"`
+	Name        string               `json:"name"`
+	Label       string               `json:"label"`
+	Type        string               `json:"type"` // int | string
+	Required    bool                 `json:"required,omitempty"`
+	Default     string               `json:"default,omitempty"`
+	Min         int                  `json:"min,omitempty"`
+	Max         int                  `json:"max,omitempty"`
+	Description string               `json:"description,omitempty"`
+	Options     []InspectParamOption `json:"options,omitempty"`      // selectable choices or quick presets
+	AllowCustom bool                 `json:"allow_custom,omitempty"` // true when Options are presets and arbitrary valid values are also allowed
 }
 
 // InspectSQLVariant defines one version/mode-matched SQL entry for a custom scenario.
@@ -47,6 +56,9 @@ type InspectTargetCluster struct {
 	ClusterName string `json:"cluster_name"`
 	OBVersion   string `json:"ob_version"`
 	HasSysCred  bool   `json:"has_sys_cred"`
+	OBProxyHost string `json:"obproxy_host,omitempty"`
+	OBProxyPort int    `json:"obproxy_port,omitempty"`
+	TenantCount int    `json:"tenant_count,omitempty"`
 }
 
 // InspectTargetsResp lists clusters visible to the current role for inspect execution.
@@ -61,6 +73,7 @@ type InspectRunReq struct {
 	TenantName     string            `json:"tenant_name,omitempty"`
 	Params         map[string]string `json:"params,omitempty"`
 	TimeoutSeconds int               `json:"timeout_seconds,omitempty"` // optional per-run override (1..120)
+	ForceRefresh   bool              `json:"force_refresh,omitempty"`   // explicit refresh; still bounded by daemon min cooldown
 }
 
 // InspectTextSection is a preformatted visual text section (e.g., cluster topology grid or full SQL appendix).
@@ -112,10 +125,11 @@ type InspectRunResp struct {
 	ExecutedChannel string               `json:"executed_channel"` // sys_ro | sys_admin | tenant_admin | tenant_ro
 	ReadConsistency string               `json:"read_consistency"` // STRONG | WEAK
 	ExecutedAt      time.Time            `json:"executed_at"`
-	Duration        string               `json:"duration"`
-	Cached          bool                 `json:"cached,omitempty"`
-	CacheAgeSeconds int                  `json:"cache_age_seconds,omitempty"`
-	Summary         []InspectKV          `json:"summary,omitempty"`
+	Duration               string               `json:"duration"`
+	Cached                 bool                 `json:"cached,omitempty"`
+	CacheAgeSeconds        int                  `json:"cache_age_seconds,omitempty"`
+	RefreshCooldownSeconds int                  `json:"refresh_cooldown_seconds,omitempty"`
+	Summary                []InspectKV          `json:"summary,omitempty"`
 	HealthChecks    []InspectHealthCheck `json:"health_checks,omitempty"`
 	Sections        []InspectTextSection `json:"sections,omitempty"`
 	Tables          []InspectTable       `json:"tables,omitempty"`

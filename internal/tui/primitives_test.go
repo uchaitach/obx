@@ -536,4 +536,29 @@ func TestDetailViewerCustomActions(t *testing.T) {
 	if gotID != "export" {
 		t.Fatalf("expected shell 'e' to return export, got %q", gotID)
 	}
+
+	// Registered action key 'f' must take precedence over fallback page-down alias 'f',
+	// while unbound 'f' still pages down normally.
+	SetUIMode(ModeTUI)
+	bodyLines := make([]string, 40)
+	for i := range bodyLines {
+		bodyLines[i] = fmt.Sprintf("row-%02d", i+1)
+	}
+	mFilter := newDetailModelWithActions("运维快查", "OB v4.3.5", strings.Join(bodyLines, "\n"), []DetailAction{
+		{Key: "f", ID: "filter", Label: "筛选/条件"},
+	})
+	mFilter.height = 20
+	nextF, _ := mFilter.Update(tea.KeyMsg{Type: tea.KeyRunes, Runes: []rune{'f'}})
+	resF := nextF.(detailModel)
+	if resF.triggeredID != "filter" || !resF.quitting {
+		t.Fatalf("expected registered 'f' action to trigger filter, got id=%q quitting=%v", resF.triggeredID, resF.quitting)
+	}
+
+	mPlain := newDetailModelWithActions("纯详情", "", strings.Join(bodyLines, "\n"), nil)
+	mPlain.height = 20
+	nextPlain, _ := mPlain.Update(tea.KeyMsg{Type: tea.KeyRunes, Runes: []rune{'f'}})
+	resPlain := nextPlain.(detailModel)
+	if resPlain.quitting || resPlain.yOffset == 0 {
+		t.Fatalf("expected unbound 'f' to page down, got quitting=%v yOffset=%d", resPlain.quitting, resPlain.yOffset)
+	}
 }

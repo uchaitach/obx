@@ -1138,10 +1138,13 @@ func TestBuiltinTopTablesDDLAndLockWaits(t *testing.T) {
 		t.Fatalf("unexpected scope summary: %+v", topResp.Summary)
 	}
 
-	// 1b. OB 4.x MySQL fallback without sys MUST use oceanbase.DBA_TAB_STATISTICS (V4.0.0+), NOT DBA_TABLES (V4.4.2+ only)
+	// 1b. OB 4.3.5 MySQL fallback without sys uses DBA_OB_TABLE_SPACE_USAGE + oceanbase.DBA_TAB_STATISTICS (V4.0.0+), NOT DBA_TABLES (V4.4.2+ only)
 	rTopMy4 := &fakeInspectRunner{
 		hasSys: false, hasTenantAdmin: true,
 		handler: func(opts QueryOptions, sqlStr string) (*QueryOutcome, error) {
+			if _, verr := ValidateReadOnlySQL(sqlStr); verr != nil {
+				t.Errorf("runtime SQL failed ValidateReadOnlySQL: %v\nSQL: %s", verr, sqlStr)
+			}
 			if strings.Contains(sqlStr, "DBA_TABLES") {
 				t.Errorf("OB 4.x MySQL fallback must not query DBA_TABLES (missing on 4.2/4.3), got: %s", sqlStr)
 			}
@@ -1154,9 +1157,12 @@ func TestBuiltinTopTablesDDLAndLockWaits(t *testing.T) {
 					Rows: [][]string{{"shop", "orders", "88000"}},
 				}, nil
 			}
+			if !strings.Contains(sqlStr, "DBA_OB_TABLE_SPACE_USAGE") || !strings.Contains(sqlStr, "__RECYCLEBIN") {
+				t.Errorf("expected OB 4.3.5 MySQL fallback to query DBA_OB_TABLE_SPACE_USAGE excluding recyclebin, got: %s", sqlStr)
+			}
 			return &QueryOutcome{
 				ExecutedChannel: "tenant_admin", ReadConsistency: "WEAK",
-				Rows: [][]string{{"500010", "shop", "orders", "4", "4194304", "1048576", "5242880", "2097152"}},
+				Rows: [][]string{{"500010", "shop", "orders", "4194304", "1048576", "5242880", "2097152"}},
 			}, nil
 		},
 	}
@@ -1166,21 +1172,33 @@ func TestBuiltinTopTablesDDLAndLockWaits(t *testing.T) {
 	if err != nil {
 		t.Fatalf("OB4 MySQL fallback tenant_top_tables failed: %v", err)
 	}
-	if topMy4Resp.Tables[0].Rows[0][3] != "88,000" {
-		t.Fatalf("expected NUM_ROWS from DBA_TAB_STATISTICS, got: %+v", topMy4Resp.Tables[0].Rows[0])
+	if topMy4Resp.Tables[0].Rows[0][3] != "88,000" || topMy4Resp.Tables[0].Rows[0][5] != "1.00 MiB" {
+		t.Fatalf("expected NUM_ROWS from DBA_TAB_STATISTICS and index size 1.00 MiB, got: %+v", topMy4Resp.Tables[0].Rows[0])
 	}
 
-	// 1c. OB 3.x sys channel merges index space via LEFT(table_name, 6) = '__idx_' and respects TimeoutSeconds override
+	// 1c. OB 3.x sys channel excludes recyclebin, supplements index sizes via __all_virtual_storage_stat, and respects TimeoutSeconds override
 	rTop3 := &fakeInspectRunner{
 		hasSys: true, resolvedTID: 1002,
 		handler: func(opts QueryOptions, sqlStr string) (*QueryOutcome, error) {
-			if !strings.Contains(sqlStr, "table_type IN (3, 5)") || !strings.Contains(sqlStr, "LEFT(t.table_name, 6) = '__idx_'") {
-				t.Errorf("expected OB3 index-to-table merge SQL using LEFT(), got: %s", sqlStr)
+			if _, verr := ValidateReadOnlySQL(sqlStr); verr != nil {
+				t.Errorf("OB3 runtime SQL failed ValidateReadOnlySQL: %v\nSQL: %s", verr, sqlStr)
+			}
+			if strings.Contains(sqlStr, "__all_virtual_storage_stat") {
+				if !strings.Contains(sqlStr, "idx.table_type = 5") || !strings.Contains(sqlStr, "__RECYCLE_$_") {
+					t.Errorf("expected OB3 index supplement excluding recyclebin, got: %s", sqlStr)
+				}
+				return &QueryOutcome{
+					ExecutedChannel: "sys_ro", ReadConsistency: "WEAK",
+					Rows: [][]string{{"110001", "2097152", "1048576"}},
+				}, nil
+			}
+			if !strings.Contains(sqlStr, "table_type IN (3, 5)") || !strings.Contains(sqlStr, "LEFT(t.table_name, 6) = '__idx_'") || !strings.Contains(sqlStr, "__RECYCLEBIN") {
+				t.Errorf("expected OB3 main query using LEFT() and excluding recyclebin, got: %s", sqlStr)
 			}
 			return &QueryOutcome{
 				ExecutedChannel: "sys_ro", ReadConsistency: "WEAK",
 				Rows: [][]string{
-					{"110001", "biz", "t_orders", "4", "50000", "4194304", "1048576", "5242880", "2097152"},
+					{"110001", "biz", "t_orders", "4", "50000", "4194304", "0", "4194304", "2097152", "2097152"},
 				},
 			}, nil
 		},
@@ -1194,8 +1212,8 @@ func TestBuiltinTopTablesDDLAndLockWaits(t *testing.T) {
 	if rTop3.optsLog[0].TimeoutSec != 95 {
 		t.Fatalf("expected timeout override 95s, got %d", rTop3.optsLog[0].TimeoutSec)
 	}
-	// With db_name filter set, DB rollup table is omitted
-	if len(top3Resp.Tables) != 1 || top3Resp.Tables[0].Rows[0][3] != "50,000" || top3Resp.Tables[0].Rows[0][5] != "1.00 MiB" {
+	// With db_name filter set, DB rollup table is omitted; supplemented index size = 2.00 MiB, total = 6.00 MiB
+	if len(top3Resp.Tables) != 1 || top3Resp.Tables[0].Rows[0][3] != "50,000" || top3Resp.Tables[0].Rows[0][5] != "2.00 MiB" || top3Resp.Tables[0].Rows[0][6] != "6.00 MiB" {
 		t.Fatalf("unexpected OB3 top table output: %+v", top3Resp.Tables)
 	}
 
@@ -2011,6 +2029,192 @@ func TestAuxiliaryDegradationNeverReportsFalseOK(t *testing.T) {
 	}
 }
 
+func TestTopTablesOB435SpaceUsageFallbackSortAndRecyclebin(t *testing.T) {
+	topSc, _ := FindBuiltin("tenant_top_tables")
+
+	// 1. OB 4.3.5 sys channel: prefers CDB_OB_TABLE_SPACE_USAGE, excludes recyclebin, supports sort_by=row_count & index_size
+	r435 := &fakeInspectRunner{
+		hasSys: true,
+		handler: func(opts QueryOptions, sqlStr string) (*QueryOutcome, error) {
+			if _, verr := ValidateReadOnlySQL(sqlStr); verr != nil {
+				t.Errorf("runtime SQL failed ValidateReadOnlySQL: %v\nSQL: %s", verr, sqlStr)
+			}
+			if strings.Contains(sqlStr, "CDB_TABLES") {
+				if !strings.Contains(sqlStr, "ORDER BY NUM_ROWS DESC") {
+					t.Errorf("expected row_count sort to query CDB_TABLES ORDER BY NUM_ROWS DESC, got: %s", sqlStr)
+				}
+				return &QueryOutcome{
+					ExecutedChannel: "sys_ro", ReadConsistency: "WEAK",
+					Rows: [][]string{
+						{"biz", "small_many_rows", "9000000"},
+						{"biz", "big_idx_tbl", "50000"},
+					},
+				}, nil
+			}
+			if !strings.Contains(sqlStr, "CDB_OB_TABLE_SPACE_USAGE") || !strings.Contains(sqlStr, "__RECYCLEBIN") || !strings.Contains(sqlStr, "__RECYCLE_$_") {
+				t.Errorf("expected OB 4.3.5 to query CDB_OB_TABLE_SPACE_USAGE excluding recyclebin, got: %s", sqlStr)
+			}
+			return &QueryOutcome{
+				ExecutedChannel: "sys_ro", ReadConsistency: "WEAK",
+				Rows: [][]string{
+					{"500001", "biz", "big_idx_tbl", "4194304", "8388608", "12582912", "6291456"},
+					{"500002", "biz", "small_many_rows", "2097152", "1048576", "3145728", "1572864"},
+				},
+			}, nil
+		},
+	}
+	respRows, err := topSc.Run(context.Background(), TargetContext{
+		Scope: "tenant", ClusterName: "c4", TenantName: "t_pay", OBTenantID: 1004, CompatMode: "mysql", OBVersion: "4.3.5.3", OBMajor: 4,
+	}, map[string]string{"sort_by": "row_count", "top_n": "10"}, r435)
+	if err != nil {
+		t.Fatalf("tenant_top_tables sort_by=row_count failed: %v", err)
+	}
+	if len(respRows.Tables) < 1 || len(respRows.Tables[0].Rows) != 2 || respRows.Tables[0].Rows[0][2] != "small_many_rows" {
+		t.Fatalf("expected small_many_rows ranked #1 when sort_by=row_count, got: %+v", respRows.Tables)
+	}
+	if respRows.Tables[0].Rows[1][5] != "8.00 MiB" {
+		t.Fatalf("expected non-zero index size 8.00 MiB, got: %+v", respRows.Tables[0].Rows[1])
+	}
+
+	// 2. OB 4.2.5 (< 4.3.4) sys channel: uses CDB_OB_TABLE_LOCATIONS + __all_virtual_table(table_type=5) index supplement and sort_by=index_size
+	r425 := &fakeInspectRunner{
+		hasSys: true,
+		handler: func(opts QueryOptions, sqlStr string) (*QueryOutcome, error) {
+			if _, verr := ValidateReadOnlySQL(sqlStr); verr != nil {
+				t.Errorf("OB 4.2.5 SQL failed ValidateReadOnlySQL: %v\nSQL: %s", verr, sqlStr)
+			}
+			switch {
+			case strings.Contains(sqlStr, "CDB_OB_TABLE_SPACE_USAGE"):
+				t.Errorf("OB 4.2.5 must not query CDB_OB_TABLE_SPACE_USAGE (4.3.4+ only)")
+			case strings.Contains(sqlStr, "__all_virtual_table"):
+				return &QueryOutcome{
+					ExecutedChannel: "sys_ro", ReadConsistency: "WEAK",
+					Rows: [][]string{
+						{"500001", "1048576", "524288"},
+						{"500002", "10485760", "5242880"},
+					},
+				}, nil
+			case strings.Contains(sqlStr, "CDB_TABLES"):
+				return &QueryOutcome{ExecutedChannel: "sys_ro", ReadConsistency: "WEAK"}, nil
+			case strings.Contains(sqlStr, "CDB_OB_TABLE_LOCATIONS"):
+				if !strings.Contains(sqlStr, "__RECYCLEBIN") {
+					t.Errorf("expected recyclebin exclusion in CDB_OB_TABLE_LOCATIONS, got: %s", sqlStr)
+				}
+				return &QueryOutcome{
+					ExecutedChannel: "sys_ro", ReadConsistency: "WEAK",
+					Rows: [][]string{
+						{"500001", "biz", "big_data", "8", "20971520", "0", "20971520", "10485760", "10485760"},
+						{"500002", "biz", "big_idx", "4", "4194304", "0", "4194304", "2097152", "2097152"},
+					},
+				}, nil
+			}
+			return &QueryOutcome{ExecutedChannel: "sys_ro", ReadConsistency: "WEAK"}, nil
+		},
+	}
+	respIdx, err := topSc.Run(context.Background(), TargetContext{
+		Scope: "tenant", ClusterName: "c4", TenantName: "t_pay", OBTenantID: 1004, CompatMode: "mysql", OBVersion: "4.2.5", OBMajor: 4,
+	}, map[string]string{"sort_by": "index_size"}, r425)
+	if err != nil {
+		t.Fatalf("OB 4.2.5 sort_by=index_size failed: %v", err)
+	}
+	if respIdx.Tables[0].Rows[0][2] != "big_idx" || respIdx.Tables[0].Rows[0][5] != "10.00 MiB" || respIdx.Tables[0].Rows[0][6] != "14.00 MiB" {
+		t.Fatalf("expected big_idx ranked #1 with supplemented 10 MiB index / 14 MiB total, got: %+v", respIdx.Tables[0].Rows)
+	}
+
+	// 3. OB 4.3.5 Oracle tenant fallback (no sys): validates Oracle REGEXP_LIKE / SUBSTR / COALESCE(col, ' ') read-only safety
+	rOra435 := &fakeInspectRunner{
+		hasSys: false, hasTenantAdmin: true,
+		handler: func(opts QueryOptions, sqlStr string) (*QueryOutcome, error) {
+			if _, verr := ValidateReadOnlySQL(sqlStr); verr != nil {
+				t.Errorf("OB 4.3.5 Oracle SQL failed ValidateReadOnlySQL: %v\nSQL: %s", verr, sqlStr)
+			}
+			if strings.Contains(sqlStr, "SYS.DBA_OB_TABLE_SPACE_USAGE") {
+				if strings.Contains(sqlStr, "COALESCE(DATABASE_NAME, '')") {
+					t.Errorf("Oracle SQL must not use COALESCE(..., '') since '' is NULL in Oracle mode: %s", sqlStr)
+				}
+				return &QueryOutcome{
+					ExecutedChannel: "tenant_admin", ReadConsistency: "WEAK",
+					Rows: [][]string{{"500011", "APP", "T_LEDGER", "8388608", "4194304", "12582912", "6291456"}},
+				}, nil
+			}
+			return &QueryOutcome{ExecutedChannel: "tenant_admin", ReadConsistency: "WEAK"}, nil
+		},
+	}
+	respOra435, err := topSc.Run(context.Background(), TargetContext{
+		Scope: "tenant", ClusterName: "c4", TenantName: "t_ora", CompatMode: "oracle", OBVersion: "4.3.5.3", OBMajor: 4,
+	}, nil, rOra435)
+	if err != nil {
+		t.Fatalf("OB 4.3.5 Oracle fallback failed: %v", err)
+	}
+	if len(respOra435.Tables[0].Rows) != 1 || respOra435.Tables[0].Rows[0][5] != "4.00 MiB" {
+		t.Fatalf("unexpected OB 4.3.5 Oracle fallback rows: %+v", respOra435.Tables[0].Rows)
+	}
+}
+
+func TestSlowSQLUserFilterMaxTimeAndActiveSessionsFilters(t *testing.T) {
+	// 1. tenant_slow_sql: user_name + max_time + overview degradation under executions -> warn (not false ok)
+	slowSc, _ := FindBuiltin("tenant_slow_sql")
+	if _, err := ValidateAndResolveParams(slowSc.Params, map[string]string{"sort_by": "invalid_sort"}); err == nil {
+		t.Fatal("expected strict enum validation to reject invalid sort_by")
+	}
+	if res, err := ValidateAndResolveParams(slowSc.Params, map[string]string{"minutes": "45", "sort_by": "max_time", "user_name": "app_ro"}); err != nil || res["minutes"] != "45" || res["sort_by"] != "max_time" {
+		t.Fatalf("expected preset allow_custom minutes=45 & sort_by=max_time valid, got res=%v err=%v", res, err)
+	}
+	rSlow := &fakeInspectRunner{
+		hasSys: true,
+		handler: func(opts QueryOptions, sqlStr string) (*QueryOutcome, error) {
+			if _, verr := ValidateReadOnlySQL(sqlStr); verr != nil {
+				t.Errorf("slow SQL failed ValidateReadOnlySQL: %v", verr)
+			}
+			if !strings.Contains(sqlStr, "UPPER(USER_NAME) LIKE UPPER('%app_ro%')") {
+				t.Errorf("expected user_name filter pushed down, got: %s", sqlStr)
+			}
+			if opts.Op == "inspect_tenant_slow_sql_overview" {
+				return nil, fmt.Errorf("overview timeout")
+			}
+			return &QueryOutcome{
+				ExecutedChannel: "sys_ro", ReadConsistency: "WEAK",
+				Rows: [][]string{{"SQLID1", "biz", "app_ro", "500", "0", "", "500000", "1000", "5000", "0", "0", "0", "SELECT 1"}},
+			}, nil
+		},
+	}
+	slowResp, err := slowSc.Run(context.Background(), TargetContext{
+		Scope: "tenant", ClusterName: "c4", TenantName: "t_pay", OBTenantID: 1004, CompatMode: "mysql", OBVersion: "4.3.5", OBMajor: 4,
+	}, map[string]string{"sort_by": "executions", "user_name": "app_ro"}, rSlow)
+	if err != nil {
+		t.Fatalf("tenant_slow_sql failed: %v", err)
+	}
+	if len(slowResp.HealthChecks) < 1 || slowResp.HealthChecks[0].Status != "warn" {
+		t.Fatalf("expected tenant_slow_sql health check warn when overview fails under sort_by=executions, got: %+v", slowResp.HealthChecks)
+	}
+
+	// 2. tenant_active_sessions: db_name & user_name filters in Oracle fallback (quoted "USER")
+	sessSc, _ := FindBuiltin("tenant_active_sessions")
+	rSessOra := &fakeInspectRunner{
+		hasSys: false, hasTenantAdmin: true,
+		handler: func(opts QueryOptions, sqlStr string) (*QueryOutcome, error) {
+			if _, verr := ValidateReadOnlySQL(sqlStr); verr != nil {
+				t.Errorf("active sessions Oracle SQL failed ValidateReadOnlySQL: %v", verr)
+			}
+			if strings.Contains(sqlStr, "GV$OB_PROCESSLIST") {
+				if !strings.Contains(sqlStr, `UPPER("USER") LIKE UPPER('%APP%')`) || !strings.Contains(sqlStr, "UPPER(DB) LIKE UPPER('%FIN%')") {
+					t.Errorf("expected quoted \"USER\" and DB filter in Oracle GV$OB_PROCESSLIST, got: %s", sqlStr)
+				}
+			}
+			return &QueryOutcome{ExecutedChannel: "tenant_admin", ReadConsistency: "STRONG"}, nil
+		},
+	}
+	sessResp, err := sessSc.Run(context.Background(), TargetContext{
+		Scope: "tenant", ClusterName: "c4", TenantName: "t_ora", CompatMode: "oracle", OBVersion: "4.3.5", OBMajor: 4,
+	}, map[string]string{"db_name": "FIN", "user_name": "APP"}, rSessOra)
+	if err != nil {
+		t.Fatalf("tenant_active_sessions Oracle filtered run failed: %v", err)
+	}
+	if !strings.Contains(sessResp.Tables[0].Subtitle, "FIN") || !strings.Contains(sessResp.Tables[0].Subtitle, "APP") {
+		t.Fatalf("expected filter summary in active sessions subtitle, got: %q", sessResp.Tables[0].Subtitle)
+	}
+}
+
 func TestRunCustomScenarioMultiVariantAndTruncation(t *testing.T) {
 	rec := store.InspectCustomScenarioRecord{
 		Key: "custom_check", Name: "自定义校验", Scope: "tenant", Channel: "sys", Consistency: "weak",
@@ -2038,5 +2242,198 @@ func TestRunCustomScenarioMultiVariantAndTruncation(t *testing.T) {
 	}
 	if len(resp.Tables) != 2 || len(resp.Warnings) != 2 {
 		t.Fatalf("expected 2 tables and 2 truncation warnings, got tables=%d warnings=%v", len(resp.Tables), resp.Warnings)
+	}
+}
+
+func TestTopTablesRound1RegressionsBINIndexRollupTruncationAndStrictIntEnum(t *testing.T) {
+	topSc, _ := FindBuiltin("tenant_top_tables")
+
+	// 1. Strict int enum validation when AllowCustom == false
+	intEnumSpecs := []protocol.InspectParamSpec{
+		{
+			Name: "bucket", Label: "档位", Type: "int", Default: "10", Min: 1, Max: 100,
+			Options: []protocol.InspectParamOption{{Value: "10", Label: "10"}, {Value: "30", Label: "30"}},
+		},
+	}
+	if _, err := ValidateAndResolveParams(intEnumSpecs, map[string]string{"bucket": "20"}); err == nil {
+		t.Fatal("expected strict int enum validation to reject unlisted value 20")
+	}
+	if res, err := ValidateAndResolveParams(intEnumSpecs, map[string]string{"bucket": "30"}); err != nil || res["bucket"] != "30" {
+		t.Fatalf("expected valid int enum option 30 to pass, got res=%v err=%v", res, err)
+	}
+
+	// 2. OB 3.x Oracle DBA_SEGMENTS fallback: excludes BIN$ and NEVER uses COALESCE(..., '') in Oracle mode
+	rOra3 := &fakeInspectRunner{
+		hasSys: false, hasTenantAdmin: true,
+		handler: func(opts QueryOptions, sqlStr string) (*QueryOutcome, error) {
+			if _, verr := ValidateReadOnlySQL(sqlStr); verr != nil {
+				t.Errorf("OB3 Oracle SQL failed ValidateReadOnlySQL: %v", verr)
+			}
+			if !strings.Contains(sqlStr, "BIN$") || !strings.Contains(sqlStr, "COALESCE(OWNER, ' ')") || !strings.Contains(sqlStr, "COALESCE(SEGMENT_NAME, ' ')") {
+				t.Errorf("expected OB3 Oracle DBA_SEGMENTS to exclude BIN$ and use COALESCE(..., ' '), got: %s", sqlStr)
+			}
+			if strings.Contains(sqlStr, "COALESCE(OWNER, '')") || strings.Contains(sqlStr, "COALESCE(SEGMENT_NAME, '')") {
+				t.Errorf("OB3 Oracle DBA_SEGMENTS must not use COALESCE(..., ''): %s", sqlStr)
+			}
+			return &QueryOutcome{
+				ExecutedChannel: "tenant_admin", ReadConsistency: "WEAK",
+				Rows: [][]string{{"APP", "T_BIG", "TABLE", "2", "10485760"}},
+			}, nil
+		},
+	}
+	if _, err := topSc.Run(context.Background(), TargetContext{
+		Scope: "tenant", ClusterName: "c3", TenantName: "t_ora3", CompatMode: "oracle", OBVersion: "3.2.4", OBMajor: 3,
+	}, nil, rOra3); err != nil {
+		t.Fatalf("OB3 Oracle tenant_top_tables failed: %v", err)
+	}
+
+	// 3. OB 4.2.5 sys channel: index supplement verifies BIN$, tl.ls_id = r.LS_ID, ORDER BY ... LIMIT 2000,
+	//    truncation warning -> HealthCheck "warn", scopeTruncated exact DB rollup + DB index rollup merge,
+	//    and Top N share clamped to <= 100.0%.
+	var sawOB4IdxSQL, sawOB4DBIdxRollupSQL bool
+	r425Trunc := &fakeInspectRunner{
+		hasSys: true,
+		handler: func(opts QueryOptions, sqlStr string) (*QueryOutcome, error) {
+			if _, verr := ValidateReadOnlySQL(sqlStr); verr != nil {
+				t.Errorf("OB 4.2.5 SQL failed ValidateReadOnlySQL: %v\nSQL: %s", verr, sqlStr)
+			}
+			switch opts.Op {
+			case "inspect_tenant_top_tables":
+				if !strings.Contains(sqlStr, "BIN$") {
+					t.Errorf("expected BIN$ exclusion in OB 4.2.5 main query: %s", sqlStr)
+				}
+				return &QueryOutcome{
+					ExecutedChannel: "sys_ro", ReadConsistency: "WEAK", Truncated: true,
+					Rows: [][]string{
+						{"500001", "biz", "orders", "8", "10485760", "0", "10485760", "5242880", "5242880"},
+					},
+				}, nil
+			case "inspect_top_tables_ob4_idx":
+				sawOB4IdxSQL = true
+				for _, want := range []string{"tl.ls_id = r.LS_ID", "BIN$", "ORDER BY IDX_REQ_BYTES DESC", "LIMIT 2000"} {
+					if !strings.Contains(sqlStr, want) {
+						t.Errorf("expected %q in OB4 index supplement SQL: %s", want, sqlStr)
+					}
+				}
+				return &QueryOutcome{
+					ExecutedChannel: "sys_ro", ReadConsistency: "WEAK", Truncated: true,
+					Rows: [][]string{
+						{"500001", "8388608", "4194304"},
+					},
+				}, nil
+			case "inspect_top_tables_db_rollup":
+				// Exact DB rollup returns table data bytes (10 MiB); index bytes come from inspect_top_tables_db_idx_rollup.
+				// Intentionally return smaller scope data than top item to also verify Top N share clamps at 100.0%.
+				return &QueryOutcome{
+					ExecutedChannel: "sys_ro", ReadConsistency: "WEAK",
+					Rows: [][]string{
+						{"biz", "2500", "10485760", "0", "10485760", "5242880", "5242880"},
+					},
+				}, nil
+			case "inspect_top_tables_db_idx_rollup":
+				sawOB4DBIdxRollupSQL = true
+				for _, want := range []string{"tl.ls_id = r.LS_ID", "BIN$", "ORDER BY IDX_REQ_BYTES DESC"} {
+					if !strings.Contains(sqlStr, want) {
+						t.Errorf("expected %q in OB4 DB index rollup SQL: %s", want, sqlStr)
+					}
+				}
+				return &QueryOutcome{
+					ExecutedChannel: "sys_ro", ReadConsistency: "WEAK",
+					Rows: [][]string{
+						{"biz", "6291456", "3145728"},
+					},
+				}, nil
+			case "inspect_top_tables_rows":
+				return &QueryOutcome{ExecutedChannel: "sys_ro", ReadConsistency: "WEAK"}, nil
+			default:
+				t.Fatalf("unexpected op %q: %s", opts.Op, sqlStr)
+				return nil, nil
+			}
+		},
+	}
+	resp425, err := topSc.Run(context.Background(), TargetContext{
+		Scope: "tenant", ClusterName: "c4", TenantName: "t_pay", OBTenantID: 1004, CompatMode: "mysql", OBVersion: "4.2.5", OBMajor: 4,
+	}, map[string]string{"top_n": "10"}, r425Trunc)
+	if err != nil {
+		t.Fatalf("OB 4.2.5 truncated run failed: %v", err)
+	}
+	if !sawOB4IdxSQL || !sawOB4DBIdxRollupSQL {
+		t.Fatalf("expected both OB4 index supplement and exact DB index rollup queries to run, got idx=%v dbIdx=%v", sawOB4IdxSQL, sawOB4DBIdxRollupSQL)
+	}
+	if len(resp425.HealthChecks) != 1 || resp425.HealthChecks[0].Status != "warn" {
+		t.Fatalf("expected tenant_storage_top health check 'warn' on truncated index supplement, got: %+v", resp425.HealthChecks)
+	}
+	// Exact DB rollup merged 10 MiB data + 6 MiB index = 16 MiB total; top item had 10+8 = 18 MiB -> clamped to 100.0%
+	if len(resp425.Tables) < 2 || resp425.Tables[1].Rows[0][3] != "6.00 MiB" || resp425.Tables[1].Rows[0][4] != "16.00 MiB" {
+		t.Fatalf("expected merged DB index rollup (6 MiB index / 16 MiB total), got: %+v", resp425.Tables)
+	}
+	if resp425.Summary[4].Value != "100.0%" {
+		t.Fatalf("expected Top N share clamped to 100.0%%, got: %+v", resp425.Summary)
+	}
+
+	// 4. OB 3.x sys channel: verifies st.table_id IN (idx.data_table_id, idx.table_id), BIN$, ORDER BY ... LIMIT 2000,
+	//    and exact DB index rollup merge on scopeTruncated.
+	var sawOB3IdxSQL, sawOB3DBIdxRollupSQL bool
+	r3Trunc := &fakeInspectRunner{
+		hasSys: true, resolvedTID: 1002,
+		handler: func(opts QueryOptions, sqlStr string) (*QueryOutcome, error) {
+			if _, verr := ValidateReadOnlySQL(sqlStr); verr != nil {
+				t.Errorf("OB3 SQL failed ValidateReadOnlySQL: %v\nSQL: %s", verr, sqlStr)
+			}
+			switch opts.Op {
+			case "inspect_tenant_top_tables":
+				if !strings.Contains(sqlStr, "BIN$") {
+					t.Errorf("expected BIN$ exclusion in OB3 main query: %s", sqlStr)
+				}
+				return &QueryOutcome{
+					ExecutedChannel: "sys_ro", ReadConsistency: "WEAK", Truncated: true,
+					Rows: [][]string{
+						{"110001", "biz", "t_orders", "4", "50000", "4194304", "0", "4194304", "2097152", "2097152"},
+					},
+				}, nil
+			case "inspect_top_tables_ob3_idx":
+				sawOB3IdxSQL = true
+				for _, want := range []string{"st.table_id IN (idx.data_table_id, idx.table_id)", "BIN$", "ORDER BY idx_req_bytes DESC", "LIMIT 2000"} {
+					if !strings.Contains(sqlStr, want) {
+						t.Errorf("expected %q in OB3 index supplement SQL: %s", want, sqlStr)
+					}
+				}
+				return &QueryOutcome{
+					ExecutedChannel: "sys_ro", ReadConsistency: "WEAK",
+					Rows: [][]string{{"110001", "2097152", "1048576"}},
+				}, nil
+			case "inspect_top_tables_db_rollup":
+				return &QueryOutcome{
+					ExecutedChannel: "sys_ro", ReadConsistency: "WEAK",
+					Rows: [][]string{{"biz", "2100", "10485760", "0", "10485760", "5242880", "5242880"}},
+				}, nil
+			case "inspect_top_tables_db_idx_rollup":
+				sawOB3DBIdxRollupSQL = true
+				for _, want := range []string{"st.table_id IN (idx.data_table_id, idx.table_id)", "BIN$", "ORDER BY idx_req_bytes DESC"} {
+					if !strings.Contains(sqlStr, want) {
+						t.Errorf("expected %q in OB3 DB index rollup SQL: %s", want, sqlStr)
+					}
+				}
+				return &QueryOutcome{
+					ExecutedChannel: "sys_ro", ReadConsistency: "WEAK",
+					Rows: [][]string{{"biz", "4194304", "2097152"}},
+				}, nil
+			default:
+				t.Fatalf("unexpected OB3 op %q: %s", opts.Op, sqlStr)
+				return nil, nil
+			}
+		},
+	}
+	resp3, err := topSc.Run(context.Background(), TargetContext{
+		Scope: "tenant", ClusterName: "c3", TenantName: "t_my3", CompatMode: "mysql", OBVersion: "3.2.4", OBMajor: 3,
+	}, map[string]string{"top_n": "10"}, r3Trunc)
+	if err != nil {
+		t.Fatalf("OB3 truncated run failed: %v", err)
+	}
+	if !sawOB3IdxSQL || !sawOB3DBIdxRollupSQL {
+		t.Fatalf("expected OB3 index supplement and DB index rollup to run, got idx=%v dbIdx=%v", sawOB3IdxSQL, sawOB3DBIdxRollupSQL)
+	}
+	if len(resp3.Tables) < 2 || resp3.Tables[1].Rows[0][3] != "4.00 MiB" || resp3.Tables[1].Rows[0][4] != "14.00 MiB" {
+		t.Fatalf("expected OB3 merged DB index rollup (4 MiB index / 14 MiB total), got: %+v", resp3.Tables)
 	}
 }

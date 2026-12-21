@@ -401,11 +401,17 @@ func (s *Server) handleInspectTargets(w http.ResponseWriter, r *http.Request) {
 	}
 	out := make([]protocol.InspectTargetCluster, 0, len(clusters))
 	for _, c := range clusters {
-		out = append(out, protocol.InspectTargetCluster{
+		item := protocol.InspectTargetCluster{
 			ClusterName: c.ClusterName,
 			OBVersion:   c.OBVersion,
 			HasSysCred:  c.HasSysPwd || c.HasSysROPwd,
-		})
+			TenantCount: c.TenantCount,
+		}
+		if pc.Role == auth.RoleAdmin {
+			item.OBProxyHost = c.OBProxyHost
+			item.OBProxyPort = c.OBProxyPort
+		}
+		out = append(out, item)
 	}
 	writeJSON(w, http.StatusOK, protocol.InspectTargetsResp{Clusters: out})
 }
@@ -560,10 +566,15 @@ func (s *Server) handleInspectRun(w http.ResponseWriter, r *http.Request) {
 	}
 
 	// 10s short-term snapshot debounce cache (role + target + scenario + timeout + resolved params).
+	// Explicit force_refresh bypasses cache only after minimum cooldown (prod 5s / test 2s).
+	minRefreshCooldown := testForceRefreshMinCooldown
+	if s.cfg.Env == config.EnvProd {
+		minRefreshCooldown = prodForceRefreshMinCooldown
+	}
 	cacheKey := buildInspectCacheKey(string(pc.Role), info.Key, clusterRec.ClusterName, target.TenantName, req.TimeoutSeconds, resolvedParams)
-	if cachedResp, hit := s.inspectGuard.GetCached(cacheKey); hit {
-		detail := fmt.Sprintf(`{"scenario":%q,"scope":%q,"source":%q,"cached":true,"cache_age_sec":%d}`,
-			info.Key, info.Scope, info.Source, cachedResp.CacheAgeSeconds)
+	if cachedResp, hit := s.inspectGuard.GetCachedWithCooldown(cacheKey, req.ForceRefresh, minRefreshCooldown); hit {
+		detail := fmt.Sprintf(`{"scenario":%q,"scope":%q,"source":%q,"cached":true,"cache_age_sec":%d,"force_refresh":%v,"cooldown_sec":%d}`,
+			info.Key, info.Scope, info.Source, cachedResp.CacheAgeSeconds, req.ForceRefresh, cachedResp.RefreshCooldownSeconds)
 		_ = s.st.InsertAuditLog(protocol.AuditLogEntry{
 			OSUID: pc.Identity.UID, OSUser: pc.Identity.Username, Role: string(pc.Role),
 			Action: "inspect.run", TargetCluster: clusterRec.ClusterName, TargetTenant: target.TenantName, TargetUser: info.Key,
@@ -588,6 +599,22 @@ func (s *Server) handleInspectRun(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	defer releaseSlot()
+
+	// Production per-user + per-cluster sliding 1-minute rate limit for real DB executions (cache hits excluded).
+	if s.cfg.Env == config.EnvProd {
+		if allowed, retrySec := s.inspectGuard.CheckAndRecordUserClusterRun(pc.Identity.Username, clusterRec.ClusterName, prodUserClusterRateLimit, userClusterRateWindow); !allowed {
+			msg := fmt.Sprintf("您在最近 60 秒内对集群 %s 的实时快查已达上限（%d 次/分钟），为保护生产环境请在 %d 秒后重试（命中缓存的查询不计入配额）",
+				clusterRec.ClusterName, prodUserClusterRateLimit, retrySec)
+			_ = s.st.InsertAuditLog(protocol.AuditLogEntry{
+				OSUID: pc.Identity.UID, OSUser: pc.Identity.Username, Role: string(pc.Role),
+				Action: "inspect.run", TargetCluster: clusterRec.ClusterName, TargetTenant: target.TenantName, TargetUser: info.Key,
+				DetailJSON: fmt.Sprintf(`{"scenario":%q,"user_rate_limited":true,"retry_after_sec":%d}`, info.Key, retrySec),
+				Result:     "denied", ErrorMessage: msg,
+			})
+			writeError(w, http.StatusTooManyRequests, msg)
+			return
+		}
+	}
 
 	// Capture invalidation generations before execution to prevent stale write-back on concurrent policy/SQL edits.
 	snapGlobalGen, snapScenarioGen := s.inspectGuard.SnapshotGen(info.Key)
