@@ -314,11 +314,11 @@ func newTenantTopTablesScenario() BuiltinScenario {
 		PreviewSQL: func(target TargetContext) []protocol.InspectSQLPreviewItem {
 			return []protocol.InspectSQLPreviewItem{
 				{
-					Title:          "OB 4.3.4+ 表空间视图主表+全量索引归并 (CDB_OB_TABLE_SPACE_USAGE)",
-					OBVersionRange: "4.3.4+",
+					Title:          "OB 4.3.4+ / 4.2.5 BP3+ 表空间视图主表+全量索引归并 (CDB/DBA_OB_TABLE_SPACE_USAGE)",
+					OBVersionRange: "4.3.4+ (租户内 4.2.5 BP3+)",
 					CompatMode:     "all",
 					Channel:        "sys",
-					Notes:          "优先查询 CDB_OB_TABLE_SPACE_USAGE（无 sys 降级 DBA_OB_TABLE_SPACE_USAGE），自动排除回收站对象并将全部本地/全局索引 (__idx_<主表ID>_*) 归并回所属主表",
+					Notes:          "OB 4.3.4+ sys 通道优先查 CDB_OB_TABLE_SPACE_USAGE；无 sys 时 OB 4.2.5 BP3+ 优先查 DBA_OB_TABLE_SPACE_USAGE，自动排除回收站对象并将全部本地/全局索引 (__idx_<主表ID>_*) 归并回所属主表",
 					SQL: `SELECT main_table_id,
        MAX(CASE WHEN obj_kind = 0 THEN DATABASE_NAME END) AS DB_NAME,
        MAX(CASE WHEN obj_kind = 0 THEN TABLE_NAME END) AS TBL_NAME,
@@ -395,14 +395,22 @@ WHERE CON_ID = <tenant_id> AND OWNER IN (...) AND TABLE_NAME IN (...)`,
 					OBVersionRange: "3.x",
 					CompatMode:     "all",
 					Channel:        "sys",
-					Notes:          "主表与行数取自 gv$table(table_type=3)+gv$partition(role=1) 并排除回收站；另查 __all_virtual_table(table_type=5)+__all_virtual_storage_stat(role=1) 补齐全部索引 SSTable 占用",
+					Notes:          "主表与行数取自 gv$table(table_type=3)+gv$partition(role=1) 并排除回收站；另查 __all_virtual_table(table_type=5)+__all_virtual_storage_stat(role=1, store_type=1, 最新 major_version) 补齐全部索引 MAJOR SSTable 占用",
 					SQL: `SELECT idx.data_table_id AS main_table_id,
        COALESCE(SUM(st.used_size), 0) AS idx_req_bytes,
        COALESCE(SUM(st.occupy_size), 0) AS idx_data_bytes
 FROM oceanbase.__all_virtual_table idx
 JOIN oceanbase.__all_virtual_storage_stat st
   ON idx.tenant_id = st.tenant_id AND st.table_id IN (idx.data_table_id, idx.table_id) AND idx.table_id = st.sstable_id
-WHERE idx.tenant_id = <tenant_id> AND idx.table_type = 5 AND st.role = 1
+JOIN (
+  SELECT table_id, sstable_id, partition_id, MAX(major_version) AS max_mv
+  FROM oceanbase.__all_virtual_storage_stat
+  WHERE tenant_id = <tenant_id> AND role = 1 AND store_type = 1
+  GROUP BY table_id, sstable_id, partition_id
+) mv
+  ON st.table_id = mv.table_id AND st.sstable_id = mv.sstable_id
+ AND st.partition_id = mv.partition_id AND st.major_version = mv.max_mv
+WHERE idx.tenant_id = <tenant_id> AND idx.table_type = 5 AND st.role = 1 AND st.store_type = 1
   AND UPPER(LEFT(COALESCE(idx.table_name, ''), 12)) <> '__RECYCLE_$_'
   AND UPPER(LEFT(COALESCE(idx.table_name, ''), 10)) <> 'RECYCLE_$_'
   AND UPPER(LEFT(COALESCE(idx.table_name, ''), 4)) <> 'BIN$'
@@ -661,13 +669,21 @@ func fetchOB3SysIndexSpaces(ctx context.Context, tenantID int64, timeoutSec int,
 FROM oceanbase.__all_virtual_table idx
 JOIN oceanbase.__all_virtual_storage_stat st
   ON idx.tenant_id = st.tenant_id AND st.table_id IN (idx.data_table_id, idx.table_id) AND idx.table_id = st.sstable_id
-WHERE idx.tenant_id = %d AND idx.table_type = 5 AND st.role = 1
+JOIN (
+  SELECT table_id, sstable_id, partition_id, MAX(major_version) AS max_mv
+  FROM oceanbase.__all_virtual_storage_stat
+  WHERE tenant_id = %d AND role = 1 AND store_type = 1
+  GROUP BY table_id, sstable_id, partition_id
+) mv
+  ON st.table_id = mv.table_id AND st.sstable_id = mv.sstable_id
+ AND st.partition_id = mv.partition_id AND st.major_version = mv.max_mv
+WHERE idx.tenant_id = %d AND idx.table_type = 5 AND st.role = 1 AND st.store_type = 1
   AND UPPER(LEFT(COALESCE(idx.table_name, ''), 12)) <> '__RECYCLE_$_'
   AND UPPER(LEFT(COALESCE(idx.table_name, ''), 10)) <> 'RECYCLE_$_'
   AND UPPER(LEFT(COALESCE(idx.table_name, ''), 4)) <> 'BIN$'
 GROUP BY idx.data_table_id
 ORDER BY idx_req_bytes DESC
-LIMIT %d`, tenantID, MaxMaxRows)
+LIMIT %d`, tenantID, tenantID, MaxMaxRows)
 	out, err := runner.Query(ctx, QueryOptions{
 		Channel: "sys", Consistency: "weak", TimeoutSec: timeoutSec, MaxRows: MaxMaxRows, Op: "inspect_top_tables_ob3_idx",
 	}, idxSQL)
@@ -780,9 +796,10 @@ func runTenantTopTables(ctx context.Context, target TargetContext, params map[st
 			ch = preferredTenantChannel(runner)
 			resp.Warnings = append(resp.Warnings, "当前集群未配置 sys 凭证，已降级走租户内视图查询")
 		}
-		// OB 4.3.4+ (including 4.3.5 / 4.4.x) prefers official CDB/DBA_OB_TABLE_SPACE_USAGE
-		// which covers both local & global indexes (__idx_<main_table_id>_*) in a single lightweight scan.
-		if isOBAtLeast(target.OBVersion, 4, 3, 4) {
+		// CDB_OB_TABLE_SPACE_USAGE was introduced in OB 4.3.4; DBA_OB_TABLE_SPACE_USAGE was introduced
+		// in OB 4.2.5 BP3 (4.2.5 GA~BP2 smoothly falls back to TABLE_LOCATIONS if the view is absent).
+		trySpaceUsage := isOBAtLeast(target.OBVersion, 4, 3, 4) || (!useSys && isOBAtLeast(target.OBVersion, 4, 2, 5))
+		if trySpaceUsage {
 			suSQL := buildOB4SpaceUsageSQL(useSys, oracle, target.OBTenantID, dbFilter, sortSpec.sqlOrderBy, MaxMaxRows)
 			suOut, suErr := runner.Query(ctx, QueryOptions{
 				Channel: ch, Consistency: "weak", TimeoutSec: timeoutSec, MaxRows: MaxMaxRows, Op: "inspect_tenant_top_tables",
@@ -1019,7 +1036,7 @@ LIMIT %d`, recCond, dbClause, isOrder, MaxMaxRows)
 				}
 			}
 		} else {
-			resp.Warnings = append(resp.Warnings, "当前 OB 版本低于 4.3.4 且未配置 sys 凭证，DBA_OB_TABLE_LOCATIONS 可能仅覆盖全局索引，局部索引空间需 OB 4.3.4+ 或 sys 通道")
+			resp.Warnings = append(resp.Warnings, "当前未配置 sys 凭证且 TABLE_SPACE_USAGE 不可用，DBA_OB_TABLE_LOCATIONS 可能仅覆盖全局索引，局部索引空间需 OB 4.2.5 BP3+/4.3.4+ 或 sys 通道")
 		}
 	} else if mode == "ob3_sys" && len(items) > 0 {
 		idxMap, idxTrunc, ierr := fetchOB3SysIndexSpaces(ctx, target.OBTenantID, timeoutSec, runner)
@@ -1285,7 +1302,20 @@ LIMIT %d`, recCond, dbClause, isOrder, MaxMaxRows)
 	}
 
 	sub := fmt.Sprintf("按%s倒序 · 已排除回收站对象，本地/全局索引与 LOB 已归并至所属主表", sortSpec.label)
-	if mode == "ob3_mysql_is" {
+	if mode == "ob4_space_usage" {
+		hasOccupyLarger := scopeTotalData > scopeTotalReq
+		if !hasOccupyLarger {
+			for _, it := range topItems {
+				if it.totalDataBytes > it.totalReqBytes {
+					hasOccupyLarger = true
+					break
+				}
+			}
+		}
+		if hasOccupyLarger {
+			sub += " · 多版本基线下压缩数据量(OCCUPY_SIZE)可能大于磁盘占用(REQUIRED_SIZE)，空间口径以磁盘占用为准"
+		}
+	} else if mode == "ob3_mysql_is" {
 		sub = fmt.Sprintf("按%s倒序 · 来源 information_schema.TABLES（已排除回收站）", sortSpec.label)
 	} else if mode == "ob3_oracle_seg" {
 		sub = "按 DBA_SEGMENTS.BYTES 倒序（已排除回收站）"
@@ -1808,13 +1838,21 @@ JOIN oceanbase.gv$table base
   ON idx.tenant_id = base.tenant_id AND idx.data_table_id = base.table_id
 JOIN oceanbase.__all_virtual_storage_stat st
   ON idx.tenant_id = st.tenant_id AND st.table_id IN (idx.data_table_id, idx.table_id) AND idx.table_id = st.sstable_id
-WHERE idx.tenant_id = %d AND idx.table_type = 5 AND base.table_type = 3 AND st.role = 1
+JOIN (
+  SELECT table_id, sstable_id, partition_id, MAX(major_version) AS max_mv
+  FROM oceanbase.__all_virtual_storage_stat
+  WHERE tenant_id = %d AND role = 1 AND store_type = 1
+  GROUP BY table_id, sstable_id, partition_id
+) mv
+  ON st.table_id = mv.table_id AND st.sstable_id = mv.sstable_id
+ AND st.partition_id = mv.partition_id AND st.major_version = mv.max_mv
+WHERE idx.tenant_id = %d AND idx.table_type = 5 AND base.table_type = 3 AND st.role = 1 AND st.store_type = 1
   AND %s
   AND UPPER(LEFT(COALESCE(idx.table_name, ''), 12)) <> '__RECYCLE_$_'
   AND UPPER(LEFT(COALESCE(idx.table_name, ''), 10)) <> 'RECYCLE_$_'
   AND UPPER(LEFT(COALESCE(idx.table_name, ''), 4)) <> 'BIN$'%s
 GROUP BY base.database_name
-ORDER BY idx_req_bytes DESC`, tenantID, recyclebinExcludeCond("base.database_name", "base.table_name", false), dbClause)
+ORDER BY idx_req_bytes DESC`, tenantID, tenantID, recyclebinExcludeCond("base.database_name", "base.table_name", false), dbClause)
 	default:
 		return nil, false, fmt.Errorf("unsupported exact DB index rollup mode %q", mode)
 	}

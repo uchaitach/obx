@@ -1095,6 +1095,9 @@ func TestBuiltinTopTablesDDLAndLockWaits(t *testing.T) {
 	rTop := &fakeInspectRunner{
 		hasSys: false, hasTenantAdmin: true,
 		handler: func(opts QueryOptions, sqlStr string) (*QueryOutcome, error) {
+			if strings.Contains(sqlStr, "SYS.DBA_OB_TABLE_SPACE_USAGE") {
+				return nil, fmt.Errorf("ORA-00942: table or view does not exist")
+			}
 			if strings.Contains(sqlStr, "SYS.DBA_TABLES") {
 				return &QueryOutcome{
 					ExecutedChannel: "tenant_admin", ReadConsistency: "WEAK",
@@ -2435,5 +2438,154 @@ func TestTopTablesRound1RegressionsBINIndexRollupTruncationAndStrictIntEnum(t *t
 	}
 	if len(resp3.Tables) < 2 || resp3.Tables[1].Rows[0][3] != "4.00 MiB" || resp3.Tables[1].Rows[0][4] != "14.00 MiB" {
 		t.Fatalf("expected OB3 merged DB index rollup (4 MiB index / 14 MiB total), got: %+v", resp3.Tables)
+	}
+}
+
+func TestInspectOBKBAlignmentSlowSQLAndTopTables(t *testing.T) {
+	// 1. tenant_slow_sql and tenant_resource_load must filter IS_EXECUTOR_RPC = 0,
+	// and OB 4.x non-sys fallback warns about _enable_sql_audit_query_sql when all QUERY_SQL are empty.
+	slowSc, ok := FindBuiltin("tenant_slow_sql")
+	if !ok {
+		t.Fatal("tenant_slow_sql not registered")
+	}
+	rSlowNoSys := &fakeInspectRunner{
+		hasSys: false, hasTenantAdmin: true,
+		handler: func(opts QueryOptions, sqlStr string) (*QueryOutcome, error) {
+			if _, verr := ValidateReadOnlySQL(sqlStr); verr != nil {
+				t.Errorf("slow SQL failed ValidateReadOnlySQL: %v\nSQL: %s", verr, sqlStr)
+			}
+			if !strings.Contains(sqlStr, "IS_INNER_SQL = 0") || !strings.Contains(sqlStr, "IS_EXECUTOR_RPC = 0") {
+				t.Errorf("expected IS_INNER_SQL = 0 and IS_EXECUTOR_RPC = 0 in slow SQL query: %s", sqlStr)
+			}
+			if strings.Contains(sqlStr, "GROUP BY SQL_ID") {
+				return &QueryOutcome{
+					ExecutedChannel: "tenant_admin", ReadConsistency: "WEAK",
+					Rows: [][]string{
+						{"SQL_EMPTY_1", "biz", "app", "10", "0", "", "5000000", "500000", "800000", "0", "0", "2", ""},
+					},
+				}, nil
+			}
+			return &QueryOutcome{
+				ExecutedChannel: "tenant_admin", ReadConsistency: "WEAK",
+				Rows: [][]string{{"10", "0", "5000000", "0", "800000"}},
+			}, nil
+		},
+	}
+	slowResp, err := slowSc.Run(context.Background(), TargetContext{
+		Scope: "tenant", ClusterName: "c4", TenantName: "t_my", CompatMode: "mysql", OBVersion: "4.2.5.3", OBMajor: 4,
+	}, nil, rSlowNoSys)
+	if err != nil {
+		t.Fatalf("tenant_slow_sql non-sys failed: %v", err)
+	}
+	joinedWarn := strings.Join(slowResp.Warnings, "\n")
+	if !strings.Contains(joinedWarn, "_enable_sql_audit_query_sql") {
+		t.Fatalf("expected _enable_sql_audit_query_sql hint warning when all QUERY_SQL empty on OB4 non-sys, got: %v", slowResp.Warnings)
+	}
+
+	resSc, ok := FindBuiltin("tenant_resource_load")
+	if !ok {
+		t.Fatal("tenant_resource_load not registered")
+	}
+	sawAuditQueueRPCFilter := false
+	rRes := &fakeInspectRunner{
+		hasSys: true, resolvedTID: 1004,
+		handler: func(opts QueryOptions, sqlStr string) (*QueryOutcome, error) {
+			if opts.Op == "inspect_tenant_audit_queue" {
+				if !strings.Contains(sqlStr, "IS_EXECUTOR_RPC = 0") {
+					t.Errorf("expected IS_EXECUTOR_RPC = 0 in audit queue query: %s", sqlStr)
+				}
+				sawAuditQueueRPCFilter = true
+			}
+			if opts.Op == "inspect_tenant_memstore" {
+				return &QueryOutcome{
+					ExecutedChannel: "sys_ro", ReadConsistency: "STRONG",
+					Rows: [][]string{{"10.0.0.1", "2882", "100", "500", "0", "100", "1000"}},
+				}, nil
+			}
+			return &QueryOutcome{ExecutedChannel: "sys_ro", ReadConsistency: "STRONG"}, nil
+		},
+	}
+	if _, err := resSc.Run(context.Background(), TargetContext{
+		Scope: "tenant", ClusterName: "c4", TenantName: "t_my", OBTenantID: 1004, CompatMode: "mysql", OBVersion: "4.3.5", OBMajor: 4,
+	}, nil, rRes); err != nil {
+		t.Fatalf("tenant_resource_load failed: %v", err)
+	}
+	if !sawAuditQueueRPCFilter {
+		t.Fatal("expected inspect_tenant_audit_queue to execute")
+	}
+
+	// 2. OB 4.2.5 non-sys tenant fallback tries DBA_OB_TABLE_SPACE_USAGE (introduced in 4.2.5 BP3)
+	// and surfaces multi-version baseline note when OCCUPY_SIZE > REQUIRED_SIZE.
+	topSc, _ := FindBuiltin("tenant_top_tables")
+	saw425DBAUsage := false
+	r425NoSys := &fakeInspectRunner{
+		hasSys: false, hasTenantAdmin: true,
+		handler: func(opts QueryOptions, sqlStr string) (*QueryOutcome, error) {
+			if _, verr := ValidateReadOnlySQL(sqlStr); verr != nil {
+				t.Errorf("OB 4.2.5 non-sys SQL failed ValidateReadOnlySQL: %v\nSQL: %s", verr, sqlStr)
+			}
+			if strings.Contains(sqlStr, "oceanbase.DBA_OB_TABLE_SPACE_USAGE") {
+				saw425DBAUsage = true
+				return &QueryOutcome{
+					ExecutedChannel: "tenant_admin", ReadConsistency: "WEAK",
+					Rows: [][]string{{"500001", "biz", "t_mv", "4194304", "2097152", "6291456", "8388608"}},
+				}, nil
+			}
+			return &QueryOutcome{ExecutedChannel: "tenant_admin", ReadConsistency: "WEAK"}, nil
+		},
+	}
+	top425Resp, err := topSc.Run(context.Background(), TargetContext{
+		Scope: "tenant", ClusterName: "c4", TenantName: "t_my", CompatMode: "mysql", OBVersion: "4.2.5", OBMajor: 4,
+	}, nil, r425NoSys)
+	if err != nil {
+		t.Fatalf("OB 4.2.5 non-sys tenant_top_tables failed: %v", err)
+	}
+	if !saw425DBAUsage {
+		t.Fatal("expected OB 4.2.5 non-sys fallback to try DBA_OB_TABLE_SPACE_USAGE")
+	}
+	if !strings.Contains(top425Resp.Tables[0].Subtitle, "OCCUPY_SIZE") || !strings.Contains(top425Resp.Tables[0].Subtitle, "REQUIRED_SIZE") {
+		t.Fatalf("expected multi-version OCCUPY_SIZE > REQUIRED_SIZE note in subtitle, got: %s", top425Resp.Tables[0].Subtitle)
+	}
+
+	// 3. OB 3.x __all_virtual_storage_stat index supplement & DB rollup filter store_type=1 and latest major_version.
+	sawOB3StoreType := false
+	sawOB3RollupStoreType := false
+	rOB3 := &fakeInspectRunner{
+		hasSys: true, resolvedTID: 1002,
+		handler: func(opts QueryOptions, sqlStr string) (*QueryOutcome, error) {
+			if _, verr := ValidateReadOnlySQL(sqlStr); verr != nil {
+				t.Errorf("OB3 SQL failed ValidateReadOnlySQL: %v\nSQL: %s", verr, sqlStr)
+			}
+			switch opts.Op {
+			case "inspect_tenant_top_tables":
+				return &QueryOutcome{
+					ExecutedChannel: "sys_ro", ReadConsistency: "WEAK", Truncated: true,
+					Rows: [][]string{{"110001", "biz", "t_orders", "4", "50000", "4194304", "0", "4194304", "2097152", "2097152"}},
+				}, nil
+			case "inspect_top_tables_ob3_idx":
+				if !strings.Contains(sqlStr, "store_type = 1") || !strings.Contains(sqlStr, "MAX(major_version)") {
+					t.Errorf("expected store_type = 1 and MAX(major_version) in OB3 idx SQL: %s", sqlStr)
+				}
+				sawOB3StoreType = true
+				return &QueryOutcome{ExecutedChannel: "sys_ro", ReadConsistency: "WEAK", Rows: [][]string{{"110001", "2097152", "1048576"}}}, nil
+			case "inspect_top_tables_db_rollup":
+				return &QueryOutcome{ExecutedChannel: "sys_ro", ReadConsistency: "WEAK", Rows: [][]string{{"biz", "2100", "4194304", "0", "4194304", "2097152", "2097152"}}}, nil
+			case "inspect_top_tables_db_idx_rollup":
+				if !strings.Contains(sqlStr, "store_type = 1") || !strings.Contains(sqlStr, "MAX(major_version)") {
+					t.Errorf("expected store_type = 1 and MAX(major_version) in OB3 DB idx rollup SQL: %s", sqlStr)
+				}
+				sawOB3RollupStoreType = true
+				return &QueryOutcome{ExecutedChannel: "sys_ro", ReadConsistency: "WEAK", Rows: [][]string{{"biz", "2097152", "1048576"}}}, nil
+			}
+			return &QueryOutcome{ExecutedChannel: "sys_ro", ReadConsistency: "WEAK"}, nil
+		},
+	}
+	if _, err := topSc.Run(context.Background(), TargetContext{
+		Scope: "tenant", ClusterName: "c3", TenantName: "t_my3", CompatMode: "mysql", OBVersion: "3.2.4", OBMajor: 3,
+	}, nil, rOB3); err != nil {
+		t.Fatalf("OB3 tenant_top_tables failed: %v", err)
+	}
+	if !sawOB3StoreType || !sawOB3RollupStoreType {
+		t.Fatalf("expected OB3 store_type=1 + MAX(major_version) checks to run, got idx=%v rollup=%v", sawOB3StoreType, sawOB3RollupStoreType)
 	}
 }

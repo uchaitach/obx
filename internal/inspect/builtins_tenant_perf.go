@@ -66,13 +66,13 @@ LIMIT 200`,
 					OBVersionRange: "4.x",
 					CompatMode:     "all",
 					Channel:        "sys",
-					Notes:          "实时查 GV$SESSION_WAIT(EVENT='wait in request queue')，近期统计严格限定 15 分钟窗口 + 精确 TENANT_ID + IS_INNER_SQL=0",
+					Notes:          "实时查 GV$SESSION_WAIT(EVENT='wait in request queue')，近期统计严格限定 15 分钟窗口 + 精确 TENANT_ID + IS_INNER_SQL=0 + IS_EXECUTOR_RPC=0",
 					SQL: `SELECT SVR_IP, COUNT(*) AS TOTAL_REQ,
        SUM(CASE WHEN QUEUE_TIME >= 10000 THEN 1 ELSE 0 END) AS QUEUED_REQ,
        COALESCE(AVG(QUEUE_TIME), 0) AS AVG_Q_US,
        COALESCE(MAX(QUEUE_TIME), 0) AS MAX_Q_US
 FROM oceanbase.GV$OB_SQL_AUDIT
-WHERE TENANT_ID = <tenant_id> AND IS_INNER_SQL = 0
+WHERE TENANT_ID = <tenant_id> AND IS_INNER_SQL = 0 AND IS_EXECUTOR_RPC = 0
   AND REQUEST_TIME >= UNIX_TIMESTAMP(DATE_SUB(NOW(), INTERVAL 15 MINUTE)) * 1000000
 GROUP BY SVR_IP
 ORDER BY MAX_Q_US DESC`,
@@ -605,7 +605,7 @@ GROUP BY SVR_IP`
        COALESCE(MAX(QUEUE_TIME), 0) AS MAX_Q_US,
        COALESCE(SUM(QUEUE_TIME), 0) AS SUM_Q_US
 FROM %s
-WHERE %sIS_INNER_SQL = 0 AND %s
+WHERE %sIS_INNER_SQL = 0 AND IS_EXECUTOR_RPC = 0 AND %s
 GROUP BY SVR_IP
 ORDER BY MAX_Q_US DESC`, queueThresholdMicros, auditView, auditTenantCond, auditTimeCond)
 
@@ -1001,7 +1001,7 @@ func newTenantSlowSQLScenario() BuiltinScenario {
 					OBVersionRange: "4.x",
 					CompatMode:     "all",
 					Channel:        "sys",
-					Notes:          "强制 1..60 分钟时间窗 + 精确 TENANT_ID + IS_INNER_SQL=0；DB 侧截断 4000 字符（Oracle 租户内通道使用 DBMS_LOB.SUBSTR 与 ROWNUM）",
+					Notes:          "强制 1..60 分钟时间窗 + 精确 TENANT_ID + IS_INNER_SQL=0 + IS_EXECUTOR_RPC=0（排除分布式子 RPC 重复计入）；DB 侧截断 4000 字符（Oracle 租户内通道使用 DBMS_LOB.SUBSTR 与 ROWNUM）",
 					SQL: `SELECT SQL_ID, MAX(DB_NAME) AS DB_NAME, MAX(USER_NAME) AS USER_NAME,
        COUNT(*) AS EXEC_CNT,
        SUM(CASE WHEN RET_CODE <> 0 THEN 1 ELSE 0 END) AS ERR_CNT,
@@ -1014,7 +1014,7 @@ func newTenantSlowSQLScenario() BuiltinScenario {
        SUM(CASE WHEN PLAN_TYPE = 3 THEN 1 ELSE 0 END) AS DIST_CNT,
        MAX(LEFT(COALESCE(QUERY_SQL, ''), 4000)) AS SAMPLE_SQL
 FROM oceanbase.GV$OB_SQL_AUDIT
-WHERE TENANT_ID = <tenant_id> AND IS_INNER_SQL = 0
+WHERE TENANT_ID = <tenant_id> AND IS_INNER_SQL = 0 AND IS_EXECUTOR_RPC = 0
   AND SQL_ID IS NOT NULL AND SQL_ID <> ''
   AND REQUEST_TIME >= UNIX_TIMESTAMP(DATE_SUB(NOW(), INTERVAL 15 MINUTE)) * 1000000
   AND (QUERY_SQL IS NULL OR QUERY_SQL NOT LIKE '%/* obx:inspect_%')
@@ -1040,7 +1040,7 @@ LIMIT 20`,
        SUM(CASE WHEN PLAN_TYPE = 3 THEN 1 ELSE 0 END) AS DIST_CNT,
        MAX(LEFT(COALESCE(QUERY_SQL, ''), 4000)) AS SAMPLE_SQL
 FROM oceanbase.gv$sql_audit
-WHERE TENANT_ID = <tenant_id> AND IS_INNER_SQL = 0
+WHERE TENANT_ID = <tenant_id> AND IS_INNER_SQL = 0 AND IS_EXECUTOR_RPC = 0
   AND SQL_ID IS NOT NULL AND SQL_ID <> ''
   AND REQUEST_TIME >= UNIX_TIMESTAMP(DATE_SUB(NOW(), INTERVAL 15 MINUTE)) * 1000000
   AND (QUERY_SQL IS NULL OR QUERY_SQL NOT LIKE '%/* obx:inspect_%')
@@ -1166,6 +1166,7 @@ func runTenantSlowSQL(ctx context.Context, target TargetContext, params map[stri
 	viewName := sqlAuditViewName(ob3, useSys, oracle)
 	whereParts := []string{
 		"IS_INNER_SQL = 0",
+		"IS_EXECUTOR_RPC = 0",
 		"SQL_ID IS NOT NULL",
 	}
 	// In OceanBase Oracle mode, '' is equivalent to NULL, so SQL_ID <> '' always evaluates to UNKNOWN.
@@ -1332,6 +1333,7 @@ WHERE %s`, viewName, whereClause)
 
 	var tableRows [][]string
 	var appendixBlocks []string
+	emptySQLCount := 0
 	for _, it := range items {
 		errDisp := "0"
 		if it.errCnt > 0 {
@@ -1362,6 +1364,7 @@ WHERE %s`, viewName, whereClause)
 
 		fullSQL := preserveSQLAppendixText(it.sampleSQL)
 		if fullSQL == "" {
+			emptySQLCount++
 			fullSQL = "(SQL Audit 未记录文本)"
 		}
 		truncTag := ""
@@ -1372,6 +1375,9 @@ WHERE %s`, viewName, whereClause)
 			it.rank, it.sqlID, it.dbName, it.userName,
 			FormatCount(it.execCnt), FormatMicros(it.totalElapsedUS), FormatMicros(it.avgElapsedUS), errDisp, truncTag)
 		appendixBlocks = append(appendixBlocks, header+"\n"+fullSQL)
+	}
+	if !useSys && !ob3 && len(items) > 0 && emptySQLCount == len(items) {
+		resp.Warnings = append(resp.Warnings, "非 sys 通道下未获取到 SQL 文本：OB 4.2.5 BP2+ 默认关闭普通租户 QUERY_SQL 展示（_enable_sql_audit_query_sql=False），建议配置集群 sys 凭证或为租户开启该参数")
 	}
 
 	// Health checks & summary
