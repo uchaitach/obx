@@ -384,11 +384,12 @@ func selectTableShellConfig(in io.Reader, out io.Writer, cfg SelectConfig, pageS
 			maxRowWidth = 50
 		}
 		isTable, colWidths, actionLblW := computeSelectorLayout(cfg.Headers, visible, maxRowWidth, false)
+		shellTableDiv := FormatFitDivider(ColumnsTotalWidth(colWidths, 2), maxRowWidth+2)
 		startsWithAction := len(visible) > 0 && visible[0].IsAction
 		headerPrinted := !startsWithAction
 		if !startsWithAction && isTable && len(cfg.Headers) > 0 {
 			fmt.Fprintf(out, "      %s\n", FormatRow(cfg.Headers, colWidths, 2))
-			fmt.Fprintf(out, "      %s\n", FormatDivider(maxRowWidth))
+			fmt.Fprintf(out, "      %s\n", shellTableDiv)
 		}
 
 		if len(visible) == 0 {
@@ -397,13 +398,13 @@ func selectTableShellConfig(in io.Reader, out io.Writer, cfg SelectConfig, pageS
 			prevAction := false
 			for i, o := range visible {
 				if isTable && !o.IsAction && !headerPrinted && len(cfg.Headers) > 0 {
-					fmt.Fprintf(out, "      %s\n", FormatDivider(maxRowWidth))
+					fmt.Fprintf(out, "      %s\n", shellTableDiv)
 					fmt.Fprintf(out, "      %s\n", FormatRow(cfg.Headers, colWidths, 2))
-					fmt.Fprintf(out, "      %s\n", FormatDivider(maxRowWidth))
+					fmt.Fprintf(out, "      %s\n", shellTableDiv)
 					headerPrinted = true
 				}
 				if isTable && o.IsAction && !prevAction && i > 0 {
-					fmt.Fprintf(out, "      %s\n", FormatDivider(maxRowWidth))
+					fmt.Fprintf(out, "      %s\n", shellTableDiv)
 				}
 				prevAction = o.IsAction
 				number := start + i + 1
@@ -835,7 +836,8 @@ func (m selectorModel) View() string {
 	th := currentTheme()
 	withNum := !m.searching
 	isTable, colWidths, actionLblW := computeSelectorLayout(m.headers, m.all, maxRowW, withNum)
-	div := th.dim.Render(FormatDivider(termW))
+	contentW := selectorContentWidth(isTable, colWidths, actionLblW, m.all, maxRowW)
+	div := th.dim.Render(FormatFitDivider(contentW, termW))
 
 	var sb strings.Builder
 	if ctxBar := RenderContextBar(termW); ctxBar != "" {
@@ -995,6 +997,37 @@ func selectTableTUI(title, subtitle string, headers []string, opts []Option, sea
 
 func selectTableTUIDefault(title, subtitle string, headers []string, opts []Option, searchable bool, defaultID string) (*Option, error) {
 	return runSelector(newSelectorModelDefault(title, subtitle, headers, opts, searchable, defaultID))
+}
+
+func selectorContentWidth(isTable bool, colWidths []int, actionLblW int, opts []Option, maxRowW int) int {
+	w := 0
+	if isTable {
+		w = 2 + ColumnsTotalWidth(colWidths, 2)
+		for _, o := range opts {
+			if !o.IsAction {
+				continue
+			}
+			aw := 2 + actionLblW
+			if o.Detail != "" {
+				aw += 2 + DisplayWidth(o.Detail)
+			}
+			if aw > w {
+				w = aw
+			}
+		}
+	} else if len(colWidths) >= 2 {
+		w = 2 + ColumnsTotalWidth(colWidths, 3)
+	} else {
+		for _, o := range opts {
+			if lw := 6 + DisplayWidth(stripLeadingNumberPrefix(o.Label)); lw > w {
+				w = lw
+			}
+		}
+	}
+	if limit := maxRowW + 2; w > limit {
+		w = limit
+	}
+	return w
 }
 
 func runSelector(m selectorModel) (*Option, error) {

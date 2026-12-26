@@ -223,7 +223,7 @@ func (m PickerModel) View() string {
 		allRows[i] = tenantRowCells(it)
 	}
 	widths := ComputeColumnWidths(headers, allRows, maxRowW, 2)
-	div := th.dim.Render(FormatDivider(termW))
+	div := th.dim.Render(FormatFitDivider(2+ColumnsTotalWidth(widths, 2), termW))
 
 	var sb strings.Builder
 	if ctxBar := RenderContextBar(termW); ctxBar != "" {

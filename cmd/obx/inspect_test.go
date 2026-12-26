@@ -185,17 +185,42 @@ func TestRenderAndExportAfterTablesSection(t *testing.T) {
 		},
 	}
 
-	_, _, body := renderInspectResultText(resp)
-	tblIdx := strings.Index(body, "【SQL TOP 20 排行（按总耗时）】")
-	secIdx := strings.Index(body, "【Top SQL 完整文本清单】")
+	_, _, fullBody := renderInspectResultText(resp)
+	tblIdx := strings.Index(fullBody, "【SQL TOP 20 排行（按总耗时）】")
+	secIdx := strings.Index(fullBody, "【Top SQL 完整文本清单】")
 	if tblIdx < 0 || secIdx < 0 || secIdx <= tblIdx {
-		t.Fatalf("expected after_tables section rendered after tables, tblIdx=%d secIdx=%d\n%s", tblIdx, secIdx, body)
+		t.Fatalf("expected after_tables section rendered after tables, tblIdx=%d secIdx=%d\n%s", tblIdx, secIdx, fullBody)
 	}
-	// Display rendering should wrap long SQL lines to ~100 columns with 2-space indent.
-	secPart := body[secIdx:]
-	for _, line := range strings.Split(secPart, "\n") {
-		if strings.HasPrefix(line, "  ") && tui.DisplayWidth(line) > 100 {
-			t.Fatalf("expected wrapped SQL line <= 100 display cols, got width=%d line=%q", tui.DisplayWidth(line), line)
+	// Lossless mode (contentWidth=0, used for 'p' print and piped CLI output) preserves unbroken SQL lines.
+	if !strings.Contains(fullBody, longToken) || !strings.Contains(fullBody, commaList) {
+		t.Fatalf("expected lossless full-width rendering to keep long SQL unbroken:\n%s", fullBody)
+	}
+
+	// Wide interactive display (contentWidth=150) expands past old 100-col hard cap while staying <= 150.
+	_, _, wideBody := renderInspectResultTextForWidth(resp, nil, nil, 150)
+	wideSec := wideBody[strings.Index(wideBody, "【Top SQL 完整文本清单】"):]
+	maxWideSQL := 0
+	for _, line := range strings.Split(wideSec, "\n") {
+		if strings.HasPrefix(line, "  ") {
+			w := tui.DisplayWidth(line)
+			if w > 150 {
+				t.Fatalf("expected wrapped SQL line <= 150 display cols, got width=%d line=%q", w, line)
+			}
+			if w > maxWideSQL {
+				maxWideSQL = w
+			}
+		}
+	}
+	if maxWideSQL <= 100 {
+		t.Fatalf("expected wide terminal (150 cols) to wrap SQL wider than old 100-col cap, got max=%d\n%s", maxWideSQL, wideSec)
+	}
+
+	// Narrow interactive display (contentWidth=80) wraps dynamically to <= 80 display cols.
+	_, _, narrowBody := renderInspectResultTextForWidth(resp, nil, nil, 80)
+	narrowSec := narrowBody[strings.Index(narrowBody, "【Top SQL 完整文本清单】"):]
+	for _, line := range strings.Split(narrowSec, "\n") {
+		if strings.HasPrefix(line, "  ") && tui.DisplayWidth(line) > 80 {
+			t.Fatalf("expected wrapped SQL line <= 80 display cols, got width=%d line=%q", tui.DisplayWidth(line), line)
 		}
 	}
 
@@ -316,5 +341,103 @@ func TestInspectConditionsSubtitleCandidatesAndTargetSwitchReset(t *testing.T) {
 	clearTargetSpecificInspectParams(p)
 	if p["minutes"] != "30" || p["sort_by"] != "errors" || p["db_name"] != "" || p["user_name"] != "" || p["tenant_filter"] != "" {
 		t.Fatalf("unexpected params after target switch reset: %+v", p)
+	}
+}
+
+func TestInspectAdaptiveSummaryAndSelectiveTableShrink(t *testing.T) {
+	sqlID := "8F3A19C04E7B21D9A55C8102F4B61E3A"
+	longSummary := "SELECT o.order_id, o.biz_no, o.amount, u.merchant_name FROM pay_core.t_order_main o JOIN pay_core.t_merchant u ON o.mch_id = u.id"
+	resp := &protocol.InspectRunResp{
+		ScenarioKey:     "tenant_slow_sql",
+		ScenarioName:    "慢 SQL 与高频报错 SQL TOP 榜",
+		ClusterName:     "ob_prod_01",
+		TenantName:      "t_pay",
+		OBVersion:       "4.3.5.3",
+		CompatMode:      "mysql",
+		ExecutedChannel: "sys_ro",
+		ReadConsistency: "WEAK",
+		ExecutedAt:      time.Date(2026, 12, 27, 0, 0, 0, 0, time.UTC),
+		Duration:        "85ms",
+		Summary: []protocol.InspectKV{
+			{Label: "统计范围", Value: "近 15 分钟 · 按总耗时"},
+			{Label: "采样SQL", Value: "128 类"},
+			{Label: "慢SQL(>=1s)", Value: "9 类"},
+			{Label: "报错SQL", Value: "3 类 (142 次)"},
+			{Label: "最慢单次", Value: "18.42s"},
+			{Label: "累计排队", Value: "6.18s"},
+		},
+		Tables: []protocol.InspectTable{
+			{
+				Title:   "SQL TOP 20 排行",
+				Columns: []string{"#", "SQL_ID", "库/用户", "执行次数", "总耗时", "最大耗时", "SQL 摘要"},
+				Align:   []string{"left", "left", "left", "right", "right", "right", "left"},
+				Rows: [][]string{
+					{"#1", sqlID, "pay_core/app_rw", "4,820", "142.8s", "18.42s", longSummary},
+				},
+			},
+			{
+				Title:   "各节点 MemStore 与内存配额",
+				Columns: []string{"节点地址", "Zone", "CPU规格", "内存配额", "活跃MemStore", "已用MemStore", "MemStore上限", "使用率"},
+				Rows: [][]string{
+					{"170.120.225.72:2882", "zone1", "16C", "64.00 GiB", "8.20 GiB", "14.50 GiB", "32.00 GiB", "45.3%"},
+				},
+			},
+		},
+	}
+
+	// 1. Summary wraps by whole KV item within contentWidth=92 without splitting a metric mid-token.
+	_, _, adapted92 := renderInspectResultTextForWidth(resp, nil, nil, 92)
+	sumStart := strings.Index(adapted92, "【概览摘要】\n")
+	tblStart := strings.Index(adapted92, "\n【SQL TOP 20 排行】")
+	sumBlock := strings.TrimSpace(adapted92[sumStart+len("【概览摘要】\n") : tblStart])
+	sumLines := strings.Split(sumBlock, "\n")
+	if len(sumLines) < 2 {
+		t.Fatalf("expected summary to wrap into multiple lines at width 92:\n%s", sumBlock)
+	}
+	for _, ln := range sumLines {
+		if w := tui.DisplayWidth(ln); w > 92 {
+			t.Fatalf("summary line exceeded width 92 (got %d): %q", w, ln)
+		}
+	}
+	for _, kv := range resp.Summary {
+		want := kv.Label + ": " + kv.Value
+		if !strings.Contains(sumBlock, want) {
+			t.Fatalf("expected whole summary item %q intact after wrap:\n%s", want, sumBlock)
+		}
+	}
+
+	// 2. At width=130, SQL 摘要 narrows to fit while SQL_ID & numeric metrics stay 100% intact.
+	_, _, adapted130 := renderInspectResultTextForWidth(resp, nil, nil, 130)
+	if !strings.Contains(adapted130, sqlID) || !strings.Contains(adapted130, "pay_core/app_rw") || !strings.Contains(adapted130, "142.8s") || !strings.Contains(adapted130, "18.42s") {
+		t.Fatalf("expected core identifier & numeric columns never truncated at width=130:\n%s", adapted130)
+	}
+	if strings.Contains(adapted130, longSummary) {
+		t.Fatalf("expected long SQL 摘要 column narrowed to fit width=130:\n%s", adapted130)
+	}
+	// Verify narrowed table fits cleanly within 130 cols and remains aligned.
+	sqlTblStart := strings.Index(adapted130, "【SQL TOP 20 排行】")
+	memTblStart := strings.Index(adapted130, "【各节点 MemStore 与内存配额】")
+	sqlTblLines := strings.Split(strings.TrimSpace(adapted130[sqlTblStart:memTblStart]), "\n")
+	if len(sqlTblLines) < 4 {
+		t.Fatalf("unexpected sql table lines:\n%s", adapted130[sqlTblStart:memTblStart])
+	}
+	for _, rowLine := range sqlTblLines[1:] {
+		if w := tui.DisplayWidth(rowLine); w > 130 {
+			t.Fatalf("expected narrowed SQL table row <= 130 cols, got %d: %q", w, rowLine)
+		}
+	}
+
+	// 3. Pure metric/identifier table (no summary/description column) is NEVER truncated even at width=60.
+	_, _, adapted60 := renderInspectResultTextForWidth(resp, nil, nil, 60)
+	for _, mustKeep := range []string{sqlID, "170.120.225.72:2882", "64.00 GiB", "32.00 GiB", "45.3%"} {
+		if !strings.Contains(adapted60, mustKeep) {
+			t.Fatalf("expected non-shrinkable column value %q preserved intact at width=60:\n%s", mustKeep, adapted60)
+		}
+	}
+
+	// 4. Lossless mode (contentWidth=0) preserves even long SQL 摘要 untruncated.
+	_, _, full := renderInspectResultTextForWidth(resp, nil, nil, 0)
+	if !strings.Contains(full, longSummary) {
+		t.Fatalf("expected full-width mode (contentWidth=0) to preserve long SQL 摘要 untruncated:\n%s", full)
 	}
 }

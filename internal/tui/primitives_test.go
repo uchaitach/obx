@@ -562,3 +562,165 @@ func TestDetailViewerCustomActions(t *testing.T) {
 		t.Fatalf("expected unbound 'f' to page down, got quitting=%v yOffset=%d", resPlain.quitting, resPlain.yOffset)
 	}
 }
+
+func TestAdaptiveDividersByPageType(t *testing.T) {
+	t.Cleanup(func() { SetUIMode(ModeAuto) })
+	SetUIMode(ModeTUI)
+	t.Setenv("NO_COLOR", "1")
+
+	// Compact divider stays capped at 120 for short forms/prompts.
+	if got := len(FormatDivider(190)); got != 120 {
+		t.Fatalf("expected FormatDivider(190) = 120, got %d", got)
+	}
+	// Full divider spans terminal width without 120 cap for detail viewers.
+	if got := len(FormatFullDivider(190)); got != 188 {
+		t.Fatalf("expected FormatFullDivider(190) = 188, got %d", got)
+	}
+	// Fit divider tracks content width (min 60, max termW-2).
+	if got := len(FormatFitDivider(88, 190)); got != 88 {
+		t.Fatalf("expected FormatFitDivider(88, 190) = 88, got %d", got)
+	}
+	if got := len(FormatFitDivider(165, 190)); got != 165 {
+		t.Fatalf("expected FormatFitDivider(165, 190) = 165, got %d", got)
+	}
+	if got := len(FormatFitDivider(220, 190)); got != 188 {
+		t.Fatalf("expected FormatFitDivider(220, 190) = 188, got %d", got)
+	}
+
+	// Compact dashboard keeps its divider fitted to content on wide terminals rather than stretching to 188.
+	prof := protocol.SessionProfile{Env: "prod", OSUser: "dba", Role: auth.RoleAdmin, Menus: auth.VisibleMenus(auth.RoleAdmin)}
+	dm := NewDashboardModelWithState(prof, "", nil)
+	dm.width = 190
+	var dashDivLen int
+	for _, ln := range strings.Split(dm.View(), "\n") {
+		if len(ln) >= 40 && strings.Trim(ln, "-") == "" {
+			dashDivLen = len(ln)
+			break
+		}
+	}
+	if dashDivLen == 0 || dashDivLen >= 160 {
+		t.Fatalf("expected dashboard divider to fit compact menu content on 190-col terminal, got %d", dashDivLen)
+	}
+
+	// Wide multi-column selector table stretches its divider past 120 to match table width.
+	sm := newSelectorModelConfig(SelectConfig{
+		Title:   "运维快查",
+		Headers: []string{"场景名称", "作用域", "分类", "来源", "默认通道", "说明"},
+		Options: []Option{
+			{
+				ID:      "sc:slow",
+				Label:   "慢 SQL 与高频报错 SQL TOP 榜",
+				Columns: []string{"慢 SQL 与高频报错 SQL TOP 榜", "租户级", "性能", "内置", "sys(优先只读)", "统计近 N 分钟最慢或高频报错 SQL，附带完整 SQL 文本清单便于排查与导出"},
+			},
+		},
+	})
+	sm.width = 190
+	var tableDivLen int
+	for _, ln := range strings.Split(sm.View(), "\n") {
+		if len(ln) >= 40 && strings.Trim(ln, "-") == "" {
+			tableDivLen = len(ln)
+			break
+		}
+	}
+	if tableDivLen <= 120 || tableDivLen > 188 {
+		t.Fatalf("expected wide selector table divider > 120 and <= 188 on 190-col terminal, got %d", tableDivLen)
+	}
+}
+
+func TestDetailPagerFullSizeOverflowResizeAndLosslessOutput(t *testing.T) {
+	t.Cleanup(func() { SetUIMode(ModeAuto) })
+	SetUIMode(ModeTUI)
+	t.Setenv("NO_COLOR", "1")
+
+	if DisplayWidth("«") != 1 || DisplayWidth("»") != 1 {
+		t.Fatalf("expected overflow markers width=1, got left=%d right=%d", DisplayWidth("«"), DisplayWidth("»"))
+	}
+
+	// 1. Tall & wide terminal: no 28-row height cap and no 120-col divider cap.
+	var manyLines []string
+	for i := 1; i <= 60; i++ {
+		manyLines = append(manyLines, fmt.Sprintf("line-%02d: %s", i, strings.Repeat("A", 160)))
+	}
+	tallModel := newDetailModelConfig(DetailViewConfig{
+		Title:    "大屏视口测试",
+		Subtitle: "OB v4.3.5 · MYSQL · 通道:sys只读 · 一致性:WEAK · 耗时:88ms · 快照时间:2026-12-27 00:00:00\n当前条件: 时间窗:近 15 分钟 · 排序:总耗时 · 库:全部 · 用户:全部 · 条数:20",
+		Body:     strings.Join(manyLines, "\n"),
+		Actions: []DetailAction{
+			{Key: "f", ID: "filter", Label: "筛选/条件"},
+			{Key: "o", ID: "sort", Label: "切换排序"},
+			{Key: "t", ID: "target", Label: "切换租户"},
+			{Key: "r", ID: "refresh", Label: "刷新重跑"},
+			{Key: "e", ID: "export", Label: "导出文件"},
+			{Key: "s", ID: "sql", Label: "查看底层SQL"},
+		},
+	})
+	var tm tea.Model = tallModel
+	tm, _ = tm.Update(tea.WindowSizeMsg{Width: 180, Height: 52})
+	wideView := tm.(detailModel).View()
+	if !strings.Contains(wideView, strings.Repeat("-", 178)) {
+		t.Fatalf("expected 178-col divider on 180-col terminal:\n%s", wideView)
+	}
+	if !strings.Contains(wideView, "line-35:") {
+		t.Fatalf("expected tall terminal (height=52) to display >28 rows (including line-35):\n%s", wideView)
+	}
+
+	// 2. Narrow terminal: subtitle wraps without truncation, footer stays <= width-2, overflow markers & H/L/$ work.
+	tm, _ = tm.Update(tea.WindowSizeMsg{Width: 92, Height: 24})
+	narrowView := tm.(detailModel).View()
+	if !strings.Contains(narrowView, "条数:20") {
+		t.Fatalf("expected wrapped subtitle to preserve trailing condition without truncation:\n%s", narrowView)
+	}
+	if !strings.Contains(narrowView, "»") || !strings.Contains(narrowView, "右余") {
+		t.Fatalf("expected right overflow marker '»' and remaining-cols status on narrow viewport:\n%s", narrowView)
+	}
+	for _, ln := range strings.Split(strings.TrimRight(narrowView, "\n"), "\n") {
+		if w := DisplayWidth(StripANSI(ln)); w > 92 {
+			t.Fatalf("rendered line exceeded terminal width 92 (got %d): %q", w, ln)
+		}
+	}
+
+	// Half-page right ('L') shows left overflow marker '«'; '$' jumps to far right cleanly.
+	tm, _ = tm.Update(tea.KeyMsg{Type: tea.KeyRunes, Runes: []rune{'L'}})
+	midView := tm.(detailModel).View()
+	if !strings.Contains(midView, "« ") {
+		t.Fatalf("expected left overflow marker '« ' after scrolling right:\n%s", midView)
+	}
+	tm, _ = tm.Update(tea.KeyMsg{Type: tea.KeyRunes, Runes: []rune{'$'}})
+	endView := tm.(detailModel).View()
+	if !strings.Contains(endView, "已到最右") || strings.Contains(endView, "»") {
+		t.Fatalf("expected far-right status without right overflow marker:\n%s", endView)
+	}
+	tm, _ = tm.Update(tea.KeyMsg{Type: tea.KeyRunes, Runes: []rune{'H'}})
+	if tm.(detailModel).xOffset >= tm.(detailModel).maxLineWidth()-tm.(detailModel).contentWidth() {
+		t.Fatalf("expected 'H' to scroll left by half-page")
+	}
+
+	// 3. Dynamic Render callback re-renders on resize while non-TTY prints lossless full Body.
+	var renderedWidths []int
+	dynCfg := DetailViewConfig{
+		Title:    "动态重排",
+		Subtitle: "FULL_SUBTITLE",
+		Body:     "FULL_UNTRUNCATED_PAYLOAD",
+		Render: func(cw int) (string, string) {
+			renderedWidths = append(renderedWidths, cw)
+			return fmt.Sprintf("SUB_%d", cw), fmt.Sprintf("BODY_WIDTH_%d", cw)
+		},
+	}
+	var dynM tea.Model = newDetailModelConfig(dynCfg)
+	dynM, _ = dynM.Update(tea.WindowSizeMsg{Width: 160, Height: 30})
+	if !strings.Contains(dynM.(detailModel).View(), "BODY_WIDTH_156") {
+		t.Fatalf("expected dynamic view rendered for contentWidth=156:\n%s", dynM.(detailModel).View())
+	}
+	dynM, _ = dynM.Update(tea.WindowSizeMsg{Width: 100, Height: 30})
+	if !strings.Contains(dynM.(detailModel).View(), "BODY_WIDTH_96") {
+		t.Fatalf("expected live resize re-render for contentWidth=96:\n%s", dynM.(detailModel).View())
+	}
+
+	var nonTTYBuf bytes.Buffer
+	if _, err := showDetailViewWithIO(strings.NewReader(""), &nonTTYBuf, false, dynCfg); err != nil {
+		t.Fatalf("non-TTY showDetailViewWithIO error: %v", err)
+	}
+	if !strings.Contains(nonTTYBuf.String(), "FULL_UNTRUNCATED_PAYLOAD") {
+		t.Fatalf("expected non-TTY output to print lossless full Body, got:\n%s", nonTTYBuf.String())
+	}
+}

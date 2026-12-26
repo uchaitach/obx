@@ -501,8 +501,17 @@ func executeAndShowInspectResult(ctx context.Context, cli *client.Client, prof *
 	}
 
 	for {
-		title, subtitle, body := renderInspectResultTextWithParams(resp, sc.Params, req.Params)
-		actID, err := tui.ShowDetailWithActions(title, subtitle, body, actions)
+		fullTitle, fullSubtitle, fullBody := renderInspectResultTextForWidth(resp, sc.Params, req.Params, 0)
+		actID, err := tui.ShowDetailView(tui.DetailViewConfig{
+			Title:    fullTitle,
+			Subtitle: fullSubtitle,
+			Body:     fullBody,
+			Actions:  actions,
+			Render: func(cw int) (string, string) {
+				_, sub, body := renderInspectResultTextForWidth(resp, sc.Params, req.Params, cw)
+				return sub, body
+			},
+		})
 		if err != nil {
 			return err
 		}
@@ -1180,10 +1189,16 @@ func showInspectSQLPreview(ctx context.Context, cli *client.Client, key string) 
 }
 
 func renderInspectResultText(resp *protocol.InspectRunResp) (title, subtitle, body string) {
-	return renderInspectResultTextWithParams(resp, nil, nil)
+	return renderInspectResultTextForWidth(resp, nil, nil, 0)
 }
 
 func renderInspectResultTextWithParams(resp *protocol.InspectRunResp, paramSpecs []protocol.InspectParamSpec, activeParams map[string]string) (title, subtitle, body string) {
+	return renderInspectResultTextForWidth(resp, paramSpecs, activeParams, 0)
+}
+
+// renderInspectResultTextForWidth renders an inspect result adapted to contentWidth terminal cells.
+// When contentWidth <= 0, full untruncated width is preserved for 'p' print-to-terminal and piped output.
+func renderInspectResultTextForWidth(resp *protocol.InspectRunResp, paramSpecs []protocol.InspectParamSpec, activeParams map[string]string, contentWidth int) (title, subtitle, body string) {
 	targetDisp := resp.ClusterName
 	if resp.TenantName != "" {
 		targetDisp = tenantref.Format(resp.ClusterName, resp.TenantName)
@@ -1214,28 +1229,28 @@ func renderInspectResultTextWithParams(resp *protocol.InspectRunResp, paramSpecs
 	var sb strings.Builder
 	if len(resp.Summary) > 0 {
 		sb.WriteString("【概览摘要】\n")
-		var parts []string
+		parts := make([]string, 0, len(resp.Summary))
 		for _, kv := range resp.Summary {
 			parts = append(parts, fmt.Sprintf("%s: %s", kv.Label, kv.Value))
 		}
-		sb.WriteString("  " + strings.Join(parts, "  |  ") + "\n")
+		sb.WriteString(formatInspectSummaryLines(parts, contentWidth))
 	}
 	if len(resp.Warnings) > 0 {
 		sb.WriteString("\n【提示与降级说明】\n")
 		for _, w := range resp.Warnings {
-			sb.WriteString("  ! " + w + "\n")
+			sb.WriteString(formatInspectProseLines(w, contentWidth, "  ! ", "    "))
 		}
 	}
 	writeSection := func(sec protocol.InspectTextSection) {
 		sb.WriteString("\n")
 		sb.WriteString(fmt.Sprintf("【%s】\n", sec.Title))
 		if sec.Subtitle != "" {
-			sb.WriteString("  " + sec.Subtitle + "\n")
+			sb.WriteString(formatInspectProseLines(sec.Subtitle, contentWidth, "  ", "  "))
 		}
 		if sec.Body != "" {
 			bodyText := sec.Body
-			if sec.Position == "after_tables" {
-				bodyText = formatAfterTablesSectionBodyForDisplay(sec.Body, 100)
+			if sec.Position == "after_tables" && contentWidth > 0 {
+				bodyText = formatAfterTablesSectionBodyForDisplay(sec.Body, contentWidth)
 			}
 			sb.WriteString(bodyText)
 			if !strings.HasSuffix(bodyText, "\n") {
@@ -1258,13 +1273,13 @@ func renderInspectResultTextWithParams(resp *protocol.InspectRunResp, paramSpecs
 		header += ")"
 		sb.WriteString(header + "\n")
 		if tbl.Subtitle != "" {
-			sb.WriteString("  " + tbl.Subtitle + "\n")
+			sb.WriteString(formatInspectProseLines(tbl.Subtitle, contentWidth, "  ", "  "))
 		}
 		if len(tbl.Rows) == 0 {
 			sb.WriteString("  (无匹配记录)\n")
 			continue
 		}
-		sb.WriteString(renderAlignedInspectTable(tbl.Columns, tbl.Rows, tbl.Align))
+		sb.WriteString(renderAlignedInspectTableForWidth(tbl.Columns, tbl.Rows, tbl.Align, contentWidth))
 	}
 	for _, sec := range resp.Sections {
 		if sec.Position != "after_tables" {
@@ -1273,6 +1288,158 @@ func renderInspectResultTextWithParams(resp *protocol.InspectRunResp, paramSpecs
 		writeSection(sec)
 	}
 	return title, subtitle, sb.String()
+}
+
+func formatInspectSummaryLines(parts []string, maxWidth int) string {
+	if len(parts) == 0 {
+		return ""
+	}
+	const (
+		indent     = "  "
+		contIndent = "    "
+		sep        = "  |  "
+	)
+	if maxWidth <= 0 {
+		return indent + strings.Join(parts, sep) + "\n"
+	}
+	if maxWidth < 32 {
+		maxWidth = 32
+	}
+	sepW := tui.DisplayWidth(sep)
+	indentW := tui.DisplayWidth(indent)
+	var lines []string
+	cur := ""
+	curW := 0
+
+	flushCur := func() {
+		if cur != "" {
+			lines = append(lines, cur)
+			cur = ""
+			curW = 0
+		}
+	}
+
+	for _, part := range parts {
+		pw := tui.DisplayWidth(part)
+		if cur != "" && curW+sepW+pw <= maxWidth {
+			cur += sep + part
+			curW += sepW + pw
+			continue
+		}
+		flushCur()
+		if indentW+pw <= maxWidth {
+			cur = indent + part
+			curW = indentW + pw
+			continue
+		}
+		// Single summary entry wider than viewport (e.g. active user breakdown): wrap cleanly at " · ".
+		if strings.Contains(part, " · ") {
+			lines = append(lines, wrapInspectTokenizedLine(part, " · ", maxWidth, indent, contIndent)...)
+		} else {
+			lines = append(lines, indent+part)
+		}
+	}
+	flushCur()
+	return strings.Join(lines, "\n") + "\n"
+}
+
+func wrapInspectTokenizedLine(text, sep string, maxWidth int, firstPrefix, contPrefix string) []string {
+	if maxWidth <= 0 || tui.DisplayWidth(firstPrefix+text) <= maxWidth {
+		return []string{firstPrefix + text}
+	}
+	parts := strings.Split(text, sep)
+	if len(parts) <= 1 {
+		return strings.Split(wrapInspectDisplayLineWithPrefix(text, maxWidth, firstPrefix, contPrefix), "\n")
+	}
+	sepW := tui.DisplayWidth(sep)
+	var lines []string
+	cur := firstPrefix
+	hasToken := false
+	for _, p := range parts {
+		pw := tui.DisplayWidth(p)
+		if !hasToken {
+			if tui.DisplayWidth(cur)+pw <= maxWidth {
+				cur += p
+				hasToken = true
+			} else {
+				wrapped := strings.Split(wrapInspectDisplayLineWithPrefix(p, maxWidth, firstPrefix, contPrefix), "\n")
+				lines = append(lines, wrapped[:len(wrapped)-1]...)
+				cur = wrapped[len(wrapped)-1]
+				hasToken = true
+			}
+			continue
+		}
+		if tui.DisplayWidth(cur)+sepW+pw <= maxWidth {
+			cur += sep + p
+			continue
+		}
+		lines = append(lines, cur)
+		if tui.DisplayWidth(contPrefix)+pw <= maxWidth {
+			cur = contPrefix + p
+		} else {
+			wrapped := strings.Split(wrapInspectDisplayLineWithPrefix(p, maxWidth, contPrefix, contPrefix), "\n")
+			lines = append(lines, wrapped[:len(wrapped)-1]...)
+			cur = wrapped[len(wrapped)-1]
+		}
+	}
+	if cur != "" {
+		lines = append(lines, cur)
+	}
+	return lines
+}
+
+func formatInspectProseLines(text string, maxWidth int, firstPrefix, contPrefix string) string {
+	if maxWidth <= 0 || tui.DisplayWidth(firstPrefix+text) <= maxWidth {
+		return firstPrefix + text + "\n"
+	}
+	if strings.Contains(text, " · ") {
+		return strings.Join(wrapInspectTokenizedLine(text, " · ", maxWidth, firstPrefix, contPrefix), "\n") + "\n"
+	}
+	return wrapInspectDisplayLineWithPrefix(text, maxWidth, firstPrefix, contPrefix) + "\n"
+}
+
+func wrapInspectDisplayLineWithPrefix(text string, maxWidth int, firstPrefix, contPrefix string) string {
+	wrapped := wrapInspectDisplayLine(text, maxWidth, contPrefix)
+	if firstPrefix == contPrefix {
+		return wrapped
+	}
+	lines := strings.Split(wrapped, "\n")
+	if len(lines) == 0 {
+		return firstPrefix
+	}
+	lines[0] = firstPrefix + strings.TrimPrefix(lines[0], contPrefix)
+	return strings.Join(lines, "\n")
+}
+
+const minShrinkableInspectColWidth = 24
+
+func isShrinkableInspectTextColumn(header string, rightAlign bool) bool {
+	if rightAlign {
+		return false
+	}
+	lower := strings.ToLower(strings.TrimSpace(header))
+	if lower == "" {
+		return false
+	}
+	for _, forbid := range []string{
+		"sql_id", "tx_id", "session_id", "task_id", "table_id", "tenant_id",
+		"会话id", "事务id", "任务id", "表id", "表 id", "主表id", "索引表id", "sid",
+		"节点", "客户端", "ip", "addr", "host", "port", "时间", "time",
+	} {
+		if strings.Contains(lower, forbid) {
+			return false
+		}
+	}
+	for _, kw := range []string{
+		"摘要", "说明", "详情", "附加信息", "备注", "描述",
+		"summary", "detail", "description", "remark", "note", "comment",
+		"message", "sql_text", "query_sql", "extra",
+	} {
+		if strings.Contains(lower, kw) {
+			return true
+		}
+	}
+	return false
 }
 
 var reInspectNumericCell = regexp.MustCompile(`^(?:-|\d[\d,]*(?:\.\d+)?(?:\s*(?:%|B|KiB|MiB|GiB|TiB|KB|MB|GB|TB|K|M|G|T|C|s|ms|us))?|\d+h\d+m\d+s|\d+m\d+s)$`)
@@ -1296,6 +1463,7 @@ func isNumericLikeColumn(rows [][]string, colIdx int) bool {
 }
 
 func padDisplayCell(s string, width int, rightAlign bool) string {
+	s = tui.TruncateWidth(s, width)
 	w := tui.DisplayWidth(s)
 	if w >= width {
 		return s
@@ -1320,8 +1488,15 @@ func sanitizeInspectCell(s string) string {
 }
 
 // renderAlignedInspectTable formats an inspect table using exact CJK terminal cell widths
-// (no text/tabwriter byte/rune drift) and supports per-column right alignment for numeric/size metrics.
+// (no text/tabwriter byte/rune drift) without truncating any columns.
 func renderAlignedInspectTable(cols []string, rows [][]string, align []string) string {
+	return renderAlignedInspectTableForWidth(cols, rows, align, 0)
+}
+
+// renderAlignedInspectTableForWidth formats an inspect table using exact CJK terminal cell widths.
+// When maxWidth > 0 and the table exceeds maxWidth, only designated long summary/description text columns
+// are moderately narrowed (never numeric or core identifier columns) down to minShrinkableInspectColWidth.
+func renderAlignedInspectTableForWidth(cols []string, rows [][]string, align []string, maxWidth int) string {
 	numCols := len(cols)
 	for _, r := range rows {
 		if len(r) > numCols {
@@ -1370,6 +1545,33 @@ func renderAlignedInspectTable(cols []string, rows [][]string, align []string) s
 		}
 	}
 
+	if maxWidth > 0 {
+		totalW := tui.ColumnsTotalWidth(widths, 2)
+		if totalW > maxWidth {
+			shrinkable := make([]int, 0, numCols)
+			for ci := 0; ci < numCols; ci++ {
+				if isShrinkableInspectTextColumn(cleanCols[ci], rightAlign[ci]) && widths[ci] > minShrinkableInspectColWidth {
+					shrinkable = append(shrinkable, ci)
+				}
+			}
+			for totalW > maxWidth && len(shrinkable) > 0 {
+				widestIdx := -1
+				widestVal := minShrinkableInspectColWidth
+				for _, ci := range shrinkable {
+					if widths[ci] > widestVal {
+						widestVal = widths[ci]
+						widestIdx = ci
+					}
+				}
+				if widestIdx == -1 {
+					break
+				}
+				widths[widestIdx]--
+				totalW--
+			}
+		}
+	}
+
 	const gap = "  "
 	var sb strings.Builder
 	if len(cols) > 0 {
@@ -1397,6 +1599,9 @@ func formatAfterTablesSectionBodyForDisplay(body string, maxWidth int) string {
 	if trimmed == "" {
 		return ""
 	}
+	if maxWidth <= 0 {
+		return body
+	}
 	blocks := strings.Split(trimmed, "\n\n")
 	structured := len(blocks) > 0
 	for _, b := range blocks {
@@ -1413,7 +1618,12 @@ func formatAfterTablesSectionBodyForDisplay(body string, maxWidth int) string {
 	for _, b := range blocks {
 		lines := strings.Split(strings.TrimSpace(b), "\n")
 		var rendered []string
-		rendered = append(rendered, strings.TrimSpace(lines[0]))
+		hdr := strings.TrimSpace(lines[0])
+		if strings.Contains(hdr, " · ") && tui.DisplayWidth(hdr) > maxWidth {
+			rendered = append(rendered, wrapInspectTokenizedLine(hdr, " · ", maxWidth, "", "  ")...)
+		} else {
+			rendered = append(rendered, hdr)
+		}
 		for _, line := range lines[1:] {
 			rendered = append(rendered, wrapInspectDisplayLine(line, maxWidth, "  "))
 		}

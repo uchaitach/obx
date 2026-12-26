@@ -214,7 +214,23 @@ func FormatRow(cells []string, widths []int, gap int) string {
 	return strings.Join(parts, sep)
 }
 
-// FormatDivider returns an ASCII horizontal divider constrained to terminal width.
+// ColumnsTotalWidth returns the total display-cell width occupied by widths separated by gap spaces.
+func ColumnsTotalWidth(widths []int, gap int) int {
+	if len(widths) == 0 {
+		return 0
+	}
+	if gap < 0 {
+		gap = 0
+	}
+	total := gap * (len(widths) - 1)
+	for _, w := range widths {
+		total += w
+	}
+	return total
+}
+
+// FormatDivider returns a compact ASCII horizontal divider constrained to terminal width (capped at 120)
+// for short prompts, confirmations, and simple forms.
 func FormatDivider(termWidth int) string {
 	w := termWidth - 2
 	if w < 40 {
@@ -222,6 +238,40 @@ func FormatDivider(termWidth int) string {
 	}
 	if w > 120 {
 		w = 120
+	}
+	return strings.Repeat("-", w)
+}
+
+// FormatFullDivider returns an ASCII horizontal divider spanning the full terminal width without a 120-col cap
+// for detail viewers and wide content screens.
+func FormatFullDivider(termWidth int) string {
+	w := termWidth - 2
+	if w < 40 {
+		w = 40
+	}
+	return strings.Repeat("-", w)
+}
+
+// FormatFitDivider returns an ASCII horizontal divider sized to fit contentWidth within termWidth,
+// avoiding both stubby lines under wide tables and sprawling empty lines under compact menus.
+func FormatFitDivider(contentWidth, termWidth int) string {
+	maxW := termWidth - 2
+	if maxW < 40 {
+		maxW = 40
+	}
+	if contentWidth <= 0 {
+		return FormatDivider(termWidth)
+	}
+	w := contentWidth
+	minW := 60
+	if minW > maxW {
+		minW = maxW
+	}
+	if w < minW {
+		w = minW
+	}
+	if w > maxW {
+		w = maxW
 	}
 	return strings.Repeat("-", w)
 }

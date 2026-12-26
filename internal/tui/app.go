@@ -133,12 +133,18 @@ func (m DashboardModel) View() string {
 	}
 	widths := ComputeColumnWidths(nil, rows, maxRowW, 3)
 
+	headerLine := fmt.Sprintf("obx - OceanBase 跳板机轻量运维工作台  %s   当前身份: %s", envBadge, roleBadge)
+	contentW := 2 + ColumnsTotalWidth(widths, 3)
+	if hw := DisplayWidth(StripANSI(headerLine)); hw > contentW {
+		contentW = hw
+	}
+
 	var sb strings.Builder
-	sb.WriteString(fmt.Sprintf("\nobx - OceanBase 跳板机轻量运维工作台  %s   当前身份: %s\n", envBadge, roleBadge))
+	sb.WriteString("\n" + headerLine + "\n")
 	if m.notice != nil {
 		sb.WriteString(FormatNotice(*m.notice, termW-2) + "\n")
 	}
-	sb.WriteString(th.dim.Render(FormatDivider(termW)) + "\n")
+	sb.WriteString(th.dim.Render(FormatFitDivider(contentW, termW)) + "\n")
 
 	for i := range m.profile.Menus {
 		lbl := PadRight(rows[i][0], widths[0])

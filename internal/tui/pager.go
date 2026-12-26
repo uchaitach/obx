@@ -13,79 +13,256 @@ import (
 	"golang.org/x/term"
 )
 
-// DetailAction defines an extra single-key action available in ShowDetailWithActions.
+// DetailAction defines an extra single-key action available in ShowDetailWithActions / ShowDetailView.
 type DetailAction struct {
 	Key   string // single lowercase key e.g. "r", "e", "s"
 	ID    string // returned action ID when triggered
 	Label string // footer hint text e.g. "刷新重跑"
 }
 
+// DetailRenderFunc dynamically renders subtitle and body for the active terminal content width (in cells).
+// Returning an empty subtitle preserves the static fallback subtitle.
+type DetailRenderFunc func(contentWidth int) (subtitle string, body string)
+
+// DetailViewConfig configures an interactive detail viewer with optional width-aware dynamic re-rendering
+// and an untruncated full-width fallback body for 'p' (print-to-terminal) and non-TTY output.
+type DetailViewConfig struct {
+	Title    string
+	Subtitle string
+	Body     string
+	Render   DetailRenderFunc
+	Actions  []DetailAction
+}
+
 type detailModel struct {
-	title       string
-	subtitle    string
-	body        string
-	rawLines    []string
-	wrapped     bool
-	xOffset     int
-	yOffset     int
-	width       int
-	height      int
-	searching   bool
-	searchInput textinput.Model
-	query       string
-	matches     []int // line indices in active display lines
-	matchPos    int
-	actions     []DetailAction
-	triggeredID string
-	printOnExit bool
-	quitting    bool
+	title         string
+	baseSubtitle  string
+	subtitle      string
+	fullBody      string
+	renderFn      DetailRenderFunc
+	renderedWidth int
+	rawLines      []string
+	wrapped       bool
+	xOffset       int
+	yOffset       int
+	width         int
+	height        int
+	searching     bool
+	searchInput   textinput.Model
+	query         string
+	matches       []int // line indices in active display lines
+	matchPos      int
+	actions       []DetailAction
+	triggeredID   string
+	printOnExit   bool
+	quitting      bool
 }
 
 func newDetailModel(title, subtitle, body string) detailModel {
-	return newDetailModelWithActions(title, subtitle, body, nil)
+	return newDetailModelConfig(DetailViewConfig{
+		Title:    title,
+		Subtitle: subtitle,
+		Body:     body,
+	})
 }
 
 func newDetailModelWithActions(title, subtitle, body string, actions []DetailAction) detailModel {
+	return newDetailModelConfig(DetailViewConfig{
+		Title:    title,
+		Subtitle: subtitle,
+		Body:     body,
+		Actions:  actions,
+	})
+}
+
+func splitDetailBodyLines(body string) []string {
 	normalized := strings.ReplaceAll(body, "\r\n", "\n")
 	rawLines := strings.Split(strings.TrimRight(normalized, "\n"), "\n")
 	if len(rawLines) == 1 && rawLines[0] == "" {
-		rawLines = []string{"(无内容)"}
+		return []string{"(无内容)"}
 	}
+	return rawLines
+}
+
+func newDetailModelConfig(cfg DetailViewConfig) detailModel {
 	ti := textinput.New()
 	ti.Placeholder = "输入关键字页内搜索..."
 	// Keep ti.Width = 0 for bubbles v0.20.0 CJK safety.
-	return detailModel{
-		title:       title,
-		subtitle:    subtitle,
-		body:        body,
-		rawLines:    rawLines,
-		width:       TerminalWidth(),
-		height:      TerminalHeight(),
-		searchInput: ti,
-		actions:     actions,
+	m := detailModel{
+		title:        cfg.Title,
+		baseSubtitle: cfg.Subtitle,
+		subtitle:     cfg.Subtitle,
+		fullBody:     cfg.Body,
+		renderFn:     cfg.Render,
+		rawLines:     splitDetailBodyLines(cfg.Body),
+		width:        TerminalWidth(),
+		height:       TerminalHeight(),
+		searchInput:  ti,
+		actions:      cfg.Actions,
+	}
+	if m.renderFn != nil {
+		m.refreshRenderedContent()
+	}
+	return m
+}
+
+func (m *detailModel) refreshRenderedContent() {
+	if m.renderFn == nil {
+		return
+	}
+	cw := m.contentWidth()
+	if m.renderedWidth == cw && len(m.rawLines) > 0 {
+		return
+	}
+	sub, body := m.renderFn(cw)
+	if sub != "" {
+		m.subtitle = sub
+	} else {
+		m.subtitle = m.baseSubtitle
+	}
+	m.rawLines = splitDetailBodyLines(body)
+	m.renderedWidth = cw
+	if m.query != "" {
+		m.recomputeMatches()
 	}
 }
 
+func (m detailModel) effectiveTermWidth() int {
+	if m.width <= 0 {
+		return 100
+	}
+	return m.width
+}
+
 func (m detailModel) contentWidth() int {
-	w := m.width - 4
+	w := m.effectiveTermWidth() - 4
 	if w < 32 {
 		w = 32
 	}
 	return w
 }
 
+func wrapDetailTokens(text string, sep string, maxWidth int, contIndent string) []string {
+	if maxWidth <= 0 || DisplayWidth(text) <= maxWidth {
+		return []string{text}
+	}
+	parts := strings.Split(text, sep)
+	if len(parts) <= 1 {
+		return wrapLineByWidth(text, maxWidth)
+	}
+	var out []string
+	cur := ""
+	sepW := DisplayWidth(sep)
+	for i, part := range parts {
+		if i == 0 {
+			if DisplayWidth(part) > maxWidth {
+				wrapped := wrapLineByWidth(part, maxWidth)
+				out = append(out, wrapped[:len(wrapped)-1]...)
+				cur = wrapped[len(wrapped)-1]
+			} else {
+				cur = part
+			}
+			continue
+		}
+		pw := DisplayWidth(part)
+		if cur != "" && DisplayWidth(cur)+sepW+pw <= maxWidth {
+			cur += sep + part
+			continue
+		}
+		if cur != "" {
+			out = append(out, cur)
+		}
+		line := contIndent + part
+		if DisplayWidth(line) > maxWidth {
+			wrapped := wrapLineByWidth(line, maxWidth)
+			out = append(out, wrapped[:len(wrapped)-1]...)
+			cur = wrapped[len(wrapped)-1]
+		} else {
+			cur = line
+		}
+	}
+	if cur != "" {
+		out = append(out, cur)
+	}
+	if len(out) == 0 {
+		return []string{""}
+	}
+	return out
+}
+
+func (m detailModel) subtitleLines(maxWidth int) []string {
+	if m.subtitle == "" {
+		return nil
+	}
+	if maxWidth < 20 {
+		maxWidth = 20
+	}
+	var out []string
+	for line := range strings.SplitSeq(m.subtitle, "\n") {
+		switch {
+		case DisplayWidth(line) <= maxWidth:
+			out = append(out, line)
+		case strings.Contains(line, " · "):
+			contIndent := ""
+			if strings.HasPrefix(line, "当前条件: ") && maxWidth > 24 {
+				contIndent = "  "
+			}
+			out = append(out, wrapDetailTokens(line, " · ", maxWidth, contIndent)...)
+		case strings.Contains(line, " | "):
+			out = append(out, wrapDetailTokens(line, " | ", maxWidth, "")...)
+		default:
+			out = append(out, wrapLineByWidth(line, maxWidth)...)
+		}
+	}
+	return out
+}
+
+func (m detailModel) footerLines(maxWidth int, canHScroll bool) []string {
+	if maxWidth < 24 {
+		maxWidth = 24
+	}
+	var navParts []string
+	if canHScroll {
+		navParts = []string{"↑/↓ 滚动", "←/→ 横移", "H/L 半屏", "0/$ 首尾", "w 换行", "/ 搜索", "p 打印复制", "q/Esc 返回"}
+	} else {
+		navParts = []string{"↑/↓ 滚动", "←/→ 横移", "w 换行", "/ 搜索", "p 打印到终端复制", "q/Esc 返回"}
+	}
+	var actParts []string
+	for _, act := range m.actions {
+		if act.Key != "" && act.Label != "" {
+			actParts = append(actParts, act.Key+" "+act.Label)
+		}
+	}
+
+	if len(actParts) == 0 {
+		return wrapDetailTokens(strings.Join(navParts, " | "), " | ", maxWidth, "")
+	}
+	combined := append(append([]string(nil), actParts...), navParts...)
+	single := strings.Join(combined, " | ")
+	if DisplayWidth(single) <= maxWidth {
+		return []string{single}
+	}
+	var out []string
+	out = append(out, wrapDetailTokens(strings.Join(actParts, " | "), " | ", maxWidth, "")...)
+	out = append(out, wrapDetailTokens(strings.Join(navParts, " | "), " | ", maxWidth, "")...)
+	return out
+}
+
 func (m detailModel) pageSize() int {
-	overhead := 8
-	if RenderContextBar(m.width) != "" {
+	termW := m.effectiveTermWidth()
+	cw := m.contentWidth()
+	canHScroll := !m.wrapped && m.maxLineWidth() > cw
+	// Base chrome: leading blank(1) + title(1) + top/bottom dividers(2) + status(1) + safety buffer(1) = 6
+	overhead := 6
+	if RenderContextBar(termW) != "" {
 		overhead++
 	}
-	if m.subtitle != "" {
-		overhead += strings.Count(m.subtitle, "\n") + 1
-	}
+	overhead += len(m.subtitleLines(termW - 2))
 	if m.searching || m.query != "" {
 		overhead++
 	}
-	return ComputePageSize(m.height, overhead, 5, 28)
+	overhead += len(m.footerLines(termW-2, canHScroll))
+	return ComputePageSize(m.height, overhead, 5, 0)
 }
 
 func (m detailModel) displayLines() []string {
@@ -196,13 +373,21 @@ func (m *detailModel) clampScroll() {
 	}
 	if m.wrapped || m.xOffset < 0 {
 		m.xOffset = 0
+	} else {
+		maxOff := m.maxLineWidth() - m.contentWidth()
+		if maxOff < 0 {
+			maxOff = 0
+		}
+		if m.xOffset > maxOff {
+			m.xOffset = maxOff
+		}
 	}
 }
 
 func (m detailModel) maxLineWidth() int {
 	maxW := 0
 	for _, l := range m.rawLines {
-		if w := DisplayWidth(l); w > maxW {
+		if w := DisplayWidth(StripANSI(l)); w > maxW {
 			maxW = w
 		}
 	}
@@ -212,6 +397,9 @@ func (m detailModel) maxLineWidth() int {
 func (m detailModel) Init() tea.Cmd { return nil }
 
 func (m detailModel) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
+	if m.renderFn != nil {
+		m.refreshRenderedContent()
+	}
 	ps := m.pageSize()
 	switch msg := msg.(type) {
 	case tea.WindowSizeMsg:
@@ -220,6 +408,9 @@ func (m detailModel) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 		}
 		if msg.Height > 0 {
 			m.height = msg.Height
+		}
+		if m.renderFn != nil {
+			m.refreshRenderedContent()
 		}
 		m.clampScroll()
 		return m, nil
@@ -333,8 +524,45 @@ func (m detailModel) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 				}
 			}
 			return m, nil
+		case "H", "shift+left":
+			if !m.wrapped {
+				step := m.contentWidth() / 2
+				if step < 16 {
+					step = 16
+				}
+				m.xOffset -= step
+				if m.xOffset < 0 {
+					m.xOffset = 0
+				}
+			}
+			return m, nil
+		case "L", "shift+right":
+			if !m.wrapped {
+				maxOff := m.maxLineWidth() - m.contentWidth()
+				if maxOff < 0 {
+					maxOff = 0
+				}
+				step := m.contentWidth() / 2
+				if step < 16 {
+					step = 16
+				}
+				m.xOffset += step
+				if m.xOffset > maxOff {
+					m.xOffset = maxOff
+				}
+			}
+			return m, nil
 		case "0":
 			m.xOffset = 0
+			return m, nil
+		case "$":
+			if !m.wrapped {
+				maxOff := m.maxLineWidth() - m.contentWidth()
+				if maxOff < 0 {
+					maxOff = 0
+				}
+				m.xOffset = maxOff
+			}
 			return m, nil
 		case "n":
 			if len(m.matches) > 0 {
@@ -359,15 +587,18 @@ func (m detailModel) View() string {
 	if m.quitting {
 		return ""
 	}
-	termW := m.width
-	if termW <= 0 {
-		termW = 100
+	if m.renderFn != nil {
+		m.refreshRenderedContent()
+		m.clampScroll()
 	}
+	termW := m.effectiveTermWidth()
 	th := currentTheme()
-	div := th.dim.Render(FormatDivider(termW))
+	div := th.dim.Render(FormatFullDivider(termW))
 	lines := m.displayLines()
 	ps := m.pageSize()
 	cw := m.contentWidth()
+	maxW := m.maxLineWidth()
+	canHScroll := !m.wrapped && maxW > cw
 
 	matchSet := make(map[int]bool, len(m.matches))
 	for _, idx := range m.matches {
@@ -381,10 +612,8 @@ func (m detailModel) View() string {
 		sb.WriteString("\n")
 	}
 	sb.WriteString(th.title.Render(TruncateWidth(m.title, termW-2)) + "\n")
-	if m.subtitle != "" {
-		for line := range strings.SplitSeq(m.subtitle, "\n") {
-			sb.WriteString(th.dim.Render(TruncateWidth(line, termW-2)) + "\n")
-		}
+	for _, line := range m.subtitleLines(termW - 2) {
+		sb.WriteString(th.dim.Render(line) + "\n")
 	}
 	if m.searching {
 		sb.WriteString("搜索: " + m.searchInput.View() + "\n")
@@ -399,37 +628,73 @@ func (m detailModel) View() string {
 	}
 	for i := m.yOffset; i < end; i++ {
 		raw := lines[i]
-		visible := raw
-		if !m.wrapped {
-			visible = sliceLineByDisplayWidth(StripANSI(raw), m.xOffset, cw)
-			if m.xOffset == 0 && DisplayWidth(raw) <= cw {
-				visible = raw
+		if m.wrapped {
+			if matchSet[i] {
+				sb.WriteString(th.badge.Render("▸ ") + raw + "\n")
+			} else {
+				sb.WriteString("  " + raw + "\n")
 			}
+			continue
 		}
-		if matchSet[i] {
-			sb.WriteString(th.badge.Render("▸ ") + visible + "\n")
+
+		plain := StripANSI(raw)
+		lineW := DisplayWidth(plain)
+		hasLeft := m.xOffset > 0 && lineW > 0
+		hasRight := lineW > m.xOffset+cw
+
+		prefix := "  "
+		switch {
+		case matchSet[i] && hasLeft:
+			prefix = th.badge.Render("«▸")
+		case matchSet[i]:
+			prefix = th.badge.Render("▸ ")
+		case hasLeft:
+			prefix = th.warn.Render("« ")
+		}
+
+		var visible string
+		if m.xOffset == 0 && !hasRight {
+			visible = raw
+		} else if hasRight {
+			innerW := cw - 1
+			if innerW < 8 {
+				innerW = 8
+			}
+			seg := sliceLineByDisplayWidth(plain, m.xOffset, innerW)
+			if pad := innerW - DisplayWidth(seg); pad > 0 {
+				seg += strings.Repeat(" ", pad)
+			}
+			visible = seg + th.warn.Render("»")
 		} else {
-			sb.WriteString("  " + visible + "\n")
+			visible = sliceLineByDisplayWidth(plain, m.xOffset, cw)
 		}
+		sb.WriteString(prefix + visible + "\n")
 	}
 
 	sb.WriteString(div + "\n")
-	modeLabel := "横滚"
-	if m.wrapped {
-		modeLabel = "换行"
-	} else if m.xOffset > 0 {
-		modeLabel = fmt.Sprintf("横滚 +%d", m.xOffset)
-	}
-	status := fmt.Sprintf("第 %d-%d / 共 %d 行 · 模式:%s", m.yOffset+1, end, len(lines), modeLabel)
-	sb.WriteString(th.dim.Render(status) + "\n")
-	footerParts := []string{"↑/↓ 滚动", "←/→ 横移", "w 换行", "/ 搜索"}
-	for _, act := range m.actions {
-		if act.Key != "" && act.Label != "" {
-			footerParts = append(footerParts, act.Key+" "+act.Label)
+	var status string
+	switch {
+	case m.wrapped:
+		status = fmt.Sprintf("第 %d-%d / 共 %d 行 · 模式:换行", m.yOffset+1, end, len(lines))
+	case canHScroll:
+		visStart := m.xOffset + 1
+		visEnd := m.xOffset + cw
+		if visEnd > maxW {
+			visEnd = maxW
 		}
+		remRight := maxW - visEnd
+		if remRight > 0 {
+			status = fmt.Sprintf("第 %d-%d / 共 %d 行 · 横向 %d-%d / %d 列 (右余 %d 列)", m.yOffset+1, end, len(lines), visStart, visEnd, maxW, remRight)
+		} else {
+			status = fmt.Sprintf("第 %d-%d / 共 %d 行 · 横向 %d-%d / %d 列 (已到最右)", m.yOffset+1, end, len(lines), visStart, visEnd, maxW)
+		}
+	default:
+		status = fmt.Sprintf("第 %d-%d / 共 %d 行 · 模式:全宽", m.yOffset+1, end, len(lines))
 	}
-	footerParts = append(footerParts, "p 打印到终端复制", "q/Esc 返回")
-	sb.WriteString(th.dim.Render(strings.Join(footerParts, " | ")) + "\n")
+	sb.WriteString(th.dim.Render(TruncateWidth(status, termW-2)) + "\n")
+	for _, fl := range m.footerLines(termW-2, canHScroll) {
+		sb.WriteString(th.dim.Render(fl) + "\n")
+	}
 	return sb.String()
 }
 
@@ -437,36 +702,78 @@ func (m detailModel) View() string {
 // Pressing 'p' exits and prints the complete untruncated body to stderr so users can select and copy it.
 // In --ui shell or non-TTY environments it degrades gracefully without truncating values.
 func ShowDetail(title, subtitle, body string) error {
-	return showDetailWithIO(os.Stdin, os.Stderr, term.IsTerminal(int(os.Stdin.Fd())), title, subtitle, body)
+	_, err := showDetailViewWithIO(os.Stdin, os.Stderr, term.IsTerminal(int(os.Stdin.Fd())), DetailViewConfig{
+		Title:    title,
+		Subtitle: subtitle,
+		Body:     body,
+	})
+	return err
 }
 
 // ShowDetailWithActions opens an inline scrollable viewer with optional single-key actions (e.g. r/e/s).
 // It returns the triggered action ID, or "" if closed normally (including after pressing 'p' to print).
 func ShowDetailWithActions(title, subtitle, body string, actions []DetailAction) (string, error) {
-	return showDetailWithActionsIO(os.Stdin, os.Stderr, term.IsTerminal(int(os.Stdin.Fd())), title, subtitle, body, actions)
+	return showDetailViewWithIO(os.Stdin, os.Stderr, term.IsTerminal(int(os.Stdin.Fd())), DetailViewConfig{
+		Title:    title,
+		Subtitle: subtitle,
+		Body:     body,
+		Actions:  actions,
+	})
+}
+
+// ShowDetailView opens an inline scrollable viewer with optional dynamic width-aware re-rendering.
+func ShowDetailView(cfg DetailViewConfig) (string, error) {
+	return showDetailViewWithIO(os.Stdin, os.Stderr, term.IsTerminal(int(os.Stdin.Fd())), cfg)
 }
 
 func showDetailWithIO(in io.Reader, out io.Writer, isTTY bool, title, subtitle, body string) error {
-	_, err := showDetailWithActionsIO(in, out, isTTY, title, subtitle, body, nil)
+	_, err := showDetailViewWithIO(in, out, isTTY, DetailViewConfig{
+		Title:    title,
+		Subtitle: subtitle,
+		Body:     body,
+	})
 	return err
 }
 
 func showDetailWithActionsIO(in io.Reader, out io.Writer, isTTY bool, title, subtitle, body string, actions []DetailAction) (string, error) {
+	return showDetailViewWithIO(in, out, isTTY, DetailViewConfig{
+		Title:    title,
+		Subtitle: subtitle,
+		Body:     body,
+		Actions:  actions,
+	})
+}
+
+func showDetailViewWithIO(in io.Reader, out io.Writer, isTTY bool, cfg DetailViewConfig) (string, error) {
 	if !isTTY {
-		printFullDetail(out, title, subtitle, body)
+		printFullDetail(out, cfg.Title, cfg.Subtitle, cfg.Body)
 		return "", nil
 	}
 	if IsShellMode() {
-		return showDetailShellWithActions(in, out, title, subtitle, body, ComputePageSize(TerminalHeight(), 8, 6, 24), actions)
+		viewSub := cfg.Subtitle
+		viewBody := cfg.Body
+		if cfg.Render != nil {
+			cw := TerminalWidth() - 4
+			if cw < 32 {
+				cw = 32
+			}
+			if sub, body := cfg.Render(cw); body != "" {
+				viewBody = body
+				if sub != "" {
+					viewSub = sub
+				}
+			}
+		}
+		return showDetailShellWithFullBody(in, out, cfg.Title, viewSub, viewBody, cfg.Subtitle, cfg.Body, ComputePageSize(TerminalHeight(), 8, 6, 0), cfg.Actions)
 	}
-	m := newDetailModelWithActions(title, subtitle, body, actions)
+	m := newDetailModelConfig(cfg)
 	fm, err := tea.NewProgram(m).Run()
 	if err != nil {
 		return "", err
 	}
 	res := fm.(detailModel)
 	if res.printOnExit {
-		printFullDetail(out, title, subtitle, body)
+		printFullDetail(out, cfg.Title, cfg.Subtitle, cfg.Body)
 	}
 	return res.triggeredID, nil
 }
@@ -487,6 +794,10 @@ func showDetailShell(in io.Reader, out io.Writer, title, subtitle, body string, 
 }
 
 func showDetailShellWithActions(in io.Reader, out io.Writer, title, subtitle, body string, pageSize int, actions []DetailAction) (string, error) {
+	return showDetailShellWithFullBody(in, out, title, subtitle, body, subtitle, body, pageSize, actions)
+}
+
+func showDetailShellWithFullBody(in io.Reader, out io.Writer, title, subtitle, body, fullSubtitle, fullBody string, pageSize int, actions []DetailAction) (string, error) {
 	lines := strings.Split(strings.TrimRight(strings.ReplaceAll(body, "\r\n", "\n"), "\n"), "\n")
 	actionPrompt := func() string {
 		var parts []string
@@ -555,7 +866,7 @@ func showDetailShellWithActions(in io.Reader, out io.Writer, title, subtitle, bo
 		case strings.EqualFold(ans, "q") || ans == "0":
 			return "", nil
 		case strings.EqualFold(ans, "a"):
-			printFullDetail(out, title, subtitle, body)
+			printFullDetail(out, title, fullSubtitle, fullBody)
 			return "", nil
 		case strings.EqualFold(ans, "p"):
 			offset -= pageSize

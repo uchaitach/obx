@@ -9,11 +9,13 @@ import (
 	"strings"
 
 	"github.com/spf13/cobra"
+	"golang.org/x/term"
 
 	"obtool/internal/inspect"
 	"obtool/internal/protocol"
 	"obtool/internal/search"
 	"obtool/internal/tenantref"
+	"obtool/internal/tui"
 )
 
 func buildInspectCmd() *cobra.Command {
@@ -150,7 +152,14 @@ func buildInspectCmd() *cobra.Command {
 				enc.SetIndent("", "  ")
 				return enc.Encode(resp)
 			}
-			title, subtitle, body := renderInspectResultText(resp)
+			contentW := 0
+			if term.IsTerminal(int(os.Stdout.Fd())) {
+				contentW = tui.TerminalWidth() - 2
+				if contentW < 40 {
+					contentW = 40
+				}
+			}
+			title, subtitle, body := renderInspectResultTextForWidth(resp, nil, nil, contentW)
 			fmt.Printf("── %s ──\n%s\n\n%s", title, subtitle, body)
 			return nil
 		},
