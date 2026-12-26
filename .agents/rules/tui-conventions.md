@@ -15,3 +15,5 @@ globs: "cmd/obx/**/*.go, internal/tui/**/*.go"
 3. **资源列表页操作项统一置顶**：
    - 资源列表页（`tui.SelectTable` / `tui.SelectOne` 展示动态数据行 + 全局操作项）中的 `IsAction: true` 操作入口必须统一置于 `opts` 顶部（先操作区、后分割线与数据行），避免列表数据较多时用户必须滚动到底部。
    - 固定短表单底部的最终确认/提交按钮（如 `[✓ 确认保存...]`、`[✓ 完成高级配置]`）保持在底部。
+4. **双模式快捷键提示统一走 `tui.PromptHint`**：
+   - `cmd/obx/` 交互文案中涉及 `Esc` 等 Inline TUI 快捷键提示时，必须通过 `tui.PromptHint(tuiHint, shellHint)` 适配 Shell 回退模式，严禁裸写含 `Esc` 的静态字符串（受 `TestNoHardcodedEscHintOutsidePromptHintInCmdObx` 约束）。
