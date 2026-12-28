@@ -3,6 +3,7 @@ package inspect
 import (
 	"context"
 	"fmt"
+	"sort"
 	"strconv"
 	"strings"
 	"time"
@@ -754,6 +755,8 @@ LIMIT %d`, minSec, fClause, topN)
 	resp.ReadConsistency = sessOut.ReadConsistency
 
 	var sessRows [][]string
+	var sessSQLItems []protocol.InspectSQLItem
+	var sessAppendixBlocks []string
 	var maxSessSec float64
 	for _, r := range sessOut.Rows {
 		info := ""
@@ -765,17 +768,48 @@ LIMIT %d`, minSec, fClause, topN)
 		if strings.Contains(info, "/* obx:inspect_") {
 			continue
 		}
+		rawSQL := normalizeFullSQLText(info)
+		summarySQL := TruncateSingleLine(info, 88)
 		if minimal {
+			sid := cellAt(r, 0)
+			user := cellAt(r, 1)
+			db := cellAt(r, 2)
+			cmd := cellAt(r, 4)
+			state := cellAt(r, 5)
 			tSec := parseFloat64Safe(cellAt(r, 6))
 			if tSec > maxSessSec {
 				maxSessSec = tSec
 			}
 			sessRows = append(sessRows, []string{
-				cellAt(r, 0), cellAt(r, 1), fallbackDash(cellAt(r, 2)), cellAt(r, 3),
-				cellAt(r, 4), fallbackDash(cellAt(r, 5)), FormatSeconds(tSec),
-				TruncateSingleLine(info, 88),
+				sid, user, fallbackDash(db), cellAt(r, 3),
+				cmd, fallbackDash(state), FormatSeconds(tSec),
+				summarySQL,
 			})
+			if rawSQL != "" {
+				idx := len(sessSQLItems) + 1
+				label := fmt.Sprintf("会话 %s", sid)
+				if sid == "" {
+					label = fmt.Sprintf("#%d", idx)
+				}
+				metrics := fmt.Sprintf("耗时:%s · 状态:%s · 命令:%s", FormatSeconds(tSec), fallbackDash(state), fallbackDash(cmd))
+				sessSQLItems = append(sessSQLItems, protocol.InspectSQLItem{
+					ID:      fmt.Sprintf("sess:%s:%d", sid, idx),
+					Label:   label,
+					DB:      db,
+					User:    user,
+					Metrics: metrics,
+					Summary: summarySQL,
+					SQL:     rawSQL,
+				})
+				hdr := fmt.Sprintf("#%d [%s] · 库:%s · 用户:%s · %s", idx, label, fallbackDash(db), fallbackDash(user), metrics)
+				sessAppendixBlocks = append(sessAppendixBlocks, hdr+"\n"+preserveSQLAppendixText(info))
+			}
 		} else {
+			sid := cellAt(r, 0)
+			user := cellAt(r, 1)
+			db := cellAt(r, 2)
+			cmd := cellAt(r, 6)
+			state := cellAt(r, 7)
 			tSec := parseFloat64Safe(cellAt(r, 8))
 			if tSec > maxSessSec {
 				maxSessSec = tSec
@@ -784,12 +818,46 @@ LIMIT %d`, minSec, fClause, topN)
 			if clientIP == "" {
 				clientIP = cellAt(r, 3)
 			}
+			txID := cellAt(r, 10)
+			txState := cellAt(r, 11)
+			sqlID := cellAt(r, 12)
 			sessRows = append(sessRows, []string{
-				cellAt(r, 0), cellAt(r, 1), fallbackDash(cellAt(r, 2)), clientIP, cellAt(r, 5),
-				cellAt(r, 6), fallbackDash(cellAt(r, 7)), FormatSeconds(tSec),
-				fallbackDash(cellAt(r, 10)), fallbackDash(cellAt(r, 11)), fallbackDash(cellAt(r, 12)),
-				TruncateSingleLine(info, 88),
+				sid, user, fallbackDash(db), clientIP, cellAt(r, 5),
+				cmd, fallbackDash(state), FormatSeconds(tSec),
+				fallbackDash(txID), fallbackDash(txState), fallbackDash(sqlID),
+				summarySQL,
 			})
+			if rawSQL != "" {
+				idx := len(sessSQLItems) + 1
+				label := fmt.Sprintf("会话 %s", sid)
+				if sid == "" {
+					label = fmt.Sprintf("#%d", idx)
+				}
+				metrics := fmt.Sprintf("耗时:%s · 状态:%s · 命令:%s", FormatSeconds(tSec), fallbackDash(state), fallbackDash(cmd))
+				if txID != "" && txID != "0" {
+					metrics += " · 事务:" + txID
+				}
+				sqlIDVal := sqlID
+				if sqlIDVal == "-" {
+					sqlIDVal = ""
+				}
+				sessSQLItems = append(sessSQLItems, protocol.InspectSQLItem{
+					ID:      fmt.Sprintf("sess:%s:%d", sid, idx),
+					Label:   label,
+					SQLID:   sqlIDVal,
+					DB:      db,
+					User:    user,
+					Metrics: metrics,
+					Summary: summarySQL,
+					SQL:     rawSQL,
+				})
+				tag := label
+				if sqlIDVal != "" {
+					tag += " / " + sqlIDVal
+				}
+				hdr := fmt.Sprintf("#%d [%s] · 库:%s · 用户:%s · %s", idx, tag, fallbackDash(db), fallbackDash(user), metrics)
+				sessAppendixBlocks = append(sessAppendixBlocks, hdr+"\n"+preserveSQLAppendixText(info))
+			}
 		}
 	}
 
@@ -1048,6 +1116,15 @@ LIMIT %d`, minSec, fClause, topN)
 			TotalRows: len(txRows),
 		})
 	}
+	resp.SQLItems = sessSQLItems
+	if len(sessAppendixBlocks) > 0 {
+		resp.Sections = append(resp.Sections, protocol.InspectTextSection{
+			Title:    "活跃会话完整 SQL 清单",
+			Subtitle: "按会话 ID 对应当前正在执行的完整 SQL 原文（未做字面量脱敏）",
+			Body:     strings.Join(sessAppendixBlocks, "\n\n"),
+			Position: "after_tables",
+		})
+	}
 	resp.Duration = time.Since(start).Round(time.Millisecond).String()
 	return resp, nil
 }
@@ -1172,12 +1249,118 @@ func runTenantLockWaits(ctx context.Context, target TargetContext, params map[st
 }
 
 type sessBrief struct {
-	id    string
-	user  string
-	host  string
-	state string
-	time  string
-	sql   string
+	id      string
+	user    string
+	host    string
+	state   string
+	time    string
+	sql     string
+	fullSQL string
+}
+
+type lockSQLCandidate struct {
+	key        string
+	label      string
+	user       string
+	state      string
+	txID       string
+	summary    string
+	fullSQL    string
+	isWaiter   bool
+	isBlocker  bool
+	blockCount int
+	maxWaitSec float64
+	firstOrder int
+}
+
+func appendLockWaitSQLDetails(resp *protocol.InspectRunResp, cands map[string]*lockSQLCandidate) {
+	if len(cands) == 0 {
+		return
+	}
+	ordered := make([]*lockSQLCandidate, 0, len(cands))
+	for _, c := range cands {
+		if strings.TrimSpace(c.fullSQL) == "" {
+			continue
+		}
+		ordered = append(ordered, c)
+	}
+	if len(ordered) == 0 {
+		return
+	}
+	roleRank := func(c *lockSQLCandidate) int {
+		switch {
+		case c.isBlocker && !c.isWaiter:
+			return 0 // 根阻塞源
+		case c.isBlocker && c.isWaiter:
+			return 1 // 阻塞源(亦在等待)
+		default:
+			return 2 // 等待方
+		}
+	}
+	sort.Slice(ordered, func(i, j int) bool {
+		ri, rj := roleRank(ordered[i]), roleRank(ordered[j])
+		if ri != rj {
+			return ri < rj
+		}
+		if ordered[i].blockCount != ordered[j].blockCount {
+			return ordered[i].blockCount > ordered[j].blockCount
+		}
+		if ordered[i].maxWaitSec != ordered[j].maxWaitSec {
+			return ordered[i].maxWaitSec > ordered[j].maxWaitSec
+		}
+		return ordered[i].firstOrder < ordered[j].firstOrder
+	})
+
+	items := make([]protocol.InspectSQLItem, 0, len(ordered))
+	blocks := make([]string, 0, len(ordered))
+	for i, c := range ordered {
+		role := "等待方"
+		switch roleRank(c) {
+		case 0:
+			role = "根阻塞源"
+		case 1:
+			role = "阻塞源(亦在等待)"
+		}
+		var mParts []string
+		if c.isBlocker {
+			mParts = append(mParts, fmt.Sprintf("阻塞:%d条", c.blockCount))
+		}
+		if c.isWaiter {
+			mParts = append(mParts, fmt.Sprintf("等待:%s", FormatSeconds(c.maxWaitSec)))
+		}
+		if c.txID != "" {
+			mParts = append(mParts, "事务:"+c.txID)
+		}
+		if c.state != "" {
+			mParts = append(mParts, "状态:"+c.state)
+		}
+		metrics := strings.Join(mParts, " · ")
+		summary := c.summary
+		if summary == "" {
+			summary = TruncateSingleLine(c.fullSQL, 64)
+		}
+		items = append(items, protocol.InspectSQLItem{
+			ID:      fmt.Sprintf("lock:%s", c.key),
+			Label:   c.label,
+			Role:    role,
+			User:    c.user,
+			Metrics: metrics,
+			Summary: summary,
+			SQL:     c.fullSQL,
+		})
+		hdr := fmt.Sprintf("#%d [%s · %s] · 用户:%s", i+1, role, c.label, fallbackDash(c.user))
+		if metrics != "" {
+			hdr += " · " + metrics
+		}
+		blocks = append(blocks, hdr+"\n"+preserveSQLAppendixText(c.fullSQL))
+	}
+	resp.SQLItems = items
+	resp.Sections = append(resp.Sections, protocol.InspectTextSection{
+		Title:    "锁等待与阻塞源完整 SQL 清单",
+		Subtitle: "按根阻塞源优先并按会话去重，保留完整 SQL 原文（未做字面量脱敏）",
+		Body:     strings.Join(blocks, "\n\n"),
+		Position: "after_tables",
+	})
 }
 
 type txBrief struct {
@@ -1345,9 +1528,10 @@ WHERE %s`, matchCond)
 		}, sessSQL); serr == nil {
 			for _, r := range sessOut.Rows {
 				sid := cellAt(r, 0)
+				rawInfo := cellAt(r, 6)
 				b := sessBrief{
 					id: sid, user: cellAt(r, 1), host: cellAt(r, 2), state: cellAt(r, 3),
-					time: cellAt(r, 4), sql: TruncateSingleLine(cellAt(r, 6), 64),
+					time: cellAt(r, 4), sql: TruncateSingleLine(rawInfo, 64), fullSQL: normalizeFullSQLText(rawInfo),
 				}
 				if sid != "" {
 					sessByID[sid] = b
@@ -1381,6 +1565,46 @@ WHERE %s`, matchCond)
 
 	waiterTxSet := make(map[string]bool)
 	holderTxSet := make(map[string]bool)
+	lockSQLCands := make(map[string]*lockSQLCandidate)
+	lockSQLOrder := 0
+	recordLockSQL := func(sid, txID, state string, sess sessBrief, isBlocker bool, waitSec float64) {
+		if sess.fullSQL == "" {
+			return
+		}
+		key := sid
+		label := fmt.Sprintf("会话 %s", sid)
+		if key == "" {
+			if txID == "" {
+				return
+			}
+			key = "tx:" + txID
+			label = fmt.Sprintf("事务 %s", TruncateSingleLine(txID, 20))
+		}
+		c, ok := lockSQLCands[key]
+		if !ok {
+			lockSQLOrder++
+			c = &lockSQLCandidate{
+				key:        key,
+				label:      label,
+				user:       sess.user,
+				state:      state,
+				txID:       txID,
+				summary:    sess.sql,
+				fullSQL:    sess.fullSQL,
+				firstOrder: lockSQLOrder,
+			}
+			lockSQLCands[key] = c
+		}
+		if isBlocker {
+			c.isBlocker = true
+			c.blockCount++
+		} else {
+			c.isWaiter = true
+			if waitSec > c.maxWaitSec {
+				c.maxWaitSec = waitSec
+			}
+		}
+	}
 	var maxWaitSec float64
 	var chainRows [][]string
 	var rawRows [][]string
@@ -1409,8 +1633,16 @@ WHERE %s`, matchCond)
 			if holderTx != "" {
 				holderTxSet[holderTx] = true
 			}
-			wSID, wSess, _ := lookupSess(waiterTx)
+			wSID, wSess, wTxState := lookupSess(waiterTx)
 			hSID, hSess, hTxState := lookupSess(holderTx)
+			wState := wSess.state
+			if wTxState != "" {
+				if wState != "" {
+					wState += "/" + wTxState
+				} else {
+					wState = wTxState
+				}
+			}
 			hState := hSess.state
 			if hTxState != "" {
 				if hState != "" {
@@ -1419,6 +1651,8 @@ WHERE %s`, matchCond)
 					hState = hTxState
 				}
 			}
+			recordLockSQL(wSID, waiterTx, wState, wSess, false, waitSec)
+			recordLockSQL(hSID, holderTx, hState, hSess, true, 0)
 			chainRows = append(chainRows, []string{
 				waiterTx, fallbackDash(wSID), fallbackDash(wSess.user), FormatSeconds(waitSec),
 				fmt.Sprintf("%s(%s)", lockType, fallbackDash(reqMode)),
@@ -1472,6 +1706,7 @@ WHERE %s`, matchCond)
 	if derr := appendRecentDeadlocks24h(ctx, false, useSys, oracle, target, ch, timeoutSec, runner, resp); derr != nil {
 		return nil, derr
 	}
+	appendLockWaitSQLDetails(resp, lockSQLCands)
 	resp.Duration = time.Since(start).Round(time.Millisecond).String()
 	return resp, nil
 }
@@ -1553,9 +1788,10 @@ WHERE tenant = '%s' AND id IN (%s)`, target.TenantName, sidIn)
 			}, sessSQL); serr == nil {
 				for _, r := range sOut.Rows {
 					if sid := cellAt(r, 0); sid != "" {
+						rawInfo := cellAt(r, 5)
 						sessMap[sid] = sessBrief{
-							user: cellAt(r, 1), host: cellAt(r, 2), state: cellAt(r, 3),
-							time: cellAt(r, 4), sql: TruncateSingleLine(cellAt(r, 5), 64),
+							id: sid, user: cellAt(r, 1), host: cellAt(r, 2), state: cellAt(r, 3),
+							time: cellAt(r, 4), sql: TruncateSingleLine(rawInfo, 64), fullSQL: normalizeFullSQLText(rawInfo),
 						}
 					}
 				}
@@ -1569,6 +1805,40 @@ WHERE tenant = '%s' AND id IN (%s)`, target.TenantName, sidIn)
 
 		waiters := make(map[string]bool)
 		holders := make(map[string]bool)
+		lockSQLCands := make(map[string]*lockSQLCandidate)
+		lockSQLOrder := 0
+		recordLock3SQL := func(sid, txID string, sess sessBrief, isBlocker bool, waitSec float64) {
+			if sess.fullSQL == "" || sid == "" {
+				return
+			}
+			c, ok := lockSQLCands[sid]
+			if !ok {
+				lockSQLOrder++
+				c = &lockSQLCandidate{
+					key:        sid,
+					label:      fmt.Sprintf("会话 %s", sid),
+					user:       sess.user,
+					state:      sess.state,
+					txID:       txID,
+					summary:    sess.sql,
+					fullSQL:    sess.fullSQL,
+					firstOrder: lockSQLOrder,
+				}
+				lockSQLCands[sid] = c
+			}
+			if isBlocker {
+				c.isBlocker = true
+				c.blockCount++
+				if c.txID == "" && txID != "" {
+					c.txID = txID
+				}
+			} else {
+				c.isWaiter = true
+				if waitSec > c.maxWaitSec {
+					c.maxWaitSec = waitSec
+				}
+			}
+		}
 		var maxWaitSec float64
 		var rows [][]string
 		for _, r := range out.Rows {
@@ -1587,6 +1857,8 @@ WHERE tenant = '%s' AND id IN (%s)`, target.TenantName, sidIn)
 			}
 			wS := sessMap[wSID]
 			hS := sessMap[hSID]
+			recordLock3SQL(wSID, "", wS, false, waitSec)
+			recordLock3SQL(hSID, hTx, hS, true, 0)
 			rows = append(rows, []string{
 				svrIP, tblID, wSID, fallbackDash(wS.user), FormatSeconds(waitSec), tryCnt,
 				hSID, fallbackDash(hS.user), TruncateSingleLine(hTx, 32),
@@ -1629,6 +1901,7 @@ WHERE tenant = '%s' AND id IN (%s)`, target.TenantName, sidIn)
 		if derr := appendRecentDeadlocks24h(ctx, true, true, oracle, target, "sys", timeoutSec, runner, resp); derr != nil {
 			return nil, derr
 		}
+		appendLockWaitSQLDetails(resp, lockSQLCands)
 		resp.Duration = time.Since(start).Round(time.Millisecond).String()
 		return resp, nil
 	}

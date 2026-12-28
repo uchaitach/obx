@@ -152,14 +152,23 @@ func buildInspectCmd() *cobra.Command {
 				enc.SetIndent("", "  ")
 				return enc.Encode(resp)
 			}
-			contentW := 0
+			var title, subtitle, body string
 			if term.IsTerminal(int(os.Stdout.Fd())) {
-				contentW = tui.TerminalWidth() - 2
+				contentW := tui.TerminalWidth() - 2
 				if contentW < 40 {
 					contentW = 40
 				}
+				title, subtitle, body = renderInspectResultTextWithOptions(resp, nil, nil, inspectRenderOptions{
+					ContentWidth:    contentW,
+					OmitAfterTables: true,
+					SQLHintMode:     "cli",
+				})
+			} else {
+				title, subtitle, body = renderInspectResultTextWithOptions(resp, nil, nil, inspectRenderOptions{
+					ContentWidth:    0,
+					OmitAfterTables: false,
+				})
 			}
-			title, subtitle, body := renderInspectResultTextForWidth(resp, nil, nil, contentW)
 			fmt.Printf("── %s ──\n%s\n\n%s", title, subtitle, body)
 			return nil
 		},

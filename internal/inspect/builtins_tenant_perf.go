@@ -1333,6 +1333,7 @@ WHERE %s`, viewName, whereClause)
 
 	var tableRows [][]string
 	var appendixBlocks []string
+	var sqlItems []protocol.InspectSQLItem
 	emptySQLCount := 0
 	for _, it := range items {
 		errDisp := "0"
@@ -1362,19 +1363,47 @@ WHERE %s`, viewName, whereClause)
 			summarySQL,
 		})
 
+		rawPreserved := normalizeFullSQLText(it.sampleSQL)
 		fullSQL := preserveSQLAppendixText(it.sampleSQL)
 		if fullSQL == "" {
 			emptySQLCount++
 			fullSQL = "(SQL Audit 未记录文本)"
 		}
+		isTruncated := len([]rune(it.sampleSQL)) >= slowSQLMaxTextLen
 		truncTag := ""
-		if len([]rune(it.sampleSQL)) >= slowSQLMaxTextLen {
+		if isTruncated {
 			truncTag = " · [已达4000字符上限截断]"
 		}
 		header := fmt.Sprintf("#%d [%s] · 库:%s · 用户:%s · 执行:%s · 总耗:%s · 均耗:%s · 报错:%s%s",
 			it.rank, it.sqlID, it.dbName, it.userName,
 			FormatCount(it.execCnt), FormatMicros(it.totalElapsedUS), FormatMicros(it.avgElapsedUS), errDisp, truncTag)
 		appendixBlocks = append(appendixBlocks, header+"\n"+fullSQL)
+
+		if rawPreserved != "" {
+			sqlIDVal := it.sqlID
+			if sqlIDVal == "-" {
+				sqlIDVal = ""
+			}
+			dbVal := it.dbName
+			if dbVal == "-" {
+				dbVal = ""
+			}
+			userVal := it.userName
+			if userVal == "-" {
+				userVal = ""
+			}
+			sqlItems = append(sqlItems, protocol.InspectSQLItem{
+				ID:        fmt.Sprintf("#%d:%s", it.rank, it.sqlID),
+				Label:     fmt.Sprintf("#%d", it.rank),
+				SQLID:     sqlIDVal,
+				DB:        dbVal,
+				User:      userVal,
+				Metrics:   fmt.Sprintf("执行:%s · 总耗:%s · 均耗:%s · 最大:%s · 报错:%s", FormatCount(it.execCnt), FormatMicros(it.totalElapsedUS), FormatMicros(it.avgElapsedUS), FormatMicros(it.maxElapsedUS), errDisp),
+				Summary:   summarySQL,
+				SQL:       rawPreserved,
+				Truncated: isTruncated,
+			})
+		}
 	}
 	if !useSys && !ob3 && len(items) > 0 && emptySQLCount == len(items) {
 		resp.Warnings = append(resp.Warnings, "非 sys 通道下未获取到 SQL 文本：OB 4.2.5 BP2+ 默认关闭普通租户 QUERY_SQL 展示（_enable_sql_audit_query_sql=False），建议配置集群 sys 凭证或为租户开启该参数")
@@ -1471,22 +1500,23 @@ WHERE %s`, viewName, whereClause)
 	resp.Tables = []protocol.InspectTable{
 		{
 			Title:     fmt.Sprintf("SQL TOP %d 排行（按%s）", topN, sortSpec.label),
-			Subtitle:  "已排除内部 SQL 与本工具自身查询；「全表/分布」列为 全表扫描次数/分布式计划次数；完整 SQL 见文末清单",
+			Subtitle:  "已排除内部 SQL 与本工具自身查询；「全表/分布」列为 全表扫描次数/分布式计划次数；完整 SQL 可按需查看、复制或导出获取",
 			Columns:   []string{"#", "SQL_ID", "库/用户", "执行次数", "报错(码)", "总耗时", "平均耗时", "最大耗时", "累计排队", "全表/分布", "SQL 摘要"},
 			Align:     []string{"right", "left", "left", "right", "right", "right", "right", "right", "right", "right", "left"},
 			Rows:      tableRows,
 			TotalRows: len(tableRows),
 		},
 	}
+	resp.SQLItems = sqlItems
 
-	if len(appendixBlocks) > 0 {
+	if len(sqlItems) > 0 {
 		resp.Sections = append(resp.Sections, protocol.InspectTextSection{
 			Title:    "Top SQL 完整文本清单",
 			Subtitle: "按榜单 #序号 与 SQL_ID 对应，保留原始 SQL（DB 侧上限 4000 字符，未做字面量脱敏）",
 			Body:     strings.Join(appendixBlocks, "\n\n"),
 			Position: "after_tables",
 		})
-	} else {
+	} else if len(items) == 0 {
 		resp.Warnings = append(resp.Warnings, fmt.Sprintf("近 %d 分钟内未查到匹配条件的 SQL Audit 记录（若长期为空请检查租户 enable_sql_audit 参数是否开启）", minutes))
 	}
 
@@ -1527,6 +1557,22 @@ func formatCPUQuota(minCPU, maxCPU float64) string {
 		return f(maxCPU) + "C"
 	}
 	return fmt.Sprintf("%s~%sC", f(minCPU), f(maxCPU))
+}
+
+// normalizeFullSQLText normalizes CRLF/CR line endings and trims trailing line spaces
+// while keeping the original SQL tokens, blank lines, and formatting intact for viewing, copying, and .sql export.
+func normalizeFullSQLText(raw string) string {
+	s := strings.ReplaceAll(raw, "\r\n", "\n")
+	s = strings.ReplaceAll(s, "\r", "\n")
+	s = strings.TrimSpace(s)
+	if s == "" {
+		return ""
+	}
+	lines := strings.Split(s, "\n")
+	for i, line := range lines {
+		lines[i] = strings.TrimRight(line, " \t")
+	}
+	return strings.Join(lines, "\n")
 }
 
 // preserveSQLAppendixText normalizes CRLF and strips blank lines (so "\n\n" cleanly separates appendix entries)

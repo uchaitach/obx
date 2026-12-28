@@ -2593,3 +2593,131 @@ func TestInspectOBKBAlignmentSlowSQLAndTopTables(t *testing.T) {
 		t.Fatalf("expected OB3 store_type=1 + MAX(major_version) checks to run, got idx=%v rollup=%v", sawOB3StoreType, sawOB3RollupStoreType)
 	}
 }
+
+func TestInspectStructuredSQLItemsAcrossThreeScenarios(t *testing.T) {
+	// 1. tenant_slow_sql: populates SQLItems with raw SQL & Truncated flag; omits empty-only appendix.
+	slowSc, _ := FindBuiltin("tenant_slow_sql")
+	longSQL := "SELECT id, amount FROM pay.orders WHERE remark = '" + strings.Repeat("X", 3960) + "'"
+	slowResp, err := slowSc.Run(context.Background(), TargetContext{
+		Scope: "tenant", ClusterName: "c4", TenantName: "t_pay", OBTenantID: 1004, CompatMode: "mysql", OBVersion: "4.3.5", OBMajor: 4,
+	}, nil, &fakeInspectRunner{
+		hasSys: true,
+		handler: func(opts QueryOptions, sqlStr string) (*QueryOutcome, error) {
+			if strings.Contains(sqlStr, "GROUP BY SQL_ID") {
+				return &QueryOutcome{
+					ExecutedChannel: "sys_ro", ReadConsistency: "WEAK",
+					Rows: [][]string{
+						{"SQL_LONG", "pay", "app", "12", "1", "-4012", "20000000", "1666666", "4000000", "100000", "2", "1", longSQL},
+						{"SQL_EMPTY", "pay", "app", "5", "0", "", "1000000", "200000", "300000", "0", "0", "0", ""},
+					},
+				}, nil
+			}
+			return &QueryOutcome{ExecutedChannel: "sys_ro", ReadConsistency: "WEAK", Rows: [][]string{{"17", "1", "21000000", "100000", "4000000"}}}, nil
+		},
+	})
+	if err != nil {
+		t.Fatalf("tenant_slow_sql failed: %v", err)
+	}
+	if len(slowResp.SQLItems) != 1 {
+		t.Fatalf("expected 1 non-empty SQLItem, got %d: %+v", len(slowResp.SQLItems), slowResp.SQLItems)
+	}
+	if slowResp.SQLItems[0].Label != "#1" || slowResp.SQLItems[0].SQLID != "SQL_LONG" || !slowResp.SQLItems[0].Truncated || slowResp.SQLItems[0].SQL != longSQL {
+		t.Fatalf("unexpected slow SQLItem: %+v", slowResp.SQLItems[0])
+	}
+
+	// 2. tenant_active_sessions: populates SQLItems + after_tables with full untruncated SQL.
+	sessSc, _ := FindBuiltin("tenant_active_sessions")
+	sessLongSQL := "SELECT order_no, payload FROM biz.orders WHERE status = 'RUNNING' AND trace_id = '" + strings.Repeat("S", 180) + "'"
+	sessResp, err := sessSc.Run(context.Background(), TargetContext{
+		Scope: "tenant", ClusterName: "c4", TenantName: "t_biz", OBTenantID: 1005, CompatMode: "mysql", OBVersion: "4.3.5", OBMajor: 4,
+	}, nil, &fakeInspectRunner{
+		hasSys: true,
+		handler: func(opts QueryOptions, sqlStr string) (*QueryOutcome, error) {
+			switch opts.Op {
+			case "inspect_tenant_active_sessions":
+				return &QueryOutcome{
+					ExecutedChannel: "sys_ro", ReadConsistency: "STRONG",
+					Rows: [][]string{
+						{"3221487654", "biz_rw", "biz", "10.0.0.1:41234", "10.0.0.1", "10.1.0.1", "Query", "ACTIVE", "12", "12", "9001", "ACTIVE", "SESS_SQL_1", sessLongSQL},
+						{"3221487655", "biz_rw", "biz", "10.0.0.2:41235", "10.0.0.2", "10.1.0.1", "Query", "ACTIVE", "2", "2", "0", "", "", ""},
+					},
+				}, nil
+			default:
+				return &QueryOutcome{ExecutedChannel: "sys_ro", ReadConsistency: "STRONG"}, nil
+			}
+		},
+	})
+	if err != nil {
+		t.Fatalf("tenant_active_sessions failed: %v", err)
+	}
+	if len(sessResp.SQLItems) != 1 || sessResp.SQLItems[0].SQL != sessLongSQL || sessResp.SQLItems[0].SQLID != "SESS_SQL_1" || sessResp.SQLItems[0].Label != "会话 3221487654" {
+		t.Fatalf("unexpected active session SQLItems: %+v", sessResp.SQLItems)
+	}
+	if len(sessResp.Sections) != 1 || sessResp.Sections[0].Position != "after_tables" || !strings.Contains(sessResp.Sections[0].Body, sessLongSQL) {
+		t.Fatalf("expected active session after_tables section preserving full SQL: %+v", sessResp.Sections)
+	}
+
+	// 3. tenant_lock_waits: deduplicates sessions and orders 根阻塞源 -> 阻塞源(亦在等待) -> 等待方.
+	lockSc, _ := FindBuiltin("tenant_lock_waits")
+	rootSQL := "UPDATE biz.accounts SET balance = balance - 100 WHERE id = 1 AND note = '" + strings.Repeat("R", 120) + "'"
+	midSQL := "UPDATE biz.accounts SET balance = balance + 50 WHERE id = 1 AND step = 'mid'"
+	waitSQL := "UPDATE biz.accounts SET status = 'LOCKED' WHERE id = 1 AND step = 'waiter'"
+	lockResp, err := lockSc.Run(context.Background(), TargetContext{
+		Scope: "tenant", ClusterName: "c4", TenantName: "t_biz", OBTenantID: 1005, CompatMode: "mysql", OBVersion: "4.3.5", OBMajor: 4,
+	}, nil, &fakeInspectRunner{
+		hasSys: true,
+		handler: func(opts QueryOptions, sqlStr string) (*QueryOutcome, error) {
+			switch opts.Op {
+			case "inspect_tenant_lock_waits":
+				return &QueryOutcome{
+					ExecutedChannel: "sys_ro", ReadConsistency: "STRONG",
+					Rows: [][]string{
+						// Waiter tx 300 blocked by mid tx 200 (15s), and mid tx 200 blocked by root tx 100 (20s),
+						// plus another wait row on root tx 100 to verify root blocker deduplication.
+						{"10.1.0.1", "2882", "300", "TX", "200", "NONE", "EXCLUSIVE", "15000000"},
+						{"10.1.0.1", "2882", "200", "TX", "100", "NONE", "EXCLUSIVE", "20000000"},
+						{"10.1.0.1", "2882", "300", "TX", "100", "NONE", "EXCLUSIVE", "18000000"},
+					},
+				}, nil
+			case "inspect_lock_tx":
+				return &QueryOutcome{
+					ExecutedChannel: "sys_ro", ReadConsistency: "STRONG",
+					Rows: [][]string{
+						{"100", "1001", "ACTIVE", "2026-12-28 12:00:00"},
+						{"200", "2002", "ACTIVE", "2026-12-28 12:00:05"},
+						{"300", "3003", "ACTIVE", "2026-12-28 12:00:10"},
+					},
+				}, nil
+			case "inspect_lock_sess":
+				return &QueryOutcome{
+					ExecutedChannel: "sys_ro", ReadConsistency: "STRONG",
+					Rows: [][]string{
+						{"1001", "app_root", "10.0.0.1", "ACTIVE", "25", "100", rootSQL},
+						{"2002", "app_mid", "10.0.0.2", "ACTIVE", "20", "200", midSQL},
+						{"3003", "app_wait", "10.0.0.3", "ACTIVE", "18", "300", waitSQL},
+					},
+				}, nil
+			default:
+				return &QueryOutcome{ExecutedChannel: "sys_ro", ReadConsistency: "STRONG"}, nil
+			}
+		},
+	})
+	if err != nil {
+		t.Fatalf("tenant_lock_waits failed: %v", err)
+	}
+	if len(lockResp.SQLItems) != 3 {
+		t.Fatalf("expected 3 deduplicated lock SQLItems, got %d: %+v", len(lockResp.SQLItems), lockResp.SQLItems)
+	}
+	if lockResp.SQLItems[0].Role != "根阻塞源" || lockResp.SQLItems[0].Label != "会话 1001" || lockResp.SQLItems[0].SQL != rootSQL {
+		t.Fatalf("expected root blocker first: %+v", lockResp.SQLItems[0])
+	}
+	if lockResp.SQLItems[1].Role != "阻塞源(亦在等待)" || lockResp.SQLItems[1].Label != "会话 2002" || lockResp.SQLItems[1].SQL != midSQL {
+		t.Fatalf("expected mid blocker second: %+v", lockResp.SQLItems[1])
+	}
+	if lockResp.SQLItems[2].Role != "等待方" || lockResp.SQLItems[2].Label != "会话 3003" || lockResp.SQLItems[2].SQL != waitSQL {
+		t.Fatalf("expected waiter third: %+v", lockResp.SQLItems[2])
+	}
+	if len(lockResp.Sections) != 1 || lockResp.Sections[0].Position != "after_tables" || !strings.Contains(lockResp.Sections[0].Body, rootSQL) {
+		t.Fatalf("expected lock after_tables section preserving full SQL: %+v", lockResp.Sections)
+	}
+}

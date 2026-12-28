@@ -441,3 +441,122 @@ func TestInspectAdaptiveSummaryAndSelectiveTableShrink(t *testing.T) {
 		t.Fatalf("expected full-width mode (contentWidth=0) to preserve long SQL 摘要 untruncated:\n%s", full)
 	}
 }
+
+func TestInspectCompactModeAndSingleSQLViewerHelpers(t *testing.T) {
+	longSQL := "-- slow query\nSELECT id, order_no, memo FROM pay.orders WHERE tenant_id = 1004 AND token = '" + strings.Repeat("K", 160) + "'"
+	resp := &protocol.InspectRunResp{
+		ScenarioKey:     "tenant_slow_sql",
+		ScenarioName:    "慢 SQL 与高频报错 SQL TOP 榜",
+		Scope:           "tenant",
+		Source:          "builtin",
+		ClusterName:     "c4",
+		TenantName:      "t_pay",
+		OBVersion:       "4.3.5",
+		CompatMode:      "mysql",
+		ExecutedChannel: "sys_ro",
+		ReadConsistency: "WEAK",
+		ExecutedAt:      time.Date(2026, 12, 28, 5, 0, 0, 0, time.UTC),
+		Duration:        "45ms",
+		Tables: []protocol.InspectTable{
+			{
+				Title:   "SQL TOP 20 排行（按总耗时）",
+				Columns: []string{"#", "SQL_ID", "SQL 摘要"},
+				Rows:    [][]string{{"#1", "SQLID_999", "SELECT id, order_no..."}},
+			},
+		},
+		SQLItems: []protocol.InspectSQLItem{
+			{
+				ID:        "#1:SQLID_999",
+				Label:     "#1",
+				SQLID:     "SQLID_999",
+				DB:        "pay",
+				User:      "app_rw",
+				Metrics:   "执行:50 · 总耗:12.5s · 均耗:250ms · 报错:0",
+				Summary:   "SELECT id, order_no...",
+				SQL:       longSQL,
+				Truncated: true,
+			},
+		},
+		Sections: []protocol.InspectTextSection{
+			{
+				Title:    "Top SQL 完整文本清单",
+				Position: "after_tables",
+				Body:     "#1 [SQLID_999] · 库:pay · 执行:50\n" + longSQL,
+			},
+		},
+	}
+
+	// 1. Compact TUI mode omits after_tables appendix and prints a concise 1-line hint for 'v'.
+	_, _, tuiBody := renderInspectResultTextWithOptions(resp, nil, nil, inspectRenderOptions{
+		ContentWidth:    120,
+		OmitAfterTables: true,
+		SQLHintMode:     "tui",
+	})
+	if strings.Contains(tuiBody, "【Top SQL 完整文本清单】") || strings.Contains(tuiBody, strings.Repeat("K", 160)) {
+		t.Fatalf("expected compact TUI view to omit after_tables full SQL appendix:\n%s", tuiBody)
+	}
+	if !strings.Contains(tuiBody, "共采集 1 条完整 SQL") || !strings.Contains(tuiBody, "按 v ") {
+		t.Fatalf("expected TUI compact hint guiding 'v' viewer:\n%s", tuiBody)
+	}
+
+	// 2. Compact CLI TTY mode omits after_tables and guides -o / --json / pipe / interactive v.
+	_, _, cliTTYBody := renderInspectResultTextWithOptions(resp, nil, nil, inspectRenderOptions{
+		ContentWidth:    120,
+		OmitAfterTables: true,
+		SQLHintMode:     "cli",
+	})
+	if strings.Contains(cliTTYBody, "【Top SQL 完整文本清单】") {
+		t.Fatalf("expected CLI TTY output to omit after_tables appendix:\n%s", cliTTYBody)
+	}
+	if !strings.Contains(cliTTYBody, "-o <文件>") || !strings.Contains(cliTTYBody, "按 v ") {
+		t.Fatalf("expected CLI TTY hint:\n%s", cliTTYBody)
+	}
+
+	// 3. Piped CLI mode (OmitAfterTables=false, ContentWidth=0) preserves full SQL appendix verbatim.
+	_, _, pipedBody := renderInspectResultTextWithOptions(resp, nil, nil, inspectRenderOptions{
+		ContentWidth:    0,
+		OmitAfterTables: false,
+	})
+	if !strings.Contains(pipedBody, "【Top SQL 完整文本清单】") || !strings.Contains(pipedBody, longSQL) {
+		t.Fatalf("expected piped CLI output to keep full SQL appendix unbroken:\n%s", pipedBody)
+	}
+
+	// 4. Legacy fallback: collectInspectSQLItems parses after_tables when SQLItems is empty.
+	legacyResp := *resp
+	legacyResp.SQLItems = nil
+	legacyItems := collectInspectSQLItems(&legacyResp)
+	if len(legacyItems) != 1 || legacyItems[0].Label != "#1" || legacyItems[0].SQLID != "SQLID_999" || legacyItems[0].SQL != longSQL {
+		t.Fatalf("unexpected legacy fallback SQLItems: %+v", legacyItems)
+	}
+
+	// 5. Single .sql file export prepends standard '--' comments and preserves exact raw SQL.
+	sqlOut := filepath.Join(t.TempDir(), defaultInspectSQLFilename(resp, resp.SQLItems[0], 1))
+	if filepath.Base(sqlOut) != "sql_slow_1_SQLID_999.sql" {
+		t.Fatalf("unexpected default sql filename: %s", filepath.Base(sqlOut))
+	}
+	if err := saveSingleInspectSQLFile(resp, resp.SQLItems[0], sqlOut); err != nil {
+		t.Fatalf("saveSingleInspectSQLFile error: %v", err)
+	}
+	rawBytes, err := os.ReadFile(sqlOut)
+	if err != nil {
+		t.Fatal(err)
+	}
+	content := string(rawBytes)
+	if !strings.HasPrefix(content, "-- obx 运维快查完整 SQL |") {
+		t.Fatalf("expected standard '--' SQL comment header, got:\n%s", content)
+	}
+	if !strings.Contains(content, "[已达4000字符上限截断]") || !strings.Contains(content, "\n\n"+longSQL+"\n") {
+		t.Fatalf("expected truncated marker and exact raw SQL body in .sql file:\n%s", content)
+	}
+
+	// 6. Single-view soft wrap fits viewport width cleanly without adding leading indentation.
+	wrapped := wrapInspectSQLForSingleView("SELECT 1\n\n"+longSQL, 72)
+	if !strings.Contains(wrapped, "SELECT 1\n\n") {
+		t.Fatalf("expected intentional blank lines preserved:\n%s", wrapped)
+	}
+	for _, ln := range strings.Split(wrapped, "\n") {
+		if w := tui.DisplayWidth(ln); w > 72 {
+			t.Fatalf("wrapped single-SQL line exceeded width 72 (got %d): %q", w, ln)
+		}
+	}
+}

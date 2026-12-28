@@ -27,11 +27,13 @@ type DetailRenderFunc func(contentWidth int) (subtitle string, body string)
 // DetailViewConfig configures an interactive detail viewer with optional width-aware dynamic re-rendering
 // and an untruncated full-width fallback body for 'p' (print-to-terminal) and non-TTY output.
 type DetailViewConfig struct {
-	Title    string
-	Subtitle string
-	Body     string
-	Render   DetailRenderFunc
-	Actions  []DetailAction
+	Title     string
+	Subtitle  string
+	Body      string
+	Render    DetailRenderFunc
+	Actions   []DetailAction
+	Notice    *Notice // Optional explicit inline flash notice; if nil, automatically consumes SetNextNotice() in interactive mode
+	HidePrint bool    // Hides the built-in 'p' print-to-terminal shortcut (e.g. single-SQL viewer with copy/save actions)
 }
 
 type detailModel struct {
@@ -53,6 +55,8 @@ type detailModel struct {
 	matches       []int // line indices in active display lines
 	matchPos      int
 	actions       []DetailAction
+	notice        *Notice
+	hidePrint     bool
 	triggeredID   string
 	printOnExit   bool
 	quitting      bool
@@ -99,6 +103,8 @@ func newDetailModelConfig(cfg DetailViewConfig) detailModel {
 		height:       TerminalHeight(),
 		searchInput:  ti,
 		actions:      cfg.Actions,
+		notice:       cfg.Notice,
+		hidePrint:    cfg.HidePrint,
 	}
 	if m.renderFn != nil {
 		m.refreshRenderedContent()
@@ -223,9 +229,17 @@ func (m detailModel) footerLines(maxWidth int, canHScroll bool) []string {
 	}
 	var navParts []string
 	if canHScroll {
-		navParts = []string{"↑/↓ 滚动", "←/→ 横移", "H/L 半屏", "0/$ 首尾", "w 换行", "/ 搜索", "p 打印复制", "q/Esc 返回"}
+		navParts = []string{"↑/↓ 滚动", "←/→ 横移", "H/L 半屏", "0/$ 首尾", "w 换行", "/ 搜索"}
+		if !m.hidePrint {
+			navParts = append(navParts, "p 打印复制")
+		}
+		navParts = append(navParts, "q/Esc 返回")
 	} else {
-		navParts = []string{"↑/↓ 滚动", "←/→ 横移", "w 换行", "/ 搜索", "p 打印到终端复制", "q/Esc 返回"}
+		navParts = []string{"↑/↓ 滚动", "←/→ 横移", "w 换行", "/ 搜索"}
+		if !m.hidePrint {
+			navParts = append(navParts, "p 打印到终端复制")
+		}
+		navParts = append(navParts, "q/Esc 返回")
 	}
 	var actParts []string
 	for _, act := range m.actions {
@@ -258,6 +272,11 @@ func (m detailModel) pageSize() int {
 		overhead++
 	}
 	overhead += len(m.subtitleLines(termW - 2))
+	if m.notice != nil {
+		if rendered := FormatNotice(*m.notice, termW-2); rendered != "" {
+			overhead += strings.Count(rendered, "\n") + 1
+		}
+	}
 	if m.searching || m.query != "" {
 		overhead++
 	}
@@ -465,9 +484,12 @@ func (m detailModel) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 			m.quitting = true
 			return m, tea.Quit
 		case "p":
-			m.printOnExit = true
-			m.quitting = true
-			return m, tea.Quit
+			if !m.hidePrint {
+				m.printOnExit = true
+				m.quitting = true
+				return m, tea.Quit
+			}
+			return m, nil
 		case "/":
 			m.searching = true
 			m.searchInput.SetValue(m.query)
@@ -615,6 +637,11 @@ func (m detailModel) View() string {
 	for _, line := range m.subtitleLines(termW - 2) {
 		sb.WriteString(th.dim.Render(line) + "\n")
 	}
+	if m.notice != nil {
+		if rendered := FormatNotice(*m.notice, termW-2); rendered != "" {
+			sb.WriteString(rendered + "\n")
+		}
+	}
 	if m.searching {
 		sb.WriteString("搜索: " + m.searchInput.View() + "\n")
 	} else if m.query != "" {
@@ -749,7 +776,13 @@ func showDetailViewWithIO(in io.Reader, out io.Writer, isTTY bool, cfg DetailVie
 		printFullDetail(out, cfg.Title, cfg.Subtitle, cfg.Body)
 		return "", nil
 	}
+	if cfg.Notice == nil {
+		cfg.Notice = ConsumeNotice()
+	}
 	if IsShellMode() {
+		if cfg.Notice != nil {
+			PrintNotice(out, *cfg.Notice)
+		}
 		viewSub := cfg.Subtitle
 		viewBody := cfg.Body
 		if cfg.Render != nil {

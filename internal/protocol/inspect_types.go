@@ -112,28 +112,45 @@ type InspectTable struct {
 	TotalRows int        `json:"total_rows,omitempty"`
 }
 
+// InspectSQLItem describes one structured full-SQL entry attached to an inspect result
+// (e.g., slow SQL top list, active sessions, lock-wait blockers/waiters) for on-demand viewing,
+// clipboard copy, single-.sql export, and lossless batch export.
+type InspectSQLItem struct {
+	ID        string `json:"id"`                  // stable selector key e.g. "#1:SQLID", "sess:123"
+	Label     string `json:"label"`               // concise identifier e.g. "#1", "会话 12345"
+	Role      string `json:"role,omitempty"`      // optional semantic role e.g. "根阻塞源", "等待方"
+	SQLID     string `json:"sql_id,omitempty"`    // OceanBase SQL_ID when available
+	DB        string `json:"db,omitempty"`        // database / schema name
+	User      string `json:"user,omitempty"`      // DB user name
+	Metrics   string `json:"metrics,omitempty"`   // concise key metrics summary
+	Summary   string `json:"summary,omitempty"`   // single-line truncated SQL summary
+	SQL       string `json:"sql"`                 // preserved original full SQL text
+	Truncated bool   `json:"truncated,omitempty"` // true when DB-side length cap (e.g. 4000 chars) was reached
+}
+
 // InspectRunResp holds the structured output of an inspect scenario run.
 type InspectRunResp struct {
-	ScenarioKey     string               `json:"scenario_key"`
-	ScenarioName    string               `json:"scenario_name"`
-	Scope           string               `json:"scope"`
-	Source          string               `json:"source"`
-	ClusterName     string               `json:"cluster_name"`
-	TenantName      string               `json:"tenant_name,omitempty"`
-	OBVersion       string               `json:"ob_version"`
-	CompatMode      string               `json:"compat_mode,omitempty"`
-	ExecutedChannel string               `json:"executed_channel"` // sys_ro | sys_admin | tenant_admin | tenant_ro
-	ReadConsistency string               `json:"read_consistency"` // STRONG | WEAK
-	ExecutedAt      time.Time            `json:"executed_at"`
+	ScenarioKey            string               `json:"scenario_key"`
+	ScenarioName           string               `json:"scenario_name"`
+	Scope                  string               `json:"scope"`
+	Source                 string               `json:"source"`
+	ClusterName            string               `json:"cluster_name"`
+	TenantName             string               `json:"tenant_name,omitempty"`
+	OBVersion              string               `json:"ob_version"`
+	CompatMode             string               `json:"compat_mode,omitempty"`
+	ExecutedChannel        string               `json:"executed_channel"` // sys_ro | sys_admin | tenant_admin | tenant_ro
+	ReadConsistency        string               `json:"read_consistency"` // STRONG | WEAK
+	ExecutedAt             time.Time            `json:"executed_at"`
 	Duration               string               `json:"duration"`
 	Cached                 bool                 `json:"cached,omitempty"`
 	CacheAgeSeconds        int                  `json:"cache_age_seconds,omitempty"`
 	RefreshCooldownSeconds int                  `json:"refresh_cooldown_seconds,omitempty"`
 	Summary                []InspectKV          `json:"summary,omitempty"`
-	HealthChecks    []InspectHealthCheck `json:"health_checks,omitempty"`
-	Sections        []InspectTextSection `json:"sections,omitempty"`
-	Tables          []InspectTable       `json:"tables,omitempty"`
-	Warnings        []string             `json:"warnings,omitempty"`
+	HealthChecks           []InspectHealthCheck `json:"health_checks,omitempty"`
+	Sections               []InspectTextSection `json:"sections,omitempty"`
+	Tables                 []InspectTable       `json:"tables,omitempty"`
+	SQLItems               []InspectSQLItem     `json:"sql_items,omitempty"`
+	Warnings               []string             `json:"warnings,omitempty"`
 }
 
 // InspectUpsertScenarioReq creates or updates a custom read-only inspect scenario (admin only).

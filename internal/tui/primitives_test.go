@@ -724,3 +724,52 @@ func TestDetailPagerFullSizeOverflowResizeAndLosslessOutput(t *testing.T) {
 		t.Fatalf("expected non-TTY output to print lossless full Body, got:\n%s", nonTTYBuf.String())
 	}
 }
+
+func TestOSC52ClipboardAndDetailNoticeHidePrint(t *testing.T) {
+	// 1. OSC 52 sequence encodes UTF-8 multiline SQL faithfully and rejects empty input.
+	sampleSQL := "-- 注释\nSELECT id, name FROM orders WHERE note = '中文测试';"
+	var clipBuf bytes.Buffer
+	if err := CopyToClipboard(&clipBuf, sampleSQL); err != nil {
+		t.Fatalf("CopyToClipboard error: %v", err)
+	}
+	got := clipBuf.String()
+	if !strings.HasPrefix(got, "\x1b]52;c;") || !strings.HasSuffix(got, "\x07") {
+		t.Fatalf("unexpected OSC 52 framing: %q", got)
+	}
+	if got != FormatOSC52(sampleSQL) {
+		t.Fatalf("CopyToClipboard output mismatch FormatOSC52")
+	}
+	if err := CopyToClipboard(&clipBuf, ""); err == nil {
+		t.Fatalf("expected error on empty clipboard copy")
+	}
+
+	// 2. DetailViewConfig Notice renders inside View and reduces pageSize accordingly;
+	// HidePrint removes 'p' hint from footer and ignores 'p' key press.
+	cfg := DetailViewConfig{
+		Title:     "单条 SQL 详情",
+		Subtitle:  "目标:t_pay#c4",
+		Body:      "SELECT 1\nSELECT 2",
+		Actions:   []DetailAction{{Key: "c", ID: "copy", Label: "复制SQL"}, {Key: "e", ID: "save", Label: "保存.sql"}},
+		Notice:    &Notice{Level: NoticeSuccess, Text: "已发送纯 SQL 到本机剪贴板", Hint: "可按 e 保存为 .sql"},
+		HidePrint: true,
+	}
+	m := newDetailModelConfig(cfg)
+	m.width = 120
+	m.height = 24
+	view := StripANSI(m.View())
+	if !strings.Contains(view, "已发送纯 SQL 到本机剪贴板") || !strings.Contains(view, "可按 e 保存为 .sql") {
+		t.Fatalf("expected inline notice & hint in detail view:\n%s", view)
+	}
+	if strings.Contains(view, "p 打印") {
+		t.Fatalf("expected HidePrint to omit 'p' print hint from footer:\n%s", view)
+	}
+	var tm tea.Model = m
+	tm, _ = tm.Update(tea.KeyMsg{Type: tea.KeyRunes, Runes: []rune{'p'}})
+	if res := tm.(detailModel); res.printOnExit || res.quitting {
+		t.Fatalf("expected 'p' key to be ignored when HidePrint is true")
+	}
+	tm, _ = tm.Update(tea.KeyMsg{Type: tea.KeyRunes, Runes: []rune{'c'}})
+	if res := tm.(detailModel); res.triggeredID != "copy" || !res.quitting {
+		t.Fatalf("expected 'c' action to trigger 'copy', got id=%q quitting=%v", res.triggeredID, res.quitting)
+	}
+}

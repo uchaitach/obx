@@ -480,35 +480,50 @@ func executeAndShowInspectResult(ctx context.Context, cli *client.Client, prof *
 	resp = firstResp
 
 	sortParam := findInspectSortParam(sc.Params)
-	var actions []tui.DetailAction
-	if len(sc.Params) > 0 {
-		actions = append(actions, tui.DetailAction{Key: "f", ID: "filter", Label: "筛选/条件"})
-	}
-	if sortParam != nil {
-		actions = append(actions, tui.DetailAction{Key: "o", ID: "sort", Label: "切换排序"})
-	}
-	if sc.Scope == "cluster" {
-		actions = append(actions, tui.DetailAction{Key: "t", ID: "target", Label: "切换集群"})
-	} else {
-		actions = append(actions, tui.DetailAction{Key: "t", ID: "target", Label: "切换租户"})
-	}
-	actions = append(actions,
-		tui.DetailAction{Key: "r", ID: "refresh", Label: "刷新重跑"},
-		tui.DetailAction{Key: "e", ID: "export", Label: "导出文件"},
-	)
-	if prof.Role == auth.RoleAdmin {
-		actions = append(actions, tui.DetailAction{Key: "s", ID: "sql", Label: "查看底层SQL"})
+	buildActions := func(curResp *protocol.InspectRunResp) []tui.DetailAction {
+		var actions []tui.DetailAction
+		if len(collectInspectSQLItems(curResp)) > 0 {
+			actions = append(actions, tui.DetailAction{Key: "v", ID: "view_sql", Label: "查看完整SQL"})
+		}
+		if len(sc.Params) > 0 {
+			actions = append(actions, tui.DetailAction{Key: "f", ID: "filter", Label: "筛选/条件"})
+		}
+		if sortParam != nil {
+			actions = append(actions, tui.DetailAction{Key: "o", ID: "sort", Label: "切换排序"})
+		}
+		if sc.Scope == "cluster" {
+			actions = append(actions, tui.DetailAction{Key: "t", ID: "target", Label: "切换集群"})
+		} else {
+			actions = append(actions, tui.DetailAction{Key: "t", ID: "target", Label: "切换租户"})
+		}
+		actions = append(actions,
+			tui.DetailAction{Key: "r", ID: "refresh", Label: "刷新重跑"},
+			tui.DetailAction{Key: "e", ID: "export", Label: "导出文件"},
+		)
+		if prof.Role == auth.RoleAdmin {
+			actions = append(actions, tui.DetailAction{Key: "s", ID: "sql", Label: "查看底层SQL"})
+		}
+		return actions
 	}
 
 	for {
-		fullTitle, fullSubtitle, fullBody := renderInspectResultTextForWidth(resp, sc.Params, req.Params, 0)
+		actions := buildActions(resp)
+		fullTitle, fullSubtitle, fullBody := renderInspectResultTextWithOptions(resp, sc.Params, req.Params, inspectRenderOptions{
+			ContentWidth:    0,
+			OmitAfterTables: true,
+			SQLHintMode:     "tui",
+		})
 		actID, err := tui.ShowDetailView(tui.DetailViewConfig{
 			Title:    fullTitle,
 			Subtitle: fullSubtitle,
 			Body:     fullBody,
 			Actions:  actions,
 			Render: func(cw int) (string, string) {
-				_, sub, body := renderInspectResultTextForWidth(resp, sc.Params, req.Params, cw)
+				_, sub, body := renderInspectResultTextWithOptions(resp, sc.Params, req.Params, inspectRenderOptions{
+					ContentWidth:    cw,
+					OmitAfterTables: true,
+					SQLHintMode:     "tui",
+				})
 				return sub, body
 			},
 		})
@@ -516,6 +531,11 @@ func executeAndShowInspectResult(ctx context.Context, cli *client.Client, prof *
 			return err
 		}
 		switch actID {
+		case "view_sql":
+			if verr := runInspectSQLViewer(resp); verr != nil {
+				notifyErr(verr)
+			}
+
 		case "filter":
 			nextParams, apply, ferr := promptInspectFiltersPanel(sc, req.Params, resp)
 			if ferr != nil {
@@ -1188,17 +1208,30 @@ func showInspectSQLPreview(ctx context.Context, cli *client.Client, key string) 
 	return tui.ShowDetail("场景底层只读 SQL · "+prev.ScenarioName, sub, sb.String())
 }
 
+type inspectRenderOptions struct {
+	ContentWidth    int    // <= 0 preserves full untruncated width (for 'p' print and piped output)
+	OmitAfterTables bool   // hides after_tables full-SQL appendix in interactive TUI, 'p' print, and CLI TTY stdout
+	SQLHintMode     string // "" | "tui" | "cli" — appends a 1-line hint when after_tables is omitted
+}
+
 func renderInspectResultText(resp *protocol.InspectRunResp) (title, subtitle, body string) {
-	return renderInspectResultTextForWidth(resp, nil, nil, 0)
+	return renderInspectResultTextWithOptions(resp, nil, nil, inspectRenderOptions{})
 }
 
 func renderInspectResultTextWithParams(resp *protocol.InspectRunResp, paramSpecs []protocol.InspectParamSpec, activeParams map[string]string) (title, subtitle, body string) {
-	return renderInspectResultTextForWidth(resp, paramSpecs, activeParams, 0)
+	return renderInspectResultTextWithOptions(resp, paramSpecs, activeParams, inspectRenderOptions{})
 }
 
 // renderInspectResultTextForWidth renders an inspect result adapted to contentWidth terminal cells.
-// When contentWidth <= 0, full untruncated width is preserved for 'p' print-to-terminal and piped output.
+// When contentWidth <= 0, full untruncated width is preserved for piped output and lossless text checks.
 func renderInspectResultTextForWidth(resp *protocol.InspectRunResp, paramSpecs []protocol.InspectParamSpec, activeParams map[string]string, contentWidth int) (title, subtitle, body string) {
+	return renderInspectResultTextWithOptions(resp, paramSpecs, activeParams, inspectRenderOptions{
+		ContentWidth: contentWidth,
+	})
+}
+
+func renderInspectResultTextWithOptions(resp *protocol.InspectRunResp, paramSpecs []protocol.InspectParamSpec, activeParams map[string]string, opts inspectRenderOptions) (title, subtitle, body string) {
+	contentWidth := opts.ContentWidth
 	targetDisp := resp.ClusterName
 	if resp.TenantName != "" {
 		targetDisp = tenantref.Format(resp.ClusterName, resp.TenantName)
@@ -1281,11 +1314,40 @@ func renderInspectResultTextForWidth(resp *protocol.InspectRunResp, paramSpecs [
 		}
 		sb.WriteString(renderAlignedInspectTableForWidth(tbl.Columns, tbl.Rows, tbl.Align, contentWidth))
 	}
+	omittedAfterTables := false
 	for _, sec := range resp.Sections {
 		if sec.Position != "after_tables" {
 			continue
 		}
+		if opts.OmitAfterTables {
+			omittedAfterTables = true
+			continue
+		}
 		writeSection(sec)
+	}
+	if opts.OmitAfterTables {
+		sqlItems := collectInspectSQLItems(resp)
+		if len(sqlItems) > 0 {
+			var hint string
+			switch opts.SQLHintMode {
+			case "cli":
+				hint = fmt.Sprintf("提示: 本次共采集 %d 条完整 SQL，可使用 -o <文件> / --json 导出或通过管道输出查看完整 SQL，也可进入交互模式按 v 定位复制", len(sqlItems))
+			default:
+				hint = fmt.Sprintf("提示: 本次共采集 %d 条完整 SQL，按 v 可即时筛选查看、一键复制或保存单条 .sql 文件（按 e 导出文件保留全部 SQL）", len(sqlItems))
+			}
+			sb.WriteString("\n")
+			sb.WriteString(formatInspectProseLines(hint, contentWidth, "", ""))
+		} else if omittedAfterTables {
+			var hint string
+			switch opts.SQLHintMode {
+			case "cli":
+				hint = "提示: 完整文本清单已默认折叠，可使用 -o <文件> / --json 导出或通过管道输出查看"
+			default:
+				hint = "提示: 完整文本清单已默认折叠，可按 e 导出文件查看"
+			}
+			sb.WriteString("\n")
+			sb.WriteString(formatInspectProseLines(hint, contentWidth, "", ""))
+		}
 	}
 	return title, subtitle, sb.String()
 }
