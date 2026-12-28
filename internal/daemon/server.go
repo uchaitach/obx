@@ -911,6 +911,8 @@ func (s *Server) handleConnectPTY(w http.ResponseWriter, r *http.Request) {
 	exitCode := ptyrunner.RunOBClientPTY(conn, ptyrunner.ConnectParams{
 		Env:         s.cfg.Env,
 		RunnerUser:  s.cfg.Daemon.RunnerUser,
+		OSUID:       pc.Identity.UID,
+		HistoryDir:  s.historyDir(),
 		OBClientBin: obclientBin,
 		Host:        c.OBProxyHost,
 		Port:        c.OBProxyPort,
@@ -930,6 +932,17 @@ func (s *Server) handleConnectPTY(w http.ResponseWriter, r *http.Request) {
 	var exitPayload [4]byte
 	binary.BigEndian.PutUint32(exitPayload[:], uint32(int32(exitCode)))
 	_ = ptyrunner.WriteFrame(conn, ptyrunner.FrameExit, exitPayload[:])
+}
+
+func (s *Server) historyDir() string {
+	if s.cfg == nil {
+		return ""
+	}
+	dbPath := strings.TrimSpace(s.cfg.Daemon.DBPath)
+	if dbPath == "" {
+		return ""
+	}
+	return filepath.Join(filepath.Dir(dbPath), "history")
 }
 
 func (s *Server) resolveOBClientBin(_ string) string {

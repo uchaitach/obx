@@ -450,7 +450,7 @@ docker exec obx-lab-prod obpty --timeout 12s \
 
 # 从系统配置进入 Vault 候选池，并确认取消密钥轮换后直接返回菜单。
 ob_sub_tui="$(docker exec obx-lab-prod obpty --timeout 20s --dump \
-  --step 'wait:方向键或' --step 'sleep:100ms' --step 'send:9' \
+  --step 'wait:方向键或' --step 'sleep:100ms' --step 'send:G' --step 'sleep:50ms' --step 'key:enter' \
   --step 'wait:选择模块进入' --step 'sleep:100ms' --step 'send:1' \
   --step 'wait:管理员专属 Vault 凭据中心' --step 'sleep:100ms' --step 'send:2' \
   --step 'wait:支持 5 类运维角色独立建池' --step 'sleep:100ms' --step 'key:esc' \
@@ -531,6 +531,59 @@ assert_contains "$sec_pty" "NO_RESIDUAL_CONN_CNF" "匿名 fd 传密并擦除后 
 assert_contains "$sec_pty" "[WEAK]>" "prod 下 operator 使用只读账号连库应默认显示 [WEAK]> 提示符"
 assert_not_contains "$sec_pty" "uid=0(root)" "绝不能以 root 权限执行 shell 转义"
 pass "6.3 实时 /proc 零明文参数检查与 _obxrunner 降权防提权验证通过"
+
+# 6.3.1 跨会话命令历史持久化与跨 OS 用户 / 跨租户隔离（含 _obxrunner 权限隔离与临时目录无残留）
+hist_residual="$(docker exec obx-lab-prod sh -c 'ls -d /tmp/obx-hist-* 2>/dev/null || echo NO_RESIDUAL_HIST')"
+assert_contains "$hist_residual" "NO_RESIDUAL_HIST" "PTY 退出后 /tmp/obx-hist-* 不得残留临时目录"
+
+hist_reconn="$(docker exec -u obuser obx-lab-prod obpty --timeout 20s --dump \
+  --step "wait:Connected to t_pay_01#aptv4 as ro_app" \
+  --step "wait:Welcome to OceanBase Lab client" \
+  --step "sendln:\\! sh -c 'echo HIST_BEGIN; cat \"\$MYSQL_HISTFILE\"; echo HIST_END'" \
+  --step "wait:HIST_END" \
+  --step "sendln:\\! sh -c 'ls /var/lib/obx/history 2>&1 || true'" \
+  --step "wait:Permission denied" \
+  --step "sendln:SELECT 2026;" \
+  --step "wait:2026" \
+  --step "sendln:\\q" \
+  --step "wait-exit:0" \
+  -- obx conn aptv4/t_pay_01 -u ro_app)"
+assert_contains "$hist_reconn" "SELECT 1;" "同 OS 用户重连同一租户应能读取上次会话的历史命令"
+
+hist_reconn2="$(docker exec -u obuser obx-lab-prod obpty --timeout 20s --dump \
+  --step "wait:Connected to t_pay_01#aptv4 as ro_app" \
+  --step "wait:Welcome to OceanBase Lab client" \
+  --step "sendln:\\! sh -c 'echo HIST2_BEGIN; cat \"\$MYSQL_HISTFILE\"; echo HIST2_END'" \
+  --step "wait:HIST2_END" \
+  --step "sendln:\\q" \
+  --step "wait-exit:0" \
+  -- obx conn aptv4/t_pay_01 -u ro_app)"
+assert_contains "$hist_reconn2" "SELECT 1;" "第三次连库仍应保留首会话历史"
+assert_contains "$hist_reconn2" "SELECT 2026;" "第三次连库应增量追加前一次会话新命令"
+
+hist_other_user="$(docker exec -u view obx-lab-prod obpty --timeout 20s --dump \
+  --step "wait:Connected to t_pay_01#aptv4 as ro_app" \
+  --step "wait:Welcome to OceanBase Lab client" \
+  --step "sendln:\\! sh -c 'echo VHIST_BEGIN; cat \"\$MYSQL_HISTFILE\" 2>/dev/null || true; echo VHIST_END'" \
+  --step "wait:VHIST_END" \
+  --step "sendln:\\q" \
+  --step "wait-exit:0" \
+  -- obx conn aptv4/t_pay_01 -u ro_app)"
+assert_not_contains "$hist_other_user" "SELECT 2026;" "不同 OS 用户连同一租户必须严格隔离历史命令"
+
+hist_other_tenant="$(docker exec -u obuser obx-lab-prod obpty --timeout 20s --dump \
+  --step "wait:Connected to t_yaml_01#aptv4 as ro_yaml" \
+  --step "wait:Welcome to OceanBase Lab client" \
+  --step "sendln:\\! sh -c 'echo THIST_BEGIN; cat \"\$MYSQL_HISTFILE\" 2>/dev/null || true; echo THIST_END'" \
+  --step "wait:THIST_END" \
+  --step "sendln:\\q" \
+  --step "wait-exit:0" \
+  -- obx conn aptv4/t_yaml_01 -u ro_yaml)"
+assert_not_contains "$hist_other_tenant" "SELECT 2026;" "同一 OS 用户连不同租户必须隔离历史命令"
+
+hist_residual2="$(docker exec obx-lab-prod sh -c 'ls -d /tmp/obx-hist-* 2>/dev/null || echo NO_RESIDUAL_HIST')"
+assert_contains "$hist_residual2" "NO_RESIDUAL_HIST" "多次 PTY 退出后 /tmp/obx-hist-* 不得残留临时目录"
+pass "6.3.1 Linux 降权场景跨会话命令历史持久化与跨用户/跨租户隔离验证通过"
 
 # 6.4 test 环境 unmanaged 账号交互式临时输密（不落盘，test 环境 operator 用户为 obtest）
 # aptv4/t_pay_09 下的 biz_core 在 test 环境因密码为 ProdBizPwd#88 (非同名) 自动保持 unmanaged
@@ -932,7 +985,7 @@ assert_contains "$fail_43_out" "$fail_job_id" "阶段二失败报错应包含真
 
 # 从部署中心打开失败任务并返回刷新后的历史列表，同时验证独立续跑入口。
 docker exec obx-lab-prod obpty --timeout 20s --cols 160 \
-  --step 'wait:轻量运维工作台' --step 'sendln:5' \
+  --step 'wait:轻量运维工作台' --step 'sendln:6' \
   --step 'wait:可续跑 1 项' --step 'sendln:2' \
   --step 'wait:部署任务与历史记录' --step 'wait:规格' --step 'wait:基线' \
   --step 'sendln:/t_ora_ap' --step 'wait:当前筛选:' --step 'wait:8C32G' --step 'sendln:1' \
@@ -1490,14 +1543,14 @@ apt_cluster_choice="$(docker exec obx-lab-prod obx --non-interactive cluster lis
 [[ "$apt_cluster_choice" =~ ^[0-9]+$ ]] || fail "未找到 aptv4 的菜单编号"
 docker exec obx-lab-prod obpty --timeout 25s --cols 160 \
   --step 'wait:集群管理' --step "sendln:$apt_cluster_choice" \
-  --step 'wait:集群详情 · aptv4' --step 'sendln:5' \
-  --step 'wait:第 2 层 · 集群租户缺口 · aptv4' --step 'sendln:0' \
-  --step 'wait:集群详情 · aptv4' --step 'sendln:7' \
-  --step 'wait:基线漂移巡检 · aptv4' --step 'sendln:0' \
   --step 'wait:集群详情 · aptv4' --step 'sendln:6' \
+  --step 'wait:第 2 层 · 集群租户缺口 · aptv4' --step 'sendln:0' \
+  --step 'wait:集群详情 · aptv4' --step 'sendln:8' \
+  --step 'wait:基线漂移巡检 · aptv4' --step 'sendln:0' \
+  --step 'wait:集群详情 · aptv4' --step 'sendln:7' \
   --step 'wait:已纳管租户 · aptv4' --step 'sendln:/t_pay_01#aptv4' \
   --step 'wait:当前筛选:' --step 'sendln:1' \
-  --step 'wait:租户操作 · t_pay_01#aptv4' --step 'sendln:8' \
+  --step 'wait:租户操作 · t_pay_01#aptv4' --step 'sendln:9' \
   --step 'wait:基线漂移巡检 · t_pay_01#aptv4' --step 'sendln:0' \
   --step 'wait:租户操作 · t_pay_01#aptv4' --step 'sendln:0' \
   --step 'wait:已纳管租户 · aptv4' --step 'sendln:0' \
@@ -1666,7 +1719,7 @@ assert_contains "$rc_preview" '变更中' "存活的非正常远端状态应出�
 rc_cov="$(docker exec obx-lab-prod obx --non-interactive onboard coverage --cluster aptv4)"
 assert_contains "$rc_cov" 'obx tenant reconcile' "覆盖率应提示台账漂移"
 docker exec obx-lab-prod obpty --timeout 30s \
-  --step 'wait:资产与纳管中心' --step 'sleep:100ms' --step 'send:6' \
+  --step 'wait:资产与纳管中心' --step 'sleep:100ms' --step 'send:7' \
   --step 'wait:选择要打开的管理功能' --step 'sleep:100ms' --step 'send:5' \
   --step 'wait:选择要预览的集群' --step 'sleep:100ms' --step 'key:enter' \
   --step 'wait:租户一致性对账汇总 · 全部集群' \
@@ -1684,7 +1737,7 @@ pass "13.1 OCP 多页纳管、非 NORMAL 保护、TUI 对账改名及应用后�
 
 change_sim_tenant '{"cluster_name":"aptv4","tenant_name":"zz_reconcile_renamed","new_name":"zz_reconcile_bin","status":"NORMAL","in_recyclebin":true}'
 docker exec obx-lab-prod obpty --timeout 30s \
-  --step 'wait:资产与纳管中心' --step 'sendln:6' \
+  --step 'wait:资产与纳管中心' --step 'sendln:7' \
   --step 'wait:选择要打开的管理功能' --step 'sendln:5' \
   --step 'wait:选择要预览的集群' --step 'sendln:/aptv4' \
   --step 'wait:当前筛选:' --step 'sendln:1' \
@@ -1702,14 +1755,14 @@ rc_missing="$(docker exec obx-lab-prod obx --non-interactive tenant list --statu
 assert_contains "$rc_missing" 'zz_reconcile_renamed#aptv4' "回收站租户应保留失效台账"
 assert_contains "$rc_missing" 'recyclebin' "失效原因应标记为回收站"
 docker exec obx-lab-prod obpty --timeout 15s \
-  --step 'wait:资产与纳管中心' --step 'sleep:100ms' --step 'send:6' \
+  --step 'wait:资产与纳管中心' --step 'sleep:100ms' --step 'send:7' \
   --step 'wait:选择要打开的管理功能' --step 'sleep:100ms' --step 'send:6' \
   --step 'wait:失效原因' --step 'sleep:100ms' --step 'key:esc' \
   --step 'wait:选择要打开的管理功能' --step 'sleep:100ms' --step 'key:esc' \
   --step 'wait:轻量运维工作台' --step 'sleep:100ms' --step 'key:q' --step 'wait-exit:0' \
   -- obx
 docker exec obx-lab-prod obpty --timeout 15s \
-  --step 'wait:资产与纳管中心' --step 'sendln:6' \
+  --step 'wait:资产与纳管中心' --step 'sendln:7' \
   --step 'wait:选择要打开的管理功能' --step 'sendln:6' \
   --step 'wait:失效原因' --step 'sendln:0' \
   --step 'wait:选择要打开的管理功能' --step 'sendln:0' \

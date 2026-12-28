@@ -69,6 +69,8 @@ func ReadFrame(r io.Reader) (byte, []byte, error) {
 type ConnectParams struct {
 	Env         string
 	RunnerUser  string
+	OSUID       uint32
+	HistoryDir  string
 	OBClientBin string
 	Host        string
 	Port        int
@@ -289,6 +291,9 @@ func RunOBClientPTY(conn net.Conn, p ConnectParams) int {
 
 	args := buildOBClientArgs(authFile.defaultsArg, p.Host, p.Port, fullUser, promptTag, initCmd, useSandbox)
 
+	sessHist := prepareSessionHistory(p.HistoryDir, p.OSUID, p.ClusterName, p.TenantName, p.RunnerUser)
+	defer sessHist.Cleanup()
+
 	cmd := exec.Command(bin, args...)
 	if authFile.extraFile != nil {
 		cmd.ExtraFiles = []*os.File{authFile.extraFile}
@@ -297,6 +302,12 @@ func RunOBClientPTY(conn net.Conn, p ConnectParams) int {
 		"PATH=" + os.Getenv("PATH"),
 		"TERM=xterm-256color",
 		"LANG=en_US.UTF-8",
+	}
+	if sessHist != nil {
+		cmd.Env = append(cmd.Env,
+			"HOME="+sessHist.tmpDir,
+			"MYSQL_HISTFILE="+sessHist.tmpFile,
+		)
 	}
 
 	if os.Geteuid() == 0 && p.RunnerUser != "" {
@@ -458,6 +469,7 @@ func RunOBClientPTY(conn net.Conn, p ConnectParams) int {
 	drainTimer := time.AfterFunc(200*time.Millisecond, func() { _ = ptmx.Close() })
 	wg.Wait()
 	drainTimer.Stop()
+	sessHist.CommitAndCleanup()
 
 	if idleTimedOut.Load() {
 		return 124

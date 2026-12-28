@@ -230,6 +230,7 @@ obtool/
    - **降权防提权**：`obxd` 以 `root` 运行，拉起 `obclient` 前强制降权切换至专用无特权非登录系统用户 `_obxrunner`（`nologin`，无 sudo 权限），杜绝交互客户端内执行 `\!` 获得 `root` shell。
    - **匿名 fd 传密与首包即擦除**：Linux 下生成一次性 `my.cnf` 并归属 `_obxrunner` 后立即 `unlink` 文件路径（`/tmp` 零可见文件），通过 `ExtraFiles` 传入 `--defaults-extra-file=/dev/fd/3`；一旦 `obclient` 吐出首包或触发超短兜底定时器，立刻对其文件句柄覆写全 0 并 `Truncate(0)` 截断释放，确保用户即便在会话内执行 `\!` 也无法窃取任何在线用户的数据库密码。
    - **客户端执行边界加固**：所有 `obclient` 启动默认注入 `--local-infile=0` 禁止客户端本地文件加载；启动前自动探测并缓存 `obclient --help`，若目标版本支持 `--sandbox` 则自动启用沙箱模式禁用系统命令转义。
+   - **跨会话命令历史隔离持久化**：守护进程在私有数据目录（默认 `/var/lib/obx/history/`，`0700`）按「OS UID + 集群 + 租户」维护命令历史；每次会话启动前拷贝至仅归属 `_obxrunner` 的一次性临时副本并通过 `MYSQL_HISTFILE` 与 `HOME` 注入，退出时校验为常规文件后按增量追加回写（封顶 2000 行、保留 `libedit` 头行）并销毁临时目录，既支持跨会话 `↑` / `Ctrl+R` 历史复用，又杜绝跨用户或跨租户窥探。
 
 3. **导数隔离执行与全链路零明文审计**：
    - 每个导数任务启动前，`obxd` 在私有隔离工作目录（`0700` 归 `_obxrunner`）准备任务执行环境，并降权以 `_obxrunner` 身份运行 `obdumper` / `obloader`；任务日志、SQLite 台账、审计记录与等价命令行全链路严格零明文密码（真实工具运行期局部密码变量在进程启动后立即擦除）；建议跳板机 `/proc` 挂载 `hidepid=2` 配合隔离。

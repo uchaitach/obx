@@ -8,6 +8,7 @@ import (
 	"io"
 	"os"
 	"os/exec"
+	"path/filepath"
 	"strconv"
 	"strings"
 	"text/tabwriter"
@@ -162,6 +163,28 @@ func main() {
 		}
 	}
 
+	histPath := os.Getenv("MYSQL_HISTFILE")
+	if histPath == "" {
+		if home := os.Getenv("HOME"); home != "" {
+			histPath = filepath.Join(home, ".mysql_history")
+		}
+	}
+	var histLines []string
+	if histPath != "" {
+		if raw, rerr := os.ReadFile(histPath); rerr == nil && len(raw) > 0 {
+			for _, ln := range strings.Split(strings.TrimRight(string(raw), "\r\n"), "\n") {
+				if ln != "" {
+					histLines = append(histLines, ln)
+				}
+			}
+		}
+		defer func() {
+			if len(histLines) > 0 {
+				_ = os.WriteFile(histPath, []byte(strings.Join(histLines, "\n")+"\n"), 0o600)
+			}
+		}()
+	}
+
 	fmt.Printf("Welcome to OceanBase Lab client (obclient-sim). Commands: SQL | \\! cmd | \\q\n")
 	scanner := bufio.NewScanner(os.Stdin)
 	for {
@@ -189,6 +212,7 @@ func main() {
 			continue
 		}
 
+		histLines = append(histLines, line)
 		execInteractiveSQL(ctx, conn, line)
 	}
 }
