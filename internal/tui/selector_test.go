@@ -801,3 +801,113 @@ func TestPickerAndSelectorFixedPreviewHeightStability(t *testing.T) {
 		t.Fatalf("selectorModel height jittered between action row and tenant row: %d vs %d", sLines0, strings.Count(sView1, "\n"))
 	}
 }
+
+func TestAmbiguousWidthNeverWrapsInlineViews(t *testing.T) {
+	// East Asian Ambiguous characters must be conservatively counted as 2 cells so
+	// CJK SSH clients never physically wrap inline Bubble Tea frames and leave ghost rows.
+	for _, ch := range []string{"·", "↑", "↓", "←", "→", "—", "─", "●"} {
+		if got := DisplayWidth(ch); got != 2 {
+			t.Fatalf("DisplayWidth(%q) = %d, want 2 (conservative East Asian Ambiguous width)", ch, got)
+		}
+	}
+	for _, ch := range []string{"«", "»", "›", "✓", "✗", "▸", "↳"} {
+		if got := DisplayWidth(ch); got != 1 {
+			t.Fatalf("DisplayWidth(%q) = %d, want 1 (neutral width)", ch, got)
+		}
+	}
+
+	// Reproduce the exact tenant-picker scenario: 2 managed + 6 unmanaged accounts joined by " · ".
+	items := []protocol.TenantSummary{
+		{
+			ClusterName: "cstp01",
+			TenantName:  "ibp",
+			CompatMode:  "oracle",
+			OBVersion:   "3.2.4.8",
+			Accounts: []protocol.AccountSummary{
+				{Username: "SYS", RoleType: "admin", IsDefault: true, CredentialStatus: "managed"},
+				{Username: "U_VIEW", RoleType: "readonly", CredentialStatus: "managed"},
+				{Username: "AFABAP", RoleType: "biz", CredentialStatus: "unmanaged"},
+				{Username: "AFABATCH", RoleType: "biz", CredentialStatus: "unmanaged"},
+				{Username: "AFACONSOLE", RoleType: "biz", CredentialStatus: "unmanaged"},
+				{Username: "APOLLOCONFIG", RoleType: "biz", CredentialStatus: "unmanaged"},
+				{Username: "IBP_CORE", RoleType: "biz", CredentialStatus: "unmanaged"},
+				{Username: "SECU", RoleType: "biz", CredentialStatus: "unmanaged"},
+			},
+		},
+		{
+			ClusterName: "arch01",
+			TenantName:  "ibp_arch",
+			CompatMode:  "oracle",
+			OBVersion:   "4.2.1.10",
+			Accounts: []protocol.AccountSummary{
+				{Username: "SYS", RoleType: "admin", IsDefault: true, CredentialStatus: "managed"},
+				{Username: "U_VIEW", RoleType: "readonly", CredentialStatus: "managed"},
+				{Username: "AFABAP", RoleType: "biz", CredentialStatus: "unmanaged"},
+				{Username: "AFABATCH", RoleType: "biz", CredentialStatus: "unmanaged"},
+				{Username: "SECU", RoleType: "biz", CredentialStatus: "unmanaged"},
+			},
+		},
+	}
+
+	assertNoPhysicalWrap := func(label, view string, termW int) {
+		t.Helper()
+		for idx, ln := range strings.Split(StripANSI(view), "\n") {
+			eaW := eastAsianWidthCond.StringWidth(ln)
+			if eaW >= termW {
+				t.Fatalf("%s at termW=%d line %d physically wraps on CJK terminals (eastAsianWidth=%d >= %d): %q",
+					label, termW, idx, eaW, termW, ln)
+			}
+		}
+	}
+
+	// Sweep terminal widths across critical boundaries where 5-6 middle dots previously overflowed by 4-6 cells.
+	for termW := 70; termW <= 165; termW++ {
+		pm := NewPickerModel("选择要连接的 OceanBase 租户", items, "ibp")
+		pm.width = termW
+		pm.height = 28
+
+		v0 := pm.View()
+		assertNoPhysicalWrap("PickerModel[cursor=0]", v0, termW)
+		lines0 := strings.Count(v0, "\n")
+
+		next, _ := pm.Update(tea.KeyMsg{Type: tea.KeyDown})
+		pm = next.(PickerModel)
+		v1 := pm.View()
+		assertNoPhysicalWrap("PickerModel[cursor=1]", v1, termW)
+		if strings.Count(v1, "\n") != lines0 {
+			t.Fatalf("PickerModel line count drifted at termW=%d: %d vs %d", termW, lines0, strings.Count(v1, "\n"))
+		}
+
+		opts := []Option{
+			{
+				ID:      "ibp#cstp01",
+				Label:   "ibp#cstp01",
+				Columns: tenantRowCells(items[0]),
+				PreviewFn: func(maxW int) string {
+					return FormatTenantAccountsPreview(items[0].Accounts, maxW)
+				},
+			},
+		}
+		sm := newSelectorModelConfig(SelectConfig{
+			Title:      "租户管理",
+			Headers:    []string{"租户#集群", "模式", "版本", "别名", "可用账号"},
+			Options:    opts,
+			SearchMode: SearchImmediate,
+		})
+		sm.width = termW
+		sm.height = 28
+		assertNoPhysicalWrap("selectorModel", sm.View(), termW)
+	}
+
+	// Verify pager view also never wraps lines with many middle dots or box-drawing chars.
+	dm := newDetailModel(
+		"运维快查 · 慢 SQL",
+		"OB v4.3.5 · ORACLE · 通道:sys只读 · 一致性:WEAK · 耗时:88ms · 节点:10.1.1.1 · 租户:ibp",
+		strings.Repeat("AFABAP[业务] · ", 14)+"\n"+strings.Repeat("─", 140),
+	)
+	dm.width = 96
+	dm.height = 24
+	assertNoPhysicalWrap("detailModel[hscroll]", dm.View(), 96)
+	dm.wrapped = true
+	assertNoPhysicalWrap("detailModel[wrapped]", dm.View(), 96)
+}

@@ -155,7 +155,7 @@ func (m DashboardModel) View() string {
 			sb.WriteString("  " + lbl + "   " + th.dim.Render(TruncateWidth(rows[i][1], widths[1])) + "\n")
 		}
 	}
-	sb.WriteString("\n" + th.dim.Render("方向键或 1-9 快捷选择 | Enter 进入 | q 退出") + "\n")
+	sb.WriteString("\n" + th.dim.Render(TruncateWidth("方向键或 1-9 快捷选择 | Enter 进入 | q 退出", termW-2)) + "\n")
 	return sb.String()
 }
 

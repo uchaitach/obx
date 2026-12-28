@@ -337,14 +337,16 @@ func (m optionMultiModel) View() string {
 				sb.WriteString("  " + line + "\n")
 			}
 		}
-		sb.WriteString(th.dim.Render(fmt.Sprintf("  显示 %d-%d / 匹配 %d (共 %d 项 | PgUp/PgDn 翻页)", m.offset+1, end, len(m.filtered), len(m.opts))) + "\n")
+		pageInfo := fmt.Sprintf("  显示 %d-%d / 匹配 %d (共 %d 项 | PgUp/PgDn 翻页)", m.offset+1, end, len(m.filtered), len(m.opts))
+		sb.WriteString(th.dim.Render(TruncateWidth(pageInfo, termW-2)) + "\n")
 	}
 
 	sb.WriteString("\n" + th.dim.Render(m.selectedPreview(termW-2)) + "\n")
 	if m.hintMsg != "" {
 		sb.WriteString(th.warn.Render("! "+TruncateWidth(m.hintMsg, termW-4)) + "\n")
 	}
-	sb.WriteString(th.dim.Render("↑/↓ 移动 | Tab 勾选 | Ctrl+A 全选当前 | Ctrl+O 仅看已选 | Enter 确认 | Esc 清空/返回") + "\n")
+	footer := TruncateWidth("↑/↓ 移动 | Tab 勾选 | Ctrl+A 全选当前 | Ctrl+O 仅看已选 | Enter 确认 | Esc 清空/返回", termW-2)
+	sb.WriteString(th.dim.Render(footer) + "\n")
 	return sb.String()
 }
 

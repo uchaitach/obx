@@ -287,7 +287,8 @@ func (m ClusterMultiModel) View() string {
 			}
 		}
 		if len(m.filtered) > ps {
-			sb.WriteString(th.dim.Render(fmt.Sprintf("  显示 %d-%d / 匹配 %d (共 %d 个 | PgUp/PgDn 翻页)", m.offset+1, end, len(m.filtered), len(m.clusters))) + "\n")
+			pageInfo := fmt.Sprintf("  显示 %d-%d / 匹配 %d (共 %d 个 | PgUp/PgDn 翻页)", m.offset+1, end, len(m.filtered), len(m.clusters))
+			sb.WriteString(th.dim.Render(TruncateWidth(pageInfo, termW-2)) + "\n")
 		}
 	}
 
@@ -298,7 +299,8 @@ func (m ClusterMultiModel) View() string {
 		}
 	}
 	sb.WriteString(fmt.Sprintf("\n已选中 %d / %d 个集群\n", count, len(m.clusters)))
-	sb.WriteString(th.dim.Render("↑/↓ 移动 | Tab 勾选 | Ctrl+A 全选当前 | Ctrl+O 仅看已选 | Enter 确认同步 | Esc 清空/返回") + "\n")
+	footer := TruncateWidth("↑/↓ 移动 | Tab 勾选 | Ctrl+A 全选当前 | Ctrl+O 仅看已选 | Enter 确认同步 | Esc 清空/返回", termW-2)
+	sb.WriteString(th.dim.Render(footer) + "\n")
 	return sb.String()
 }
 

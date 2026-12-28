@@ -6,12 +6,52 @@ import (
 	"strings"
 
 	"github.com/charmbracelet/lipgloss"
+	"github.com/mattn/go-runewidth"
+	"github.com/rivo/uniseg"
 	"golang.org/x/term"
 )
 
-// DisplayWidth returns the rendered terminal cell width of s (CJK=2, ASCII=1, ANSI codes=0).
+// eastAsianWidthCond treats Unicode East Asian Ambiguous characters (such as '·',
+// arrows, and box-drawing symbols) as 2 cells wide so inline Bubble Tea views never
+// physically wrap and leave ghost rows on CJK SSH clients (Xshell/FinalShell/MobaXterm).
+var eastAsianWidthCond = &runewidth.Condition{
+	EastAsianWidth:     true,
+	StrictEmojiNeutral: true,
+}
+
+func graphemeDisplayWidth(cluster string) int {
+	w := lipgloss.Width(cluster)
+	if ew := eastAsianWidthCond.StringWidth(cluster); ew > w {
+		w = ew
+	}
+	return w
+}
+
+func runeDisplayWidth(r rune) int {
+	w := lipgloss.Width(string(r))
+	if ew := eastAsianWidthCond.RuneWidth(r); ew > w {
+		w = ew
+	}
+	return w
+}
+
+// DisplayWidth returns the conservative rendered terminal cell width of s
+// (CJK=2, East Asian Ambiguous=2, ASCII=1, ANSI codes=0).
 func DisplayWidth(s string) int {
-	return lipgloss.Width(s)
+	if s == "" {
+		return 0
+	}
+	maxW := 0
+	for line := range strings.SplitSeq(StripANSI(s), "\n") {
+		w := lipgloss.Width(line)
+		if ew := eastAsianWidthCond.StringWidth(line); ew > w {
+			w = ew
+		}
+		if w > maxW {
+			maxW = w
+		}
+	}
+	return maxW
 }
 
 // TerminalWidth returns the current terminal column width, falling back to 100.
@@ -77,12 +117,14 @@ func TruncateWidth(s string, maxWidth int) string {
 	if maxWidth <= 3 {
 		var sb strings.Builder
 		w := 0
-		for _, r := range s {
-			rw := lipgloss.Width(string(r))
+		g := uniseg.NewGraphemes(s)
+		for g.Next() {
+			cluster := g.Str()
+			rw := graphemeDisplayWidth(cluster)
 			if w+rw > maxWidth {
 				break
 			}
-			sb.WriteRune(r)
+			sb.WriteString(cluster)
 			w += rw
 		}
 		return sb.String()
@@ -91,12 +133,14 @@ func TruncateWidth(s string, maxWidth int) string {
 	limit := maxWidth - 3
 	var sb strings.Builder
 	w := 0
-	for _, r := range s {
-		rw := lipgloss.Width(string(r))
+	g := uniseg.NewGraphemes(s)
+	for g.Next() {
+		cluster := g.Str()
+		rw := graphemeDisplayWidth(cluster)
 		if w+rw > limit {
 			break
 		}
-		sb.WriteRune(r)
+		sb.WriteString(cluster)
 		w += rw
 	}
 	sb.WriteString("...")

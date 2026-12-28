@@ -947,23 +947,28 @@ func (m selectorModel) View() string {
 			}
 		}
 		if len(m.filtered) > maxShow {
-			sb.WriteString(th.dim.Render(fmt.Sprintf("  显示 %d-%d / 共 %d 项 (PgUp/PgDn 翻页)", m.offset+1, end, len(m.filtered))) + "\n")
+			pageInfo := fmt.Sprintf("  显示 %d-%d / 共 %d 项 (PgUp/PgDn 翻页)", m.offset+1, end, len(m.filtered))
+			sb.WriteString(th.dim.Render(TruncateWidth(pageInfo, termW-2)) + "\n")
 		} else if m.searching && m.input.Value() != "" && len(m.filtered) == 1 {
-			sb.WriteString(RenderTone(ToneSuccess, "  仅 1 项匹配，按 Enter 直达") + "\n")
+			sb.WriteString(RenderTone(ToneSuccess, TruncateWidth("  仅 1 项匹配，按 Enter 直达", termW-2)) + "\n")
 		}
 	}
 
 	if m.hasPreview {
 		sb.WriteString(div + "\n")
+		previewMaxW := termW - 4
+		if previewMaxW < 16 {
+			previewMaxW = 16
+		}
 		if len(m.filtered) > 0 && m.cursor >= 0 && m.cursor < len(m.filtered) && m.filtered[m.cursor].PreviewFn != nil {
-			previewText := m.filtered[m.cursor].PreviewFn(maxRowW)
-			sb.WriteString("  " + renderPreviewLine(previewText, false, maxRowW, th) + "\n")
+			previewText := m.filtered[m.cursor].PreviewFn(previewMaxW)
+			sb.WriteString("  " + renderPreviewLine(previewText, false, previewMaxW, th) + "\n")
 		} else {
 			placeholder := m.previewPlaceholder
 			if placeholder == "" {
 				placeholder = "当前账号: -"
 			}
-			sb.WriteString("  " + renderPreviewLine(placeholder, true, maxRowW, th) + "\n")
+			sb.WriteString("  " + renderPreviewLine(placeholder, true, previewMaxW, th) + "\n")
 		}
 	}
 
@@ -987,7 +992,7 @@ func (m selectorModel) View() string {
 		}
 		footerParts = append(footerParts, "Esc/q 返回")
 	}
-	sb.WriteString("\n" + th.dim.Render(strings.Join(footerParts, " | ")) + "\n")
+	sb.WriteString("\n" + th.dim.Render(TruncateWidth(strings.Join(footerParts, " | "), termW-2)) + "\n")
 	return sb.String()
 }
 

@@ -9,7 +9,6 @@ import (
 
 	"github.com/charmbracelet/bubbles/textinput"
 	tea "github.com/charmbracelet/bubbletea"
-	"github.com/charmbracelet/lipgloss"
 	"golang.org/x/term"
 )
 
@@ -307,7 +306,7 @@ func wrapLineByWidth(line string, maxWidth int) []string {
 	var cur strings.Builder
 	curW := 0
 	for _, r := range line {
-		rw := lipgloss.Width(string(r))
+		rw := runeDisplayWidth(r)
 		if curW+rw > maxWidth && curW > 0 {
 			out = append(out, cur.String())
 			cur.Reset()
@@ -334,7 +333,7 @@ func sliceLineByDisplayWidth(line string, startCol, maxWidth int) string {
 	var sb strings.Builder
 	outW := 0
 	for _, r := range line {
-		rw := lipgloss.Width(string(r))
+		rw := runeDisplayWidth(r)
 		if col+rw <= startCol {
 			col += rw
 			continue
@@ -645,7 +644,8 @@ func (m detailModel) View() string {
 	if m.searching {
 		sb.WriteString("搜索: " + m.searchInput.View() + "\n")
 	} else if m.query != "" {
-		sb.WriteString(th.dim.Render(fmt.Sprintf("搜索: %q (命中 %d 行 · n/N 跳转 · Esc 清除)", m.query, len(m.matches))) + "\n")
+		searchSummary := fmt.Sprintf("搜索: %q (命中 %d 行 · n/N 跳转 · Esc 清除)", m.query, len(m.matches))
+		sb.WriteString(th.dim.Render(TruncateWidth(searchSummary, termW-2)) + "\n")
 	}
 	sb.WriteString(div + "\n")
 

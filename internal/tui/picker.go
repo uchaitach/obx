@@ -260,25 +260,31 @@ func (m PickerModel) View() string {
 			}
 		}
 		if len(m.filtered) > maxShow {
-			sb.WriteString(th.dim.Render(fmt.Sprintf("  显示 %d-%d / 共 %d 个租户 (PgUp/PgDn 翻页)", m.offset+1, end, len(m.filtered))) + "\n")
+			pageInfo := fmt.Sprintf("  显示 %d-%d / 共 %d 个租户 (PgUp/PgDn 翻页)", m.offset+1, end, len(m.filtered))
+			sb.WriteString(th.dim.Render(TruncateWidth(pageInfo, termW-2)) + "\n")
 		} else if m.input.Value() != "" && len(m.filtered) == 1 {
-			sb.WriteString(RenderTone(ToneSuccess, "  仅 1 项匹配，按 Enter 直达") + "\n")
+			sb.WriteString(RenderTone(ToneSuccess, TruncateWidth("  仅 1 项匹配，按 Enter 直达", termW-2)) + "\n")
 		}
 	}
 
 	sb.WriteString(div + "\n")
+	previewMaxW := termW - 4
+	if previewMaxW < 16 {
+		previewMaxW = 16
+	}
 	if len(m.filtered) > 0 && m.cursor >= 0 && m.cursor < len(m.filtered) {
-		previewText := FormatTenantAccountsPreview(m.filtered[m.cursor].Tenant.Accounts, maxRowW)
-		sb.WriteString("  " + renderPreviewLine(previewText, false, maxRowW, th) + "\n")
+		previewText := FormatTenantAccountsPreview(m.filtered[m.cursor].Tenant.Accounts, previewMaxW)
+		sb.WriteString("  " + renderPreviewLine(previewText, false, previewMaxW, th) + "\n")
 	} else {
-		sb.WriteString("  " + renderPreviewLine("当前账号: -", true, maxRowW, th) + "\n")
+		sb.WriteString("  " + renderPreviewLine("当前账号: -", true, previewMaxW, th) + "\n")
 	}
 
 	escHint := "Esc 返回"
 	if m.input.Value() != "" {
 		escHint = "Esc 清空筛选"
 	}
-	sb.WriteString("\n" + th.dim.Render("↑/↓ 选择 | 直接输入过滤 | Ctrl+U 清空 | Enter 确认 | "+escHint) + "\n")
+	footer := TruncateWidth("↑/↓ 选择 | 直接输入过滤 | Ctrl+U 清空 | Enter 确认 | "+escHint, termW-2)
+	sb.WriteString("\n" + th.dim.Render(footer) + "\n")
 	return sb.String()
 }
 
