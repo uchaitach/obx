@@ -278,10 +278,16 @@ func TestExecuteFailResumeAndDualHandoff(t *testing.T) {
 		}
 	}
 
-	// 2) Dev handoff contains biz users (NO password, with reminder) + readonly user (with FixedRO#2026) + obx conn
+	// 2) Dev handoff contains biz users (NO password, with reminder) + readonly user (with FixedRO#2026) + interactive obx guide (NO per-account obx conn CLI)
 	dev := resumeResp.Handoff.DevText
-	if !strings.Contains(dev, "密码请提交安全服务流程申请") || !strings.Contains(dev, "obx conn 't_pay#apv4' -u order_rw") || !strings.Contains(dev, "FixedRO#2026") {
+	if !strings.Contains(dev, "密码请提交安全服务流程申请") || !strings.Contains(dev, "order_rw@t_pay#apv4") || !strings.Contains(dev, "FixedRO#2026") {
 		t.Fatalf("dev handoff missing expected fields:\n%s", dev)
+	}
+	if !strings.Contains(dev, "跳板机免密使用:") || !strings.Contains(dev, "登录跳板机后直接输入 obx 进入交互工作台，支持搜索「t_pay」快速免密连库、运维快查与数据导出。") {
+		t.Fatalf("prod dev handoff missing interactive usage guide:\n%s", dev)
+	}
+	if strings.Contains(dev, "obx conn") {
+		t.Fatalf("dev handoff MUST NOT include per-account obx conn command:\n%s", dev)
 	}
 	// Extract biz password from security handoff and assert it does NOT appear in dev handoff!
 	for _, line := range strings.Split(sec, "\n") {
@@ -738,8 +744,119 @@ func TestSameAsUsernameLowercaseAndBatchHelpers(t *testing.T) {
 	if !strings.Contains(live, `CREATE USER "IFRS_DEV" IDENTIFIED BY "ifrs_dev"`) {
 		t.Fatalf("expected lowercase password ifrs_dev for Oracle user IFRS_DEV, got SQL:\n%s", live)
 	}
-	if resp.Handoff == nil || !strings.Contains(resp.Handoff.SecurityText, "ifrs_dev") {
-		t.Fatalf("expected handoff to contain lowercase password ifrs_dev, got %+v", resp.Handoff)
+	if resp.Handoff == nil {
+		t.Fatalf("expected non-nil handoff, got nil")
+	}
+	if resp.Handoff.SecurityText != "" {
+		t.Fatalf("test env MUST NOT produce security handoff, got:\n%s", resp.Handoff.SecurityText)
+	}
+	if !strings.Contains(resp.Handoff.DevText, "IFRS_DEV@t_ifrs_dev#testcl") || !strings.Contains(resp.Handoff.DevText, "密码: ifrs_dev") {
+		t.Fatalf("expected test dev handoff to include lowercase password ifrs_dev, got:\n%s", resp.Handoff.DevText)
+	}
+	if strings.Contains(resp.Handoff.DevText, "密码请提交安全服务流程申请") {
+		t.Fatalf("test dev handoff MUST NOT contain security workflow reminder, got:\n%s", resp.Handoff.DevText)
+	}
+	for _, forbidden := range []string{"SYS@t_ifrs_dev", "sync_t_ifrs_dev"} {
+		if strings.Contains(resp.Handoff.DevText, forbidden) {
+			t.Fatalf("test dev handoff MUST NOT include admin/ops account %q:\n%s", forbidden, resp.Handoff.DevText)
+		}
+	}
+}
+
+func TestTestEnvMySQLHandoffDirectBizAndROPasswords(t *testing.T) {
+	dir := t.TempDir()
+	st, err := store.Open(filepath.Join(dir, "obx.db"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer st.Close()
+	key, _ := vault.GenerateMasterKey(filepath.Join(dir, "master.key"))
+	v, _ := vault.New(key)
+	defer v.Close()
+
+	for name, pwd := range map[string]string{
+		"admin_default":    "FixedAdmin#2026",
+		"readonly_default": "FixedRO#2026",
+	} {
+		ct, nonce, _ := v.Encrypt([]byte(pwd), vault.PresetAAD(name))
+		if err := st.UpsertSecretPreset(name, "preset", ct, nonce); err != nil {
+			t.Fatalf("save preset %s: %v", name, err)
+		}
+	}
+	_, _ = st.UpsertCluster(store.ClusterRecord{
+		ClusterName: "testcl", SourceType: "ocp", OCPClusterID: 402, OBVersion: "4.3.5.3",
+		OBProxyHost: "10.0.0.20", OBProxyPort: 2883, SysUser: "root",
+	})
+	cl, _ := st.GetClusterByName("testcl")
+
+	resp, err := Execute(context.Background(), ExecuteInput{
+		Store: st, Vault: v, OCPClient: &fakeOCP{}, SQLOpener: &fakeSQLOpener{conn: &fakeSQLConn{}},
+		Cluster: *cl, Zones: []string{"zone1"},
+		Request: protocol.ProvisionReq{
+			ClusterName:      "testcl",
+			TenantName:       "t_app_dev",
+			SystemAlias:      "测试应用系统",
+			CompatMode:       "mysql",
+			UnitSpecName:     "4C16G",
+			PrimaryZone:      "zone1",
+			BizDatabases:     []string{"db_app"},
+			AdminPwdStrategy: "vault_preset",
+			AdminPwdPreset:   "admin_default",
+			BizUsers:         []protocol.ProvisionBizUserSpec{{Username: "app_rw", Databases: []string{"db_app"}, PasswordStrategy: "same_as_username"}},
+			RoleOverrides: []protocol.ProvisionRoleOverride{
+				{RoleKey: "readonly", Enabled: true, PasswordStrategy: "vault_preset", PasswordPreset: "readonly_default"},
+				{RoleKey: "sync", Enabled: true, PasswordStrategy: "random"},
+				{RoleKey: "monitor", Enabled: false},
+				{RoleKey: "archive", Enabled: false},
+			},
+			SkipBaseline:     true,
+		},
+		OSUser: "root", Env: "test",
+		PollInterval: time.Millisecond, RouteWaitStep: time.Millisecond,
+	})
+	if err != nil || resp == nil || resp.Handoff == nil {
+		t.Fatalf("Execute test mysql failed: resp=%+v err=%v", resp, err)
+	}
+	if resp.Handoff.SecurityText != "" {
+		t.Fatalf("test env MUST NOT generate security handoff:\n%s", resp.Handoff.SecurityText)
+	}
+	dev := resp.Handoff.DevText
+	for _, want := range []string{
+		"【交付信息 · 给研发人员】",
+		"租户#集群: t_app_dev#testcl (mysql)",
+		"业务库   : db_app",
+		"业务用户:",
+		"app_rw@t_app_dev#testcl",
+		"密码: app_rw",
+		"只读用户:",
+		"ro_t_app_dev@t_app_dev#testcl",
+		"密码: FixedRO#2026",
+		"跳板机免密使用:",
+		"登录跳板机后直接输入 obx 进入交互工作台，支持搜索「t_app_dev」快速免密连库、运维快查与数据导入导出。",
+	} {
+		if !strings.Contains(dev, want) {
+			t.Fatalf("test dev handoff missing %q:\n%s", want, dev)
+		}
+	}
+	for _, forbidden := range []string{
+		"【交付信息 · 给安全部门】",
+		"密码请提交安全服务流程申请",
+		"obx conn",
+		"root@t_app_dev",
+		"FixedAdmin#2026",
+		"sync_t_app_dev",
+	} {
+		if strings.Contains(dev, forbidden) {
+			t.Fatalf("test dev handoff MUST NOT contain %q:\n%s", forbidden, dev)
+		}
+	}
+	stripped := StripDevHandoffInteractiveTip(dev)
+	if strings.Contains(stripped, "跳板机免密使用:") || !strings.HasSuffix(stripped, "===========================================================") {
+		t.Fatalf("StripDevHandoffInteractiveTip unexpected result:\n%s", stripped)
+	}
+	batchTip := FormatBatchInteractiveUsageTip("test")
+	if !strings.Contains(batchTip, "支持按租户名搜索，快速免密连库、运维快查与数据导入导出。") {
+		t.Fatalf("unexpected batch tip:\n%s", batchTip)
 	}
 }
 

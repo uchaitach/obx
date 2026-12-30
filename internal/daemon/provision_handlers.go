@@ -750,16 +750,16 @@ func (s *Server) handleProvisionJobAction(w http.ResponseWriter, r *http.Request
 			}
 		}
 		if !ocpDone {
-			writeError(w, http.StatusBadRequest, fmt.Sprintf("部署任务 %s 阶段 1 租户尚未创建成功，无法生成双交付单", jobID))
+			writeError(w, http.StatusBadRequest, fmt.Sprintf("部署任务 %s 阶段 1 租户尚未创建成功，无法生成交付单", jobID))
 			return
 		}
 
-		// Enforce Vault reveal passphrase when generating plaintext security handoff
+		// Enforce Vault reveal passphrase when generating plaintext handoff
 		if _, ok := s.requireVaultPassphrase(w, r, pc, vaultGuardReveal, req.VaultPassphrase, "secret.reveal", rec.ClusterName, rec.TenantName, ""); !ok {
 			return
 		}
 
-		handoff, err := provision.RenderHandoff(s.st, s.currentVault(), rec, req.IncludeROPass)
+		handoff, err := provision.RenderHandoff(s.st, s.currentVault(), rec, req.IncludeROPass, s.cfg.Env)
 		if err != nil {
 			writeError(w, http.StatusBadRequest, err.Error())
 			return

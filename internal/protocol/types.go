@@ -841,9 +841,9 @@ type ProvisionHandoffResp struct {
 	ClusterName          string `json:"cluster_name"`
 	TenantName           string `json:"tenant_name"`
 	SystemAlias          string `json:"system_alias"`
-	SecurityText         string `json:"security_text"` // ONLY biz users (system name + 3-part user + password)
+	SecurityText         string `json:"security_text"` // prod: ONLY biz users (system name + 3-part user + password); test: empty
 	SecurityTextRedacted bool   `json:"security_text_redacted,omitempty"`
-	DevText              string `json:"dev_text"` // biz users (NO password) + readonly users + obx conn commands
+	DevText              string `json:"dev_text"` // prod: biz users (NO password) + readonly users; test: biz users (WITH password) + readonly users
 }
 
 type ProvisionExecResp struct {

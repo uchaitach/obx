@@ -42,8 +42,12 @@ func runProvisionHubMenu(ctx context.Context, cli *client.Client) error {
 				jobsDetail = fmt.Sprintf("可续跑 %d 项 · 最近 %d 条部署记录", pendingCnt, len(jobs))
 			}
 		}
+		createDetail := "拉取 OCP 规格与拓扑，建库、建号、应用基线并生成双交付单"
+		if prof.Env == "test" {
+			createDetail = "拉取 OCP 规格与拓扑，建库、建号、应用基线并生成交付单"
+		}
 		opts := []tui.Option{
-			{ID: "create", Label: "新建标准化租户 (OCP API 向导)", Detail: "拉取 OCP 规格与拓扑，建库、建号、应用基线并生成双交付单"},
+			{ID: "create", Label: "新建标准化租户 (OCP API 向导)", Detail: createDetail},
 			{ID: "jobs", Label: "部署任务与历史记录", Detail: jobsDetail, IsAction: pendingCnt > 0},
 			{ID: "roles", Label: "角色模板管理", Detail: "维护运维账号的命名、权限与预存密码绑定"},
 		}
@@ -1253,8 +1257,12 @@ func runProvisionWizardStep(ctx context.Context, cli *client.Client, st *provisi
 			aliasCustomID = "__custom__"
 		)
 		for {
+			isTestEnv := st.prof != nil && st.prof.Env == "test"
 			sameLabel := fmt.Sprintf("沿用租户名 (%s) [推荐快捷]", st.req.TenantName)
 			sameDetail := "免手输，直接作为别名及安全交付单系统名"
+			if isTestEnv {
+				sameDetail = "免手输，直接作为租户业务系统别名"
+			}
 			if len(st.batchTenantNames) > 1 {
 				sameLabel = fmt.Sprintf("各自沿用对应租户名 (%s / %s ...) [推荐快捷]", st.batchTenantNames[0], st.batchTenantNames[1])
 				sameDetail = "每个租户的系统别名各自等于其租户名"
@@ -1301,7 +1309,13 @@ func runProvisionWizardStep(ctx context.Context, cli *client.Client, st *provisi
 					defAliasID = aliasCustomID
 				}
 			}
-			sel, err := tui.SelectOneDefault("[4/6] 选择或输入业务系统名称", formatSub(st.breadcrumb(), "存入别名并用于安全交付单，支持关键字筛选历史系统"), opts, len(opts) > 2, defAliasID)
+			aliasSub := "存入别名并用于安全交付单，支持关键字筛选历史系统"
+			aliasInputSub := "存入别名并用于给安全部门的交付单"
+			if isTestEnv {
+				aliasSub = "存入租户业务系统别名，支持关键字筛选历史系统"
+				aliasInputSub = "存入租户业务系统别名，便于后续检索与识别"
+			}
+			sel, err := tui.SelectOneDefault("[4/6] 选择或输入业务系统名称", formatSub(st.breadcrumb(), aliasSub), opts, len(opts) > 2, defAliasID)
 			if err != nil || sel == nil {
 				return false, err
 			}
@@ -1315,7 +1329,7 @@ func runProvisionWizardStep(ctx context.Context, cli *client.Client, st *provisi
 				if initAlias == st.req.TenantName {
 					initAlias = ""
 				}
-				alias, cancelled, ierr := askInput("[4/6] 输入业务系统名称", formatSub(st.breadcrumb(), "存入别名并用于给安全部门的交付单"), "例如: 支付核心系统", initAlias, validateNonEmpty("业务系统名称"))
+				alias, cancelled, ierr := askInput("[4/6] 输入业务系统名称", formatSub(st.breadcrumb(), aliasInputSub), "例如: 支付核心系统", initAlias, validateNonEmpty("业务系统名称"))
 				if ierr != nil {
 					return false, ierr
 				}
@@ -1864,7 +1878,7 @@ func runProvisionDryRunLoop(ctx context.Context, cli *client.Client, st *provisi
 			sqlCount := 0
 			if isBatch {
 				execLbl = fmt.Sprintf("▶ 确认并按顺序批量创建全部 %d 个租户", len(batchReqs))
-				execDet = "逐个创建并独立落库/初始化；单个失败不影响其余租户，完成后汇总双交付单"
+				execDet = "逐个创建并独立落库/初始化；单个失败不影响其余租户，完成后汇总交付单"
 				for _, bp := range batchPlans {
 					sqlCount += len(bp.DryRunSQLPreview)
 				}
@@ -2276,10 +2290,14 @@ func printProvisionExecSummary(ctx context.Context, cli *client.Client, resp *pr
 			}
 			promptConfirmProvisionSecurityHandoff(ctx, cli, resp)
 		} else {
-			fmt.Println()
-			fmt.Println(resp.Handoff.SecurityText)
-			fmt.Println()
-			fmt.Println(resp.Handoff.DevText)
+			if resp.Handoff.SecurityText != "" {
+				fmt.Println()
+				fmt.Println(resp.Handoff.SecurityText)
+			}
+			if resp.Handoff.DevText != "" {
+				fmt.Println()
+				fmt.Println(resp.Handoff.DevText)
+			}
 		}
 	}
 	fmt.Printf("\n任务编号: %s | 状态: %s\n", job.ID, job.DisplayStage())
@@ -2563,7 +2581,7 @@ func printBatchExecSummaryAndHandoffs(ctx context.Context, cli *client.Client, r
 					secBlocks = append(secBlocks, r.Resp.Handoff.SecurityText)
 				}
 				if r.Resp.Handoff.DevText != "" {
-					devBlocks = append(devBlocks, r.Resp.Handoff.DevText)
+					devBlocks = append(devBlocks, provision.StripDevHandoffInteractiveTip(r.Resp.Handoff.DevText))
 				}
 			}
 		}
@@ -2596,6 +2614,12 @@ func printBatchExecSummaryAndHandoffs(ctx context.Context, cli *client.Client, r
 			}
 			fmt.Println(blk)
 		}
+		tipEnv := "test"
+		if len(secBlocks) > 0 {
+			tipEnv = "prod"
+		}
+		fmt.Println()
+		fmt.Println(provision.FormatBatchInteractiveUsageTip(tipEnv))
 	}
 }
 
@@ -2722,11 +2746,18 @@ func runProvisionJobDetailMenu(ctx context.Context, cli *client.Client, prof *pr
 			Detail: fmt.Sprintf("共 %d 步（告警 %d · 失败 %d）", len(selectedJob.Steps), len(warnSteps), len(failSteps)),
 		})
 	}
+	isTestEnv := prof != nil && prof.Env == "test"
 	if ocpDone {
+		handoffLbl := "打印安全部门 & 研发人员双交付单"
+		handoffDet := "纯文本可复制（安全单仅含业务用户；研发单不含业务密码）"
+		if isTestEnv {
+			handoffLbl = "打印研发人员交付单"
+			handoffDet = "纯文本可复制（测试环境直出业务用户与只读用户密码，不含安全部门交付单）"
+		}
 		actOpts = append(actOpts, tui.Option{
 			ID:     "handoff",
-			Label:  "打印安全部门 & 研发人员双交付单",
-			Detail: "纯文本可复制（安全单仅含业务用户；研发单不含业务密码）",
+			Label:  handoffLbl,
+			Detail: handoffDet,
 		})
 	}
 	if selectedJob.Plan != nil {
@@ -2775,7 +2806,11 @@ func runProvisionJobDetailMenu(ctx context.Context, cli *client.Client, prof *pr
 	case "clone":
 		return runProvisionWizardWithClone(ctx, cli, prof, selectedJob.Plan)
 	case "handoff":
-		ho, err := callWithVaultGuard(ctx, "重打任务 "+selectedJob.ID+" 双交付单", func(gctx context.Context) (*protocol.ProvisionHandoffResp, error) {
+		guardLabel := "重打任务 " + selectedJob.ID + " 双交付单"
+		if isTestEnv {
+			guardLabel = "重打任务 " + selectedJob.ID + " 交付单"
+		}
+		ho, err := callWithVaultGuard(ctx, guardLabel, func(gctx context.Context) (*protocol.ProvisionHandoffResp, error) {
 			pass, _ := client.VaultPassphraseFromContext(gctx)
 			return cli.RenderProvisionHandoff(gctx, selectedJob.ID, protocol.ProvisionHandoffReq{
 				VaultPassphrase: pass,
@@ -2788,10 +2823,14 @@ func runProvisionJobDetailMenu(ctx context.Context, cli *client.Client, prof *pr
 			}
 			return err
 		}
-		fmt.Println()
-		fmt.Println(ho.SecurityText)
-		fmt.Println()
-		fmt.Println(ho.DevText)
+		if ho.SecurityText != "" {
+			fmt.Println()
+			fmt.Println(ho.SecurityText)
+		}
+		if ho.DevText != "" {
+			fmt.Println()
+			fmt.Println(ho.DevText)
+		}
 		pauseBeforeMenu()
 	case "resume":
 		resp, err := callWithVaultGuard(ctx, "断点续跑部署任务 "+selectedJob.ID, func(gctx context.Context) (*protocol.ProvisionExecResp, error) {

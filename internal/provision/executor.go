@@ -248,7 +248,7 @@ func Execute(ctx context.Context, in ExecuteInput) (*protocol.ProvisionExecResp,
 		}, initErr
 	}
 
-	handoff, _ := RenderHandoff(in.Store, in.Vault, jobRec, true)
+	handoff, _ := RenderHandoff(in.Store, in.Vault, jobRec, true, in.Env)
 	return &protocol.ProvisionExecResp{
 		Job:          jobInfo,
 		OCPDuration:  ocpDur,
@@ -349,7 +349,7 @@ func Resume(ctx context.Context, st *store.Store, v *vault.Vault, opener SQLOpen
 		}, initErr
 	}
 
-	handoff, _ := RenderHandoff(st, v, updatedRec, true)
+	handoff, _ := RenderHandoff(st, v, updatedRec, true, env)
 	return &protocol.ProvisionExecResp{
 		Job:          jobInfo,
 		InitDuration: initDur,

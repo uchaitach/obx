@@ -141,16 +141,16 @@ func TestVaultPolicyEnvDefaults(t *testing.T) {
 	if _, err := testCli.RotateKey(ctx); err != nil {
 		t.Fatalf("test env key rotate should not require vault passphrase: %v", err)
 	}
-	// test 环境下交付单与查密默认不脱敏、免输 Vault 口令
+	// test 环境下交付单（含直出业务密码的研发单）与查密默认不脱敏、免输 Vault 口令
 	testSrv, testCli2, _, _ := startVaultPolicyTestServer(t, config.EnvTest, "TestPass#1")
 	testResp := &protocol.ProvisionExecResp{
-		Handoff: &protocol.ProvisionHandoffResp{SecurityText: "SECRET_LINE", DevText: "DEV_LINE"},
+		Handoff: &protocol.ProvisionHandoffResp{SecurityText: "", DevText: "DEV_LINE_WITH_BIZ_PASS"},
 	}
 	testSrv.applyProvisionHandoffGuard(testResp, false)
-	if testResp.Handoff.SecurityTextRedacted || testResp.Handoff.SecurityText != "SECRET_LINE" {
-		t.Fatalf("test env should NOT redact SecurityText by default, got %+v", testResp.Handoff)
+	if testResp.Handoff.SecurityTextRedacted || testResp.Handoff.DevText != "DEV_LINE_WITH_BIZ_PASS" {
+		t.Fatalf("test env should NOT redact DevText by default, got %+v", testResp.Handoff)
 	}
-	// test 环境仍支持按需热开启 reveal 门禁
+	// test 环境仍支持按需热开启 reveal 门禁（开启后隐藏含明文业务密码的交付单）
 	revealOn := protocol.VaultGuards{Reveal: true}
 	if _, err := testCli2.UpdateVaultPolicy(client.WithVaultPassphrase(ctx, "TestPass#1"), protocol.VaultPolicyUpdateReq{
 		Action: "update_guards", Guards: &revealOn,
@@ -158,8 +158,8 @@ func TestVaultPolicyEnvDefaults(t *testing.T) {
 		t.Fatalf("enable reveal guard in test failed: %v", err)
 	}
 	testSrv.applyProvisionHandoffGuard(testResp, false)
-	if !testResp.Handoff.SecurityTextRedacted || testResp.Handoff.SecurityText != "" {
-		t.Fatalf("expected SecurityText redacted after enabling reveal guard in test, got %+v", testResp.Handoff)
+	if !testResp.Handoff.SecurityTextRedacted || testResp.Handoff.SecurityText != "" || testResp.Handoff.DevText != "" {
+		t.Fatalf("expected test handoff redacted after enabling reveal guard in test, got %+v", testResp.Handoff)
 	}
 }
 

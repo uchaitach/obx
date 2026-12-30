@@ -189,7 +189,11 @@ func (s *Server) requireVaultPassphrase(
 }
 
 func (s *Server) applyProvisionHandoffGuard(resp *protocol.ProvisionExecResp, vaultVerified bool) {
-	if resp == nil || resp.Handoff == nil || resp.Handoff.SecurityText == "" || vaultVerified {
+	if resp == nil || resp.Handoff == nil || vaultVerified {
+		return
+	}
+	hasPlaintextBizPass := resp.Handoff.SecurityText != "" || (s.cfg.Env == config.EnvTest && resp.Handoff.DevText != "")
+	if !hasPlaintextBizPass {
 		return
 	}
 	pol, err := s.resolveVaultPolicy()
@@ -198,6 +202,9 @@ func (s *Server) applyProvisionHandoffGuard(resp *protocol.ProvisionExecResp, va
 	}
 	if pol.Enabled && pol.Guards.Reveal {
 		resp.Handoff.SecurityText = ""
+		if s.cfg.Env == config.EnvTest {
+			resp.Handoff.DevText = ""
+		}
 		resp.Handoff.SecurityTextRedacted = true
 	}
 }

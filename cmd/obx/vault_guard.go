@@ -89,27 +89,38 @@ func promptConfirmProvisionSecurityHandoff(ctx context.Context, cli *client.Clie
 	if resp == nil || resp.Handoff == nil || !resp.Handoff.SecurityTextRedacted {
 		return
 	}
-	fmt.Println("\n[!] 已开启 Vault 明文密码保护，含业务账号密码的安全交付单已自动隐藏。")
+	devAlreadyPrinted := resp.Handoff.DevText != ""
+	docName := "安全交付单"
+	if !devAlreadyPrinted {
+		docName = "交付单"
+	}
+	fmt.Printf("\n[!] 已开启 Vault 明文密码保护，含业务账号密码的%s已自动隐藏。\n", docName)
 	if flagNonInteractive || !isInteractiveTTY() {
-		fmt.Println("提示: 稍后可通过「历史部署记录与重打交付单」验证 Vault 密码后查看安全交付单。")
+		fmt.Printf("提示: 稍后可通过「历史部署记录与重打交付单」验证 Vault 密码后查看%s。\n", docName)
 		return
 	}
-	yes, cancelled, err := askConfirm("是否立即验证 Vault 密码并查看安全交付单?", "也可稍后在历史部署记录中随时查看", true)
+	yes, cancelled, err := askConfirm("是否立即验证 Vault 密码并查看"+docName+"?", "也可稍后在历史部署记录中随时查看", true)
 	if err != nil || cancelled || !yes {
-		fmt.Println("已跳过安全交付单展示，稍后可在「历史部署记录与重打交付单」中提取。")
+		fmt.Printf("已跳过%s展示，稍后可在「历史部署记录与重打交付单」中提取。\n", docName)
 		return
 	}
-	ho, err := callWithVaultGuard(ctx, "查看新建租户安全交付单", func(gctx context.Context) (*protocol.ProvisionHandoffResp, error) {
+	ho, err := callWithVaultGuard(ctx, "查看新建租户"+docName, func(gctx context.Context) (*protocol.ProvisionHandoffResp, error) {
 		return cli.RenderProvisionHandoff(gctx, resp.Job.ID, protocol.ProvisionHandoffReq{
 			IncludeROPass: true,
 		})
 	})
 	if err != nil {
 		if !errors.Is(err, tui.ErrCancelled) {
-			fmt.Fprintf(os.Stderr, "获取安全交付单失败: %v\n", err)
+			fmt.Fprintf(os.Stderr, "获取%s失败: %v\n", docName, err)
 		}
 		return
 	}
-	fmt.Println()
-	fmt.Println(ho.SecurityText)
+	if ho.SecurityText != "" {
+		fmt.Println()
+		fmt.Println(ho.SecurityText)
+	}
+	if !devAlreadyPrinted && ho.DevText != "" {
+		fmt.Println()
+		fmt.Println(ho.DevText)
+	}
 }

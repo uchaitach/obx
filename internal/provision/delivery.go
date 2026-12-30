@@ -5,6 +5,7 @@ import (
 	"fmt"
 	"strings"
 
+	"obtool/internal/config"
 	"obtool/internal/ob"
 	"obtool/internal/protocol"
 	"obtool/internal/store"
@@ -12,10 +13,19 @@ import (
 	"obtool/internal/vault"
 )
 
-// RenderHandoff builds two plain-text copy-ready handoff blocks for a provisioned tenant:
-// 1. SecurityText: ONLY business users (system name + OB 3-part username + password), NEVER admin or ops users.
-// 2. DevText: business users (NO password, includes security workflow reminder) + readonly users (optional password) + obx conn commands.
-func RenderHandoff(st *store.Store, v *vault.Vault, rec *store.ProvisionJobRecord, includeROPass bool) (*protocol.ProvisionHandoffResp, error) {
+const (
+	devHandoffTipHeading = "跳板机免密使用:"
+	devHandoffFooter     = "==========================================================="
+)
+
+// RenderHandoff builds plain-text copy-ready handoff block(s) for a provisioned tenant:
+//   - In prod (and non-test default):
+//     1. SecurityText: ONLY business users (system name + OB 3-part username + password), NEVER admin or ops users.
+//     2. DevText: business users (NO password, includes security workflow reminder) + readonly users (optional password) + interactive obx guide.
+//   - In test:
+//     1. SecurityText is empty (no handoff to security team).
+//     2. DevText: business users WITH decrypted password directly + readonly users (optional password) + interactive obx guide, NEVER admin or ops users.
+func RenderHandoff(st *store.Store, v *vault.Vault, rec *store.ProvisionJobRecord, includeROPass bool, env string) (*protocol.ProvisionHandoffResp, error) {
 	if rec == nil {
 		return nil, fmt.Errorf("provision job record is nil")
 	}
@@ -39,9 +49,13 @@ func RenderHandoff(st *store.Store, v *vault.Vault, rec *store.ProvisionJobRecor
 		sysAlias = rec.TenantName
 	}
 
+	isTestEnv := env == config.EnvTest
+
 	var secLines []string
-	secLines = append(secLines, "================ 【交付信息 · 给安全部门】 ================")
-	secLines = append(secLines, fmt.Sprintf("系统名: %s", sysAlias))
+	if !isTestEnv {
+		secLines = append(secLines, "================ 【交付信息 · 给安全部门】 ================")
+		secLines = append(secLines, fmt.Sprintf("系统名: %s", sysAlias))
+	}
 
 	var devBizLines []string
 	var devROLines []string
@@ -50,7 +64,6 @@ func RenderHandoff(st *store.Store, v *vault.Vault, rec *store.ProvisionJobRecor
 		threePart := ob.BuildOBProxyUser(acc.Username, rec.TenantName, rec.ClusterName)
 		switch acc.RoleType {
 		case "biz":
-			// Security handoff includes ONLY business users with decrypted password
 			pwd := "(未纳管)"
 			if acc.CredentialStatus == "managed" && len(acc.PwdCiphertext) > 0 {
 				pt, derr := v.Decrypt(acc.PwdCiphertext, acc.PwdNonce, vault.AccountAAD(rec.ClusterName, rec.TenantName, acc.Username))
@@ -59,9 +72,15 @@ func RenderHandoff(st *store.Store, v *vault.Vault, rec *store.ProvisionJobRecor
 					vault.ZeroBytes(pt)
 				}
 			}
-			secLines = append(secLines, fmt.Sprintf("%-28s %s", threePart, pwd))
-			// Dev handoff NEVER includes business user password
-			devBizLines = append(devBizLines, fmt.Sprintf("  %-28s | 免密连库: obx conn %s -u %s", threePart, tenantref.ShellArg(rec.ClusterName, rec.TenantName), acc.Username))
+			if isTestEnv {
+				// Test env: deliver business password directly to developers/application owners
+				devBizLines = append(devBizLines, fmt.Sprintf("  %-28s | 密码: %s", threePart, pwd))
+			} else {
+				// Prod env: security handoff includes ONLY business users with decrypted password
+				secLines = append(secLines, fmt.Sprintf("%-28s %s", threePart, pwd))
+				// Dev handoff NEVER includes business user password in prod
+				devBizLines = append(devBizLines, fmt.Sprintf("  %s", threePart))
+			}
 
 		case "readonly":
 			if includeROPass && acc.CredentialStatus == "managed" && len(acc.PwdCiphertext) > 0 {
@@ -69,11 +88,11 @@ func RenderHandoff(st *store.Store, v *vault.Vault, rec *store.ProvisionJobRecor
 				if derr == nil {
 					roPwd := string(pt)
 					vault.ZeroBytes(pt)
-					devROLines = append(devROLines, fmt.Sprintf("  %-28s | 密码: %s | 免密连库: obx conn %s -u %s", threePart, roPwd, tenantref.ShellArg(rec.ClusterName, rec.TenantName), acc.Username))
+					devROLines = append(devROLines, fmt.Sprintf("  %-28s | 密码: %s", threePart, roPwd))
 					continue
 				}
 			}
-			devROLines = append(devROLines, fmt.Sprintf("  %-28s | 免密连库: obx conn %s -u %s", threePart, tenantref.ShellArg(rec.ClusterName, rec.TenantName), acc.Username))
+			devROLines = append(devROLines, fmt.Sprintf("  %s", threePart))
 		}
 	}
 
@@ -85,7 +104,11 @@ func RenderHandoff(st *store.Store, v *vault.Vault, rec *store.ProvisionJobRecor
 		devLines = append(devLines, fmt.Sprintf("业务库   : %s", strings.Join(plan.BizDatabases, ", ")))
 	}
 	devLines = append(devLines, "")
-	devLines = append(devLines, "业务用户 (密码请提交安全服务流程申请):")
+	if isTestEnv {
+		devLines = append(devLines, "业务用户:")
+	} else {
+		devLines = append(devLines, "业务用户 (密码请提交安全服务流程申请):")
+	}
 	if len(devBizLines) == 0 {
 		devLines = append(devLines, "  (无)")
 	} else {
@@ -96,7 +119,9 @@ func RenderHandoff(st *store.Store, v *vault.Vault, rec *store.ProvisionJobRecor
 		devLines = append(devLines, "只读用户:")
 		devLines = append(devLines, devROLines...)
 	}
-	devLines = append(devLines, "===========================================================")
+	devLines = append(devLines, "")
+	devLines = append(devLines, formatInteractiveUsageTipBlock(rec.TenantName, env))
+	devLines = append(devLines, devHandoffFooter)
 
 	return &protocol.ProvisionHandoffResp{
 		JobID:        rec.ID,
@@ -106,6 +131,38 @@ func RenderHandoff(st *store.Store, v *vault.Vault, rec *store.ProvisionJobRecor
 		SecurityText: strings.Join(secLines, "\n"),
 		DevText:      strings.Join(devLines, "\n"),
 	}, nil
+}
+
+func formatInteractiveUsageTipBlock(tenantName, env string) string {
+	capabilities := "快速免密连库、运维快查与数据导出。"
+	if env == config.EnvTest {
+		capabilities = "快速免密连库、运维快查与数据导入导出。"
+	}
+	if strings.TrimSpace(tenantName) == "" {
+		return fmt.Sprintf("%s\n  登录跳板机后直接输入 obx 进入交互工作台，支持按租户名搜索，%s", devHandoffTipHeading, capabilities)
+	}
+	return fmt.Sprintf("%s\n  登录跳板机后直接输入 obx 进入交互工作台，支持搜索「%s」%s", devHandoffTipHeading, tenantName, capabilities)
+}
+
+// FormatBatchInteractiveUsageTip returns a single summary usage tip block for batch provisioning handoffs.
+func FormatBatchInteractiveUsageTip(env string) string {
+	return formatInteractiveUsageTipBlock("", env)
+}
+
+// StripDevHandoffInteractiveTip removes the per-tenant interactive usage tip block from DevText
+// so batch provisioning can display one consolidated tip at the end.
+func StripDevHandoffInteractiveTip(devText string) string {
+	marker := "\n\n" + devHandoffTipHeading + "\n"
+	idx := strings.Index(devText, marker)
+	if idx < 0 {
+		return devText
+	}
+	tail := devText[idx+len(marker):]
+	footerMarker := "\n" + devHandoffFooter
+	if fIdx := strings.Index(tail, footerMarker); fIdx >= 0 {
+		return devText[:idx] + tail[fIdx:]
+	}
+	return devText[:idx]
 }
 
 // JobRecordToInfo converts a persisted ProvisionJobRecord into the wire DTO.
