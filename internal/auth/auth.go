@@ -188,14 +188,14 @@ func VisibleMenusForEnv(role Role, env string, allowOperatorLoadInProd bool) []M
 	case RoleViewer:
 		return []MenuItem{
 			{ID: "connect", Label: "免密连库", Description: "连接只读账号（默认弱读）"},
-			{ID: "inspect", Label: "运维快查", Description: "常用运维只读场景快查与结果导出"},
+			{ID: "inspect", Label: "运维快查", Description: "常用只读运维快查与结果导出"},
 			{ID: "dump", Label: "数据导出", Description: "轻量导出（单文件）或专业导出（受配额与弱读约束）"},
 			{ID: "tasks", Label: "我的导数任务", Description: "查看本人任务进度、日志与中止"},
 		}
 	case RoleOperator:
 		menus := []MenuItem{
 			{ID: "connect", Label: "免密连库", Description: "连接业务或只读账号"},
-			{ID: "inspect", Label: "运维快查", Description: "常用运维只读场景快查与结果导出"},
+			{ID: "inspect", Label: "运维快查", Description: "常用只读运维快查与结果导出"},
 			{ID: "dump", Label: "数据导出", Description: "轻量导出（单文件）或专业导出（obdumper 目录）"},
 		}
 		if CanLoadInEnv(role, env, allowOperatorLoadInProd) {
@@ -206,7 +206,7 @@ func VisibleMenusForEnv(role Role, env string, allowOperatorLoadInProd bool) []M
 	case RoleAdmin:
 		return []MenuItem{
 			{ID: "connect", Label: "免密连库", Description: "全账号免密连接（含管理员与运维账号）"},
-			{ID: "inspect", Label: "运维快查", Description: "集群与租户只读运维场景快查、自定义场景与授权管理"},
+			{ID: "inspect", Label: "运维快查", Description: "集群与租户只读快查、自定义场景与授权"},
 			{ID: "dump", Label: "数据导出", Description: "轻量导出（单文件）或专业导出（obdumper 目录）"},
 			{ID: "load", Label: "数据导入", Description: "安全追加导入（含来源比对与目标二次确认）"},
 			{ID: "tasks", Label: "导数任务中心", Description: "查看与管理全部用户的导数任务、日志与中止"},

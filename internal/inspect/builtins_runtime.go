@@ -21,7 +21,7 @@ func newTenantDDLProgressScenario() BuiltinScenario {
 		Name:           "建索引与 DDL 任务进度",
 		Scope:          "tenant",
 		Category:       "DDL进度",
-		Description:    "查看当前进行中的建索引与 DDL 任务阶段、行数进度与耗时（按 r 可持续刷新，兼容 OB 3.x / 4.x）",
+		Description:    "进行中的建索引与 DDL 阶段、进度与耗时",
 		Channel:        "sys",
 		Consistency:    "strong",
 		TimeoutSeconds: DefaultTimeoutSeconds,
@@ -389,10 +389,10 @@ func parseLongopsMessage(msg string) (taskID, phase, progress string) {
 func newTenantActiveSessionsScenario() BuiltinScenario {
 	return BuiltinScenario{
 		Key:            "tenant_active_sessions",
-		Name:           "活跃会话与长事务速查",
+		Name:           "活跃会话与长事务",
 		Scope:          "tenant",
 		Category:       "会话事务",
-		Description:    "过滤空闲会话，按耗时定位慢 SQL、长事务与悬挂事务，顶部附总连接数、实时请求队列等待与用户分布（兼容 OB 3.x / 4.x 双模式）",
+		Description:    "活跃会话耗时、长事务/悬挂事务与排队概况",
 		Channel:        "sys",
 		Consistency:    "strong",
 		TimeoutSeconds: DefaultTimeoutSeconds,
@@ -405,7 +405,7 @@ func newTenantActiveSessionsScenario() BuiltinScenario {
 				Type:        "string",
 				Required:    false,
 				Default:     "",
-				Description: "按会话当前库/Schema 模糊筛选，留空统计全租户",
+				Description: "模糊筛选库/Schema，留空统计全租户",
 			},
 			{
 				Name:        "user_name",
@@ -413,7 +413,7 @@ func newTenantActiveSessionsScenario() BuiltinScenario {
 				Type:        "string",
 				Required:    false,
 				Default:     "",
-				Description: "按数据库用户名模糊筛选，留空统计全部用户",
+				Description: "模糊筛选数据库用户，留空查全部",
 			},
 			{
 				Name:        "min_seconds",
@@ -423,7 +423,7 @@ func newTenantActiveSessionsScenario() BuiltinScenario {
 				Default:     "0",
 				Min:         0,
 				Max:         86400,
-				Description: "默认 0 展示全部非 Sleep 活跃会话",
+				Description: "默认 0（展示全部活跃会话）",
 			},
 			{
 				Name:        "long_tx_seconds",
@@ -433,7 +433,7 @@ func newTenantActiveSessionsScenario() BuiltinScenario {
 				Default:     "60",
 				Min:         1,
 				Max:         86400,
-				Description: "超过该时长的事务或处于悬挂状态的事务均会被优先标出",
+				Description: "超过该时长或悬挂的事务优先标出",
 			},
 			{
 				Name:        "top_n",
@@ -545,7 +545,7 @@ func runTenantActiveSessions(ctx context.Context, target TargetContext, params m
 
 	resp := &protocol.InspectRunResp{
 		ScenarioKey:  "tenant_active_sessions",
-		ScenarioName: "活跃会话与长事务速查",
+		ScenarioName: "活跃会话与长事务",
 		Scope:        "tenant",
 		Source:       "builtin",
 		ClusterName:  target.ClusterName,
@@ -1139,7 +1139,7 @@ func newTenantLockWaitsScenario() BuiltinScenario {
 		Name:           "锁等待与阻塞链排查",
 		Scope:          "tenant",
 		Category:       "锁与阻塞",
-		Description:    "识别当前行锁/事务锁冲突、精准关联等待者与持锁根阻塞源的完整链路，并附近 24 小时死锁历史诊断（兼容 OB 3.x / 4.x 双模式）",
+		Description:    "当前行锁/事务锁阻塞链与近 24h 死锁记录",
 		Channel:        "sys",
 		Consistency:    "strong",
 		TimeoutSeconds: DefaultTimeoutSeconds,

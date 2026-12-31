@@ -52,7 +52,7 @@ func TestRenderAndExportInspectResult(t *testing.T) {
 	if !strings.Contains(title, "t_pay#ob_prod_01") {
 		t.Fatalf("unexpected title: %s", title)
 	}
-	if !strings.Contains(subtitle, "通道:sys只读") || !strings.Contains(subtitle, "一致性:WEAK") {
+	if !strings.Contains(subtitle, "通道:sys只读") || !strings.Contains(subtitle, "弱读") {
 		t.Fatalf("unexpected subtitle: %s", subtitle)
 	}
 	if !strings.Contains(body, "orders") || !strings.Contains(body, "示例提示") || !strings.Contains(body, "┌─ zone1 ─┐") {
@@ -61,7 +61,7 @@ func TestRenderAndExportInspectResult(t *testing.T) {
 	resp.Cached = true
 	resp.CacheAgeSeconds = 3
 	_, cachedSub, _ := renderInspectResultText(resp)
-	if !strings.Contains(cachedSub, "缓存快照(3s前)") {
+	if !strings.Contains(cachedSub, "缓存(3s前)") {
 		t.Fatalf("expected cached snapshot marker in subtitle, got: %s", cachedSub)
 	}
 	resp.Cached = false
@@ -156,7 +156,7 @@ func TestRenderAndExportAfterTablesSection(t *testing.T) {
 	fullSQL := "-- biz query\nSELECT id, amount, remark FROM pay.orders WHERE token = '" + longToken + "' AND id " + commaList
 	resp := &protocol.InspectRunResp{
 		ScenarioKey:     "tenant_slow_sql",
-		ScenarioName:    "慢 SQL 与高频报错 SQL TOP 榜",
+		ScenarioName:    "慢 SQL 与报错 TOP 榜",
 		Scope:           "tenant",
 		Source:          "builtin",
 		ClusterName:     "c4",
@@ -294,7 +294,7 @@ func TestInspectConditionsSubtitleCandidatesAndTargetSwitchReset(t *testing.T) {
 	}
 	resp := &protocol.InspectRunResp{
 		ScenarioKey:            "tenant_slow_sql",
-		ScenarioName:           "慢 SQL 与高频报错 SQL TOP 榜",
+		ScenarioName:           "慢 SQL 与报错 TOP 榜",
 		ClusterName:            "c4",
 		TenantName:             "t_pay",
 		OBVersion:              "4.3.5.3",
@@ -320,7 +320,7 @@ func TestInspectConditionsSubtitleCandidatesAndTargetSwitchReset(t *testing.T) {
 	}
 
 	_, sub, _ := renderInspectResultTextWithParams(resp, specs, map[string]string{"sort_by": "max_time", "user_name": "APP_RO"})
-	if !strings.Contains(sub, "刷新冷却中(复用 2s 前快照，3s 后可实时刷新)") {
+	if !strings.Contains(sub, "冷却中(复用2s前快照，3s后可刷新)") {
 		t.Fatalf("expected cooldown status in subtitle, got: %s", sub)
 	}
 	if !strings.Contains(sub, "当前条件: 时间窗:近 15 分钟 · 排序:最大单次耗时 · 库:全部 · 用户:APP_RO") {
@@ -349,7 +349,7 @@ func TestInspectAdaptiveSummaryAndSelectiveTableShrink(t *testing.T) {
 	longSummary := "SELECT o.order_id, o.biz_no, o.amount, u.merchant_name FROM pay_core.t_order_main o JOIN pay_core.t_merchant u ON o.mch_id = u.id"
 	resp := &protocol.InspectRunResp{
 		ScenarioKey:     "tenant_slow_sql",
-		ScenarioName:    "慢 SQL 与高频报错 SQL TOP 榜",
+		ScenarioName:    "慢 SQL 与报错 TOP 榜",
 		ClusterName:     "ob_prod_01",
 		TenantName:      "t_pay",
 		OBVersion:       "4.3.5.3",
@@ -446,7 +446,7 @@ func TestInspectCompactModeAndSingleSQLViewerHelpers(t *testing.T) {
 	longSQL := "-- slow query\nSELECT id, order_no, memo FROM pay.orders WHERE tenant_id = 1004 AND token = '" + strings.Repeat("K", 160) + "'"
 	resp := &protocol.InspectRunResp{
 		ScenarioKey:     "tenant_slow_sql",
-		ScenarioName:    "慢 SQL 与高频报错 SQL TOP 榜",
+		ScenarioName:    "慢 SQL 与报错 TOP 榜",
 		Scope:           "tenant",
 		Source:          "builtin",
 		ClusterName:     "c4",

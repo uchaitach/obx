@@ -27,7 +27,7 @@ func newTenantResourceLoadScenario() BuiltinScenario {
 		Name:           "租户资源负载与排队水位",
 		Scope:          "tenant",
 		Category:       "资源负载",
-		Description:    "三合一诊断：租户内存配额与 MemStore 冻结/写限流水位 + 连接数分布 + 请求队列实时与近15m排队统计（兼容 OB 3.x / 4.x 双模式）",
+		Description:    "内存/MemStore 水位、连接分布与请求排队",
 		Channel:        "sys",
 		Consistency:    "strong",
 		TimeoutSeconds: DefaultTimeoutSeconds,
@@ -924,10 +924,10 @@ ORDER BY MAX_Q_US DESC`, queueThresholdMicros, auditView, auditTenantCond, audit
 func newTenantSlowSQLScenario() BuiltinScenario {
 	return BuiltinScenario{
 		Key:            "tenant_slow_sql",
-		Name:           "慢 SQL 与高频报错 SQL TOP 榜",
+		Name:           "慢 SQL 与报错 TOP 榜",
 		Scope:          "tenant",
 		Category:       "SQL性能",
-		Description:    "强制短时间窗按 SQL_ID 聚合排行（支持总耗时/均耗/频次/报错/排队排序），文末附完整 SQL 文本清单（兼容 OB 3.x / 4.x 双模式）",
+		Description:    "按 SQL_ID 聚合慢查、高频、报错与排队排行",
 		Channel:        "sys",
 		Consistency:    "weak",
 		TimeoutSeconds: DefaultTimeoutSeconds,
@@ -942,7 +942,7 @@ func newTenantSlowSQLScenario() BuiltinScenario {
 				Default:     "15",
 				Min:         1,
 				Max:         60,
-				Description: "强制短窗口防扫全量审计内存，默认 15 分钟，最大 60 分钟",
+				Description: "默认 15 分钟，上限 60 分钟",
 				AllowCustom: true,
 				Options: []protocol.InspectParamOption{
 					{Value: "5", Label: "近 5 分钟", Description: "聚焦当前突发慢查或报错"},
@@ -957,7 +957,7 @@ func newTenantSlowSQLScenario() BuiltinScenario {
 				Type:        "string",
 				Required:    false,
 				Default:     "total_time",
-				Description: "total_time(总耗时) / avg_time(平均耗时) / max_time(最大单次耗时) / executions(执行次数) / errors(报错次数) / queue_time(排队耗时)",
+				Description: "按耗时、执行次数、报错或排队排序",
 				Options: []protocol.InspectParamOption{
 					{Value: "total_time", Label: "总耗时", Description: "按窗口内累计执行耗时倒序，优先定位最耗资源 SQL"},
 					{Value: "avg_time", Label: "平均耗时", Description: "按单次平均耗时倒序，定位单次慢 SQL"},
@@ -973,7 +973,7 @@ func newTenantSlowSQLScenario() BuiltinScenario {
 				Type:        "string",
 				Required:    false,
 				Default:     "",
-				Description: "按库名或 Oracle Schema 模糊筛选，留空统计全租户",
+				Description: "模糊筛选库/Schema，留空统计全租户",
 			},
 			{
 				Name:        "user_name",
@@ -981,7 +981,7 @@ func newTenantSlowSQLScenario() BuiltinScenario {
 				Type:        "string",
 				Required:    false,
 				Default:     "",
-				Description: "按执行 SQL 的数据库用户名模糊筛选，留空统计全部用户",
+				Description: "模糊筛选数据库用户，留空查全部",
 			},
 			{
 				Name:        "top_n",
@@ -1134,7 +1134,7 @@ func runTenantSlowSQL(ctx context.Context, target TargetContext, params map[stri
 
 	resp := &protocol.InspectRunResp{
 		ScenarioKey:  "tenant_slow_sql",
-		ScenarioName: "慢 SQL 与高频报错 SQL TOP 榜",
+		ScenarioName: "慢 SQL 与报错 TOP 榜",
 		Scope:        "tenant",
 		Source:       "builtin",
 		ClusterName:  target.ClusterName,

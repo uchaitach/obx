@@ -176,8 +176,8 @@ func runInspectSQLViewer(resp *protocol.InspectRunResp) error {
 	lastID := ""
 	for {
 		sel, err := tui.Select(tui.SelectConfig{
-			Title:      fmt.Sprintf("完整 SQL 定位与查看 · %s (%s)", resp.ScenarioName, formatInspectTargetLabel(resp)),
-			Subtitle:   fmt.Sprintf("共 %d 条完整 SQL · 直接输入序号、SQL_ID、库/用户或关键字即时筛选，回车查看并支持一键复制或保存 .sql", len(items)),
+			Title:      fmt.Sprintf("完整 SQL · %s (%s)", resp.ScenarioName, formatInspectTargetLabel(resp)),
+			Subtitle:   fmt.Sprintf("共 %d 条 · 输入序号、SQL_ID、库/用户或关键字筛选", len(items)),
 			Headers:    headers,
 			Options:    opts,
 			SearchMode: tui.SearchImmediate,
@@ -262,13 +262,13 @@ func showSingleInspectSQL(resp *protocol.InspectRunResp, items []protocol.Inspec
 				continue
 			}
 			runeCnt := len([]rune(item.SQL))
-			hint := "若所用终端未开启远程剪贴板写入权限，可按 e 保存为单条 .sql 文件"
+			hint := "若终端不支持远程剪贴板，可按 e 保存为 .sql"
 			if len(item.SQL) > tui.ClipboardSoftLimitBytes {
-				hint = "该 SQL 体积较大，如终端剪贴板发生截断，建议按 e 保存为单条 .sql 文件"
+				hint = "该 SQL 较长，如剪贴板被截断，建议按 e 保存为 .sql"
 			}
 			notice = &tui.Notice{
 				Level: tui.NoticeSuccess,
-				Text:  fmt.Sprintf("已发送纯 SQL 到本机剪贴板（%s 字符）", inspect.FormatCount(int64(runeCnt))),
+				Text:  fmt.Sprintf("已复制纯 SQL 到剪贴板（%s 字符）", inspect.FormatCount(int64(runeCnt))),
 				Hint:  hint,
 			}
 

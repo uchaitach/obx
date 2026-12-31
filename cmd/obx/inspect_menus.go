@@ -48,8 +48,8 @@ func runInspectHubMenu(ctx context.Context, cli *client.Client, prof *protocol.S
 		var opts []tui.Option
 		if prof.Role == auth.RoleAdmin {
 			opts = append(opts,
-				tui.Option{ID: "action:add_custom", Label: "+ 新增自定义查询场景", Detail: "录入受控只读 SQL，支持按 OB 版本/模式配置多变体与安全入参", IsAction: true},
-				tui.Option{ID: "action:manage", Label: "管理场景授权与自定义场景", Detail: "启停内置/自定义场景、按角色分配可见权限、编辑或删除自定义场景", IsAction: true},
+				tui.Option{ID: "action:add_custom", Label: "+ 新增自定义场景", Detail: "录入只读 SQL，支持多版本/模式变体与入参", IsAction: true},
+				tui.Option{ID: "action:manage", Label: "场景管理与授权", Detail: "启停场景、调整角色权限、编辑或删除自定义场景", IsAction: true},
 			)
 		}
 
@@ -81,8 +81,7 @@ func runInspectHubMenu(ctx context.Context, cli *client.Client, prof *protocol.S
 			return nil
 		}
 
-		subtitle := fmt.Sprintf("当前角色 %s 可用 %d 个只读快查场景（%s）",
-			prof.Role, len(scenarios), tui.PromptHint("按 / 搜索，r 刷新，Esc 返回", "输入 /词 过滤，r 刷新，0 返回"))
+		subtitle := fmt.Sprintf("当前角色 %s · 可用 %d 个只读场景", prof.Role, len(scenarios))
 		sel, err := tui.Select(tui.SelectConfig{
 			Title:        "运维快查",
 			Subtitle:     subtitle,
@@ -170,7 +169,7 @@ func runInspectForClusterMenu(ctx context.Context, cli *client.Client, prof *pro
 		}
 		sel, err := tui.Select(tui.SelectConfig{
 			Title:    "集群运维快查 · " + clusterName,
-			Subtitle: fmt.Sprintf("目标集群 %s · 共 %d 个适用场景（%s）", clusterName, len(scenarios), tui.PromptHint("按 / 搜索，Esc 返回", "输入 /词 过滤，0 返回")),
+			Subtitle: fmt.Sprintf("共 %d 个集群级场景", len(scenarios)),
 			Headers:  []string{"场景名称", "分类", "来源", "说明"},
 			Options:  opts,
 			CursorID: lastID,
@@ -222,7 +221,7 @@ func runInspectForTenantMenu(ctx context.Context, cli *client.Client, prof *prot
 		}
 		sel, err := tui.Select(tui.SelectConfig{
 			Title:    "租户运维快查 · " + targetKey,
-			Subtitle: fmt.Sprintf("模式 %s · 版本 v%s · 共 %d 个适用场景（%s）", t.CompatMode, t.OBVersion, len(scenarios), tui.PromptHint("按 / 搜索，Esc 返回", "输入 /词 过滤，0 返回")),
+			Subtitle: fmt.Sprintf("%s · OB v%s · 共 %d 个租户级场景", strings.ToUpper(t.CompatMode), t.OBVersion, len(scenarios)),
 			Headers:  []string{"场景名称", "分类", "来源", "说明"},
 			Options:  opts,
 			CursorID: lastID,
@@ -352,8 +351,7 @@ func pickInspectCluster(ctx context.Context, cli *client.Client, scenarioName st
 			SearchText:  strings.Join([]string{c.ClusterName, c.OBVersion, ep, sysBadge}, " "),
 		})
 	}
-	sub := fmt.Sprintf("共 %d 个已纳管集群（%s）",
-		len(targets.Clusters), tui.PromptHint("直接输入关键字搜索，↑/↓ 选择，Esc 返回", "直接输入关键字过滤，输入编号选择，0 返回"))
+	sub := fmt.Sprintf("共 %d 个集群 · 直接输入关键字搜索", len(targets.Clusters))
 	sel, err := tui.Select(tui.SelectConfig{
 		Title:      "选择目标集群 · " + scenarioName,
 		Subtitle:   sub,
@@ -483,10 +481,10 @@ func executeAndShowInspectResult(ctx context.Context, cli *client.Client, prof *
 	buildActions := func(curResp *protocol.InspectRunResp) []tui.DetailAction {
 		var actions []tui.DetailAction
 		if len(collectInspectSQLItems(curResp)) > 0 {
-			actions = append(actions, tui.DetailAction{Key: "v", ID: "view_sql", Label: "查看完整SQL"})
+			actions = append(actions, tui.DetailAction{Key: "v", ID: "view_sql", Label: "完整SQL"})
 		}
 		if len(sc.Params) > 0 {
-			actions = append(actions, tui.DetailAction{Key: "f", ID: "filter", Label: "筛选/条件"})
+			actions = append(actions, tui.DetailAction{Key: "f", ID: "filter", Label: "筛选条件"})
 		}
 		if sortParam != nil {
 			actions = append(actions, tui.DetailAction{Key: "o", ID: "sort", Label: "切换排序"})
@@ -497,11 +495,11 @@ func executeAndShowInspectResult(ctx context.Context, cli *client.Client, prof *
 			actions = append(actions, tui.DetailAction{Key: "t", ID: "target", Label: "切换租户"})
 		}
 		actions = append(actions,
-			tui.DetailAction{Key: "r", ID: "refresh", Label: "刷新重跑"},
-			tui.DetailAction{Key: "e", ID: "export", Label: "导出文件"},
+			tui.DetailAction{Key: "r", ID: "refresh", Label: "刷新"},
+			tui.DetailAction{Key: "e", ID: "export", Label: "导出"},
 		)
 		if prof.Role == auth.RoleAdmin {
-			actions = append(actions, tui.DetailAction{Key: "s", ID: "sql", Label: "查看底层SQL"})
+			actions = append(actions, tui.DetailAction{Key: "s", ID: "sql", Label: "场景SQL"})
 		}
 		return actions
 	}
@@ -954,7 +952,7 @@ func promptInspectSortQuickPick(scenarioName string, sortSpec protocol.InspectPa
 	}
 	sel, err := tui.Select(tui.SelectConfig{
 		Title:     "切换排序维度 · " + scenarioName,
-		Subtitle:  tui.PromptHint("回车选中后立即按新排序重新查询；Esc 取消返回原结果", "输入编号选中后立即按新排序重新查询；0 取消返回原结果"),
+		Subtitle:  "选择排序维度后立即重新查询",
 		Options:   opts,
 		DefaultID: currentVal,
 	})
@@ -1039,12 +1037,12 @@ func promptSingleInspectParamValue(scenarioName string, p protocol.InspectParamS
 		opts = append(opts, tui.Option{
 			ID:       "__custom__",
 			Label:    "✎ 手动输入关键字...",
-			Detail:   "按关键字模糊匹配（适用于未出现在当前榜单中的对象）",
+			Detail:   "模糊匹配未出现在当前结果中的对象",
 			IsAction: true,
 		})
 		sub := p.Description
 		if len(candidates) > 0 {
-			sub = fmt.Sprintf("已从当前结果提取 %d 个候选项（直接输入关键字实时过滤，回车选中）", len(candidates))
+			sub = fmt.Sprintf("从当前结果提取 %d 项 · 直接输入关键字过滤", len(candidates))
 		}
 		sel, err := tui.Select(tui.SelectConfig{
 			Title:      scenarioName + " · " + p.Label,
@@ -1100,9 +1098,9 @@ func promptInspectFiltersPanel(sc protocol.InspectScenarioInfo, current map[stri
 	dirty := false
 
 	for {
-		applyDetail := "使用下方条件立即执行查询并刷新结果页"
+		applyDetail := "按当前条件执行查询"
 		if dirty {
-			applyDetail = "已修改条件，回车立即按新条件一次性重新查询"
+			applyDetail = "条件已修改，回车重新查询"
 		}
 		opts := []tui.Option{
 			{ID: "action:apply", Label: "▶ 按当前条件重新查询", Detail: applyDetail, IsAction: true},
@@ -1126,13 +1124,13 @@ func promptInspectFiltersPanel(sc protocol.InspectScenarioInfo, current map[stri
 		opts = append(opts, tui.Option{
 			ID:       "action:reset",
 			Label:    "↺ 重置为默认条件",
-			Detail:   "恢复全部可选参数默认值（重置后仍需点「▶ 按当前条件重新查询」生效）",
+			Detail:   "恢复默认值，点顶部「重新查询」后生效",
 			IsAction: true,
 		})
 
 		sel, err := tui.Select(tui.SelectConfig{
 			Title:    "调整查询条件 · " + sc.Name,
-			Subtitle: tui.PromptHint("可连续修改多项条件后再选顶部「▶ 按当前条件重新查询」（单次落库查询）；Esc 放弃修改返回原结果", "可连续修改多项条件后再选顶部「▶ 按当前条件重新查询」（单次落库查询）；0 放弃修改返回原结果"),
+			Subtitle: "可修改多项后点顶部「重新查询」生效",
 			Headers:  []string{"条件项", "当前值", "说明"},
 			Options:  opts,
 			CursorID: lastID,
@@ -1156,7 +1154,7 @@ func promptInspectFiltersPanel(sc protocol.InspectScenarioInfo, current map[stri
 			}
 			dirty = true
 			lastID = "action:apply"
-			notifyInfo("已重置为默认条件，回车「▶ 按当前条件重新查询」生效")
+			notifyInfo("已恢复默认条件，点顶部「重新查询」生效")
 		default:
 			if !strings.HasPrefix(sel.ID, "param:") {
 				continue
@@ -1203,9 +1201,9 @@ func showInspectSQLPreview(ctx context.Context, cli *client.Client, key string) 
 		}
 		sb.WriteString("\n" + strings.TrimSpace(item.SQL) + "\n")
 	}
-	sub := fmt.Sprintf("标识: %s · 作用域: %s · 来源: %s · 一致性: %s",
-		prev.ScenarioKey, prev.Scope, prev.Source, prev.Consistency)
-	return tui.ShowDetail("场景底层只读 SQL · "+prev.ScenarioName, sub, sb.String())
+	sub := fmt.Sprintf("标识: %s · 作用域: %s · 来源: %s · %s",
+		prev.ScenarioKey, prev.Scope, prev.Source, formatInspectConsistencyLabel(prev.Consistency))
+	return tui.ShowDetail("场景 SQL · "+prev.ScenarioName, sub, sb.String())
 }
 
 type inspectRenderOptions struct {
@@ -1245,14 +1243,14 @@ func renderInspectResultTextWithOptions(resp *protocol.InspectRunResp, paramSpec
 	}
 	metaParts = append(metaParts,
 		"通道:"+formatInspectChannelLabel(resp.ExecutedChannel),
-		"一致性:"+resp.ReadConsistency,
-		"耗时:"+resp.Duration,
-		"快照时间:"+formatLocalTime(resp.ExecutedAt, "2006-01-02 15:04:05"),
+		formatInspectConsistencyLabel(resp.ReadConsistency),
+		"耗时 "+resp.Duration,
+		formatLocalTime(resp.ExecutedAt, "2006-01-02 15:04:05"),
 	)
 	if resp.RefreshCooldownSeconds > 0 {
-		metaParts = append(metaParts, fmt.Sprintf("刷新冷却中(复用 %ds 前快照，%ds 后可实时刷新)", resp.CacheAgeSeconds, resp.RefreshCooldownSeconds))
+		metaParts = append(metaParts, fmt.Sprintf("冷却中(复用%ds前快照，%ds后可刷新)", resp.CacheAgeSeconds, resp.RefreshCooldownSeconds))
 	} else if resp.Cached {
-		metaParts = append(metaParts, fmt.Sprintf("缓存快照(%ds前)", resp.CacheAgeSeconds))
+		metaParts = append(metaParts, fmt.Sprintf("缓存(%ds前)", resp.CacheAgeSeconds))
 	}
 	subtitle = strings.Join(metaParts, " · ")
 	if condLine := formatActiveInspectConditions(paramSpecs, activeParams); condLine != "" {
@@ -1331,9 +1329,9 @@ func renderInspectResultTextWithOptions(resp *protocol.InspectRunResp, paramSpec
 			var hint string
 			switch opts.SQLHintMode {
 			case "cli":
-				hint = fmt.Sprintf("提示: 本次共采集 %d 条完整 SQL，可使用 -o <文件> / --json 导出或通过管道输出查看完整 SQL，也可进入交互模式按 v 定位复制", len(sqlItems))
+				hint = fmt.Sprintf("提示: 共采集 %d 条完整 SQL，可用 -o <文件> / --json / 管道查看，或交互模式按 v 查看复制", len(sqlItems))
 			default:
-				hint = fmt.Sprintf("提示: 本次共采集 %d 条完整 SQL，按 v 可即时筛选查看、一键复制或保存单条 .sql 文件（按 e 导出文件保留全部 SQL）", len(sqlItems))
+				hint = fmt.Sprintf("提示: 共采集 %d 条完整 SQL，按 v 查看/复制/保存单条 .sql（按 e 导出含全部 SQL）", len(sqlItems))
 			}
 			sb.WriteString("\n")
 			sb.WriteString(formatInspectProseLines(hint, contentWidth, "", ""))
@@ -1749,13 +1747,13 @@ func wrapInspectDisplayLine(text string, maxWidth int, indent string) string {
 func promptAndExportInspectResult(resp *protocol.InspectRunResp) (string, error) {
 	fmtSel, err := tui.Select(tui.SelectConfig{
 		Title:    "选择导出格式",
-		Subtitle: "多区块结果导出 Excel 时自动分 Sheet 保存",
+		Subtitle: "多区块结果导出 Excel 时自动分 Sheet",
 		Options: []tui.Option{
-			{ID: "xlsx", Label: "Excel 工作簿 (.xlsx)", Detail: "自动分 Sheet、表头加粗筛选、免中文乱码"},
-			{ID: "csv", Label: "CSV 表格 (.csv)", Detail: "UTF-8 BOM，兼容 Excel/WPS"},
-			{ID: "md", Label: "Markdown 表格 (.md)", Detail: "适合粘贴进工单与文档"},
-			{ID: "txt", Label: "对齐纯文本 (.txt)", Detail: "纯文本对齐报表"},
-			{ID: "json", Label: "结构化 JSON (.json)", Detail: "保留完整摘要、告警与多表结构"},
+			{ID: "xlsx", Label: "Excel 工作簿 (.xlsx)", Detail: "表头筛选冻结，多区块自动分 Sheet"},
+			{ID: "csv", Label: "通用 CSV (.csv)", Detail: "含 UTF-8 BOM，Excel 打开不乱码"},
+			{ID: "md", Label: "Markdown 表格 (.md)", Detail: "适合粘贴到文档或工单"},
+			{ID: "txt", Label: "对齐文本 (.txt)", Detail: "等宽边框表格，适合终端查看"},
+			{ID: "json", Label: "JSON (.json)", Detail: "保留完整摘要、告警与多表结构"},
 		},
 	})
 	if err != nil || fmtSel == nil {
@@ -1947,13 +1945,26 @@ func formatInspectChannelLabel(ch string) string {
 	case "sys_ro":
 		return "sys只读"
 	case "sys_admin":
-		return "sys主账号(只读护栏)"
+		return "sys主账号(只读)"
 	case "tenant_admin":
-		return "租户管理员(只读护栏)"
+		return "租户管理(只读)"
 	case "tenant_ro":
 		return "租户只读"
 	default:
 		return ch
+	}
+}
+
+func formatInspectConsistencyLabel(c string) string {
+	switch strings.ToUpper(strings.TrimSpace(c)) {
+	case "WEAK":
+		return "弱读"
+	case "STRONG":
+		return "强一致"
+	case "AUTO":
+		return "自动"
+	default:
+		return c
 	}
 }
 
@@ -1981,7 +1992,7 @@ func runInspectManageMenu(ctx context.Context, cli *client.Client, prof *protoco
 		}
 
 		opts := []tui.Option{
-			{ID: "action:add", Label: "+ 新增自定义查询场景", Detail: "配置只读 SQL 变体、上下文变量、安全入参与开放角色", IsAction: true},
+			{ID: "action:add", Label: "+ 新增自定义场景", Detail: "录入只读 SQL，配置版本变体、入参与开放角色", IsAction: true},
 		}
 		byKey := make(map[string]protocol.InspectScenarioInfo, len(scenarios))
 		for _, sc := range scenarios {
@@ -2011,7 +2022,7 @@ func runInspectManageMenu(ctx context.Context, cli *client.Client, prof *protoco
 
 		sel, err := tui.Select(tui.SelectConfig{
 			Title:        "运维快查 · 场景管理与授权",
-			Subtitle:     fmt.Sprintf("共 %d 个场景（生产环境下变更自定义场景与角色授权需验证 Vault 口令）", len(scenarios)),
+			Subtitle:     fmt.Sprintf("共 %d 个场景", len(scenarios)),
 			Headers:      []string{"场景名称", "标识", "作用域", "来源", "状态", "开放角色"},
 			Options:      opts,
 			CursorID:     lastID,
@@ -2082,13 +2093,13 @@ func runInspectScenarioAdminDetail(ctx context.Context, cli *client.Client, sc p
 		}
 
 		opts := []tui.Option{
-			{ID: "toggle", Label: toggleLabel, Detail: "控制所有角色是否可运行该场景（持久化保存，重启不复活）"},
-			{ID: "roles", Label: "调整开放角色权限", Detail: "勾选允许使用此场景的角色（admin 始终保有权限）"},
-			{ID: "sql", Label: "查看底层只读 SQL", Detail: "只读展示各版本/模式对应的 SQL 语句"},
+			{ID: "toggle", Label: toggleLabel, Detail: "控制是否允许运行该场景，修改立即生效"},
+			{ID: "roles", Label: "调整开放角色", Detail: "勾选可访问角色（admin 始终可用）"},
+			{ID: "sql", Label: "查看场景 SQL", Detail: "查看各版本与模式对应的只读 SQL"},
 		}
 		if sc.Source == "custom" {
 			opts = append(opts,
-				tui.Option{ID: "edit", Label: "编辑自定义场景配置与 SQL", Detail: "修改名称、通道、超时、安全入参或 SQL 变体"},
+				tui.Option{ID: "edit", Label: "编辑自定义场景", Detail: "修改名称、通道、超时、入参与 SQL 变体"},
 				tui.Option{ID: "delete", Label: "删除自定义场景", Detail: "永久删除该自定义场景配置"},
 			)
 		}
@@ -2309,9 +2320,9 @@ func runInspectCustomEditorWizard(ctx context.Context, cli *client.Client, exist
 		chSel, err := tui.Select(tui.SelectConfig{
 			Title: "选择默认执行通道",
 			Options: []tui.Option{
-				{ID: "sys", Label: "集群 sys 通道（优先 sys 只读，未配则安全回退 sys 主账号）", Detail: "适合查 CDB_*/GV$* 等全局系统视图"},
-				{ID: "tenant_admin", Label: "租户管理员通道（强制只读会话护栏）", Detail: "适合查租户内 DBA_*/GV$* 视图"},
-				{ID: "tenant_ro", Label: "租户只读账号通道", Detail: "仅使用租户已纳管的 readonly 账号"},
+				{ID: "sys", Label: "集群 sys 通道", Detail: "优先 sys 只读，未配时回退 sys 主账号（仅只读）"},
+				{ID: "tenant_admin", Label: "租户管理员通道", Detail: "以租户管理员执行（强制只读会话）"},
+				{ID: "tenant_ro", Label: "租户只读通道", Detail: "仅使用租户已纳管的 readonly 账号"},
 			},
 			CursorID: req.Channel,
 		})
@@ -2324,9 +2335,9 @@ func runInspectCustomEditorWizard(ctx context.Context, cli *client.Client, exist
 	consSel, err := tui.Select(tui.SelectConfig{
 		Title: "选择读写一致性策略",
 		Options: []tui.Option{
-			{ID: "auto", Label: "自动（生产只读/viewer 弱读，sys 强一致）", Detail: "推荐默认策略"},
-			{ID: "strong", Label: "强一致读 (STRONG)", Detail: "适合实时锁/会话/DDL 元数据排查"},
-			{ID: "weak", Label: "弱读 (WEAK)", Detail: "适合大表空间/统计类查询降低主副本影响"},
+			{ID: "auto", Label: "自动（推荐）", Detail: "生产只读/viewer 弱读，sys 通道强一致"},
+			{ID: "strong", Label: "强一致读 (STRONG)", Detail: "适合实时锁、会话与 DDL 排查"},
+			{ID: "weak", Label: "弱读 (WEAK)", Detail: "适合大表空间与统计查询，降低主副本影响"},
 		},
 		CursorID: req.Consistency,
 	})
@@ -2386,8 +2397,8 @@ func runInspectCustomEditorWizard(ctx context.Context, cli *client.Client, exist
 		sub := fmt.Sprintf("已配置入参 %d 个 · SQL 变体 %d 条\n可用内置变量: {{cluster_name}} {{tenant_name}} {{tenant_id}} {{compat_mode}} {{ob_version}}",
 			len(req.Params), len(req.Variants))
 		opts := []tui.Option{
-			{ID: "add_variant", Label: "+ 添加 SQL 变体（按 OB 版本 / 模式挂载只读 SQL）", Detail: fmt.Sprintf("当前已有 %d 条变体（至少需要 1 条）", len(req.Variants)), IsAction: true},
-			{ID: "add_param", Label: "+ 添加用户输入参数（整数 Top N / 关键字过滤）", Detail: fmt.Sprintf("当前已有 %d 个自定义参数", len(req.Params)), IsAction: true},
+			{ID: "add_variant", Label: "+ 添加 SQL 变体", Detail: fmt.Sprintf("已有 %d 条（至少 1 条）", len(req.Variants)), IsAction: true},
+			{ID: "add_param", Label: "+ 添加入参", Detail: fmt.Sprintf("已有 %d 个（整数或关键字过滤）", len(req.Params)), IsAction: true},
 		}
 		for i, v := range req.Variants {
 			title := v.Title
@@ -2409,8 +2420,8 @@ func runInspectCustomEditorWizard(ctx context.Context, cli *client.Client, exist
 		}
 		opts = append(opts, tui.Option{
 			ID:     "submit",
-			Label:  "确认校验并保存自定义场景",
-			Detail: "服务端将执行静态只读 SQL 校验并持久化落库",
+			Label:  "保存自定义场景",
+			Detail: "校验只读 SQL 后保存生效",
 		})
 
 		sel, err := tui.Select(tui.SelectConfig{
@@ -2482,8 +2493,8 @@ func promptCustomInspectParam() (*protocol.InspectParamSpec, error) {
 	typeSel, err := tui.Select(tui.SelectConfig{
 		Title: "选择参数类型",
 		Options: []tui.Option{
-			{ID: "int", Label: "整数 (int)", Detail: "强整数校验与上下界约束，适合 LIMIT / 阈值"},
-			{ID: "string", Label: "安全关键字 (string)", Detail: "严格禁止引号/分号/注释字符，适合库表名过滤"},
+			{ID: "int", Label: "整数 (int)", Detail: "校验数值范围，适合 LIMIT 或阈值"},
+			{ID: "string", Label: "关键字 (string)", Detail: "禁止引号/分号/注释，适合库表名过滤"},
 		},
 	})
 	if err != nil || typeSel == nil {

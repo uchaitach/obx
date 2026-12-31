@@ -21,7 +21,7 @@ import (
 func buildInspectCmd() *cobra.Command {
 	inspectCmd := &cobra.Command{
 		Use:   "inspect",
-		Short: "运维快查：集群与租户只读场景快查、导出与自定义管理（无参进入交互工作台）",
+		Short: "运维快查（只读场景排查、结果导出与自定义管理）",
 		RunE: func(cmd *cobra.Command, args []string) error {
 			if !isInteractiveTTY() {
 				return cmd.Help()
@@ -87,7 +87,7 @@ func buildInspectCmd() *cobra.Command {
 	)
 	runCmd := &cobra.Command{
 		Use:   "run <scenario_key>",
-		Short: "运行指定的只读运维快查场景（支持 --timeout、--json 与 -o 导出）",
+		Short: "运行指定只读快查场景（支持 --timeout、--json、-o 导出）",
 		Args:  cobra.ExactArgs(1),
 		RunE: func(cmd *cobra.Command, args []string) error {
 			if runTimeout < 0 || runTimeout > inspect.MaxTimeoutSeconds {
@@ -176,7 +176,7 @@ func buildInspectCmd() *cobra.Command {
 	runCmd.Flags().StringVarP(&runCluster, "cluster", "c", "", "目标集群名（集群级场景）")
 	runCmd.Flags().StringVarP(&runTenant, "tenant", "t", "", "目标租户（租户级场景，如 tenant#cluster）")
 	runCmd.Flags().StringArrayVarP(&runParams, "param", "p", nil, "场景参数，格式 key=value（可多次指定）")
-	runCmd.Flags().IntVar(&runTimeout, "timeout", 0, "临时覆写查询超时秒数（1~120，默认使用场景默认值）")
+	runCmd.Flags().IntVar(&runTimeout, "timeout", 0, "临时覆盖查询超时秒数（1~120，0 为场景默认）")
 	runCmd.Flags().BoolVar(&runJSON, "json", false, "以 JSON 格式输出")
 	runCmd.Flags().StringVarP(&runOut, "out", "o", "", "导出结果至文件（支持 .xlsx/.csv/.md/.txt/.json）")
 
@@ -184,7 +184,7 @@ func buildInspectCmd() *cobra.Command {
 	var sqlJSON bool
 	sqlCmd := &cobra.Command{
 		Use:   "sql <scenario_key>",
-		Short: "查看场景底层只读 SQL（仅 admin）",
+		Short: "查看场景定义的只读 SQL（仅 admin）",
 		Args:  cobra.ExactArgs(1),
 		RunE: func(cmd *cobra.Command, args []string) error {
 			ctx := context.Background()

@@ -18,10 +18,10 @@ import (
 func newClusterHealthOpsScenario() BuiltinScenario {
 	return BuiltinScenario{
 		Key:            "cluster_health_ops",
-		Name:           "集群核心健康与运维状态",
+		Name:           "集群健康与运维状态",
 		Scope:          "cluster",
 		Category:       "集群健康",
-		Description:    "三合一巡检：副本与日志同步异常（无主/缺副本/同步延迟/容灾任务）+ 每日合并进度 + 备份与日志归档状态（兼容 OB 3.x / 4.x）",
+		Description:    "副本/日志同步异常、每日合并与备份归档状态",
 		Channel:        "sys",
 		Consistency:    "strong",
 		TimeoutSeconds: DefaultTimeoutSeconds,
@@ -87,14 +87,14 @@ LIMIT 200`,
 func runClusterHealthOps(ctx context.Context, target TargetContext, _ map[string]string, runner Runner) (*protocol.InspectRunResp, error) {
 	start := time.Now()
 	if !runner.HasSysCred() {
-		return nil, fmt.Errorf("集群级场景「集群核心健康与运维状态」依赖集群 sys 凭证，请管理员先通过 obx cluster set-sys 为集群 %s 配置 sys 只读或主账号", target.ClusterName)
+		return nil, fmt.Errorf("集群级场景「集群健康与运维状态」依赖集群 sys 凭证，请管理员先通过 obx cluster set-sys 为集群 %s 配置 sys 只读或主账号", target.ClusterName)
 	}
 	timeoutSec := ResolveQueryTimeout(target, DefaultTimeoutSeconds)
 	ob3 := isOB3(target)
 
 	resp := &protocol.InspectRunResp{
 		ScenarioKey:  "cluster_health_ops",
-		ScenarioName: "集群核心健康与运维状态",
+		ScenarioName: "集群健康与运维状态",
 		Scope:        "cluster",
 		Source:       "builtin",
 		ClusterName:  target.ClusterName,
@@ -1099,10 +1099,10 @@ func formatOB3BackupType(raw string) string {
 func newClusterRecentEventsScenario() BuiltinScenario {
 	return BuiltinScenario{
 		Key:            "cluster_recent_events",
-		Name:           "集群近期关键事件时间线",
+		Name:           "集群近期关键事件",
 		Scope:          "cluster",
 		Category:       "集群健康",
-		Description:    "按时间窗拉取并降噪聚合 Root Service 与节点关键事件（故障探测切主、节点上下线、容灾迁移、配置变更等，兼容 OB 3.x / 4.x）",
+		Description:    "切主、节点上下线、容灾与配置变更等关键事件",
 		Channel:        "sys",
 		Consistency:    "strong",
 		TimeoutSeconds: DefaultTimeoutSeconds,
@@ -1117,7 +1117,7 @@ func newClusterRecentEventsScenario() BuiltinScenario {
 				Default:     "24",
 				Min:         1,
 				Max:         72,
-				Description: "默认 24 小时，上限 72 小时（强制时间窗与倒序限流，避免扫描 7 天全表）",
+				Description: "默认 24 小时，上限 72 小时",
 				AllowCustom: true,
 				Options: []protocol.InspectParamOption{
 					{Value: "1", Label: "近 1 小时", Description: "聚焦刚发生的故障/切主事件"},
@@ -1132,7 +1132,7 @@ func newClusterRecentEventsScenario() BuiltinScenario {
 				Type:        "string",
 				Required:    false,
 				Default:     "all",
-				Description: "all=高危与关键变更（已排除噪声）；critical=仅展示高危异常事件",
+				Description: "展示全部关键事件或仅高危异常",
 				Options: []protocol.InspectParamOption{
 					{Value: "all", Label: "全部关键事件", Description: "高危异常 + 关键运维变更（已自动降噪）"},
 					{Value: "critical", Label: "仅高危异常", Description: "只看切主、离线、磁盘/日志告警及失败事件"},
@@ -1276,7 +1276,7 @@ func classifyClusterEvent(module, event, detail string) (string, int) {
 func runClusterRecentEvents(ctx context.Context, target TargetContext, params map[string]string, runner Runner) (*protocol.InspectRunResp, error) {
 	start := time.Now()
 	if !runner.HasSysCred() {
-		return nil, fmt.Errorf("集群级场景「集群近期关键事件时间线」依赖集群 sys 凭证，请管理员先通过 obx cluster set-sys 为集群 %s 配置 sys 只读或主账号", target.ClusterName)
+		return nil, fmt.Errorf("集群级场景「集群近期关键事件」依赖集群 sys 凭证，请管理员先通过 obx cluster set-sys 为集群 %s 配置 sys 只读或主账号", target.ClusterName)
 	}
 	hours := int(parseInt64Safe(params["hours"]))
 	if hours <= 0 {
@@ -1298,7 +1298,7 @@ func runClusterRecentEvents(ctx context.Context, target TargetContext, params ma
 
 	resp := &protocol.InspectRunResp{
 		ScenarioKey:  "cluster_recent_events",
-		ScenarioName: "集群近期关键事件时间线",
+		ScenarioName: "集群近期关键事件",
 		Scope:        "cluster",
 		Source:       "builtin",
 		ClusterName:  target.ClusterName,

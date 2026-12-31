@@ -278,7 +278,7 @@ func newTenantTopTablesScenario() BuiltinScenario {
 		Name:           "TOP 大表统计",
 		Scope:          "tenant",
 		Category:       "存储容量",
-		Description:    "按业务主表粒度归并数据、本地/全局索引与 LOB 物理占用及估算行数（自动排除回收站），附按库分布与多维排序（兼容 OB 3.x / 4.x）",
+		Description:    "按主表统计数据/索引/LOB 占用与估算行数",
 		Channel:        "sys",
 		Consistency:    "weak",
 		TimeoutSeconds: StorageTimeoutSeconds,
@@ -291,7 +291,7 @@ func newTenantTopTablesScenario() BuiltinScenario {
 				Type:        "string",
 				Required:    false,
 				Default:     "total_size",
-				Description: "total_size(总磁盘占用) / data_size(数据占用) / index_size(索引占用) / row_count(估算行数)",
+				Description: "按总占用、数据占用、索引占用或行数排序",
 				Options: []protocol.InspectParamOption{
 					{Value: "total_size", Label: "总磁盘占用", Description: "按数据+索引+LOB 实际磁盘分配空间倒序"},
 					{Value: "data_size", Label: "数据占用", Description: "按主表及 LOB 数据磁盘占用倒序"},
@@ -305,7 +305,7 @@ func newTenantTopTablesScenario() BuiltinScenario {
 				Type:        "string",
 				Required:    false,
 				Default:     "",
-				Description: "按库名或 Oracle Schema 模糊筛选，留空统计全租户并附按库汇总",
+				Description: "模糊筛选库/Schema，留空统计全租户",
 			},
 			{
 				Name:        "top_n",

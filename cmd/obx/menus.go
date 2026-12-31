@@ -339,7 +339,7 @@ func runClusterDetailMenuWithOps(
 
 		opts := []tui.Option{
 			{ID: "conn_sys", Label: "免密连接 sys 租户", Detail: "管理员专属直连 sys 租户"},
-			{ID: "inspect", Label: "集群运维快查", Detail: "运行集群级只读场景（拓扑与资源容量、租户副本分布等）与导出"},
+			{ID: "inspect", Label: "集群运维快查", Detail: "运行集群级只读快查（拓扑容量、副本分布、健康与事件）"},
 			{ID: "set_sys", Label: "配置/更新 sys 租户凭证", Detail: "登记 root@sys 或自定义只读账号（如 view@sys）"},
 			{ID: "probe_sys", Label: "探活/探测该集群 sys 密码", Detail: "用内存候选密码池校验并纳管"},
 			{ID: "set_ep", Label: "修改 OBProxy 接入地址", Detail: "覆盖 VIP / 域名与端口"},
@@ -1025,7 +1025,7 @@ func runTenantDetailMenuWithOps(
 		if !t.IsSystem {
 			opts = append([]tui.Option{
 				opts[0],
-				{ID: "inspect", Label: "租户运维快查", Detail: "TOP 大表、建索引进度、活跃会话/长事务、锁等待与自定义快查"},
+				{ID: "inspect", Label: "租户运维快查", Detail: "TOP 大表、慢 SQL、资源负载、活跃会话、锁等待与 DDL 进度"},
 			}, opts[1:]...)
 		}
 		if prof.Role == auth.RoleAdmin {
