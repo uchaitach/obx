@@ -256,3 +256,24 @@ func TestBizQuickModeAndClonePlanState(t *testing.T) {
 		t.Fatalf("unexpected cloned role overrides: %+v", st.req.RoleOverrides)
 	}
 }
+
+func TestProvisionDisplayHelpers(t *testing.T) {
+	if got := formatProvisionStageLabel(protocol.ProvisionJobInfo{Stage: "completed"}); got != "已完成" {
+		t.Fatalf("expected 已完成, got %q", got)
+	}
+	if got := formatProvisionStageLabel(protocol.ProvisionJobInfo{
+		Stage: "completed",
+		Steps: []protocol.ProvisionStepStatus{{Status: "warning"}},
+	}); got != "已完成 (⚠1)" {
+		t.Fatalf("expected 已完成 (⚠1), got %q", got)
+	}
+	if got := formatProvisionStageLabel(protocol.ProvisionJobInfo{Stage: "abandoned"}); got != "已关闭" {
+		t.Fatalf("expected 已关闭, got %q", got)
+	}
+	if got := formatProvisionPwdStrategyLabel("vault_preset", "ro_default"); got != "预存密码:ro_default" {
+		t.Fatalf("unexpected vault_preset label: %q", got)
+	}
+	if got := formatProvisionPwdStrategyLabel("same_as_username", ""); got != "同名小写" {
+		t.Fatalf("unexpected same_as_username label: %q", got)
+	}
+}

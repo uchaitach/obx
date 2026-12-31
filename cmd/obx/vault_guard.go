@@ -96,12 +96,12 @@ func promptConfirmProvisionSecurityHandoff(ctx context.Context, cli *client.Clie
 	}
 	fmt.Printf("\n[!] 已开启 Vault 明文密码保护，含业务账号密码的%s已自动隐藏。\n", docName)
 	if flagNonInteractive || !isInteractiveTTY() {
-		fmt.Printf("提示: 稍后可通过「历史部署记录与重打交付单」验证 Vault 密码后查看%s。\n", docName)
+		fmt.Printf("提示: 稍后可在「部署任务与历史记录」验证 Vault 密码后查看%s。\n", docName)
 		return
 	}
-	yes, cancelled, err := askConfirm("是否立即验证 Vault 密码并查看"+docName+"?", "也可稍后在历史部署记录中随时查看", true)
+	yes, cancelled, err := askConfirm("是否立即验证 Vault 密码并查看"+docName+"?", "也可稍后在「部署任务与历史记录」中查看", true)
 	if err != nil || cancelled || !yes {
-		fmt.Printf("已跳过%s展示，稍后可在「历史部署记录与重打交付单」中提取。\n", docName)
+		fmt.Printf("已跳过%s展示，稍后可在「部署任务与历史记录」中提取。\n", docName)
 		return
 	}
 	ho, err := callWithVaultGuard(ctx, "查看新建租户"+docName, func(gctx context.Context) (*protocol.ProvisionHandoffResp, error) {

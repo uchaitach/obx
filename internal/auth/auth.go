@@ -210,7 +210,7 @@ func VisibleMenusForEnv(role Role, env string, allowOperatorLoadInProd bool) []M
 			{ID: "dump", Label: "数据导出", Description: "轻量导出（单文件）或专业导出（obdumper 目录）"},
 			{ID: "load", Label: "数据导入", Description: "安全追加导入（含来源比对与目标二次确认）"},
 			{ID: "tasks", Label: "导数任务中心", Description: "查看与管理全部用户的导数任务、日志与中止"},
-			{ID: "provision", Label: "租户标准化部署", Description: "OCP API 建租户、部署记录、角色模板与双交付单"},
+			{ID: "provision", Label: "租户标准化部署", Description: "通过 OCP 创建租户、部署记录、角色模板与交付单"},
 			{ID: "assets", Label: "资产与纳管中心", Description: "台账、集群、OCP 数据源、老租户纳管、对账与清理"},
 			{ID: "baseline", Label: "基线与漂移巡检", Description: "集群与租户基线漂移巡检、受控修复与基线模板维护"},
 			{ID: "secret_reveal", Label: "用户密码解密", Description: "单账号明文密码阅后即焚查看"},

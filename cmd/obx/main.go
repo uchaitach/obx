@@ -902,7 +902,7 @@ func buildTenantCmd() *cobra.Command {
 	var crDryRun, crVerbose, crNoBaseline, crNoLoadType bool
 	createCmd := &cobra.Command{
 		Use:   "create",
-		Short: "通过 OCP API 标准化创建新租户（支持无参向导与非交互参数模式）",
+		Short: "通过 OCP 标准化创建新租户（无参进入交互向导）",
 		RunE: func(cmd *cobra.Command, args []string) error {
 			ctx := context.Background()
 			cli := newClient()
@@ -1069,7 +1069,7 @@ func buildTenantCmd() *cobra.Command {
 
 	resumeCmd := &cobra.Command{
 		Use:   "resume [job_id]",
-		Short: "幂等断点续跑未完成的标准化建租户任务（仅 admin，绝不触碰外部老租户）",
+		Short: "断点续跑未完成的建租户任务（仅 admin，不触碰外部老租户）",
 		Args:  cobra.MaximumNArgs(1),
 		RunE: func(cmd *cobra.Command, args []string) error {
 			ctx := context.Background()
@@ -1116,7 +1116,7 @@ func buildTenantCmd() *cobra.Command {
 	var closeReason string
 	closeJobCmd := &cobra.Command{
 		Use:   "close-job <job_id>",
-		Short: "将未完成建租户任务标记为已人工接管/作废（永久禁止续跑，不影响已纳管租户）",
+		Short: "将未完成建租户任务标记为已人工接管/作废（禁止续跑，不影响租户台账）",
 		Args:  cobra.ExactArgs(1),
 		RunE: func(cmd *cobra.Command, args []string) error {
 			info, err := newClient().CloseProvisionJob(context.Background(), args[0], closeReason)
