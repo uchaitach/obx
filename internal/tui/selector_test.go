@@ -911,3 +911,42 @@ func TestAmbiguousWidthNeverWrapsInlineViews(t *testing.T) {
 	dm.wrapped = true
 	assertNoPhysicalWrap("detailModel[wrapped]", dm.View(), 96)
 }
+
+func TestFormatAccountRoleLabelAndEmptyPickerView(t *testing.T) {
+	cases := map[string]string{
+		"admin":    "管理",
+		"biz":      "业务",
+		"readonly": "只读",
+		"sync":     "同步",
+		"monitor":  "监控",
+		"archive":  "归档",
+		"custom":   "custom",
+	}
+	for in, want := range cases {
+		if got := FormatAccountRoleLabel(in); got != want {
+			t.Fatalf("FormatAccountRoleLabel(%q) = %q, want %q", in, got, want)
+		}
+	}
+
+	emptyPM := NewPickerModel("选择要连接的租户", nil, "")
+	if view := StripANSI(emptyPM.View()); !strings.Contains(view, "(暂无可选租户)") {
+		t.Fatalf("empty picker without query should show 暂无可选租户, got:\n%s", view)
+	}
+	filteredPM := NewPickerModel("选择要连接的租户", nil, "pay")
+	if view := StripANSI(filteredPM.View()); !strings.Contains(view, "(无匹配租户，按 Esc 清空筛选)") {
+		t.Fatalf("empty picker with query should show 无匹配租户提示, got:\n%s", view)
+	}
+
+	rm := NewRevealModel(protocol.SecretRevealResp{
+		ClusterName: "aptv4",
+		TenantName:  "t_pay",
+		CompatMode:  "mysql",
+		Username:    "root",
+		RoleType:    "admin",
+		Password:    "secret",
+		BurnSeconds: 30,
+	})
+	if view := StripANSI(rm.View()); !strings.Contains(view, "root [管理]") {
+		t.Fatalf("reveal modal should render Chinese role label, got:\n%s", view)
+	}
+}

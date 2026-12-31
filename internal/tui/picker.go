@@ -241,7 +241,7 @@ func (m PickerModel) View() string {
 		if m.input.Value() != "" {
 			sb.WriteString(th.dim.Render("  (无匹配租户，按 Esc 清空筛选)") + "\n")
 		} else {
-			sb.WriteString(th.dim.Render("  (无匹配租户)") + "\n")
+			sb.WriteString(th.dim.Render("  (暂无可选租户)") + "\n")
 		}
 	} else {
 		end := m.offset + maxShow

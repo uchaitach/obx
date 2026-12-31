@@ -215,6 +215,25 @@ func RunMenuLoop(ctx context.Context, profile protocol.SessionProfile, onSelect 
 	}
 }
 
+func FormatAccountRoleLabel(roleType string) string {
+	switch strings.ToLower(strings.TrimSpace(roleType)) {
+	case "admin":
+		return "管理"
+	case "biz":
+		return "业务"
+	case "readonly":
+		return "只读"
+	case "sync":
+		return "同步"
+	case "monitor":
+		return "监控"
+	case "archive":
+		return "归档"
+	default:
+		return roleType
+	}
+}
+
 func PickAccountInteractive(tenant protocol.TenantSummary, allowedRoles []string) (*protocol.AccountSummary, error) {
 	var valid []protocol.AccountSummary
 	allowedSet := make(map[string]bool)
@@ -227,7 +246,7 @@ func PickAccountInteractive(tenant protocol.TenantSummary, allowedRoles []string
 		}
 	}
 	if len(valid) == 0 {
-		return nil, fmt.Errorf("租户 %s 下没有当前角色可用的账号", tenantref.Format(tenant.ClusterName, tenant.TenantName))
+		return nil, fmt.Errorf("租户 %s 下没有当前权限可用的账号", tenantref.Format(tenant.ClusterName, tenant.TenantName))
 	}
 	if len(valid) == 1 {
 		return &valid[0], nil
@@ -251,11 +270,13 @@ func PickAccountInteractive(tenant protocol.TenantSummary, allowedRoles []string
 				defaultID = fmt.Sprintf("%d", i)
 			}
 		}
+		roleLabel := FormatAccountRoleLabel(a.RoleType)
 		opts = append(opts, Option{
 			ID:          fmt.Sprintf("%d", i),
 			Label:       a.Username,
-			Columns:     []string{a.Username, a.RoleType, status, defTag},
+			Columns:     []string{a.Username, roleLabel, status, defTag},
 			ColumnTones: []CellTone{ToneDefault, ToneMuted, statusTone, defTone},
+			SearchText:  a.Username + " " + a.RoleType + " " + roleLabel + " " + status,
 		})
 	}
 	sel, err := Select(SelectConfig{

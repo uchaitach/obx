@@ -101,7 +101,7 @@ func buildRootCmd() *cobra.Command {
 		Use:   "obx",
 		Short: "obx — OceanBase 跳板机轻量运维工作台",
 		Long: "obx — OceanBase 跳板机轻量运维工作台\n" +
-			"支持多集群/多版本（OB 2.x/3.x/4.x、MySQL/Oracle）免密连库、三层资产纳管与细粒度安全隔离。\n" +
+			"支持多集群/多版本（OB 2.x/3.x/4.x、MySQL/Oracle）免密连库、运维快查、安全导数与租户治理。\n" +
 			"直接运行 `obx` 进入交互工作台；任意命令无参运行均自动进入对应交互菜单。",
 		Example: "  obx                          打开交互式主工作台\n" +
 			"  obx conn                     模糊搜索并免密连接租户\n" +
@@ -290,7 +290,7 @@ func buildConnCmd() *cobra.Command {
 			return doConnectInteractive(ctx, cli, prof, query, accountTarget)
 		},
 	}
-	cmd.Flags().StringVarP(&accountTarget, "user", "u", "", "指定连接账号名或角色快捷名 (ro/biz/admin)")
+	cmd.Flags().StringVarP(&accountTarget, "user", "u", "", "指定连接账号名或角色快捷名（ro / biz / admin）")
 	return cmd
 }
 
@@ -300,7 +300,10 @@ func doConnectInteractive(ctx context.Context, cli *client.Client, prof *protoco
 		return err
 	}
 	if len(tenants) == 0 {
-		return fmt.Errorf("当前没有已纳管的租户，请联系 DBA 先完成租户纳管")
+		if prof != nil && prof.Role == auth.RoleAdmin {
+			return fmt.Errorf("当前暂无已纳管租户，请先在「资产与纳管中心」完成集群与租户纳管")
+		}
+		return fmt.Errorf("当前暂无可用租户，请联系管理员完成纳管")
 	}
 
 	var target *protocol.TenantSummary
@@ -308,7 +311,7 @@ func doConnectInteractive(ctx context.Context, cli *client.Client, prof *protoco
 		if flagNonInteractive || !term.IsTerminal(int(os.Stdin.Fd())) {
 			return fmt.Errorf("非交互模式下必须显式指定 <tenant#cluster>")
 		}
-		target, err = tui.PickTenantInteractive("选择要连接的 OceanBase 租户", tenants, "")
+		target, err = tui.PickTenantInteractive("选择要连接的租户", tenants, "")
 		if err != nil || target == nil {
 			return err
 		}
@@ -327,7 +330,7 @@ func doConnectInteractive(ctx context.Context, cli *client.Client, prof *protoco
 				}
 				return fmt.Errorf("匹配到多个租户 (%s)，请使用 <tenant#cluster> 精确指定", strings.Join(names, ", "))
 			}
-			target, err = tui.PickTenantInteractive(fmt.Sprintf("命中多个同名/相似租户 (%q)，请确认:", query), cands, "")
+			target, err = tui.PickTenantInteractive(fmt.Sprintf("命中多个同名/相似租户 (%q)，请选择目标", query), cands, "")
 			if err != nil || target == nil {
 				return err
 			}
@@ -349,7 +352,7 @@ func doConnectInteractive(ctx context.Context, cli *client.Client, prof *protoco
 	for _, a := range target.Accounts {
 		if (a.Username == accountTarget || a.RoleType == accountTarget) && a.CredentialStatus == "unmanaged" {
 			if prof.AllowManualPwdInTest && term.IsTerminal(int(os.Stdin.Fd())) && !flagNonInteractive {
-				manualPwd, err = promptHidden(fmt.Sprintf("测试环境未纳管账号 %s 临时密码 (不落盘): ", a.Username))
+				manualPwd, err = promptHidden(fmt.Sprintf("测试环境未纳管账号 %s 临时密码（仅本次使用，不落盘）: ", a.Username))
 				if err != nil {
 					return err
 				}
@@ -406,7 +409,7 @@ func buildExecCmd() *cobra.Command {
 					for _, c := range cands {
 						names = append(names, tenantref.Format(c.ClusterName, c.TenantName))
 					}
-					return fmt.Errorf("命中多个租户 (%s)，请使用 <tenant#cluster> 精确指定", strings.Join(names, ", "))
+					return fmt.Errorf("匹配到多个租户 (%s)，请使用 <tenant#cluster> 精确指定", strings.Join(names, ", "))
 				}
 				return fmt.Errorf("未找到租户 %q", args[0])
 			}
@@ -465,12 +468,12 @@ func buildExecCmd() *cobra.Command {
 			return nil
 		},
 	}
-	cmd.Flags().StringVarP(&userFlag, "user", "u", "", "连接账号或角色")
+	cmd.Flags().StringVarP(&userFlag, "user", "u", "", "指定连接账号名或角色快捷名（ro / biz / admin）")
 	cmd.Flags().StringVarP(&dbFlag, "database", "D", "", "默认数据库")
 	cmd.Flags().StringVarP(&sqlFlag, "execute", "e", "", "要执行的 SQL")
 	cmd.Flags().StringVarP(&fileFlag, "file", "f", "", "SQL 脚本文件")
 	cmd.Flags().StringVarP(&outFlag, "out", "o", "", "将查询结果导出为单文件 (.xlsx/.csv/.sql/.md/.txt/.json)")
-	cmd.Flags().BoolVar(&strongReadFlag, "strong-read", false, "强制强一致性读（仅对 admin/operator 显式覆盖 readonly 账号默认弱读生效）")
+	cmd.Flags().BoolVar(&strongReadFlag, "strong-read", false, "强制强一致读（覆盖 prod 下只读账号默认弱读，仅 admin/operator 有效）")
 	return cmd
 }
 
@@ -1771,7 +1774,7 @@ func buildOnboardCmd() *cobra.Command {
 	}
 	applyCmd.Flags().StringVarP(&planFile, "file", "f", "onboard_plan.yaml", "纳管清单 YAML 文件")
 	applyCmd.Flags().StringVar(&failedOut, "failed-out", "failed_plan.yaml", "失败清单输出路径")
-	applyCmd.Flags().BoolVar(&skipVerify, "skip-verify", false, "无候选密码时将账号标记为 unmanaged 而不是失败")
+	applyCmd.Flags().BoolVar(&skipVerify, "skip-verify", false, "无候选密码时将账号标记为未纳管而不是失败")
 
 	var accRole, accUser, accPwd, accMode, accAlias string
 	var accDefault, accSkipVerify bool
@@ -1789,7 +1792,7 @@ func buildOnboardCmd() *cobra.Command {
 				return fmt.Errorf("--role 与 --username 必填")
 			}
 			if accPwd == "" && term.IsTerminal(int(os.Stdin.Fd())) && !flagNonInteractive {
-				p, err := promptHidden(fmt.Sprintf("输入 %s 用户 %s 的密码 (回车标为 unmanaged): ", target, accUser))
+				p, err := promptHidden(fmt.Sprintf("输入 %s 用户 %s 的密码 (回车标为未纳管): ", target, accUser))
 				if err != nil {
 					return err
 				}
@@ -1862,7 +1865,7 @@ func buildOnboardCmd() *cobra.Command {
 	var runUseSaved, runTryBiz bool
 	runCmd := &cobra.Command{
 		Use:   "run",
-		Short: "零落地文件并发扫描并纳管集群未纳管租户（支持复用 Vault 候选池）",
+		Short: "无中间文件并发扫描并纳管集群未纳管租户（支持复用 Vault 候选池）",
 		RunE: func(cmd *cobra.Command, args []string) error {
 			if runCluster == "" {
 				return fmt.Errorf("--cluster 必填")
@@ -1995,7 +1998,7 @@ func buildOnboardCmd() *cobra.Command {
 		RunE: func(cmd *cobra.Command, args []string) error {
 			roles := splitCSVNonEmpty(importRolesRaw)
 			var resp *protocol.ProbePoolImportPresetsResp
-			if err := execWithVaultGuard(context.Background(), "从预设密码导入候选密码池", func(gctx context.Context) error {
+			if err := execWithVaultGuard(context.Background(), "从预存密码导入候选密码池", func(gctx context.Context) error {
 				var err error
 				resp, err = newClient().ImportPresetsToProbePools(gctx, protocol.ProbePoolImportPresetsReq{Roles: roles})
 				return err
@@ -2078,7 +2081,7 @@ func buildOnboardCmd() *cobra.Command {
 	rescanCmd.Flags().StringVar(&rsCluster, "cluster", "", "限定目标集群名（默认全部已纳管集群）")
 	rescanCmd.Flags().StringVar(&rsTenantsRaw, "tenants", "", "限定租户名列表（逗号分隔，需配合 --cluster）")
 	rescanCmd.Flags().StringVar(&rsFilter, "filter", "all_gaps", "缺口筛选范围 (all_gaps | ops_gaps | missing_ro | all)")
-	rescanCmd.Flags().StringVar(&rsMode, "mode", "rescan", "治理模式 (rescan: 重扫现网+补探 | probe-only: 仅补探已有 unmanaged)")
+	rescanCmd.Flags().StringVar(&rsMode, "mode", "rescan", "治理模式 (rescan: 重扫现网+补探 | probe-only: 仅补探已有未纳管)")
 	rescanCmd.Flags().StringVar(&rsRolesRaw, "roles", "", "限定补探运维角色 (逗号分隔，默认 readonly,sync,monitor,archive)")
 	rescanCmd.Flags().BoolVar(&rsUseSaved, "use-saved-pools", true, "复用 Vault 中已保存的 4 类运维候选密码池")
 	rescanCmd.Flags().BoolVar(&rsTryBiz, "try-same-name-biz", false, "测试环境尝试用户名同名业务密码（自动尝试大小写，生产环境自动禁用）")
@@ -2091,7 +2094,7 @@ func buildOnboardCmd() *cobra.Command {
 func buildSecretCmd() *cobra.Command {
 	secretCmd := &cobra.Command{
 		Use:   "secret",
-		Short: "敏感凭据与预设密码管理（仅 admin，无参进入交互菜单）",
+		Short: "敏感凭据与预存密码管理（仅 admin，无参进入交互菜单）",
 		RunE: func(cmd *cobra.Command, args []string) error {
 			if !isInteractiveTTY() {
 				return cmd.Help()
@@ -2160,21 +2163,21 @@ func buildSecretCmd() *cobra.Command {
 
 	presetCmd := &cobra.Command{
 		Use:   "preset",
-		Short: "管理供 YAML vault_preset 策略引用的预设密码",
+		Short: "管理供新建租户与角色模板引用的预存密码",
 	}
 	var presetDesc, presetRole string
 	presetSetCmd := &cobra.Command{
 		Use:   "set <name>",
-		Short: "设置或更新加密预设密码",
+		Short: "设置或更新加密预存密码",
 		Args:  cobra.ExactArgs(1),
 		RunE: func(cmd *cobra.Command, args []string) error {
-			pwd, err := promptHidden(fmt.Sprintf("输入预设 %s 的密码: ", args[0]))
+			pwd, err := promptHidden(fmt.Sprintf("输入预存密码 %s 的内容: ", args[0]))
 			if err != nil {
 				return err
 			}
 			defer func() { pwd = "" }()
 			roleSet := cmd.Flags().Changed("role")
-			if err := execWithVaultGuard(context.Background(), "设置预设密码 "+args[0], func(gctx context.Context) error {
+			if err := execWithVaultGuard(context.Background(), "设置预存密码 "+args[0], func(gctx context.Context) error {
 				return newClient().SetPreset(gctx, protocol.SecretPresetReq{
 					Name:        args[0],
 					RoleKey:     presetRole,
@@ -2185,16 +2188,16 @@ func buildSecretCmd() *cobra.Command {
 			}); err != nil {
 				return err
 			}
-			fmt.Printf("预设密码 %s 已加密存入 Vault\n", args[0])
+			fmt.Printf("预存密码 %s 已加密存入 Vault\n", args[0])
 			return nil
 		},
 	}
-	presetSetCmd.Flags().StringVar(&presetDesc, "desc", "", "预设说明")
+	presetSetCmd.Flags().StringVar(&presetDesc, "desc", "", "预存密码说明")
 	presetSetCmd.Flags().StringVar(&presetRole, "role", "", "归属角色 (admin | readonly | sync | monitor | archive；留空为通用)")
 
 	presetListCmd := &cobra.Command{
 		Use:   "list",
-		Short: "列出已配置的预设密码",
+		Short: "列出已配置的预存密码",
 		RunE: func(cmd *cobra.Command, args []string) error {
 			list, err := newClient().ListPresets(context.Background())
 			if err != nil {
@@ -2211,15 +2214,15 @@ func buildSecretCmd() *cobra.Command {
 	}
 	presetDelCmd := &cobra.Command{
 		Use:   "delete <name>",
-		Short: "删除指定预设密码",
+		Short: "删除指定预存密码",
 		Args:  cobra.ExactArgs(1),
 		RunE: func(cmd *cobra.Command, args []string) error {
-			if err := execWithVaultGuard(context.Background(), "删除预设密码 "+args[0], func(gctx context.Context) error {
+			if err := execWithVaultGuard(context.Background(), "删除预存密码 "+args[0], func(gctx context.Context) error {
 				return newClient().DeletePreset(gctx, args[0])
 			}); err != nil {
 				return err
 			}
-			fmt.Printf("预设 %s 已删除\n", args[0])
+			fmt.Printf("预存密码 %s 已删除\n", args[0])
 			return nil
 		},
 	}
@@ -2849,7 +2852,7 @@ func buildTemplateCmd() *cobra.Command {
 
 	rolesCmd := &cobra.Command{
 		Use:   "roles",
-		Short: "查看或交互式定制元库中的角色模板",
+		Short: "查看或交互式定制角色模板",
 		RunE: func(cmd *cobra.Command, args []string) error {
 			ctx := context.Background()
 			cli := newClient()

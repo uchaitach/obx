@@ -196,7 +196,7 @@ func runTenantPurgeMenuWithList(ctx context.Context, listFn func(context.Context
 		sel, err := tui.Select(tui.SelectConfig{
 			Title:        "失效租户清理",
 			Subtitle:     fmt.Sprintf("已失效 %d 个 · 选择租户可查看历史密码", len(tenants)),
-			Headers:      []string{"集群与租户", "编号", "失效原因", "失效时间"},
+			Headers:      []string{"租户#集群", "编号", "失效原因", "失效时间"},
 			Options:      opts,
 			SearchMode:   tui.SearchImmediate,
 			CursorID:     lastID,
@@ -217,7 +217,7 @@ func runTenantPurgeMenuWithList(ctx context.Context, listFn func(context.Context
 			}
 			continue
 		}
-		chosen, canceled, err := tui.SelectMultiRequired("选择要清理的已失效租户", "确认选择后需再次输入校验内容", choices, nil)
+		chosen, canceled, err := tui.SelectMultiRequired("选择要清理的已失效租户", "下一步需输入租户名或数量二次确认", choices, nil)
 		if err != nil {
 			return err
 		}

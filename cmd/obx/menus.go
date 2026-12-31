@@ -51,10 +51,10 @@ func runAdminCenterMenu(ctx context.Context, cli *client.Client, prof *protocol.
 	lastID := ""
 	for {
 		opts := []tui.Option{
-			{ID: "secret", Label: "凭据与 Vault 安全", Detail: "管理预设密码、候选密码池与 Vault 门禁策略，在线轮换主密钥"},
+			{ID: "secret", Label: "凭据与 Vault 安全", Detail: "管理预存密码、候选密码池与 Vault 门禁策略，在线轮换主密钥"},
 			{ID: "tool", Label: "多版本工具管理", Detail: "注册与健康检查 ob-loader-dumper / obclient"},
 			{ID: "transfer_policy", Label: "导数与磁盘保护策略", Detail: "配置导出目录隔离、磁盘空间红线与角色配额"},
-			{ID: "guard", Label: "连接护栏与熔断管理", Detail: "查看实时连接/导数占用与认证熔断清单、在线热调并发与超时护栏、手动解锁"},
+			{ID: "guard", Label: "连接护栏与熔断管理", Detail: "查看实时连接与导数占用、调整并发与超时阈值、解除认证熔断"},
 			{ID: "filters", Label: "全局过滤与角色分类规则", Detail: "管理系统用户与数据库过滤、账号角色分类和存量台账重算"},
 			{ID: "audit", Label: "操作审计日志", Detail: "按动作类型筛选查看安全审计记录"},
 		}
@@ -99,6 +99,43 @@ func runAdminCenterMenu(ctx context.Context, cli *client.Client, prof *protocol.
 			}
 		}
 	}
+}
+
+func formatClusterSourceLabel(sourceType string) string {
+	switch strings.ToLower(strings.TrimSpace(sourceType)) {
+	case "direct":
+		return "直连"
+	case "ocp":
+		return "OCP"
+	default:
+		return sourceType
+	}
+}
+
+func formatAccountRoleWithCode(roleType string) string {
+	label := tui.FormatAccountRoleLabel(roleType)
+	if label == "" || label == roleType {
+		return roleType
+	}
+	return fmt.Sprintf("%s（%s）", label, roleType)
+}
+
+func accountRoleChoiceOptions() []tui.Option {
+	return []tui.Option{
+		{ID: "biz", Label: "业务（biz）", Detail: "业务读写账号"},
+		{ID: "readonly", Label: "只读（readonly）", Detail: "只读查询账号"},
+		{ID: "admin", Label: "管理（admin）", Detail: "租户管理员账号"},
+		{ID: "sync", Label: "同步（sync）", Detail: "数据同步账号"},
+		{ID: "monitor", Label: "监控（monitor）", Detail: "监控采集账号"},
+		{ID: "archive", Label: "归档（archive）", Detail: "归档运维账号"},
+	}
+}
+
+func formatBoolYesNo(v bool) string {
+	if v {
+		return "是"
+	}
+	return "否"
 }
 
 func formatClusterSysBadge(c protocol.ClusterInfo) (string, tui.CellTone) {
@@ -179,6 +216,7 @@ func runClusterInteractiveMenu(ctx context.Context, cli *client.Client) error {
 			}
 			id := "cluster:" + c.ClusterName
 			validIDs[id] = true
+			sourceLabel := formatClusterSourceLabel(c.SourceType)
 			opts = append(opts, tui.Option{
 				ID:    id,
 				Label: c.ClusterName,
@@ -188,7 +226,7 @@ func runClusterInteractiveMenu(ctx context.Context, cli *client.Client) error {
 					ep,
 					strconv.Itoa(c.TenantCount),
 					sysBadge,
-					c.SourceType,
+					sourceLabel,
 				},
 				ColumnTones: []tui.CellTone{
 					tui.ToneDefault,
@@ -198,7 +236,7 @@ func runClusterInteractiveMenu(ctx context.Context, cli *client.Client) error {
 					sysTone,
 					tui.ToneMuted,
 				},
-				SearchText: c.ClusterName + " " + c.OBVersion + " " + c.OBProxyHost + " " + c.SourceType,
+				SearchText: c.ClusterName + " " + c.OBVersion + " " + c.OBProxyHost + " " + c.SourceType + " " + sourceLabel,
 			})
 		}
 		if lastID != "" && !validIDs[lastID] {
@@ -341,7 +379,7 @@ func runClusterDetailMenuWithOps(
 			{ID: "conn_sys", Label: "免密连接 sys 租户", Detail: "管理员专属直连 sys 租户"},
 			{ID: "inspect", Label: "集群运维快查", Detail: "运行集群级只读快查（拓扑容量、副本分布、健康与事件）"},
 			{ID: "set_sys", Label: "配置/更新 sys 租户凭证", Detail: "登记 root@sys 或自定义只读账号（如 view@sys）"},
-			{ID: "probe_sys", Label: "探活/探测该集群 sys 密码", Detail: "用内存候选密码池校验并纳管"},
+			{ID: "probe_sys", Label: "探测 sys 密码", Detail: "用内存候选密码池校验并纳管"},
 			{ID: "set_ep", Label: "修改 OBProxy 接入地址", Detail: "覆盖 VIP / 域名与端口"},
 			{ID: "scan_tenants", Label: "查看实时租户缺口与并发纳管", Detail: "比对远端租户与本地台账，选择缺口租户批量纳管"},
 			{ID: "list_tenants", Label: "查看该集群下已纳管租户", Detail: fmt.Sprintf("当前本地已纳管 %d 个业务租户，可进入租户详情", current.TenantCount)},
@@ -383,7 +421,7 @@ func runClusterDetailMenuWithOps(
 				continue
 			}
 			if err := doConnectInteractive(ctx, cli, prof, clusterName+"/sys", ""); err != nil && !errors.Is(err, tui.ErrCancelled) {
-				notifyErrPrefix("连接结束", err)
+				notifyErrPrefix("连接失败", err)
 			}
 		case "inspect":
 			if err := runInspectForClusterMenu(ctx, cli, prof, clusterName); err != nil && !errors.Is(err, tui.ErrCancelled) {
@@ -535,10 +573,10 @@ func interactiveAddCluster(ctx context.Context, cli *client.Client) (bool, error
 			{ID: "version", Label: "OB 版本: " + req.OBVersion, Detail: "用于导数工具路由匹配（如 4.3.5.0 / 3.2.4.4）"},
 			{ID: "sys_user", Label: "sys 租户管理员用户名: " + req.SysUser, Detail: "默认 root"},
 			{ID: "sys_pwd", Label: "sys 管理员密码: " + pwdState, Detail: "加密存入 Vault，可留空稍后补录"},
-			{ID: "save", Label: "✓ 确认注册集群", Detail: "提交并写入本地元库", IsAction: true},
+			{ID: "save", Label: "✓ 确认注册集群", Detail: "保存至本地台账", IsAction: true},
 		}
 		sel, err := tui.Select(tui.SelectConfig{
-			Title:    "手动注册 OceanBase 集群",
+			Title:    "手动注册集群",
 			Subtitle: "点选字段逐项填写或修改",
 			Options:  opts,
 			CursorID: lastID,
@@ -664,7 +702,7 @@ func interactiveSetClusterSys(ctx context.Context, cli *client.Client, clusterNa
 			{ID: "sys_pwd", Label: "sys 管理员密码: " + sysPwdState, Detail: "留空则不更新管理员密码"},
 			{ID: "ro_user", Label: "sys 自定义只读账号名: " + roUserLabel, Detail: "可选，如 view"},
 			{ID: "ro_pwd", Label: "sys 只读账号密码: " + roPwdState, Detail: "填写只读账号名后生效"},
-			{ID: "verify", Label: "保存前连库校验: " + verifyLabel, Detail: "按 Enter 原地切换 是 / 否"},
+			{ID: "verify", Label: "保存前连库校验: " + verifyLabel, Detail: "开启后保存前先校验连通性"},
 			{ID: "save", Label: "✓ 确认保存 sys 凭证", Detail: "写入本地 Vault 密文", IsAction: true},
 		}
 		sel, err := tui.Select(tui.SelectConfig{
@@ -914,7 +952,10 @@ func runTenantLedgerMenuWithOps(
 			lastID = ""
 		}
 
-		subtitle := fmt.Sprintf("可见 %d 个租户 · 身份 %s (%s)", len(tenants), prof.OSUser, prof.Role)
+		subtitle := fmt.Sprintf("已纳管 %d 个租户", len(tenants))
+		if clusterName != "" {
+			subtitle = fmt.Sprintf("集群 %s 已纳管 %d 个租户", clusterName, len(tenants))
+		}
 		headers := []string{"租户#集群", "模式", "状态", "版本", "别名", "可用账号"}
 		sel, err := selectMenuFn(tui.SelectConfig{
 			Title:              title,
@@ -1029,7 +1070,7 @@ func runTenantDetailMenuWithOps(
 			}, opts[1:]...)
 		}
 		if prof.Role == auth.RoleAdmin {
-			opts = append(opts, tui.Option{ID: "reveal", Label: "解密单账号密码 (30s 阅后即焚)", Detail: "管理员专属单账号解密并写审计"})
+			opts = append(opts, tui.Option{ID: "reveal", Label: "解密单账号密码（阅后即焚）", Detail: "管理员专属单账号解密并写审计"})
 			if !t.IsSystem {
 				opts = append(opts,
 					tui.Option{ID: "rescan", Label: "重扫租户内新增用户并补探只读池", Detail: "自动发现后来新建的数据库账号"},
@@ -1071,7 +1112,7 @@ func runTenantDetailMenuWithOps(
 		switch sel.ID {
 		case "connect":
 			if err := doConnectInteractive(ctx, cli, prof, targetKey, ""); err != nil && !errors.Is(err, tui.ErrCancelled) {
-				notifyErrPrefix("连接结束", err)
+				notifyErrPrefix("连接失败", err)
 			}
 		case "inspect":
 			if err := runInspectForTenantMenu(ctx, cli, prof, t); err != nil && !errors.Is(err, tui.ErrCancelled) {
@@ -1126,7 +1167,7 @@ func runTenantDetailMenuWithOps(
 				if a.IsDefault {
 					defStr = "默认"
 				}
-				rows = append(rows, []string{a.Username, a.RoleType, stLabel, defStr, lv})
+				rows = append(rows, []string{a.Username, tui.FormatAccountRoleLabel(a.RoleType), stLabel, defStr, lv})
 			}
 			body := tui.RenderTable([]string{"用户名", "角色", "凭证状态", "默认", "最近校验"}, rows, 0)
 			_ = tui.ShowDetail("账号明细 · "+targetKey, fmt.Sprintf("共 %d 个账号", len(t.Accounts)), body)
@@ -1187,24 +1228,17 @@ func runTenantDetailMenuWithOps(
 			var aOpts []tui.Option
 			for _, a := range t.Accounts {
 				stLabel, _ := credentialStatusLabelAndTone(a.CredentialStatus == "managed")
-				aOpts = append(aOpts, tui.Option{ID: a.Username, Label: a.Username, Detail: fmt.Sprintf("%s · %s", a.RoleType, stLabel)})
+				aOpts = append(aOpts, tui.Option{ID: a.Username, Label: a.Username, Detail: fmt.Sprintf("%s · %s", formatAccountRoleWithCode(a.RoleType), stLabel)})
 			}
 			pickedAcc, perr := tui.SelectOne("选择要修改角色归属的账号", "", aOpts, false)
 			if perr != nil || pickedAcc == nil {
 				continue
 			}
-			roleOpt, rerr := tui.SelectOne("选择准确的角色归属", "", []tui.Option{
-				{ID: "biz", Label: "biz (业务读写)"},
-				{ID: "readonly", Label: "readonly (只读)"},
-				{ID: "admin", Label: "admin (管理员)"},
-				{ID: "sync", Label: "sync (同步)"},
-				{ID: "monitor", Label: "monitor (监控)"},
-				{ID: "archive", Label: "archive (归档)"},
-			}, false)
+			roleOpt, rerr := tui.SelectOne("选择准确的角色归属", "", accountRoleChoiceOptions(), false)
 			if rerr != nil || roleOpt == nil {
 				continue
 			}
-			isDef, cancelled, cerr := askConfirm("是否同时设为该角色默认连接账号?", fmt.Sprintf("账号 %s 将作为 %s 角色默认账号", pickedAcc.ID, roleOpt.ID), false)
+			isDef, cancelled, cerr := askConfirm("是否同时设为该角色默认连接账号?", fmt.Sprintf("账号 %s 将作为 %s 默认账号", pickedAcc.ID, formatAccountRoleWithCode(roleOpt.ID)), false)
 			if cerr != nil || cancelled {
 				continue
 			}
@@ -1214,7 +1248,7 @@ func runTenantDetailMenuWithOps(
 				notifyErrPrefix("修改角色失败", err)
 			} else {
 				mutated = true
-				notifyOK("已更新 %s 为 %s", pickedAcc.ID, roleOpt.ID)
+				notifyOK("已更新 %s 为 %s", pickedAcc.ID, formatAccountRoleWithCode(roleOpt.ID))
 				refreshCurrent("修正账号角色")
 			}
 		case "add_acc":
@@ -1290,7 +1324,7 @@ func runOCPInteractiveMenu(ctx context.Context, cli *client.Client) error {
 		subtitle := fmt.Sprintf("已配置 %d 个 OCP 数据源", len(sources))
 		headers := []string{"数据源名", "OCP 地址", "查询凭证", "管理凭证", "最近同步"}
 		sel, err := tui.Select(tui.SelectConfig{
-			Title:        "OCP 4.x 平台接入管理",
+			Title:        "OCP 4.x 数据源",
 			Subtitle:     subtitle,
 			Headers:      headers,
 			Options:      opts,
@@ -1431,10 +1465,11 @@ func runOCPEditMenuByName(ctx context.Context, cli *client.Client, name string) 
 		if src.AdminConfigured {
 			adminLabel = src.AdminAuthType + ":" + src.AdminAKOrUser
 		}
-		subtitle := fmt.Sprintf("地址: %s (TLS跳过:%t) | 查询: %s:%s | 管理: %s",
-			src.Endpoint, src.InsecureTLS, src.AuthType, src.AKOrUser, adminLabel)
+		tlsLabel := formatBoolYesNo(src.InsecureTLS)
+		subtitle := fmt.Sprintf("地址: %s · 跳过证书校验: %s | 查询: %s:%s | 管理: %s",
+			src.Endpoint, tlsLabel, src.AuthType, src.AKOrUser, adminLabel)
 		opts := []tui.Option{
-			{ID: "conn", Label: "修改连接地址与 TLS 设置", Detail: fmt.Sprintf("当前: %s (insecure_tls=%t)", src.Endpoint, src.InsecureTLS)},
+			{ID: "conn", Label: "修改连接地址与 TLS 设置", Detail: fmt.Sprintf("当前: %s（跳过证书校验: %s）", src.Endpoint, tlsLabel)},
 			{ID: "query", Label: "修改查询（只读）凭证", Detail: fmt.Sprintf("当前: %s (%s)", src.AuthType, src.AKOrUser)},
 			{ID: "admin", Label: "配置 / 修改管理（建租户）凭证", Detail: "当前: " + adminLabel},
 		}
@@ -1768,7 +1803,7 @@ func interactiveOnboardApplyFile(ctx context.Context, cli *client.Client, planFi
 	if err != nil || cancelled {
 		return err
 	}
-	skipVerify, cancelled, err := askConfirm("无匹配密码时是否记为 unmanaged（跳过失败）?", "", false)
+	skipVerify, cancelled, err := askConfirm("无匹配密码时是否记为未纳管（跳过失败）?", "", false)
 	if err != nil || cancelled {
 		return err
 	}
@@ -1782,7 +1817,7 @@ func interactiveOnboardApplyFile(ctx context.Context, cli *client.Client, planFi
 	if err != nil {
 		return err
 	}
-	fmt.Printf("✓ 纳管完成: managed=%d, unmanaged=%d, failed=%d\n", resp.ManagedCount, resp.UnmanagedCount, resp.FailedCount)
+	fmt.Printf("✓ 纳管完成: 已纳管 %d | 未纳管 %d | 失败 %d\n", resp.ManagedCount, resp.UnmanagedCount, resp.FailedCount)
 	if resp.FailedPlanYAML != "" {
 		_ = os.WriteFile("failed_plan.yaml", []byte(resp.FailedPlanYAML), 0o600)
 		fmt.Println("失败条目已导出至 failed_plan.yaml（不含明文密码），补齐后可直接重跑 apply。")
@@ -1837,13 +1872,13 @@ func interactiveAddAccount(ctx context.Context, cli *client.Client, clusterName,
 			opts = append(opts, tui.Option{ID: "mode", Label: "租户兼容模式: " + req.CompatMode, Detail: "仅首次登记租户时生效（mysql / oracle）"})
 		}
 		opts = append(opts,
-			tui.Option{ID: "role", Label: "账号角色类型: " + req.RoleType, Detail: "支持 biz / readonly / admin / sync / monitor / archive"},
+			tui.Option{ID: "role", Label: "账号角色类型: " + formatAccountRoleWithCode(req.RoleType), Detail: "选择账号所属业务或运维角色"},
 			tui.Option{ID: "user", Label: "数据库用户名: " + firstNonEmptyStr(req.Username, "<必填>"), Detail: "填写库内实际用户名"},
-			tui.Option{ID: "pwd", Label: "账号密码: " + pwdState, Detail: "留空仅纳管账号元数据，不存密码"},
-			tui.Option{ID: "is_default", Label: "设为该角色默认连接账号: " + defLabel, Detail: "按 Enter 原地切换 是 / 否"},
+			tui.Option{ID: "pwd", Label: "账号密码: " + pwdState, Detail: "留空仅登记账号，不保存密码"},
+			tui.Option{ID: "is_default", Label: "设为该角色默认连接账号: " + defLabel, Detail: "开启后免密连库未指定账号时优先选用"},
 		)
 		if req.Password != "" {
-			opts = append(opts, tui.Option{ID: "verify", Label: "保存前连库校验密码: " + verifyLabel, Detail: "按 Enter 原地切换 是 / 否"})
+			opts = append(opts, tui.Option{ID: "verify", Label: "保存前连库校验密码: " + verifyLabel, Detail: "开启后保存前先校验账号密码"})
 		}
 		opts = append(opts, tui.Option{ID: "save", Label: "✓ 确认登记账号", Detail: fmt.Sprintf("目标 %s", tenantref.Format(clusterName, firstNonEmptyStr(req.TenantName, "?"))), IsAction: true})
 
@@ -1876,8 +1911,8 @@ func interactiveAddAccount(ctx context.Context, cli *client.Client, clusterName,
 			}
 		case "mode":
 			mOpt, err := tui.SelectOneDefault("选择租户兼容模式", "", []tui.Option{
-				{ID: "mysql", Label: "mysql (MySQL 兼容模式)"},
-				{ID: "oracle", Label: "oracle (Oracle 兼容模式)"},
+				{ID: "mysql", Label: "MySQL 兼容模式（mysql）"},
+				{ID: "oracle", Label: "Oracle 兼容模式（oracle）"},
 			}, false, req.CompatMode)
 			if err != nil {
 				req.Password = ""
@@ -1887,14 +1922,7 @@ func interactiveAddAccount(ctx context.Context, cli *client.Client, clusterName,
 				req.CompatMode = mOpt.ID
 			}
 		case "role":
-			roleOpt, err := tui.SelectOneDefault("选择账号角色类型", "", []tui.Option{
-				{ID: "biz", Label: "biz (业务读写账号)"},
-				{ID: "readonly", Label: "readonly (只读查询账号)"},
-				{ID: "admin", Label: "admin (租户管理员账号)"},
-				{ID: "sync", Label: "sync (数据同步账号)"},
-				{ID: "monitor", Label: "monitor (监控只读账号)"},
-				{ID: "archive", Label: "archive (归档运维账号)"},
-			}, false, req.RoleType)
+			roleOpt, err := tui.SelectOneDefault("选择账号角色类型", "", accountRoleChoiceOptions(), false, req.RoleType)
 			if err != nil {
 				req.Password = ""
 				return false, err
@@ -1952,7 +1980,7 @@ func interactiveAddAccount(ctx context.Context, cli *client.Client, clusterName,
 			if err != nil {
 				return false, err
 			}
-			notifyOK("账号 %s (%s) 已登记至 %s", savedUser, req.RoleType, tenantref.Format(clusterName, savedTenant))
+			notifyOK("账号 %s（%s）已登记至 %s", savedUser, formatAccountRoleWithCode(req.RoleType), tenantref.Format(clusterName, savedTenant))
 			return true, nil
 		}
 	}
@@ -1980,10 +2008,10 @@ func runSecretInteractiveMenu(ctx context.Context, cli *client.Client, prof *pro
 				counts["admin"], counts["readonly"], counts["sync"], counts["monitor"], counts["archive"])
 		}
 		opts := []tui.Option{
-			{ID: "presets", Label: "预设密码管理", Detail: "查看、新增、更新或删除按角色隔离的预存固定密码"},
+			{ID: "presets", Label: "预存密码管理", Detail: "查看、新增、更新或删除按角色隔离的预存固定密码"},
 			{ID: "pools", Label: "Vault 候选密码池管理", Detail: poolDetail},
 			{ID: "policy", Label: "Vault 密码与门禁策略", Detail: "在线启用、关闭或修改 Vault 密码，配置分级操作门禁"},
-			{ID: "key_rotate", Label: "在线轮换主密钥", Detail: "原子重加密全部 Vault 凭证并替换 master.key"},
+			{ID: "key_rotate", Label: "在线轮换主密钥", Detail: "重加密全部 Vault 凭证并替换 master.key"},
 		}
 		sel, err := tui.Select(tui.SelectConfig{
 			Title:    "凭据与 Vault 安全",
@@ -2024,28 +2052,28 @@ func runSecretInteractiveMenu(ctx context.Context, cli *client.Client, prof *pro
 func formatPresetRoleDisplay(roleKey string) string {
 	switch strings.ToLower(strings.TrimSpace(roleKey)) {
 	case "admin":
-		return "admin (租户管理员)"
+		return "管理（admin）"
 	case "readonly":
-		return "readonly (只读)"
+		return "只读（readonly）"
 	case "sync":
-		return "sync (同步)"
+		return "同步（sync）"
 	case "monitor":
-		return "monitor (监控)"
+		return "监控（monitor）"
 	case "archive":
-		return "archive (归档)"
+		return "归档（archive）"
 	default:
-		return "通用(全部角色)"
+		return "通用（全部角色）"
 	}
 }
 
 func promptPresetRoleChoice(defaultRole string) (string, bool, error) {
 	opts := []tui.Option{
-		{ID: "admin", Label: "admin (租户管理员 root / SYS)", Detail: "仅在新建租户选择管理员密码与 admin 模板时展示"},
-		{ID: "readonly", Label: "readonly (标准只读账号)", Detail: "仅在 readonly 角色模板绑定时展示"},
-		{ID: "sync", Label: "sync (数据同步账号)", Detail: "仅在 sync 角色模板绑定时展示"},
-		{ID: "monitor", Label: "monitor (监控采集账号)", Detail: "仅在 monitor 角色模板绑定时展示"},
-		{ID: "archive", Label: "archive (归档清理账号)", Detail: "仅在 archive 角色模板绑定时展示"},
-		{ID: "", Label: "通用 (不限角色)", Detail: "供所有角色模板与管理员共用"},
+		{ID: "admin", Label: "管理（admin）", Detail: "仅在新建租户选择管理员密码与 admin 模板时展示"},
+		{ID: "readonly", Label: "只读（readonly）", Detail: "仅在 readonly 角色模板绑定时展示"},
+		{ID: "sync", Label: "同步（sync）", Detail: "仅在 sync 角色模板绑定时展示"},
+		{ID: "monitor", Label: "监控（monitor）", Detail: "仅在 monitor 角色模板绑定时展示"},
+		{ID: "archive", Label: "归档（archive）", Detail: "仅在 archive 角色模板绑定时展示"},
+		{ID: "", Label: "通用（全部角色）", Detail: "供所有角色模板与管理员共用"},
 	}
 	sel, err := tui.SelectOneDefault("选择该预存密码的归属角色", "按角色隔离可避免新建租户或绑定模板时误选其他运维账号密码", opts, false, defaultRole)
 	if err != nil || sel == nil {
@@ -2055,7 +2083,7 @@ func promptPresetRoleChoice(defaultRole string) (string, bool, error) {
 }
 
 func runPresetInteractiveMenu(ctx context.Context, cli *client.Client) error {
-	pop := tui.PushBreadcrumb("预设密码管理")
+	pop := tui.PushBreadcrumb("预存密码管理")
 	defer pop()
 
 	lastID := ""
@@ -2068,19 +2096,20 @@ func runPresetInteractiveMenu(ctx context.Context, cli *client.Client) error {
 		opts := []tui.Option{
 			{
 				ID:       "action:set",
-				Label:    "+ 新增 / 更新预设密码",
+				Label:    "+ 新增 / 更新预存密码",
 				Detail:   "按归属角色加密写入 Vault，供管理员及各运维角色模板隔离引用",
 				IsAction: true,
 			},
 		}
 		for _, p := range list {
 			presetMap[p.Name] = p
+			roleDisplay := formatPresetRoleDisplay(p.RoleKey)
 			opts = append(opts, tui.Option{
 				ID:          "preset:" + p.Name,
 				Label:       p.Name,
-				Columns:     []string{p.Name, formatPresetRoleDisplay(p.RoleKey), firstNonEmptyStr(p.Description, "-"), formatLocalTime(p.UpdatedAt, "2006-01-02 15:04")},
+				Columns:     []string{p.Name, roleDisplay, firstNonEmptyStr(p.Description, "-"), formatLocalTime(p.UpdatedAt, "2006-01-02 15:04")},
 				ColumnTones: []tui.CellTone{tui.ToneDefault, tui.ToneInfo, tui.ToneMuted, tui.ToneMuted},
-				SearchText:  p.Name + " " + p.RoleKey + " " + p.Description,
+				SearchText:  p.Name + " " + p.RoleKey + " " + roleDisplay + " " + p.Description,
 			})
 		}
 		searchMode := tui.SearchOnDemand
@@ -2088,9 +2117,9 @@ func runPresetInteractiveMenu(ctx context.Context, cli *client.Client) error {
 			searchMode = tui.SearchImmediate
 		}
 		sel, err := tui.Select(tui.SelectConfig{
-			Title:        "Vault 预设密码列表",
-			Subtitle:     fmt.Sprintf("共 %d 个预设 · 按角色隔离展示", len(list)),
-			Headers:      []string{"预设名", "归属角色", "说明", "更新时间"},
+			Title:        "Vault 预存密码列表",
+			Subtitle:     fmt.Sprintf("共 %d 项预存密码 · 按角色隔离展示", len(list)),
+			Headers:      []string{"预存名", "归属角色", "说明", "更新时间"},
 			Options:      opts,
 			SearchMode:   searchMode,
 			CursorID:     lastID,
@@ -2104,12 +2133,12 @@ func runPresetInteractiveMenu(ctx context.Context, cli *client.Client) error {
 			return nil
 		}
 		if sel.ID == tui.RefreshActionID {
-			notifyInfo("已刷新预设密码列表")
+			notifyInfo("已刷新预存密码列表")
 			continue
 		}
 		lastID = sel.ID
 		if sel.ID == "action:set" {
-			name, cancelled, err := askInput("输入预设名称", "供角色模板 vault_preset 策略引用", "例如: monitor_default", "", validateNonEmpty("预设名称"))
+			name, cancelled, err := askInput("输入预存密码名称", "供新建租户与角色模板引用", "例如: monitor_default", "", validateNonEmpty("预存密码名称"))
 			if err != nil {
 				return err
 			}
@@ -2123,38 +2152,38 @@ func runPresetInteractiveMenu(ctx context.Context, cli *client.Client) error {
 			if cancelled {
 				continue
 			}
-			desc, cancelled, err := askInput("输入预设说明", "可选，直接回车跳过", "例如: 监控账号统一固定密码", "", nil)
+			desc, cancelled, err := askInput("输入说明", "可选，直接回车跳过", "例如: 监控账号统一固定密码", "", nil)
 			if err != nil {
 				return err
 			}
 			if cancelled {
 				continue
 			}
-			pwd, cancelled, err := askPasswordValidated(fmt.Sprintf("输入预设 %s 的密码", name), "必填", validateNonEmpty("预设密码"))
+			pwd, cancelled, err := askPasswordValidated(fmt.Sprintf("输入预存密码 %s 的内容", name), "必填", validateNonEmpty("预存密码"))
 			if err != nil {
 				return err
 			}
 			if cancelled {
 				continue
 			}
-			if err := execWithVaultGuard(ctx, "保存预设密码 "+name, func(gctx context.Context) error {
+			if err := execWithVaultGuard(ctx, "保存预存密码 "+name, func(gctx context.Context) error {
 				return cli.SetPreset(gctx, protocol.SecretPresetReq{
 					Name: name, RoleKey: roleKey, RoleKeySet: true, Description: desc, Password: pwd,
 				})
 			}); err != nil {
-				notifyErrPrefix("保存预设失败", err)
+				notifyErrPrefix("保存预存密码失败", err)
 			} else {
-				notifyOK("预设 %s (%s) 已加密存入 Vault", name, formatPresetRoleDisplay(roleKey))
+				notifyOK("预存密码 %s（%s）已加密存入 Vault", name, formatPresetRoleDisplay(roleKey))
 			}
 			pwd = ""
 			continue
 		}
 		pName := strings.TrimPrefix(sel.ID, "preset:")
 		cur := presetMap[pName]
-		act, err := tui.SelectOne(fmt.Sprintf("预设操作 · %s [%s]", pName, formatPresetRoleDisplay(cur.RoleKey)), cur.Description, []tui.Option{
+		act, err := tui.SelectOne(fmt.Sprintf("预存密码操作 · %s [%s]", pName, formatPresetRoleDisplay(cur.RoleKey)), cur.Description, []tui.Option{
 			{ID: "meta", Label: "修改归属角色与说明（免重输密码）", Detail: "仅调整角色隔离归属与说明"},
 			{ID: "update", Label: "更新密码（保留当前归属角色）", Detail: "重新输入并加密保存密码"},
-			{ID: "delete", Label: "删除该预设", Detail: "从 Vault 永久移除该预存密码"},
+			{ID: "delete", Label: "删除该预存密码", Detail: "从 Vault 永久移除该预存密码"},
 		}, false)
 		if err != nil || act == nil {
 			continue
@@ -2168,21 +2197,21 @@ func runPresetInteractiveMenu(ctx context.Context, cli *client.Client) error {
 			if cancelled {
 				continue
 			}
-			desc, cancelled, err := askInput("输入预设说明", "可直接回车保留原说明", "预设说明", cur.Description, nil)
+			desc, cancelled, err := askInput("输入说明", "可直接回车保留原说明", "说明", cur.Description, nil)
 			if err != nil {
 				return err
 			}
 			if cancelled {
 				continue
 			}
-			if err := execWithVaultGuard(ctx, "修改预设归属 "+pName, func(gctx context.Context) error {
+			if err := execWithVaultGuard(ctx, "修改预存密码归属 "+pName, func(gctx context.Context) error {
 				return cli.SetPreset(gctx, protocol.SecretPresetReq{
 					Name: pName, RoleKey: newRole, RoleKeySet: true, Description: desc, KeepPassword: true,
 				})
 			}); err != nil {
-				notifyErrPrefix("修改预设失败", err)
+				notifyErrPrefix("修改预存密码失败", err)
 			} else {
-				notifyOK("预设 %s 归属已更新为 %s", pName, formatPresetRoleDisplay(newRole))
+				notifyOK("预存密码 %s 归属已更新为 %s", pName, formatPresetRoleDisplay(newRole))
 			}
 		case "update":
 			desc, cancelled, err := askInput("输入更新说明", "可选，直接回车保留原说明", "更新说明", cur.Description, nil)
@@ -2192,31 +2221,31 @@ func runPresetInteractiveMenu(ctx context.Context, cli *client.Client) error {
 			if cancelled {
 				continue
 			}
-			pwd, cancelled, err := askPasswordValidated(fmt.Sprintf("输入预设 %s 的新密码", pName), "必填", validateNonEmpty("预设密码"))
+			pwd, cancelled, err := askPasswordValidated(fmt.Sprintf("输入预存密码 %s 的新内容", pName), "必填", validateNonEmpty("预存密码"))
 			if err != nil {
 				return err
 			}
 			if cancelled {
 				continue
 			}
-			if err := execWithVaultGuard(ctx, "更新预设密码 "+pName, func(gctx context.Context) error {
+			if err := execWithVaultGuard(ctx, "更新预存密码 "+pName, func(gctx context.Context) error {
 				return cli.SetPreset(gctx, protocol.SecretPresetReq{
 					Name: pName, RoleKey: cur.RoleKey, RoleKeySet: true, Description: desc, Password: pwd,
 				})
 			}); err != nil {
-				notifyErrPrefix("更新预设失败", err)
+				notifyErrPrefix("更新预存密码失败", err)
 			} else {
-				notifyOK("预设 %s 已更新", pName)
+				notifyOK("预存密码 %s 已更新", pName)
 			}
 			pwd = ""
 		case "delete":
-			if confirmTypedName(fmt.Sprintf("即将删除 Vault 预设密码 %q。", pName), pName) {
-				if err := execWithVaultGuard(ctx, "删除预设密码 "+pName, func(gctx context.Context) error {
+			if confirmTypedName(fmt.Sprintf("即将删除 Vault 预存密码 %q。", pName), pName) {
+				if err := execWithVaultGuard(ctx, "删除预存密码 "+pName, func(gctx context.Context) error {
 					return cli.DeletePreset(gctx, pName)
 				}); err != nil {
-					notifyErrPrefix("删除预设失败", err)
+					notifyErrPrefix("删除预存密码失败", err)
 				} else {
-					notifyOK("预设 %s 已删除", pName)
+					notifyOK("预存密码 %s 已删除", pName)
 				}
 			}
 		}
@@ -2250,6 +2279,19 @@ func doRevealForTenant(ctx context.Context, cli *client.Client, prof *protocol.S
 	return tui.ShowBurnAfterReadModal(*resp)
 }
 
+func formatAuditResultLabel(res string) string {
+	switch strings.ToLower(strings.TrimSpace(res)) {
+	case "success":
+		return "成功"
+	case "failed":
+		return "失败"
+	case "denied":
+		return "拒绝"
+	default:
+		return res
+	}
+}
+
 func formatAuditLogsTable(logs []protocol.AuditLogEntry) string {
 	rows := make([][]string, 0, len(logs))
 	for _, l := range logs {
@@ -2274,7 +2316,7 @@ func formatAuditLogsTable(logs []protocol.AuditLogEntry) string {
 			fmt.Sprintf("%s(%s)", l.OSUser, l.Role),
 			l.Action,
 			firstNonEmptyStr(target, "-"),
-			l.Result,
+			formatAuditResultLabel(l.Result),
 			firstNonEmptyStr(rt, "-"),
 		})
 	}
@@ -2483,11 +2525,11 @@ func runToolInteractiveMenu(ctx context.Context, cli *client.Client) error {
 }
 
 func runKeyRotateInteractive(ctx context.Context, cli *client.Client) (bool, error) {
-	if !confirmTypedName("即将在线生成新 256-bit 主密钥并原子重加密 SQLite 中全部密文凭证。", "rotate") {
+	if !confirmTypedName("即将在线生成新 256-bit 主密钥并重加密 Vault 中全部密文凭证。", "rotate") {
 		return false, nil
 	}
 	var resp *protocol.KeyRotateResp
-	err := tui.RunWithSpinner(ctx, "正在原子轮换主密钥并重加密 Vault 密文", func(sctx context.Context) error {
+	err := tui.RunWithSpinner(ctx, "正在轮换主密钥并重加密 Vault 密文", func(sctx context.Context) error {
 		var rerr error
 		resp, rerr = callWithVaultGuard(sctx, "在线轮换 Vault 主密钥", func(gctx context.Context) (*protocol.KeyRotateResp, error) {
 			return cli.RotateKey(gctx)

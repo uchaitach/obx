@@ -3141,7 +3141,7 @@ func runBaselineManagerMenu(ctx context.Context, cli *client.Client) error {
 			if err != nil {
 				return err
 			}
-			t, err := tui.PickTenantInteractive("选择要巡检的 OceanBase 租户", tenants, "")
+			t, err := tui.PickTenantInteractive("选择要巡检的租户", tenants, "")
 			if err != nil || t == nil {
 				continue
 			}

@@ -271,7 +271,7 @@ func RunOBClientPTY(conn net.Conn, p ConnectParams) int {
 	if bin == "" {
 		found, err := exec.LookPath("obclient")
 		if err != nil {
-			_ = WriteFrame(conn, FrameData, []byte(fmt.Sprintf("obclient binary not found in PATH: %v\r\n", err)))
+			_ = WriteFrame(conn, FrameData, []byte(fmt.Sprintf("未找到 obclient（请先安装或在「多版本工具管理」中注册）: %v\r\n", err)))
 			return 127
 		}
 		bin = found
@@ -337,7 +337,7 @@ func RunOBClientPTY(conn net.Conn, p ConnectParams) int {
 		_ = authFile.extraFile.Close()
 	}
 	if err != nil {
-		_ = WriteFrame(conn, FrameData, []byte(fmt.Sprintf("failed to start obclient PTY: %v\r\n", err)))
+		_ = WriteFrame(conn, FrameData, []byte(fmt.Sprintf("启动 obclient 终端失败: %v\r\n", err)))
 		return 1
 	}
 	defer ptmx.Close()

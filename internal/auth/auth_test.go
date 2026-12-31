@@ -60,18 +60,23 @@ func TestVisibleMenusForEnv(t *testing.T) {
 		allowOperatorLoad bool
 		wantIDs           []string
 		wantTaskLabel     string
+		wantConnectDesc   string
 	}{
-		{"viewer", RoleViewer, config.EnvTest, true, basic, "我的导数任务"},
-		{"operator test", RoleOperator, config.EnvTest, false, withLoad, "我的导数任务"},
-		{"operator prod", RoleOperator, config.EnvProd, false, basic, "我的导数任务"},
-		{"operator prod with load", RoleOperator, config.EnvProd, true, withLoad, "我的导数任务"},
-		{"admin", RoleAdmin, config.EnvProd, false, admin, "导数任务中心"},
+		{"viewer test", RoleViewer, config.EnvTest, true, basic, "我的导数任务", "连接只读账号"},
+		{"viewer prod", RoleViewer, config.EnvProd, true, basic, "我的导数任务", "连接只读账号（强制弱读）"},
+		{"operator test", RoleOperator, config.EnvTest, false, withLoad, "我的导数任务", "连接业务或只读账号"},
+		{"operator prod", RoleOperator, config.EnvProd, false, basic, "我的导数任务", "连接业务或只读账号"},
+		{"operator prod with load", RoleOperator, config.EnvProd, true, withLoad, "我的导数任务", "连接业务或只读账号"},
+		{"admin", RoleAdmin, config.EnvProd, false, admin, "导数任务中心", "全账号免密连接（含管理员与运维账号）"},
 	}
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
 			var ids []string
 			for _, menu := range VisibleMenusForEnv(tt.role, tt.env, tt.allowOperatorLoad) {
 				ids = append(ids, menu.ID)
+				if menu.ID == "connect" && menu.Description != tt.wantConnectDesc {
+					t.Errorf("connect description = %q, want %q", menu.Description, tt.wantConnectDesc)
+				}
 				if menu.ID == "tasks" && menu.Label != tt.wantTaskLabel {
 					t.Errorf("tasks label = %q, want %q", menu.Label, tt.wantTaskLabel)
 				}

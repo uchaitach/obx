@@ -18,7 +18,7 @@ import (
 func buildGuardCmd() *cobra.Command {
 	cmd := &cobra.Command{
 		Use:   "guard",
-		Short: "管理数据库连接并发护栏、PTY/SQL 保护阈值与认证冷却熔断（支持在线热调整）",
+		Short: "管理数据库连接并发护栏、PTY/SQL 保护阈值与认证冷却熔断（实时生效）",
 		RunE: func(cmd *cobra.Command, args []string) error {
 			if flagNonInteractive {
 				return fmt.Errorf("非交互模式下请使用子命令: status / policy / unlock")
@@ -80,7 +80,7 @@ func buildGuardCmd() *cobra.Command {
 	)
 	policySetCmd := &cobra.Command{
 		Use:   "set",
-		Short: "在线热更新护栏策略参数（立即生效，无需重启 obxd）",
+		Short: "在线更新护栏策略参数（立即生效，无需重启 obxd）",
 		RunE: func(cmd *cobra.Command, args []string) error {
 			req := protocol.GuardPolicyUpdateReq{}
 			changed := false
@@ -136,7 +136,7 @@ func buildGuardCmd() *cobra.Command {
 
 	policyResetCmd := &cobra.Command{
 		Use:   "reset",
-		Short: "清空在线护栏覆写配置，恢复当前环境内置安全默认值",
+		Short: "清除自定义护栏策略，恢复当前环境内置默认配置",
 		RunE: func(cmd *cobra.Command, args []string) error {
 			pol, err := callWithVaultGuard(context.Background(), "恢复连接护栏默认策略", func(gctx context.Context) (*protocol.GuardPolicyInfo, error) {
 				return newClient().ResetGuardPolicy(gctx)
@@ -144,7 +144,7 @@ func buildGuardCmd() *cobra.Command {
 			if err != nil {
 				return err
 			}
-			fmt.Println("✓ 已清空在线覆写，恢复环境默认护栏参数：")
+			fmt.Println("✓ 已清除自定义策略，恢复环境默认护栏参数：")
 			printGuardPolicy(pol)
 			return nil
 		},
@@ -190,13 +190,26 @@ func buildGuardCmd() *cobra.Command {
 	return cmd
 }
 
+func formatGuardItemKindLabel(kind string) string {
+	switch strings.ToLower(strings.TrimSpace(kind)) {
+	case "query":
+		return "短连接"
+	case "pty":
+		return "交互终端"
+	case "transfer":
+		return "导数/导入"
+	default:
+		return kind
+	}
+}
+
 func printGuardPolicy(pol *protocol.GuardPolicyInfo) {
 	if pol == nil {
 		return
 	}
 	src := fmt.Sprintf("环境内置默认 (%s)", strings.ToUpper(pol.Env))
 	if pol.HasOverrides {
-		src = "在线热配置 (SQLite 覆写)"
+		src = "自定义策略（覆盖内置默认）"
 		if pol.UpdatedAt != "" {
 			src += " · 更新于 " + formatLocalTimestampStr(pol.UpdatedAt, "2006-01-02 15:04:05")
 		}
@@ -256,7 +269,7 @@ func formatGuardStatusDetail(st *protocol.GuardStatusResp) string {
 	pol := st.Policy
 	src := fmt.Sprintf("环境内置默认 (%s)", strings.ToUpper(pol.Env))
 	if pol.HasOverrides {
-		src = "在线热配置 (SQLite 覆写)"
+		src = "自定义策略（覆盖内置默认）"
 		if pol.UpdatedAt != "" {
 			src += " · 更新于 " + formatLocalTimestampStr(pol.UpdatedAt, "2006-01-02 15:04:05")
 		}
@@ -286,7 +299,7 @@ func formatGuardStatusDetail(st *protocol.GuardStatusResp) string {
 		rows := make([][]string, 0, len(st.ActiveItems))
 		for _, it := range st.ActiveItems {
 			rows = append(rows, []string{
-				it.Kind,
+				formatGuardItemKindLabel(it.Kind),
 				it.ID,
 				tenantref.Format(it.ClusterName, it.TenantName),
 				it.Username,
@@ -344,13 +357,17 @@ func runGuardInteractiveMenu(ctx context.Context, cli *client.Client) error {
 			strings.ToUpper(pol.Env), st.ActiveQueries, st.ActivePTYs, st.ActiveTransfers,
 			activeBreakers, len(st.Breakers), pol.SysMaxConcurrency, pol.ClusterMaxConcurrency, pol.TenantMaxConcurrency)
 
+		idleSummary := "不限制"
+		if pol.PTYIdleTimeoutMinutes > 0 {
+			idleSummary = fmt.Sprintf("%d分钟", pol.PTYIdleTimeoutMinutes)
+		}
 		opts := []tui.Option{
 			{ID: "status", Label: "查看实时连接占用与熔断明细", Detail: "浏览正在运行的查询/PTY/导数任务及认证冷却账号"},
 			{ID: "concurrency", Label: "调整并发闸门上限", Detail: fmt.Sprintf("sys=%d · 单集群=%d · 单租户=%d · 导数=%d/%d", pol.SysMaxConcurrency, pol.ClusterMaxConcurrency, pol.TenantMaxConcurrency, pol.TransferGlobalMax, pol.TransferTenantMax)},
 			{ID: "breaker_cfg", Label: "调整认证熔断与冷却阈值", Detail: fmt.Sprintf("sys=%d · 租户=%d · 冷却=%d分钟 · 探测上限=%d次", pol.AuthFailThresholdSys, pol.AuthFailThresholdTenant, pol.AuthCooldownMinutes, pol.MaxOnboardProbeAttempts)},
-			{ID: "session_cfg", Label: "调整查询超时与会话限制", Detail: fmt.Sprintf("内部超时=%ds · exec上限=%d行 · PTY空闲=%d分钟", pol.InternalQueryTimeoutSeconds, pol.ExecMaxRows, pol.PTYIdleTimeoutMinutes)},
+			{ID: "session_cfg", Label: "调整查询超时与会话限制", Detail: fmt.Sprintf("内部超时=%ds · exec上限=%d行 · PTY空闲=%s", pol.InternalQueryTimeoutSeconds, pol.ExecMaxRows, idleSummary)},
 			{ID: "unlock", Label: "手动解除认证熔断冷却", Detail: fmt.Sprintf("熔断记录 %d 条（冷却中 %d 条）", len(st.Breakers), activeBreakers)},
-			{ID: "reset", Label: "恢复环境默认护栏参数", Detail: "清空 SQLite 在线覆写，恢复当前环境内置安全默认值"},
+			{ID: "reset", Label: "恢复环境默认护栏参数", Detail: "清除自定义策略，恢复当前环境内置默认配置"},
 		}
 		sel, err := selectMenuFn(tui.SelectConfig{
 			Title:        "连接护栏与熔断管理",
@@ -417,7 +434,7 @@ func runGuardInteractiveMenu(ctx context.Context, cli *client.Client) error {
 }
 
 func confirmAndResetGuardPolicy(ctx context.Context, resetFn func(context.Context) error) (bool, error) {
-	ok, err := confirmRiskAction("恢复默认护栏策略", "确认清空所有在线护栏覆写并恢复为当前环境内置默认吗？")
+	ok, err := confirmRiskAction("恢复默认护栏策略", "确认清除自定义护栏策略并恢复为当前环境内置默认吗？")
 	if err != nil || !ok {
 		return false, err
 	}
@@ -447,7 +464,7 @@ func editGuardConcurrencyInteractive(ctx context.Context, cli *client.Client, po
 	if err != nil || !ok {
 		return false, err
 	}
-	clusterMax, ok, err := promptIntField("单集群内部短连接并发上限", "覆盖托管/基线/对账/exec（1~64）", pol.ClusterMaxConcurrency, 1, 64)
+	clusterMax, ok, err := promptIntField("单集群内部短连接并发上限", "覆盖巡检、纳管、对账与 SQL 执行（1~64）", pol.ClusterMaxConcurrency, 1, 64)
 	if err != nil || !ok {
 		return false, err
 	}
@@ -510,7 +527,7 @@ func editGuardBreakerCfgInteractive(ctx context.Context, cli *client.Client, pol
 }
 
 func editGuardSessionCfgInteractive(ctx context.Context, cli *client.Client, pol protocol.GuardPolicyInfo) (bool, error) {
-	internalSec, ok, err := promptIntField("内部元查询/探活上下文超时（秒）", "3~300", pol.InternalQueryTimeoutSeconds, 3, 300)
+	internalSec, ok, err := promptIntField("内部元数据查询与探活超时（秒）", "3~300", pol.InternalQueryTimeoutSeconds, 3, 300)
 	if err != nil || !ok {
 		return false, err
 	}

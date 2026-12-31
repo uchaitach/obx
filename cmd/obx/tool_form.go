@@ -242,7 +242,7 @@ func runToolFormPanel(ctx context.Context, cli *client.Client, initial *protocol
 			tui.Option{
 				ID:     "is_default",
 				Label:  "设为默认版本: " + defLabel,
-				Detail: "按下 Enter 原地切换 是 / 否",
+				Detail: "开启后作为该类型默认首选版本",
 			},
 			tui.Option{
 				ID:       "action:save",
@@ -256,7 +256,7 @@ func runToolFormPanel(ctx context.Context, cli *client.Client, initial *protocol
 		sub := "点选字段逐项修改；填写安装根目录后将自动探测版本标签"
 		if editMode {
 			title = fmt.Sprintf("编辑 %s (%s)", tv.ToolKind, tv.VersionTag)
-			sub = "主键 (工具类型 + 版本标签) 已锁定，可修改路径与适用区间"
+			sub = "工具类型与版本标签不可修改，可调整路径与适用区间"
 		}
 
 		sel, err := tui.Select(tui.SelectConfig{

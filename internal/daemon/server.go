@@ -759,14 +759,14 @@ func (s *Server) resolveSessionCredential(pc peerContext, clusterName, tenantNam
 	defer s.vaultMu.RUnlock()
 	if strings.EqualFold(tenantName, "sys") {
 		if pc.Role != auth.RoleAdmin {
-			return nil, nil, nil, "", fmt.Errorf("FORBIDDEN: sys tenant is restricted to admin role")
+			return nil, nil, nil, "", fmt.Errorf("FORBIDDEN: sys 租户仅限 admin 角色访问")
 		}
 		c, err := s.st.GetClusterByName(clusterName)
 		if err != nil {
 			return nil, nil, nil, "", err
 		}
 		if c == nil {
-			return nil, nil, nil, "", fmt.Errorf("cluster %q not found", clusterName)
+			return nil, nil, nil, "", fmt.Errorf("未找到集群 %q", clusterName)
 		}
 		targetLower := strings.ToLower(strings.TrimSpace(accountTarget))
 		useRO := false
@@ -788,11 +788,11 @@ func (s *Server) resolveSessionCredential(pc peerContext, clusterName, tenantNam
 			ct, nonce = c.SysPwdCiphertext, c.SysPwdNonce
 		}
 		if len(ct) == 0 {
-			return nil, nil, nil, "", fmt.Errorf("sys account %s@sys on cluster %s is unmanaged; run 'obx cluster set-sys %s'", username, clusterName, clusterName)
+			return nil, nil, nil, "", fmt.Errorf("集群 %s 的 sys 凭证（%s@sys）尚未纳管，请先执行 obx cluster set-sys %s", clusterName, username, clusterName)
 		}
 		pt, err := s.vault.Decrypt(ct, nonce, vault.ClusterSysAAD(c.ClusterName, username))
 		if err != nil {
-			return nil, nil, nil, "", fmt.Errorf("decrypt sys credential failed: %w", err)
+			return nil, nil, nil, "", fmt.Errorf("解密 sys 凭证失败: %w", err)
 		}
 		pwd := string(pt)
 		vault.ZeroBytes(pt)
@@ -806,7 +806,7 @@ func (s *Server) resolveSessionCredential(pc peerContext, clusterName, tenantNam
 		return nil, nil, nil, "", err
 	}
 	if t == nil || c == nil {
-		return nil, nil, nil, "", fmt.Errorf("tenant %s not found", tenantref.Format(clusterName, tenantName))
+		return nil, nil, nil, "", fmt.Errorf("未找到租户 %s", tenantref.Format(clusterName, tenantName))
 	}
 	if accountTarget == "" {
 		if pc.Role == auth.RoleViewer {
@@ -826,22 +826,22 @@ func (s *Server) resolveSessionCredential(pc peerContext, clusterName, tenantNam
 		}
 	}
 	if acc == nil {
-		return nil, nil, nil, "", fmt.Errorf("no matching account %q in %s", accountTarget, tenantref.Format(clusterName, tenantName))
+		return nil, nil, nil, "", fmt.Errorf("租户 %s 中未找到匹配账号 %q", tenantref.Format(clusterName, tenantName), accountTarget)
 	}
 	if !auth.IsAccountRoleAllowed(pc.Role, acc.RoleType) {
-		return nil, nil, nil, "", fmt.Errorf("FORBIDDEN: role %q cannot use account %q (role_type=%s)", pc.Role, acc.Username, acc.RoleType)
+		return nil, nil, nil, "", fmt.Errorf("FORBIDDEN: 当前角色 %q 无权使用账号 %q（%s）", pc.Role, acc.Username, acc.RoleType)
 	}
 
 	if acc.CredentialStatus == "unmanaged" {
 		if s.cfg.Env == config.EnvTest && s.cfg.Security.AllowManualPwdForUnmanagedTest && manualPwd != "" {
 			return t, c, acc, manualPwd, nil
 		}
-		return nil, nil, nil, "", fmt.Errorf("account %s in %s is unmanaged; contact DBA to onboard credentials", acc.Username, tenantref.Format(clusterName, tenantName))
+		return nil, nil, nil, "", fmt.Errorf("账号 %s（%s）尚未纳管，请联系管理员纳管凭证", acc.Username, tenantref.Format(clusterName, tenantName))
 	}
 
 	pt, err := s.vault.Decrypt(acc.PwdCiphertext, acc.PwdNonce, vault.AccountAAD(c.ClusterName, t.TenantName, acc.Username))
 	if err != nil {
-		return nil, nil, nil, "", fmt.Errorf("decrypt credential failed: %w", err)
+		return nil, nil, nil, "", fmt.Errorf("解密账号凭证失败: %w", err)
 	}
 	pwd := string(pt)
 	vault.ZeroBytes(pt)

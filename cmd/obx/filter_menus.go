@@ -362,6 +362,19 @@ func printReconcileReport(resp *protocol.ReconcileAccountsResp) {
 	}
 }
 
+func formatFilterCompatModeLabel(mode string) string {
+	switch strings.ToLower(strings.TrimSpace(mode)) {
+	case "all", "":
+		return "全部"
+	case "mysql":
+		return "MySQL"
+	case "oracle":
+		return "Oracle"
+	default:
+		return mode
+	}
+}
+
 func runGovernanceRulesMenu(ctx context.Context, cli *client.Client) error {
 	pop := tui.PushBreadcrumb("全局过滤与角色分类规则")
 	defer pop()
@@ -371,7 +384,7 @@ func runGovernanceRulesMenu(ctx context.Context, cli *client.Client) error {
 		opts := []tui.Option{
 			{ID: "filter_user", Label: "系统用户全局过滤规则", Detail: "过滤 ORAAUDITOR/proxyro 等非业务账号（Oracle 选 Schema 自动叠加）"},
 			{ID: "filter_db", Label: "系统库 / Schema 过滤规则", Detail: "导数与浏览时默认隐藏系统库及 test 库，支持启停与通配符 *"},
-			{ID: "role_rules", Label: "账号角色匹配规则", Detail: "定制 sync/monitor/archive/readonly 通配符规则（如 oms*/dlm*/*dbmon*）"},
+			{ID: "role_rules", Label: "账号角色分类规则", Detail: "定制同步/监控/归档/只读通配符规则（如 oms*/dlm*/*dbmon*）"},
 			{ID: "reconcile", Label: "预览并清理/重算存量账号台账", Detail: "先预览，确认后清理命中过滤的未纳管系统账号并按新规则重算角色"},
 		}
 		sel, err := tui.Select(tui.SelectConfig{
@@ -444,12 +457,13 @@ func runFilterKindMenu(ctx context.Context, cli *client.Client, kind string) err
 			}
 			key := strconv.FormatInt(it.ID, 10)
 			byID[key] = it
+			modeLabel := formatFilterCompatModeLabel(it.CompatMode)
 			opts = append(opts, tui.Option{
 				ID:          key,
 				Label:       it.Pattern,
-				Columns:     []string{state, it.Pattern, it.CompatMode, src, firstNonEmptyStr(it.Remark, "-")},
+				Columns:     []string{state, it.Pattern, modeLabel, src, firstNonEmptyStr(it.Remark, "-")},
 				ColumnTones: []tui.CellTone{tone, tui.ToneDefault, tui.ToneMuted, tui.ToneMuted, tui.ToneMuted},
-				SearchText:  fmt.Sprintf("#%d %s %s %s %s", it.ID, it.Pattern, it.CompatMode, src, it.Remark),
+				SearchText:  fmt.Sprintf("#%d %s %s %s %s %s", it.ID, it.Pattern, it.CompatMode, modeLabel, src, it.Remark),
 			})
 		}
 		sel, err := tui.Select(tui.SelectConfig{
@@ -535,7 +549,7 @@ func runFilterKindMenu(ctx context.Context, cli *client.Client, kind string) err
 }
 
 func runRoleRulesMenu(ctx context.Context, cli *client.Client) error {
-	pop := tui.PushBreadcrumb("账号角色匹配规则")
+	pop := tui.PushBreadcrumb("账号角色分类规则")
 	defer pop()
 
 	lastID := ""
@@ -545,7 +559,7 @@ func runRoleRulesMenu(ctx context.Context, cli *client.Client) error {
 			return err
 		}
 		opts := []tui.Option{
-			{ID: "__add__", Label: "+ 新增账号角色匹配规则", Detail: "按优先级升序优先匹配，支持通配符 *", IsAction: true},
+			{ID: "__add__", Label: "+ 新增账号角色分类规则", Detail: "按优先级升序优先匹配，支持通配符 *", IsAction: true},
 			{ID: "__reset__", Label: "▶ 恢复内置角色规则为默认启用", Detail: "重新启用全部系统内置角色规则", IsAction: true},
 		}
 		byID := make(map[string]protocol.AccountRoleRuleInfo, len(items))
@@ -565,12 +579,13 @@ func runRoleRulesMenu(ctx context.Context, cli *client.Client) error {
 			}
 			key := strconv.FormatInt(it.ID, 10)
 			byID[key] = it
+			roleLabel := formatAccountRoleWithCode(it.RoleType)
 			opts = append(opts, tui.Option{
 				ID:          key,
 				Label:       it.Pattern,
-				Columns:     []string{state, fmt.Sprintf("P%d", it.Priority), it.Pattern, it.RoleType, src, firstNonEmptyStr(it.Remark, "-")},
+				Columns:     []string{state, fmt.Sprintf("P%d", it.Priority), it.Pattern, roleLabel, src, firstNonEmptyStr(it.Remark, "-")},
 				ColumnTones: []tui.CellTone{tone, tui.ToneInfo, tui.ToneDefault, tui.ToneInfo, tui.ToneMuted, tui.ToneMuted},
-				SearchText:  fmt.Sprintf("#%d P%d %s %s %s %s", it.ID, it.Priority, it.Pattern, it.RoleType, src, it.Remark),
+				SearchText:  fmt.Sprintf("#%d P%d %s %s %s %s %s", it.ID, it.Priority, it.Pattern, it.RoleType, roleLabel, src, it.Remark),
 			})
 		}
 		sel, err := tui.Select(tui.SelectConfig{
@@ -590,7 +605,7 @@ func runRoleRulesMenu(ctx context.Context, cli *client.Client) error {
 			return nil
 		}
 		if sel.ID == tui.RefreshActionID {
-			notifyInfo("已刷新角色匹配规则列表")
+			notifyInfo("已刷新角色分类规则列表")
 			continue
 		}
 		lastID = sel.ID
@@ -638,7 +653,7 @@ func runRoleRulesMenu(ctx context.Context, cli *client.Client) error {
 			if !it.IsBuiltin {
 				actOpts = append(actOpts, tui.Option{ID: "delete", Label: "删除此自定义规则"})
 			}
-			act, err := tui.SelectOne(fmt.Sprintf("角色规则 #%d · %s → %s", it.ID, it.Pattern, it.RoleType), ruleActionSubtitle(it.IsBuiltin), actOpts, false)
+			act, err := tui.SelectOne(fmt.Sprintf("角色规则 #%d · %s → %s", it.ID, it.Pattern, formatAccountRoleWithCode(it.RoleType)), ruleActionSubtitle(it.IsBuiltin), actOpts, false)
 			if err != nil || act == nil {
 				continue
 			}

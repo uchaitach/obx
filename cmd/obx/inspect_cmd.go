@@ -125,7 +125,7 @@ func buildInspectCmd() *cobra.Command {
 						for _, c := range cands {
 							names = append(names, tenantref.Format(c.ClusterName, c.TenantName))
 						}
-						return fmt.Errorf("命中多个租户 (%s)，请使用 <tenant#cluster> 精确指定", strings.Join(names, ", "))
+						return fmt.Errorf("匹配到多个租户 (%s)，请使用 <tenant#cluster> 精确指定", strings.Join(names, ", "))
 					}
 					return fmt.Errorf("未找到租户 %q", runTenant)
 				}

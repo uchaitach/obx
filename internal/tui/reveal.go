@@ -86,7 +86,7 @@ func (m RevealModel) View() string {
 			"  ⏳ 将在 %d 秒后自动清屏销毁 · 按 [m] 切换掩码 · 按任意其他键立即关闭",
 		title,
 		tenantref.Format(m.resp.ClusterName, m.resp.TenantName), m.resp.CompatMode,
-		m.resp.Username, m.resp.RoleType,
+		m.resp.Username, FormatAccountRoleLabel(m.resp.RoleType),
 		lipgloss.NewStyle().Bold(true).Foreground(lipgloss.Color("226")).Render(pwdDisplay),
 		connection,
 		m.remaining,

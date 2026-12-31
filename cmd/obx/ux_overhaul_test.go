@@ -1007,6 +1007,58 @@ func TestTransferCopyHelpers(t *testing.T) {
 	}
 }
 
+func TestAssetAndOnboardCopyHelpers(t *testing.T) {
+	if got := formatClusterSourceLabel("direct"); got != "直连" {
+		t.Fatalf("direct source label = %q, want 直连", got)
+	}
+	if got := formatClusterSourceLabel("ocp"); got != "OCP" {
+		t.Fatalf("ocp source label = %q, want OCP", got)
+	}
+	if got := formatAccountRoleWithCode("biz"); got != "业务（biz）" {
+		t.Fatalf("biz role label = %q, want 业务（biz）", got)
+	}
+	if got := formatBoolYesNo(true); got != "是" {
+		t.Fatalf("bool true label = %q, want 是", got)
+	}
+	if got := formatBoolYesNo(false); got != "否" {
+		t.Fatalf("bool false label = %q, want 否", got)
+	}
+
+	gap := summarizeTenantOpsGap(protocol.TenantSummary{
+		Accounts: []protocol.AccountSummary{
+			{Username: "ro_u", RoleType: "readonly", CredentialStatus: "unmanaged"},
+			{Username: "mon_u", RoleType: "monitor", CredentialStatus: "unmanaged"},
+			{Username: "arch_u", RoleType: "archive", CredentialStatus: "unmanaged"},
+		},
+	})
+	if gap.OpsGapLabel != "缺只读+只读(1)+监控(1)+归档(1)" {
+		t.Fatalf("OpsGapLabel = %q, want 缺只读+只读(1)+监控(1)+归档(1)", gap.OpsGapLabel)
+	}
+
+	poolSummary := formatSavedOpsSummary(map[string]int{"readonly": 2, "monitor": 1, "archive": 3})
+	if poolSummary != "只读:2 / 监控:1 / 归档:3" {
+		t.Fatalf("formatSavedOpsSummary = %q, want 只读:2 / 监控:1 / 归档:3", poolSummary)
+	}
+}
+
+func TestSystemConfigCopyHelpers(t *testing.T) {
+	if got := formatPresetRoleDisplay("admin"); got != "管理（admin）" {
+		t.Fatalf("formatPresetRoleDisplay(admin) = %q", got)
+	}
+	if got := formatPresetRoleDisplay(""); got != "通用（全部角色）" {
+		t.Fatalf("formatPresetRoleDisplay('') = %q", got)
+	}
+	if got := formatAuditResultLabel("denied"); got != "拒绝" {
+		t.Fatalf("formatAuditResultLabel(denied) = %q", got)
+	}
+	if got := formatGuardItemKindLabel("pty"); got != "交互终端" {
+		t.Fatalf("formatGuardItemKindLabel(pty) = %q", got)
+	}
+	if got := formatFilterCompatModeLabel("all"); got != "全部" {
+		t.Fatalf("formatFilterCompatModeLabel(all) = %q", got)
+	}
+}
+
 func TestNoHardcodedEscHintOutsidePromptHintInCmdObx(t *testing.T) {
 	files, err := filepath.Glob("*.go")
 	if err != nil {

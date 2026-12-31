@@ -24,7 +24,7 @@ import (
 func buildVaultPolicyCmd() *cobra.Command {
 	policyCmd := &cobra.Command{
 		Use:   "policy",
-		Short: "管理 Vault 密码与 4 组高危操作门禁策略（支持在线热更新）",
+		Short: "管理 Vault 密码与 4 组高危操作门禁策略（实时生效）",
 		RunE: func(cmd *cobra.Command, args []string) error {
 			if flagNonInteractive || !isInteractiveTTY() {
 				return cmd.Help()
@@ -204,11 +204,11 @@ func buildVaultPolicyCmd() *cobra.Command {
 		},
 	}
 	setCmd.Flags().BoolVar(&fReveal, "reveal", true, "分组 1：明文密码暴露（secret reveal / 交付单）")
-	setCmd.Flags().BoolVar(&fSecretMutate, "secret-mutate", true, "分组 2：密钥与凭据变更（key rotate / 预设 / 密码池 / 已有密码覆盖）")
+	setCmd.Flags().BoolVar(&fSecretMutate, "secret-mutate", true, "分组 2：密钥与凭据变更（key rotate / 预存密码 / 密码池 / 已有密码覆盖）")
 	setCmd.Flags().BoolVar(&fRemoteChange, "remote-change", true, "分组 3：远端集群与租户变更（建租户 / 续跑 / 基线修复）")
 	setCmd.Flags().BoolVar(&fLocalAdmin, "local-admin", true, "分组 4：本地资产删除与导数保护策略变更")
 	setCmd.Flags().IntVar(&fBurnSeconds, "burn-seconds", 30, "查密阅后即焚倒计时秒数 (5~300)")
-	setCmd.Flags().BoolVar(&fReset, "reset", false, "恢复当前环境默认策略（移除在线覆写）")
+	setCmd.Flags().BoolVar(&fReset, "reset", false, "恢复当前环境默认策略（清除自定义策略）")
 
 	policyCmd.AddCommand(showCmd, enableCmd, disableCmd, passwdCmd, setCmd)
 	return policyCmd
@@ -280,7 +280,7 @@ func printVaultPolicy(pol *protocol.VaultPolicyInfo) {
 	}
 	src := "环境内置默认"
 	if pol.HasOverrides {
-		src = "在线热配置 (SQLite 覆写)"
+		src = "自定义策略（覆盖内置默认）"
 		if pol.UpdatedAt != "" {
 			src += " · 更新于 " + formatLocalTimestampStr(pol.UpdatedAt, "2006-01-02 15:04:05")
 		}
@@ -291,7 +291,7 @@ func printVaultPolicy(pol *protocol.VaultPolicyInfo) {
 	fmt.Printf("  分组1 明文暴露   : %s\n", formatGuardStatus(pol.Guards.Reveal))
 	fmt.Printf("  分组2 密钥凭据   : %s\n", formatGuardStatus(pol.Guards.SecretMutate))
 	fmt.Printf("  分组3 远端变更   : %s\n", formatGuardStatus(pol.Guards.RemoteChange))
-	fmt.Printf("  分组4 删库策略   : %s\n", formatGuardStatus(pol.Guards.LocalAdmin))
+	fmt.Printf("  分组4 删除与策略 : %s\n", formatGuardStatus(pol.Guards.LocalAdmin))
 }
 
 func runVaultPolicyMenu(ctx context.Context, cli *client.Client) error {
@@ -314,7 +314,7 @@ func runVaultPolicyMenu(ctx context.Context, cli *client.Client) error {
 		if pol.Enabled {
 			opts = append(opts,
 				tui.Option{ID: "toggle_reveal", Label: "明文密码暴露门禁: " + formatGuardStatus(pol.Guards.Reveal), Detail: "单账号解密、重打或查看含业务密码的安全交付单"},
-				tui.Option{ID: "toggle_secret", Label: "密钥与凭据变更门禁: " + formatGuardStatus(pol.Guards.SecretMutate), Detail: "轮换主密钥、预设密码、探测密码池及已有密码的覆盖清空"},
+				tui.Option{ID: "toggle_secret", Label: "密钥与凭据变更门禁: " + formatGuardStatus(pol.Guards.SecretMutate), Detail: "轮换主密钥、预存密码、候选密码池及已有密码的覆盖清空"},
 				tui.Option{ID: "toggle_remote", Label: "远端集群与租户变更门禁: " + formatGuardStatus(pol.Guards.RemoteChange), Detail: "标准化建租户、断点续跑及基线一键修复"},
 				tui.Option{ID: "toggle_local", Label: "本地资产删除与策略变更门禁: " + formatGuardStatus(pol.Guards.LocalAdmin), Detail: "下线集群/租户/OCP 数据源，以及修改或重置导数保护策略"},
 				tui.Option{ID: "set_burn", Label: fmt.Sprintf("调整查密阅后即焚倒计时: %d 秒", pol.RevealBurnSeconds), Detail: "控制终端展示明文密码的自动清屏时间 (5~300 秒)"},
@@ -398,7 +398,7 @@ func runVaultPolicyMenu(ctx context.Context, cli *client.Client) error {
 			}
 
 		case "reset":
-			yes, cancelled, cerr := askConfirm("恢复当前环境默认分组策略?", "将移除自定义分组覆写并即时生效", false)
+			yes, cancelled, cerr := askConfirm("恢复当前环境默认分组策略?", "将清除自定义分组策略并即时生效", false)
 			if cerr != nil || cancelled || !yes {
 				continue
 			}
@@ -513,7 +513,7 @@ func runOfflineVaultPassphraseResetInteractive(cfgPath, sockOverride string) err
 		act.NewPassphrase = p
 	}
 
-	if !confirmTypedName("即将离线修改本地 SQLite 中的 Vault 密码策略并记录高危审计日志。", "RESET") {
+	if !confirmTypedName("即将离线修改本地 Vault 密码策略并记录高危审计日志。", "RESET") {
 		return nil
 	}
 

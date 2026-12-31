@@ -186,8 +186,12 @@ func VisibleMenus(role Role) []MenuItem {
 func VisibleMenusForEnv(role Role, env string, allowOperatorLoadInProd bool) []MenuItem {
 	switch role {
 	case RoleViewer:
+		connDesc := "连接只读账号"
+		if env == config.EnvProd {
+			connDesc = "连接只读账号（强制弱读）"
+		}
 		return []MenuItem{
-			{ID: "connect", Label: "免密连库", Description: "连接只读账号（默认弱读）"},
+			{ID: "connect", Label: "免密连库", Description: connDesc},
 			{ID: "inspect", Label: "运维快查", Description: "常用只读运维快查与结果导出"},
 			{ID: "dump", Label: "数据导出", Description: "轻量导出（单文件）或专业导出（受配额与弱读约束）"},
 			{ID: "tasks", Label: "我的导数任务", Description: "查看本人任务进度、日志与中止"},
