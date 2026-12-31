@@ -57,12 +57,12 @@ func runSingleBaselineDiffFlowWithState(ctx context.Context, cli *client.Client,
 		if resp.NeedsWorkloadPrompt {
 			notifyWarn(resp.ErrorMessage, "")
 			wlSel, err := tui.SelectOne(
-				fmt.Sprintf("为 OB %s 租户 %s 标定独立的业务负载场景", resp.OBVersion, targetLabel),
-				"4.4+ 融合版本以租户自身独立场景匹配基线，标定后自动存入元库",
+				fmt.Sprintf("为 OB %s 租户 %s 指定业务负载场景", resp.OBVersion, targetLabel),
+				"OB 4.4+ 按租户负载场景匹配基线，选定后将自动保存",
 				[]tui.Option{
-					{ID: "oltp", Label: "OLTP 交易场景", Detail: "匹配 ob4.4-*-oltp 基线"},
-					{ID: "htap", Label: "HTAP 混合场景", Detail: "匹配 ob4.4-*-htap 基线"},
-					{ID: "olap", Label: "OLAP 分析场景", Detail: "匹配 ob4.4-*-olap 基线"},
+					{ID: "oltp", Label: "OLTP (交易型)", Detail: "匹配 ob4.4-*-oltp 基线"},
+					{ID: "htap", Label: "HTAP (混合型)", Detail: "匹配 ob4.4-*-htap 基线"},
+					{ID: "olap", Label: "OLAP (分析型)", Detail: "匹配 ob4.4-*-olap 基线"},
 				},
 				false,
 			)
@@ -78,7 +78,7 @@ func runSingleBaselineDiffFlowWithState(ctx context.Context, cli *client.Client,
 			}
 			curWorkload = wlSel.ID
 			mutated = true
-			notifyOK("已为 %s 持久化标定场景: %s", targetLabel, strings.ToUpper(wlSel.ID))
+			notifyOK("已保存 %s 业务负载场景: %s", targetLabel, strings.ToUpper(wlSel.ID))
 			continue
 		}
 
@@ -176,16 +176,16 @@ func runInteractiveBaselineFix(ctx context.Context, cli *client.Client, prof *pr
 		})
 	}
 	if len(fixOpts) == 0 {
-		notifyInfo("没有可在线安全修复的动态漂移项")
+		notifyInfo("没有可在线修复的动态漂移项")
 		return false, nil
 	}
 
 	subtitle := "请跳过业务有意调整的参数"
 	if blocked > 0 {
-		subtitle += fmt.Sprintf(" · %d 项不可在线修复，原因见巡检明细", blocked)
+		subtitle += fmt.Sprintf(" · %d 项不可在线修复（原因见巡检明细）", blocked)
 	}
 	chosen, canceled, err := tui.SelectMultiRequired(
-		"勾选要执行在线对齐修复的漂移项",
+		"勾选要在线修复的漂移项",
 		subtitle,
 		fixOpts,
 		nil,
@@ -216,8 +216,8 @@ func runInteractiveBaselineFix(ctx context.Context, cli *client.Client, prof *pr
 		if resp.Scope == "tenant" {
 			alternatives = append(alternatives, tenantref.Legacy(resp.ClusterName, resp.TenantName))
 		}
-		ok, cerr := tui.PromptTypedConfirm("[生产环境强确认] 在线执行参数修复",
-			fmt.Sprintf("将对生产环境在线修复 %d 项参数/变量。", len(selections)), target, alternatives...)
+		ok, cerr := tui.PromptTypedConfirm("生产环境在线修复确认",
+			fmt.Sprintf("即将对生产环境在线修复 %d 项参数/变量，请核对目标名称。", len(selections)), target, alternatives...)
 		if cerr != nil || !ok {
 			notifyInfo("已取消在线修复")
 			return false, nil
@@ -233,7 +233,7 @@ func runInteractiveBaselineFix(ctx context.Context, cli *client.Client, prof *pr
 	var fixResp *protocol.BaselineFixResp
 	err = tui.RunWithSpinner(ctx, fmt.Sprintf("正在对 %s 执行 %d 项基线修复与回查", target, len(selections)), func(sctx context.Context) error {
 		var ferr error
-		fixResp, ferr = callWithVaultGuard(sctx, "执行基线一键修复", func(gctx context.Context) (*protocol.BaselineFixResp, error) {
+		fixResp, ferr = callWithVaultGuard(sctx, "执行基线在线修复", func(gctx context.Context) (*protocol.BaselineFixResp, error) {
 			return cli.FixBaseline(gctx, protocol.BaselineFixReq{
 				Scope:         resp.Scope,
 				ClusterName:   resp.ClusterName,
@@ -289,11 +289,12 @@ func runBatchBaselineDiffFlowWithOps(
 	lastID := ""
 	for {
 		opts := []tui.Option{
-			{ID: "__export__", Label: "▶ 导出多 Sheet 批量巡检报告 (.xlsx / .csv)", Detail: "Sheet1 总览汇总 + Sheet2 全部漂移明细", IsAction: true},
+			{ID: "__export__", Label: "▶ 导出批量巡检报告 (.xlsx / .csv)", Detail: "含总览汇总与全部漂移明细两个 Sheet", IsAction: true},
 		}
 		byID := make(map[string]protocol.BaselineDiffResp, len(batch.Results))
 		for _, r := range batch.Results {
 			target := baselineTargetLabel(r.Scope, r.ClusterName, r.TenantName)
+			scopeDisp := baselineScopeLabel(r.Scope)
 			status := "一致"
 			tone := tui.ToneSuccess
 			if r.ErrorMessage != "" || r.NeedsWorkloadPrompt {
@@ -308,15 +309,15 @@ func runBatchBaselineDiffFlowWithOps(
 			opts = append(opts, tui.Option{
 				ID:          id,
 				Label:       target,
-				Columns:     []string{status, target, r.Scope, "v" + r.OBVersion, firstNonEmptyStr(r.BaselineName, "-"), fmt.Sprintf("%d/%d/%d", r.MatchCount, r.DriftCount, r.MissingCount)},
+				Columns:     []string{status, target, scopeDisp, "v" + r.OBVersion, firstNonEmptyStr(r.BaselineName, "-"), fmt.Sprintf("%d/%d/%d", r.MatchCount, r.DriftCount, r.MissingCount)},
 				ColumnTones: []tui.CellTone{tone, tui.ToneDefault, tui.ToneMuted, tui.ToneMuted, tui.ToneMuted, tui.ToneMuted},
-				SearchText:  status + " " + target + " " + r.Scope + " " + r.OBVersion + " " + r.BaselineName,
+				SearchText:  status + " " + target + " " + r.Scope + " " + scopeDisp + " " + r.OBVersion + " " + r.BaselineName,
 			})
 		}
 
 		sel, err := selectMenuFn(tui.SelectConfig{
 			Title:        "批量基线巡检总览",
-			Subtitle:     fmt.Sprintf("共 %d 目标 · 一致 %d · 漂移 %d · 异常/待标定 %d（选中目标可深查与受控修复）", batch.TotalTargets, batch.CleanTargets, batch.DriftTargets, batch.ErrorTargets),
+			Subtitle:     fmt.Sprintf("共 %d 目标 · 一致 %d · 漂移 %d · 待处理 %d（回车查看详情与修复）", batch.TotalTargets, batch.CleanTargets, batch.DriftTargets, batch.ErrorTargets),
 			Headers:      []string{"状态", "目标", "范围", "版本", "基线", "匹配/漂移/缺失"},
 			Options:      opts,
 			SearchMode:   tui.SearchImmediate,

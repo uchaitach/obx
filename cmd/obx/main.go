@@ -2429,7 +2429,7 @@ func buildBaselineCmd() *cobra.Command {
 	var scope, obVer, mode, wl string
 	listCmd := &cobra.Command{
 		Use:   "list",
-		Short: "列出元库中全部集群与租户基线模板",
+		Short: "列出全部集群与租户基线模板",
 		RunE: func(cmd *cobra.Command, args []string) error {
 			list, err := newClient().ListBaselines(context.Background(), scope, obVer, mode, wl)
 			if err != nil {
@@ -2559,12 +2559,12 @@ func buildBaselineCmd() *cobra.Command {
 	importCmd.Flags().StringVar(&impFormat, "format", "auto", "输入格式 (auto | xlsx | csv | text)")
 	importCmd.Flags().StringVar(&impDefaultKind, "default-kind", "", "SQL/k=v 文本裸 key=value 行的默认类型 (tenant_param | global_var | cluster_param)")
 	importCmd.Flags().StringVar(&impMode, "mode", "merge", "条目合并策略 (merge 增量合并 | replace 整套替换)")
-	importCmd.Flags().BoolVar(&impDryRun, "dry-run", false, "仅校验并输出变更预览，不写入元库")
+	importCmd.Flags().BoolVar(&impDryRun, "dry-run", false, "仅校验并输出变更预览，不写入保存")
 
 	var expScope, expVer, expMode, expWL, expOut string
 	exportCmd := &cobra.Command{
 		Use:   "export",
-		Short: "导出元库基线为 9 列 Excel (.xlsx) 或 CSV 规范表（零明文，支持评审与跨跳板机迁移）",
+		Short: "导出基线为 Excel (.xlsx) 或 CSV 规范表（不含密码，可用于评审与迁移）",
 		RunE: func(cmd *cobra.Command, args []string) error {
 			list, err := newClient().ListBaselines(context.Background(), expScope, expVer, expMode, expWL)
 			if err != nil {
@@ -2616,7 +2616,7 @@ func buildBaselineCmd() *cobra.Command {
 	var diffAll, diffIncludeCluster, diffJSON bool
 	diffCmd := &cobra.Command{
 		Use:   "diff [tenant#cluster | cluster]",
-		Short: "基线漂移巡检（单租户/集群级/批量汇总、报告与SQL导出、多选受控修复）",
+		Short: "基线漂移巡检与在线修复（支持单目标/批量汇总及报告、SQL 导出）",
 		Args:  cobra.MaximumNArgs(1),
 		RunE: func(cmd *cobra.Command, args []string) error {
 			ctx := context.Background()
@@ -2800,7 +2800,7 @@ func buildBaselineCmd() *cobra.Command {
 	diffCmd.Flags().BoolVar(&diffJSON, "json", false, "以 JSON 格式输出结果")
 	diffCmd.Flags().StringVarP(&diffOut, "out", "o", "", "导出巡检报告文件 (.xlsx | .csv)")
 	diffCmd.Flags().StringVar(&diffExportSQL, "export-sql", "", "导出「修复 SQL + 回滚 SQL」变更脚本")
-	diffCmd.Flags().StringVar(&diffFixParams, "fix-params", "", "非交互指定要对齐修复的参数名列表（逗号分隔，自动受静态/只读护栏约束）")
+	diffCmd.Flags().StringVar(&diffFixParams, "fix-params", "", "非交互指定要在线修复的参数名列表（逗号分隔，自动拦截静态/只读参数）")
 	diffCmd.Flags().StringVar(&diffConfirm, "confirm-target", "", "生产环境在线修复必填目标确认（tenant#cluster、cluster/tenant 或集群名）")
 
 	baseCmd.AddCommand(listCmd, diffCmd, importCmd, exportCmd, tplOutCmd, delCmd)

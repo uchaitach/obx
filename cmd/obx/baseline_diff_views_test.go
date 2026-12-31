@@ -40,11 +40,23 @@ func TestBaselineDiffRowsRetainFullDetails(t *testing.T) {
 	if !strings.Contains(rows[0].Detail, longValue) || !strings.Contains(rows[0].Detail, items[1].BlockReason) {
 		t.Fatalf("漂移明细未保留完整值或原因：%s", rows[0].Detail)
 	}
+	if rows[0].Columns[0] != "漂移" || rows[1].Columns[0] != "缺失" {
+		t.Fatalf("差异状态应展示中文，实际：%v / %v", rows[0].Columns[0], rows[1].Columns[0])
+	}
 	if !strings.Contains(rows[1].Detail, "当前值 未查到") {
 		t.Fatalf("缺失项未显示查询结果：%s", rows[1].Detail)
 	}
-	if all := baselineDiffRows(items, false); len(all) != len(items) || all[0].Label != "match" {
+	if all := baselineDiffRows(items, false); len(all) != len(items) || all[0].Label != "match" || all[0].Columns[0] != "一致" {
 		t.Fatalf("全部巡检条目不正确：%+v", all)
+	}
+}
+
+func TestBaselineDisplayLabels(t *testing.T) {
+	if baselineScopeLabel("cluster") != "集群" || baselineScopeLabel("tenant") != "租户" {
+		t.Fatalf("unexpected scope labels")
+	}
+	if baselineImportModeLabel("merge") != "增量合并" || baselineImportModeLabel("replace") != "整套替换" {
+		t.Fatalf("unexpected import mode labels")
 	}
 }
 

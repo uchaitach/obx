@@ -68,12 +68,48 @@ func selectBaselineDiffAction(target string, resp *protocol.BaselineDiffResp) (*
 	}
 }
 
+func baselineDiffStatusLabel(status string) string {
+	switch strings.ToUpper(strings.TrimSpace(status)) {
+	case "MATCH":
+		return "一致"
+	case "DRIFT":
+		return "漂移"
+	case "MISSING":
+		return "缺失"
+	default:
+		return status
+	}
+}
+
+func baselineScopeLabel(scope string) string {
+	switch strings.ToLower(strings.TrimSpace(scope)) {
+	case "cluster":
+		return "集群"
+	case "tenant":
+		return "租户"
+	default:
+		return scope
+	}
+}
+
+func baselineImportModeLabel(mode string) string {
+	switch strings.ToLower(strings.TrimSpace(mode)) {
+	case "merge":
+		return "增量合并"
+	case "replace":
+		return "整套替换"
+	default:
+		return mode
+	}
+}
+
 func baselineDiffRows(items []protocol.BaselineDiffItem, changesOnly bool) []tui.Option {
 	rows := make([]tui.Option, 0, len(items))
 	for _, item := range items {
 		if changesOnly && item.Status != "DRIFT" && item.Status != "MISSING" {
 			continue
 		}
+		stLabel := baselineDiffStatusLabel(item.Status)
 		kind := baselineItemKindLabel(item.ItemKind)
 		actual := fmt.Sprintf("%q", item.ActualValue)
 		if item.Status == "MISSING" {
@@ -81,15 +117,16 @@ func baselineDiffRows(items []protocol.BaselineDiffItem, changesOnly bool) []tui
 		}
 		expected := fmt.Sprintf("%q", item.ExpectedValue)
 		detail := fmt.Sprintf("状态 %s  ·  %s  ·  %s\n当前值 %s\n期望值 %s",
-			item.Status, kind, firstNonEmptyStr(item.EditLevel, "-"), actual, expected)
+			stLabel, kind, firstNonEmptyStr(item.EditLevel, "-"), actual, expected)
 		if item.BlockReason != "" {
 			detail += "\n不可在线修复原因 " + item.BlockReason
 		}
 		if item.Comment != "" {
 			detail += "\n备注 " + item.Comment
 		}
-		row := baselineDetailRow(item.ParamName, detail, item.Status, kind, item.ParamName, actual, expected)
+		row := baselineDetailRow(item.ParamName, detail, stLabel, kind, item.ParamName, actual, expected)
 		row.ColumnTones = []tui.CellTone{baselineStatusTone(item.Status), tui.ToneMuted, tui.ToneDefault, tui.ToneDefault, tui.ToneInfo}
+		row.SearchText = strings.Join([]string{stLabel, item.Status, kind, item.ParamName, actual, expected, item.Comment, item.BlockReason}, " ")
 		rows = append(rows, row)
 	}
 	return rows
@@ -114,7 +151,7 @@ func reviewBaselineFix(target, baseline string, items []protocol.BaselineDiffIte
 		{ID: "cancel", Label: "取消修复"},
 	}
 	for {
-		sel, err := tui.SelectPagedTable("基线偏移修复确认 · "+target, subtitle, nil, opts, false)
+		sel, err := tui.SelectPagedTable("基线漂移修复确认 · "+target, subtitle, nil, opts, false)
 		if err != nil || sel == nil {
 			return false, err
 		}
@@ -204,7 +241,7 @@ func showBaselineFixSummary(resp *protocol.BaselineFixResp) error {
 		opts = append(opts, tui.Option{ID: "all", Label: "查看全部结果"})
 	}
 	if strings.TrimSpace(resp.RollbackScript) != "" {
-		opts = append(opts, tui.Option{ID: "rollback", Label: "查看本次实际回滚 SQL", Detail: "完整输出到终端便于复制"})
+		opts = append(opts, tui.Option{ID: "rollback", Label: "查看本次实际回滚 SQL", Detail: "输出到终端便于复制"})
 	}
 	subtitle := fmt.Sprintf("回查通过 %d  ·  待核对 %d  ·  失败 %d  ·  拦截 %d",
 		counts[baselineFixVerifiedLabel], counts[baselineFixReviewLabel], counts[baselineFixFailedLabel], counts[baselineFixBlockedLabel])
@@ -212,7 +249,7 @@ func showBaselineFixSummary(resp *protocol.BaselineFixResp) error {
 	lastID := ""
 	for {
 		sel, err := tui.Select(tui.SelectConfig{
-			Title:    "基线偏移修复结果 · " + target,
+			Title:    "基线漂移修复结果 · " + target,
 			Subtitle: subtitle,
 			Options:  opts,
 			CursorID: lastID,
@@ -262,7 +299,7 @@ func browseBaselineDetails(title string, headers []string, rows []tui.Option) er
 	for {
 		sel, err := tui.Select(tui.SelectConfig{
 			Title:      title,
-			Subtitle:   fmt.Sprintf("共 %d 项 · 选择条目可查看完整内容（支持横移与按 p 打印复制）", len(rows)),
+			Subtitle:   fmt.Sprintf("共 %d 项 · 回车查看完整内容", len(rows)),
 			Headers:    headers,
 			Options:    rows,
 			SearchMode: tui.SearchImmediate,

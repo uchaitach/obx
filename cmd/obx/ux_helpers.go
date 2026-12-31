@@ -100,9 +100,9 @@ func transferStatusLabelAndTone(status string) (string, tui.CellTone) {
 
 func baselineStatusTone(status string) tui.CellTone {
 	switch strings.ToUpper(strings.TrimSpace(status)) {
-	case "MATCH", "CLEAN", "PASS", "回查通过":
+	case "MATCH", "CLEAN", "PASS", "一致", "回查通过":
 		return tui.ToneSuccess
-	case "DRIFT", "MISSING", "WARN", "NEED_ATTN", "待核对":
+	case "DRIFT", "MISSING", "WARN", "NEED_ATTN", "漂移", "缺失", "待核对":
 		return tui.ToneWarn
 	case "FAILED", "ERROR", "BLOCKED", "失败", "拦截":
 		return tui.ToneError
