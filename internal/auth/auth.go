@@ -189,27 +189,27 @@ func VisibleMenusForEnv(role Role, env string, allowOperatorLoadInProd bool) []M
 		return []MenuItem{
 			{ID: "connect", Label: "免密连库", Description: "连接只读账号（默认弱读）"},
 			{ID: "inspect", Label: "运维快查", Description: "常用运维只读场景快查与结果导出"},
-			{ID: "dump", Label: "数据导出", Description: "轻量快导 (Excel/表格) 或专业安全导出（受配额与弱读约束）"},
-			{ID: "tasks", Label: "我的导数任务", Description: "查看本人导数任务进度、日志与取消"},
+			{ID: "dump", Label: "数据导出", Description: "轻量导出（单文件）或专业导出（受配额与弱读约束）"},
+			{ID: "tasks", Label: "我的导数任务", Description: "查看本人任务进度、日志与中止"},
 		}
 	case RoleOperator:
 		menus := []MenuItem{
 			{ID: "connect", Label: "免密连库", Description: "连接业务或只读账号"},
 			{ID: "inspect", Label: "运维快查", Description: "常用运维只读场景快查与结果导出"},
-			{ID: "dump", Label: "数据导出", Description: "轻量快导 (Excel/表格) 或专业安全导出"},
+			{ID: "dump", Label: "数据导出", Description: "轻量导出（单文件）或专业导出（obdumper 目录）"},
 		}
 		if CanLoadInEnv(role, env, allowOperatorLoadInProd) {
-			menus = append(menus, MenuItem{ID: "load", Label: "数据导入", Description: "安全追加导入 dump目录 / 第三方CSV / SQL"})
+			menus = append(menus, MenuItem{ID: "load", Label: "数据导入", Description: "安全追加导入（支持导出目录 / CSV / SQL）"})
 		}
-		menus = append(menus, MenuItem{ID: "tasks", Label: "我的导数任务", Description: "查看本人导数任务进度、日志与取消"})
+		menus = append(menus, MenuItem{ID: "tasks", Label: "我的导数任务", Description: "查看本人任务进度、日志与中止"})
 		return menus
 	case RoleAdmin:
 		return []MenuItem{
 			{ID: "connect", Label: "免密连库", Description: "全账号免密连接（含管理员与运维账号）"},
 			{ID: "inspect", Label: "运维快查", Description: "集群与租户只读运维场景快查、自定义场景与授权管理"},
-			{ID: "dump", Label: "数据导出", Description: "轻量快导 (Excel/表格) 与多版本专业导出"},
-			{ID: "load", Label: "数据导入", Description: "安全导入（防导错租户手打确认与来源指纹核对）"},
-			{ID: "tasks", Label: "导数任务中心", Description: "查看与管控全部用户的导数任务、日志与取消"},
+			{ID: "dump", Label: "数据导出", Description: "轻量导出（单文件）或专业导出（obdumper 目录）"},
+			{ID: "load", Label: "数据导入", Description: "安全追加导入（含来源比对与目标二次确认）"},
+			{ID: "tasks", Label: "导数任务中心", Description: "查看与管理全部用户的导数任务、日志与中止"},
 			{ID: "provision", Label: "租户标准化部署", Description: "OCP API 建租户、部署记录、角色模板与双交付单"},
 			{ID: "assets", Label: "资产与纳管中心", Description: "台账、集群、OCP 数据源、老租户纳管、对账与清理"},
 			{ID: "baseline", Label: "基线与漂移巡检", Description: "集群与租户基线漂移巡检、受控修复与基线模板维护"},

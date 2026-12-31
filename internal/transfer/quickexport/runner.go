@@ -56,7 +56,7 @@ func (gw *guardedWriter) Write(p []byte) (int, error) {
 		return 0, err
 	}
 	if gw.maxBytes > 0 && gw.written+int64(len(p)) > gw.maxBytes {
-		return 0, fmt.Errorf("导出体积已超过角色单任务上限 (%d 字节)，已中止写入并清理半成品", gw.maxBytes)
+		return 0, fmt.Errorf("导出体积已超过角色单任务上限 (%d 字节)，已中止写入并清理本次半成品", gw.maxBytes)
 	}
 	n, err := gw.w.Write(p)
 	gw.written += int64(n)
@@ -68,7 +68,7 @@ func (gw *guardedWriter) Write(p []byte) (int, error) {
 	if gw.diskCheckFn != nil && gw.sinceCheck >= checkIntervalBytes {
 		gw.sinceCheck = 0
 		if derr := gw.diskCheckFn(); derr != nil {
-			return n, fmt.Errorf("触发磁盘安全水位熔断: %w", derr)
+			return n, fmt.Errorf("磁盘空间触发保护红线: %w", derr)
 		}
 	}
 	return n, nil
@@ -93,7 +93,7 @@ func Run(ctx context.Context, opts Options) (*Result, error) {
 		format = FormatFromPath(opts.OutputPath)
 	}
 	if !SupportedFormat(format) {
-		return nil, fmt.Errorf("不支持的轻量快导格式 %q（支持 xlsx/csv/sql/md/txt/json）", format)
+		return nil, fmt.Errorf("不支持的轻量导出格式 %q（支持 xlsx/csv/sql/md/txt/json）", format)
 	}
 	if strings.TrimSpace(opts.OutputPath) == "" {
 		return nil, fmt.Errorf("未指定导出文件路径")
@@ -113,7 +113,7 @@ func Run(ctx context.Context, opts Options) (*Result, error) {
 		}
 	}
 
-	logf("开始轻量快导: target=%s db=%s format=%s max_rows=%d", tenantref.Format(opts.ClusterName, opts.TenantName), opts.Database, format, opts.MaxRows)
+	logf("开始轻量导出: target=%s db=%s format=%s max_rows=%d", tenantref.Format(opts.ClusterName, opts.TenantName), opts.Database, format, opts.MaxRows)
 
 	sess, err := ob.OpenSession(ctx, ob.ConnConfig{
 		Host:        opts.Host,
@@ -252,7 +252,7 @@ func Run(ctx context.Context, opts Options) (*Result, error) {
 	}
 
 	dur := time.Since(start).Round(time.Millisecond)
-	logf("轻量快导完成: 文件=%s, 表数=%d, 总行数=%d, 大小=%d 字节, 耗时=%s", opts.OutputPath, len(results), totalRows, bytesWritten, dur)
+	logf("轻量导出完成: 文件=%s, 表数=%d, 总行数=%d, 大小=%d 字节, 耗时=%s", opts.OutputPath, len(results), totalRows, bytesWritten, dur)
 	return &Result{
 		TablesExported: len(results),
 		RowsExported:   totalRows,
@@ -280,7 +280,7 @@ func queryTable(ctx context.Context, sess ob.Session, tableName, compatMode, que
 			return err
 		}
 		if *totalRows+1 > maxRows {
-			return fmt.Errorf("导出行数已超过轻量快导安全上限 %d 行，请切换为专业大导数模式（obdumper）以流式分片导出", maxRows)
+			return fmt.Errorf("导出行数已超过轻量导出上限 %d 行，请切换为专业导出（obdumper 目录）", maxRows)
 		}
 		row := make([]CellValue, len(tr.Columns))
 		for i := range tr.Columns {

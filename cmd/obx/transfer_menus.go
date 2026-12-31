@@ -100,9 +100,9 @@ func runDumpWizard(ctx context.Context, cli *client.Client, prof *protocol.Sessi
 	breadcrumb := func(stepIdx, total int) string {
 		parts := []string{fmt.Sprintf("[%d/%d]", stepIdx, total)}
 		if req.Engine == "quick" {
-			parts = append(parts, "模式: 轻量快导")
+			parts = append(parts, "轻量导出")
 		} else {
-			parts = append(parts, "模式: 专业obdumper")
+			parts = append(parts, "专业导出 (obdumper)")
 		}
 		if req.ClusterName != "" {
 			parts = append(parts, fmt.Sprintf("目标: %s", tenantref.Format(req.ClusterName, req.TenantName)))
@@ -130,10 +130,10 @@ func runDumpWizard(ctx context.Context, cli *client.Client, prof *protocol.Sessi
 				maxRows = 100000
 			}
 			opts := []tui.Option{
-				{ID: "quick", Label: "轻量所见即所得快导（推荐日常备份/拉数）", Detail: fmt.Sprintf("Excel(.xlsx)/CSV/SQL/MD/TXT/JSON，零JVM，上限 %d 行", maxRows)},
-				{ID: "obdumper", Label: "专业大导数引擎（obdumper）", Detail: "百万级流式分片、DDL结构、整库/视图/存储过程"},
+				{ID: "quick", Label: "轻量导出（单文件，推荐日常取数）", Detail: fmt.Sprintf("导出为单个 Excel/CSV/SQL 等文件，上限 %d 行", maxRows)},
+				{ID: "obdumper", Label: "专业导出（obdumper 目录）", Detail: "适合大表、整库或含 DDL 导出，产物可回灌"},
 			}
-			sel, err := tui.SelectOne("数据导出向导 — 选择导出模式", "[1/5] 按 Enter 进入下一步", opts, false)
+			sel, err := tui.SelectOne("数据导出 — 选择导出模式", "[1/6]", opts, false)
 			if err != nil {
 				return err
 			}
@@ -158,7 +158,7 @@ func runDumpWizard(ctx context.Context, cli *client.Client, prof *protocol.Sessi
 		case 1: // Step 2: Target tenant & account
 			t := selectedTenant
 			if t == nil || preTarget == "" {
-				picked, err := tui.PickTenantInteractive("数据导出向导 — 选择目标租户 ("+breadcrumb(2, 5)+")", tenants, "")
+				picked, err := tui.PickTenantInteractive("数据导出 — 选择目标租户 ("+breadcrumb(2, 6)+")", tenants, "")
 				if err != nil {
 					return err
 				}
@@ -194,8 +194,8 @@ func runDumpWizard(ctx context.Context, cli *client.Client, prof *protocol.Sessi
 		case 2: // Step 3: Target database / schema (live query with global filter & show-all toggle)
 			pickedDB, back, err := pickDatabaseInteractive(
 				ctx, cli,
-				"数据导出向导 — 选择目标库/Schema",
-				breadcrumb(3, 5),
+				"数据导出 — 选择目标库/Schema",
+				breadcrumb(3, 6),
 				req.ClusterName, req.TenantName, req.AccountTarget, req.Database,
 			)
 			if err != nil {
@@ -213,7 +213,7 @@ func runDumpWizard(ctx context.Context, cli *client.Client, prof *protocol.Sessi
 			step = 3
 
 		case 3: // Step 4: Content mode & Objects (with Defense Line 1 real-time validation)
-			ok, err := wizardDumpStepContentAndObjects(ctx, cli, &req, &cachedObjs, breadcrumb(4, 5))
+			ok, err := wizardDumpStepContentAndObjects(ctx, cli, &req, &cachedObjs, breadcrumb(4, 6))
 			if err != nil {
 				return err
 			}
@@ -224,7 +224,7 @@ func runDumpWizard(ctx context.Context, cli *client.Client, prof *protocol.Sessi
 			step = 4
 
 		case 4: // Step 5: Format, Output Path & Advanced options
-			ok, err := wizardDumpStepFormatAndPath(&req, prof, breadcrumb(5, 5))
+			ok, err := wizardDumpStepFormatAndPath(&req, prof, breadcrumb(5, 6))
 			if err != nil {
 				return err
 			}
@@ -235,7 +235,7 @@ func runDumpWizard(ctx context.Context, cli *client.Client, prof *protocol.Sessi
 			step = 5
 
 		case 5: // Step 6: Preflight Check & Confirmation Card (with in-place edit)
-			tui.InlineStatus("正在执行一站式前置预检（对象权限 / 磁盘空间 / 工具链 / 行数估算）...")
+			tui.InlineStatus("正在执行前置预检（对象权限 / 磁盘空间 / 工具链 / 行数估算）...")
 			pf, err := cli.TransferPreflight(ctx, protocol.TransferPreflightReq{
 				TaskType: "dump",
 				Dump:     &req,
@@ -252,20 +252,20 @@ func runDumpWizard(ctx context.Context, cli *client.Client, prof *protocol.Sessi
 			var opts []tui.Option
 			if pf.OK {
 				opts = append(opts,
-					tui.Option{ID: "run_fg", Label: "立即执行（前台紧凑进度观察，按 b 可无损转后台）"},
-					tui.Option{ID: "run_bg", Label: "提交至后台静默执行（立即返回任务 ID）"},
+					tui.Option{ID: "run_fg", Label: "立即执行（前台看进度，按 b 转后台）"},
+					tui.Option{ID: "run_bg", Label: "后台执行（立即返回任务 ID）"},
 				)
 			}
 			if pf.SuggestSwitchToPro && req.Engine == "quick" {
-				opts = append(opts, tui.Option{ID: "switch_pro", Label: "★ 一键切换为专业大导数模式 (obdumper)", Detail: "解决超轻量上限问题，保留已选库与对象"})
+				opts = append(opts, tui.Option{ID: "switch_pro", Label: "切换为专业导出（obdumper 目录）", Detail: "保留已选库与对象，重新预检"})
 			}
 			opts = append(opts,
-				tui.Option{ID: "edit_objects", Label: "原地修改：导出内容 / 对象 / 条件"},
-				tui.Option{ID: "edit_format", Label: "原地修改：导出格式 / 路径 / 高级参数"},
+				tui.Option{ID: "edit_objects", Label: "修改导出内容 / 对象"},
+				tui.Option{ID: "edit_format", Label: "修改格式 / 路径 / 高级参数"},
 				tui.Option{ID: "back", Label: "返回上一步"},
 				tui.Option{ID: "cancel", Label: "取消导出"},
 			)
-			sel, err := tui.SelectOne("导出确认与操作", "请核对预检结果，可调整选项后重新预检", opts, false)
+			sel, err := tui.SelectOne("导出预检与确认", breadcrumb(6, 6)+" · 请核对上方预检结果", opts, false)
 			if err != nil {
 				return err
 			}
@@ -282,13 +282,13 @@ func runDumpWizard(ctx context.Context, cli *client.Client, prof *protocol.Sessi
 				req.OutputPath = defaultDumpOutputPath(prof, req)
 				continue
 			case "edit_objects":
-				_, err := wizardDumpStepContentAndObjects(ctx, cli, &req, &cachedObjs, breadcrumb(4, 5))
+				_, err := wizardDumpStepContentAndObjects(ctx, cli, &req, &cachedObjs, breadcrumb(4, 6))
 				if err != nil {
 					return err
 				}
 				continue
 			case "edit_format":
-				_, err := wizardDumpStepFormatAndPath(&req, prof, breadcrumb(5, 5))
+				_, err := wizardDumpStepFormatAndPath(&req, prof, breadcrumb(5, 6))
 				if err != nil {
 					return err
 				}
@@ -323,18 +323,18 @@ func wizardDumpStepContentAndObjects(ctx context.Context, cli *client.Client, re
 	var modeOpts []tui.Option
 	if req.Engine == "quick" {
 		modeOpts = []tui.Option{
-			{ID: "data", Label: "表数据导出（单表或多表，.xlsx 自动分 Sheet）"},
-			{ID: "query", Label: "自定义 SELECT 查询结果导出（所见即所得）"},
+			{ID: "data", Label: "导出表数据（单表/多表，.xlsx 自动分 Sheet）"},
+			{ID: "query", Label: "自定义 SELECT 查询导出"},
 		}
 	} else {
 		modeOpts = []tui.Option{
-			{ID: "data", Label: "仅导出表数据 (--csv / --sql / --cut)"},
-			{ID: "ddl", Label: "仅导出对象结构 DDL (--ddl)"},
-			{ID: "ddl_data", Label: "同时导出结构 DDL + 表数据"},
-			{ID: "query", Label: "自定义 --query-sql 查询结果导出"},
+			{ID: "data", Label: "仅导出表数据"},
+			{ID: "ddl", Label: "仅导出对象结构 (DDL)"},
+			{ID: "ddl_data", Label: "导出结构 (DDL) + 表数据"},
+			{ID: "query", Label: "自定义 SELECT 查询导出"},
 		}
 	}
-	selMode, err := tui.SelectOne("数据导出向导 — 选择导出内容类型", crumb, modeOpts, false)
+	selMode, err := tui.SelectOne("数据导出 — 选择导出内容", crumb, modeOpts, false)
 	if err != nil {
 		return false, err
 	}
@@ -361,13 +361,13 @@ func wizardDumpStepContentAndObjects(ctx context.Context, cli *client.Client, re
 	req.QuerySQL = ""
 	// Object selection method
 	pickOpts := []tui.Option{
-		{ID: "list_multi", Label: "从库中实时拉取并多选表（推荐，自动过滤不可见表）"},
-		{ID: "paste", Label: "手工输入 / 粘贴表名清单（逗号分隔，当场连库校验存在性）"},
+		{ID: "list_multi", Label: "从库中勾选表（推荐）"},
+		{ID: "paste", Label: "手动输入表名（逗号分隔，实时校验）"},
 	}
 	if req.Engine != "quick" {
-		pickOpts = append(pickOpts, tui.Option{ID: "all", Label: "导出整库全部对象 (--all)"})
+		pickOpts = append(pickOpts, tui.Option{ID: "all", Label: "导出整库全部对象"})
 	}
-	selPick, err := tui.SelectOne("数据导出向导 — 选择对象方式", crumb, pickOpts, false)
+	selPick, err := tui.SelectOne("数据导出 — 选择导出对象", crumb, pickOpts, false)
 	if err != nil {
 		return false, err
 	}
@@ -505,14 +505,14 @@ func wizardDumpStepContentAndObjects(ctx context.Context, cli *client.Client, re
 func wizardDumpStepFormatAndPath(req *protocol.TransferDumpReq, prof *protocol.SessionProfile, crumb string) (bool, error) {
 	if req.Engine == "quick" {
 		fmtOpts := []tui.Option{
-			{ID: "xlsx", Label: "Excel 工作簿 (.xlsx) [推荐]", Detail: "标准 OpenXML，表头加粗筛选冻结，多表自动分 Sheet"},
-			{ID: "csv", Label: "通用 CSV (.csv)", Detail: "自动带 UTF-8 BOM，Excel/WPS 双击打开中文不乱码"},
-			{ID: "sql", Label: "单文件 SQL (.sql)", Detail: "批量 INSERT INTO 语句，可选附带建表 DDL"},
-			{ID: "md", Label: "Markdown 表格 (.md)", Detail: "适合贴入文档、工单与飞书/企微"},
-			{ID: "txt", Label: "等宽对齐文本 (.txt)", Detail: "ASCII 边框表格，所见即所得"},
-			{ID: "json", Label: "JSON 数组 (.json)", Detail: "结构化数据，方便脚本二次消费"},
+			{ID: "xlsx", Label: "Excel 工作簿 (.xlsx) [推荐]", Detail: "表头筛选冻结，多表自动分 Sheet"},
+			{ID: "csv", Label: "通用 CSV (.csv)", Detail: "含 UTF-8 BOM，Excel 打开不乱码"},
+			{ID: "sql", Label: "单文件 SQL (.sql)", Detail: "批量 INSERT 语句，可选附带 DDL"},
+			{ID: "md", Label: "Markdown 表格 (.md)", Detail: "适合粘贴到文档或工单"},
+			{ID: "txt", Label: "对齐文本 (.txt)", Detail: "等宽边框表格，适合终端查看"},
+			{ID: "json", Label: "JSON 数组 (.json)", Detail: "结构化数据，便于脚本处理"},
 		}
-		selFmt, err := tui.SelectOne("数据导出向导 — 选择轻量导出格式", crumb, fmtOpts, false)
+		selFmt, err := tui.SelectOne("数据导出 — 选择轻量导出格式", crumb, fmtOpts, false)
 		if err != nil {
 			return false, err
 		}
@@ -525,10 +525,10 @@ func wizardDumpStepFormatAndPath(req *protocol.TransferDumpReq, prof *protocol.S
 		}
 		if req.Format == "sql" {
 			ddlOpts := []tui.Option{
-				{ID: "yes", Label: "附带建表 DDL (SHOW CREATE TABLE) + INSERT 数据"},
-				{ID: "no", Label: "仅导出 INSERT INTO 数据语句"},
+				{ID: "yes", Label: "包含建表 DDL + INSERT 数据"},
+				{ID: "no", Label: "仅导出 INSERT 数据语句"},
 			}
-			selDDL, _ := tui.SelectOne("SQL 文件是否包含建表语句？", crumb, ddlOpts, false)
+			selDDL, _ := tui.SelectOne("SQL 文件是否包含建表 DDL？", crumb, ddlOpts, false)
 			if selDDL == nil {
 				return false, nil
 			}
@@ -536,11 +536,11 @@ func wizardDumpStepFormatAndPath(req *protocol.TransferDumpReq, prof *protocol.S
 		}
 	} else if req.ContentMode != "ddl" {
 		fmtOpts := []tui.Option{
-			{ID: "csv", Label: "CSV 文本 (--csv) [推荐]", Detail: "高吞吐通用格式，可被 obloader 高速回灌"},
-			{ID: "sql", Label: "SQL 语句 (--sql)", Detail: "标准 INSERT SQL 文件"},
-			{ID: "cut", Label: "自定义分隔符 (--cut)", Detail: "支持多字符分隔符"},
+			{ID: "csv", Label: "CSV 格式 [推荐]", Detail: "通用高吞吐格式，支持 obloader 回灌"},
+			{ID: "sql", Label: "SQL 格式", Detail: "标准 INSERT SQL 文件"},
+			{ID: "cut", Label: "自定义分隔符 (CUT)", Detail: "支持多字符分隔符（如 ||）"},
 		}
-		selFmt, err := tui.SelectOne("数据导出向导 — 选择专业导出格式", crumb, fmtOpts, false)
+		selFmt, err := tui.SelectOne("数据导出 — 选择专业导出格式", crumb, fmtOpts, false)
 		if err != nil {
 			return false, err
 		}
@@ -555,11 +555,17 @@ func wizardDumpStepFormatAndPath(req *protocol.TransferDumpReq, prof *protocol.S
 	if req.OutputPath == "" {
 		req.OutputPath = defaultDumpOutputPath(prof, *req)
 	}
+	pathTitle := "导出目录路径"
+	pathPlaceholder := "输入保存目录路径（不存在将自动创建）"
+	if req.Engine == "quick" {
+		pathTitle = "导出文件路径"
+		pathPlaceholder = "输入带后缀的文件路径"
+	}
 	pathSubtitle := crumb
 	if prof != nil && prof.EnforceExportDir && prof.DefaultExportDir != "" && prof.Role != auth.RoleAdmin {
-		pathSubtitle = fmt.Sprintf("%s | 安全策略锁定仅可导出到 %s 内", crumb, prof.DefaultExportDir)
+		pathSubtitle = fmt.Sprintf("%s · 策略锁定仅可导出至 %s 内", crumb, prof.DefaultExportDir)
 	}
-	outPath, back := promptLineValidated("请输入导出保存路径", pathSubtitle, "输入导出文件或目录路径", req.OutputPath, validateNonEmpty("导出保存路径"))
+	outPath, back := promptLineValidated(pathTitle, pathSubtitle, pathPlaceholder, req.OutputPath, validateNonEmpty(pathTitle))
 	if back {
 		return false, nil
 	}
@@ -574,15 +580,15 @@ func wizardDumpStepFormatAndPath(req *protocol.TransferDumpReq, prof *protocol.S
 	hasAdvanced := req.Engine != "quick" || hasWhere || prof.Role != auth.RoleViewer
 	if hasAdvanced {
 		for {
-			advDetail := "WHERE 条件 / 弱读"
+			advDetail := "WHERE 过滤 / 弱读"
 			if req.Engine != "quick" {
-				advDetail = "WHERE 条件 / 并发 --thread / 内存 / 编码 / 弱读 / 压缩 / 分隔符"
+				advDetail = "WHERE / 并发 / JVM 内存 / 编码 / 弱读 / 压缩 / 分隔符"
 			}
 			advOpts := []tui.Option{
-				{ID: "default", Label: "使用当前安全参数直接进入预检 [推荐]", Detail: dumpAdvancedSummary(*req, prof.Role)},
-				{ID: "advanced", Label: "展开高级参数配置面板", Detail: advDetail},
+				{ID: "default", Label: "直接进入预检 [推荐]", Detail: dumpAdvancedSummary(*req, prof.Role)},
+				{ID: "advanced", Label: "调整高级参数", Detail: advDetail},
 			}
-			selAdv, err := tui.SelectOne("高级参数配置（默认折叠）", crumb, advOpts, false)
+			selAdv, err := tui.SelectOne("高级参数（可选）", crumb, advOpts, false)
 			if err != nil {
 				return false, err
 			}
@@ -607,16 +613,18 @@ func wizardDumpStepFormatAndPath(req *protocol.TransferDumpReq, prof *protocol.S
 func dumpAdvancedSummary(req protocol.TransferDumpReq, role auth.Role) string {
 	var parts []string
 	if req.Where != "" {
-		parts = append(parts, "WHERE已设")
+		parts = append(parts, "WHERE 已设")
 	}
 	if req.Engine != "quick" {
 		if req.Thread > 0 {
-			parts = append(parts, fmt.Sprintf("thread=%d", req.Thread))
+			parts = append(parts, fmt.Sprintf("并发 %d", req.Thread))
 		} else {
-			parts = append(parts, "thread=默认")
+			parts = append(parts, "角色默认并发")
 		}
 		if req.Mem != "" {
-			parts = append(parts, "mem="+req.Mem)
+			parts = append(parts, "内存 "+req.Mem)
+		} else {
+			parts = append(parts, "默认内存")
 		}
 		enc := req.FileEncoding
 		if enc == "" {
@@ -624,14 +632,17 @@ func dumpAdvancedSummary(req protocol.TransferDumpReq, role auth.Role) string {
 		}
 		parts = append(parts, enc)
 		if req.Compress {
-			parts = append(parts, "gzip")
+			parts = append(parts, "GZIP")
 		}
 	}
 	if role != auth.RoleViewer && req.WeakRead {
-		parts = append(parts, "weak-read")
+		parts = append(parts, "弱读开启")
 	}
 	if len(parts) == 0 {
-		return "保守并发/内存配额、UTF-8 编码"
+		if req.Engine == "quick" {
+			return "默认配置（无 WHERE 过滤）"
+		}
+		return "角色默认并发/内存 · UTF-8"
 	}
 	return strings.Join(parts, " · ")
 }
@@ -651,7 +662,7 @@ func onOffLabel(b bool) string {
 }
 
 func editDumpAdvancedOptions(req *protocol.TransferDumpReq, prof *protocol.SessionProfile, crumb string) (bool, error) {
-	clearHint := tui.PromptHint("Ctrl+U 可清空", "输入 - 可清空")
+	clearHint := tui.PromptHint("Ctrl+U 清空", "输入 - 清空")
 	lastID := ""
 	for {
 		var opts []tui.Option
@@ -661,34 +672,38 @@ func editDumpAdvancedOptions(req *protocol.TransferDumpReq, prof *protocol.Sessi
 			opts = append(opts, tui.Option{
 				ID:     "where",
 				Label:  "WHERE 过滤条件",
-				Detail: displayValOrDefault(req.Where, "(未设置，"+clearHint+")"),
+				Detail: displayValOrDefault(req.Where, "未设置"),
 			})
 		}
 		if prof.Role != auth.RoleViewer {
+			weakDetail := "关闭（读取最新已提交数据）"
+			if req.WeakRead {
+				weakDetail = "开启（生产只读账号默认开启）"
+			}
 			opts = append(opts, tui.Option{
 				ID:     "weak_read",
 				Label:  "弱一致性读 (--weak-read)",
-				Detail: onOffLabel(req.WeakRead) + " (按 Enter 一键切换)",
+				Detail: weakDetail,
 			})
 		}
 		if req.Engine != "quick" {
 			opts = append(opts,
-				tui.Option{ID: "thread", Label: "并发线程数 (--thread)", Detail: displayValOrDefault(intStrOrEmpty(req.Thread), "角色安全默认")},
-				tui.Option{ID: "mem", Label: "JVM 内存上限 (--mem)", Detail: displayValOrDefault(req.Mem, "角色安全默认")},
-				tui.Option{ID: "encoding", Label: "文件编码 (--file-encoding)", Detail: displayValOrDefault(req.FileEncoding, "UTF-8") + " (按 Enter 切换 UTF-8 / GBK)"},
-				tui.Option{ID: "compress", Label: "GZIP 压缩 (--compress)", Detail: onOffLabel(req.Compress) + " (按 Enter 一键切换)"},
+				tui.Option{ID: "thread", Label: "并发线程数 (--thread)", Detail: displayValOrDefault(intStrOrEmpty(req.Thread), "角色默认")},
+				tui.Option{ID: "mem", Label: "JVM 内存上限 (--mem)", Detail: displayValOrDefault(req.Mem, "角色默认")},
+				tui.Option{ID: "encoding", Label: "文件编码 (--file-encoding)", Detail: displayValOrDefault(req.FileEncoding, "UTF-8")},
+				tui.Option{ID: "compress", Label: "GZIP 压缩 (--compress)", Detail: onOffLabel(req.Compress)},
 			)
 			if req.Format == "csv" || req.Format == "cut" {
 				opts = append(opts,
 					tui.Option{ID: "splitter", Label: "列分隔符 (--column-splitter)", Detail: displayValOrDefault(req.ColumnSplitter, "工具默认")},
-					tui.Option{ID: "quote", Label: "列包围符 (--column-quote)", Detail: displayValOrDefault(req.ColumnQuote, "工具默认")},
+					tui.Option{ID: "quote", Label: "字段定界符 (--column-quote)", Detail: displayValOrDefault(req.ColumnQuote, "工具默认")},
 				)
 			}
 		}
 
 		sel, err := tui.Select(tui.SelectConfig{
 			Title:    "导出高级参数配置",
-			Subtitle: crumb + " · 选择参数修改或切换",
+			Subtitle: crumb + " · Enter 修改或切换",
 			Options:  opts,
 			CursorID: lastID,
 			Paged:    true,
@@ -704,7 +719,11 @@ func editDumpAdvancedOptions(req *protocol.TransferDumpReq, prof *protocol.Sessi
 		case "__done__":
 			return true, nil
 		case "where":
-			if w, b := promptLineValidated("WHERE 过滤条件", "不带 WHERE 关键字；"+clearHint+"后回车取消过滤", "如: created_at >= '2026-01-01'", req.Where, nil); !b {
+			whereSub := "不带 WHERE 关键字；" + clearHint + "后回车取消"
+			if req.AllObjects || len(req.ObjectNames) > 1 {
+				whereSub = "不带 WHERE 关键字，将作用于本次全部表；" + clearHint + "后回车取消"
+			}
+			if w, b := promptLineValidated("WHERE 过滤条件", whereSub, "如: created_at >= '2026-01-01'", req.Where, nil); !b {
 				req.Where = w
 			}
 		case "weak_read":
@@ -712,7 +731,7 @@ func editDumpAdvancedOptions(req *protocol.TransferDumpReq, prof *protocol.Sessi
 			v := req.WeakRead
 			req.WeakReadOverride = &v
 		case "thread":
-			if tStr, b := promptLineValidated("并发线程数 --thread", clearHint+"恢复角色安全默认配额", "输入正整数，如 4", intStrOrEmpty(req.Thread), validateOptionalInt(1, "并发线程数")); !b {
+			if tStr, b := promptLineValidated("并发线程数 (--thread)", clearHint+"恢复角色默认配额", "输入正整数，如 4", intStrOrEmpty(req.Thread), validateOptionalInt(1, "并发线程数")); !b {
 				if tStr == "" {
 					req.Thread = 0
 				} else if n, err := strconv.Atoi(tStr); err == nil {
@@ -720,7 +739,7 @@ func editDumpAdvancedOptions(req *protocol.TransferDumpReq, prof *protocol.Sessi
 				}
 			}
 		case "mem":
-			if mStr, b := promptLineValidated("JVM 内存上限 --mem", "如 2G / 4G / 512M；"+clearHint+"恢复默认", "如: 2G", req.Mem, validateOptionalMem); !b {
+			if mStr, b := promptLineValidated("JVM 内存上限 (--mem)", "如 2G / 4G / 512M；"+clearHint+"恢复默认", "如: 2G", req.Mem, validateOptionalMem); !b {
 				req.Mem = strings.ToUpper(mStr)
 			}
 		case "encoding":
@@ -732,11 +751,11 @@ func editDumpAdvancedOptions(req *protocol.TransferDumpReq, prof *protocol.Sessi
 		case "compress":
 			req.Compress = !req.Compress
 		case "splitter":
-			if sp, b := promptLineValidated("列分隔符 --column-splitter", clearHint+"恢复默认", "如: , 或 |", req.ColumnSplitter, nil); !b {
+			if sp, b := promptLineValidated("列分隔符 (--column-splitter)", clearHint+"恢复默认", "如: , 或 |", req.ColumnSplitter, nil); !b {
 				req.ColumnSplitter = sp
 			}
 		case "quote":
-			if qt, b := promptLineValidated("列包围符 --column-quote", clearHint+"恢复默认", `如: " 或 '`, req.ColumnQuote, nil); !b {
+			if qt, b := promptLineValidated("字段定界符 (--column-quote)", clearHint+"恢复默认", `如: " 或 '`, req.ColumnQuote, nil); !b {
 				req.ColumnQuote = qt
 			}
 		}
@@ -771,7 +790,7 @@ func defaultDumpOutputPath(prof *protocol.SessionProfile, req protocol.TransferD
 // runLoadWizard provides a stateful, back-navigable safe load wizard with cross-tenant warning & typed confirmation.
 func runLoadWizard(ctx context.Context, cli *client.Client, prof *protocol.SessionProfile, preTarget string) error {
 	if !prof.CanLoad {
-		return fmt.Errorf("当前环境 (%s) 角色 %s 无数据导入权限（生产环境默认仅限 root 执行）", prof.Env, prof.Role)
+		return fmt.Errorf("当前环境 (%s) 角色 %s 无数据导入权限（生产环境默认仅 admin 角色可执行）", prof.Env, prof.Role)
 	}
 	tenants, err := cli.ListTenants(ctx)
 	if err != nil {
@@ -802,11 +821,11 @@ func runLoadWizard(ctx context.Context, cli *client.Client, prof *protocol.Sessi
 		switch step {
 		case 0: // Source type & path
 			srcOpts := []tui.Option{
-				{ID: "dump_dir", Label: "obx dump 导出的整目录（推荐）", Detail: "自动识别来源指纹 .obx_dump_meta.json 并核对跨租户风险"},
-				{ID: "external_csv", Label: "第三方外部 CSV / CUT 文件", Detail: "支持指定目标表、--remap-table、编码、跳表头与容错限流"},
-				{ID: "sql_file", Label: "单/多 .sql 脚本文件", Detail: "安全追加导入 SQL 数据或结构"},
+				{ID: "dump_dir", Label: "obx 导出目录（推荐）", Detail: "自动识别来源租户并核对跨租户风险"},
+				{ID: "external_csv", Label: "外部 CSV / CUT 文件", Detail: "支持指定表名、表映射、跳表头与限流"},
+				{ID: "sql_file", Label: "SQL 脚本文件 (.sql)", Detail: "追加导入单个或多个 .sql 文件"},
 			}
-			selSrc, err := tui.SelectOne("数据导入向导 — 选择导入源类型", "[1/4] 永久禁止 7 类清表覆盖参数", srcOpts, false)
+			selSrc, err := tui.SelectOne("数据导入 — 选择导入源类型", "[1/4] 安全追加模式（不清空、不覆盖已有表和数据，禁用直写）", srcOpts, false)
 			if err != nil {
 				return err
 			}
@@ -849,7 +868,7 @@ func runLoadWizard(ctx context.Context, cli *client.Client, prof *protocol.Sessi
 		case 1: // Target tenant, account, database
 			t := selectedTenant
 			if t == nil || preTarget == "" {
-				picked, err := tui.PickTenantInteractive("数据导入向导 — 选择【导入目标】租户 ([2/4])", tenants, "")
+				picked, err := tui.PickTenantInteractive("数据导入 — 选择【导入目标】租户 ([2/4])", tenants, "")
 				if err != nil {
 					return err
 				}
@@ -876,7 +895,7 @@ func runLoadWizard(ctx context.Context, cli *client.Client, prof *protocol.Sessi
 
 			pickedDB, back, err := pickDatabaseInteractive(
 				ctx, cli,
-				"数据导入向导 — 选择目标库/Schema",
+				"数据导入 — 选择目标库/Schema",
 				"[2/4] 目标: "+tenantref.Format(req.ClusterName, req.TenantName),
 				req.ClusterName, req.TenantName, req.AccountTarget, req.Database,
 			)
@@ -891,12 +910,13 @@ func runLoadWizard(ctx context.Context, cli *client.Client, prof *protocol.Sessi
 			step = 2
 
 		case 2: // Content mode, tables, remap & advanced options
+			loadCrumb := fmt.Sprintf("[3/4] 目标: %s · %s", tenantref.Format(req.ClusterName, req.TenantName), req.Database)
 			modeOpts := []tui.Option{
 				{ID: "data", Label: "仅导入数据（要求目标表已存在）"},
-				{ID: "ddl", Label: "仅导入结构 DDL（V4.3.7+ 强制 --skip-existing-object）"},
-				{ID: "ddl_data", Label: "导入结构 DDL + 数据（V4.3.7+ 强制 --skip-existing-object）"},
+				{ID: "ddl", Label: "仅导入结构 DDL（不覆盖已有对象）"},
+				{ID: "ddl_data", Label: "导入结构 DDL + 数据（不覆盖已有对象）"},
 			}
-			selMode, err := tui.SelectOne("数据导入向导 — 选择导入内容模式", "[3/4] 选择导入结构或数据", modeOpts, false)
+			selMode, err := tui.SelectOne("数据导入 — 选择导入内容", loadCrumb, modeOpts, false)
 			if err != nil {
 				return err
 			}
@@ -906,7 +926,11 @@ func runLoadWizard(ctx context.Context, cli *client.Client, prof *protocol.Sessi
 			}
 			req.ContentMode = selMode.ID
 
-			tblStr, back := promptLineDefault("指定导入表名 (逗号分隔；留空按源目录整库 --all 导入)", strings.Join(req.TableNames, ","))
+			tblPrompt := "指定目标表名（逗号分隔；留空按文件名匹配或整批导入）"
+			if req.SourceType == "dump_dir" {
+				tblPrompt = "指定导入表名（逗号分隔；留空导入源目录全部表）"
+			}
+			tblStr, back := promptLineDefault(tblPrompt, strings.Join(req.TableNames, ","))
 			if back {
 				step = 1
 				continue
@@ -916,10 +940,10 @@ func runLoadWizard(ctx context.Context, cli *client.Client, prof *protocol.Sessi
 			goBack := false
 			for {
 				advOpts := []tui.Option{
-					{ID: "default", Label: "使用当前安全参数直接进入预检 [推荐]", Detail: loadAdvancedSummary(req)},
-					{ID: "advanced", Label: "展开高级导入参数配置面板", Detail: "表名映射 --remap-table / 跳表头 / 编码 / 容错与限流 / 并发"},
+					{ID: "default", Label: "直接进入预检 [推荐]", Detail: loadAdvancedSummary(req)},
+					{ID: "advanced", Label: "调整高级参数", Detail: "表名映射 / 跳表头 / 编码 / 容错限流 / 并发"},
 				}
-				selAdv, err := tui.SelectOne("高级导入参数（默认折叠）", "[3/4] 可按需调整表映射与限流参数", advOpts, false)
+				selAdv, err := tui.SelectOne("高级参数（可选）", loadCrumb, advOpts, false)
 				if err != nil {
 					return err
 				}
@@ -945,7 +969,7 @@ func runLoadWizard(ctx context.Context, cli *client.Client, prof *protocol.Sessi
 			step = 3
 
 		case 3: // Preflight + Red Banner + Mandatory Typed Confirmation
-			tui.InlineStatus("正在执行导入前一站式预检...")
+			tui.InlineStatus("正在执行导入前置预检...")
 			pf, err := cli.TransferPreflight(ctx, protocol.TransferPreflightReq{
 				TaskType: "load",
 				Load:     &req,
@@ -971,16 +995,16 @@ func runLoadWizard(ctx context.Context, cli *client.Client, prof *protocol.Sessi
 			var opts []tui.Option
 			if pf.OK {
 				opts = append(opts,
-					tui.Option{ID: "run_fg", Label: "确认无误，进入手打目标确认并前台执行"},
-					tui.Option{ID: "run_bg", Label: "确认无误，进入手打目标确认并后台执行"},
+					tui.Option{ID: "run_fg", Label: "立即执行（前台看进度，需输入目标确认）"},
+					tui.Option{ID: "run_bg", Label: "后台执行（需输入目标确认）"},
 				)
 			}
 			opts = append(opts,
-				tui.Option{ID: "edit_src", Label: "原地修改：导入源路径"},
-				tui.Option{ID: "edit_opts", Label: "原地修改：内容模式 / 表名 / 高级项"},
+				tui.Option{ID: "edit_src", Label: "修改导入源路径"},
+				tui.Option{ID: "edit_opts", Label: "修改内容模式 / 表名 / 高级参数"},
 				tui.Option{ID: "cancel", Label: "取消导入"},
 			)
-			sel, err := tui.SelectOne("导入最终确认", "执行前必须手工输入目标 <tenant#cluster> 二次核验", opts, false)
+			sel, err := tui.SelectOne("导入预检与确认", "[4/4] 执行前需输入目标 <tenant#cluster> 确认", opts, false)
 			if err != nil {
 				return err
 			}
@@ -1136,10 +1160,10 @@ func (m transferWatchModel) View() string {
 	statusText, tone := transferStatusLabelAndTone(m.info.Status)
 	var sb strings.Builder
 	sb.WriteString(fmt.Sprintf("\n任务 [%s] (%s · %s) 状态: %s\n",
-		m.info.ID, tenantref.Format(m.info.ClusterName, m.info.TenantName), m.info.Engine, tui.RenderTone(tone, statusText)))
+		m.info.ID, tenantref.Format(m.info.ClusterName, m.info.TenantName), transferEngineDisplay(m.info.Engine), tui.RenderTone(tone, statusText)))
 	sb.WriteString(fmt.Sprintf("路径: %s · 已耗时: %s\n", m.info.OutputOrInput, elapsed))
 	sb.WriteString(fmt.Sprintf("进度: %s\n", prog))
-	sb.WriteString(tui.RenderTone(tui.ToneMuted, "快捷键: [b] 无损转后台继续运行  |  [Ctrl-C] 退出或中止选项") + "\n")
+	sb.WriteString(tui.RenderTone(tui.ToneMuted, "快捷键: [b] 切到后台继续运行  |  [Ctrl-C] 退出或中止任务") + "\n")
 	return sb.String()
 }
 
@@ -1189,9 +1213,9 @@ func printTransferTaskResultCardWithOps(
 // Returns (doneWatching, err).
 func handleWatchCtrlCMenu(ctx context.Context, taskID string, cancelFn func(context.Context, string) error) (bool, error) {
 	choiceOpts := []tui.Option{
-		{ID: "bg", Label: "仅断开前台观察，让任务留在后台继续运行（推荐）"},
-		{ID: "cancel", Label: "中止并立即清理后台导数进程"},
-		{ID: "resume", Label: "继续留在本页观察进度"},
+		{ID: "bg", Label: "切到后台继续运行（推荐）"},
+		{ID: "cancel", Label: "中止任务并停止后台进程"},
+		{ID: "resume", Label: "继续留在当前页查看进度"},
 	}
 	sel, err := selectMenuFn(tui.SelectConfig{
 		Title:    "检测到 Ctrl-C，请选择任务处理方式",
@@ -1206,20 +1230,20 @@ func handleWatchCtrlCMenu(ctx context.Context, taskID string, cancelFn func(cont
 		return false, nil
 	}
 	if sel.ID == "bg" {
-		printStderrNotice(tui.NoticeInfo, fmt.Sprintf("任务 %s 已留在后台继续运行", taskID), "随时执行 obx task logs "+taskID+" 查看进度")
+		printStderrNotice(tui.NoticeInfo, fmt.Sprintf("任务 %s 已切到后台继续运行", taskID), "随时执行 obx task logs "+taskID+" 查看进度")
 		return true, nil
 	}
 	if sel.ID == "cancel" {
 		canceled, cerr := confirmAndRunTransferCancel(ctx, taskID, cancelFn)
 		if cerr != nil {
-			printStderrNotice(tui.NoticeError, fmt.Sprintf("取消任务失败: %v", cerr), "")
+			printStderrNotice(tui.NoticeError, fmt.Sprintf("中止任务失败: %v", cerr), "")
 			return false, nil
 		}
 		if !canceled {
-			printStderrNotice(tui.NoticeInfo, "已放弃中止，继续留在本页观察进度", "")
+			printStderrNotice(tui.NoticeInfo, "已放弃中止，继续留在当前页查看进度", "")
 			return false, nil
 		}
-		printStderrNotice(tui.NoticeWarn, fmt.Sprintf("已发送中止信号并清理任务 %s 进程树", taskID), "")
+		printStderrNotice(tui.NoticeWarn, fmt.Sprintf("已发送中止信号，任务 %s 后台进程正在停止", taskID), "")
 		return true, nil
 	}
 	return false, nil
@@ -1325,10 +1349,10 @@ func watchTransferTaskShellTTY(
 					return err
 				}
 				fmt.Fprintf(stderrWriter, "\r\n任务 [%s] (%s · %s) 状态: %s | 已耗时: %s\r\n",
-					info.ID, tenantref.Format(info.ClusterName, info.TenantName), info.Engine, stText, elapsed)
+					info.ID, tenantref.Format(info.ClusterName, info.TenantName), transferEngineDisplay(info.Engine), stText, elapsed)
 				fmt.Fprintf(stderrWriter, "路径: %s\r\n", info.OutputOrInput)
 				fmt.Fprintf(stderrWriter, "进度: %s\r\n", prog)
-				fmt.Fprintf(stderrWriter, "快捷键: [b] 无损转后台继续运行  |  [Ctrl-C] 退出或中止选项\r\n")
+				fmt.Fprintf(stderrWriter, "快捷键: [b] 切到后台继续运行  |  [Ctrl-C] 退出或中止任务\r\n")
 				needHeader = false
 				lastProg = prog
 				lastStatus = info.Status
@@ -1360,7 +1384,7 @@ func watchTransferTaskShellTTY(
 			restoreTerm()
 			tui.PrintNotice(stderrWriter, tui.Notice{
 				Level: tui.NoticeInfo,
-				Text:  fmt.Sprintf("任务 %s 已无损转入后台继续运行", taskID),
+				Text:  fmt.Sprintf("任务 %s 已切到后台继续运行", taskID),
 				Hint:  "随时执行 obx task logs " + taskID + " 查看进度",
 			})
 			return nil
@@ -1462,7 +1486,7 @@ func watchTransferTaskWithOps(
 		case watchExitDetach:
 			tui.PrintNotice(stderrWriter, tui.Notice{
 				Level: tui.NoticeInfo,
-				Text:  fmt.Sprintf("任务 %s 已无损转入后台继续运行", taskID),
+				Text:  fmt.Sprintf("任务 %s 已切到后台继续运行", taskID),
 				Hint:  "随时执行 obx task logs " + taskID + " 查看进度",
 			})
 			return nil
@@ -1476,6 +1500,13 @@ func watchTransferTaskWithOps(
 			}
 		}
 	}
+}
+
+func transferEngineDisplay(engine string) string {
+	if strings.EqualFold(strings.TrimSpace(engine), "quick") {
+		return "轻量导出"
+	}
+	return engine
 }
 
 func runTaskCenterMenu(ctx context.Context, cli *client.Client, prof *protocol.SessionProfile) error {
@@ -1509,10 +1540,11 @@ func runTaskCenterMenu(ctx context.Context, cli *client.Client, prof *protocol.S
 				ownerCol = ""
 			}
 			target := tenantref.Format(t.ClusterName, t.TenantName)
-			cols := []string{stLabel, t.ID, target, t.Engine, formatLocalTime(t.StartedAt, "01-02 15:04"), t.OutputOrInput}
+			engDisplay := transferEngineDisplay(t.Engine)
+			cols := []string{stLabel, t.ID, target, engDisplay, formatLocalTime(t.StartedAt, "01-02 15:04"), t.OutputOrInput}
 			tones := []tui.CellTone{stTone, tui.ToneDefault, tui.ToneDefault, tui.ToneMuted, tui.ToneMuted, tui.ToneMuted}
 			if ownerCol != "" {
-				cols = []string{stLabel, t.ID, ownerCol, target, t.Engine, formatLocalTime(t.StartedAt, "01-02 15:04"), t.OutputOrInput}
+				cols = []string{stLabel, t.ID, ownerCol, target, engDisplay, formatLocalTime(t.StartedAt, "01-02 15:04"), t.OutputOrInput}
 				tones = []tui.CellTone{stTone, tui.ToneDefault, tui.ToneInfo, tui.ToneDefault, tui.ToneMuted, tui.ToneMuted, tui.ToneMuted}
 			}
 			opts = append(opts, tui.Option{
@@ -1520,7 +1552,7 @@ func runTaskCenterMenu(ctx context.Context, cli *client.Client, prof *protocol.S
 				Label:       t.ID,
 				Columns:     cols,
 				ColumnTones: tones,
-				SearchText:  t.ID + " " + t.Status + " " + stLabel + " " + target + " " + t.OSUser + " " + t.Engine + " " + t.OutputOrInput,
+				SearchText:  t.ID + " " + t.Status + " " + stLabel + " " + target + " " + t.OSUser + " " + t.Engine + " " + engDisplay + " " + t.OutputOrInput,
 			})
 		}
 
@@ -1576,13 +1608,13 @@ func runTaskCenterMenu(ctx context.Context, cli *client.Client, prof *protocol.S
 		}
 		if task.Status == "running" {
 			actOpts = append(actOpts,
-				tui.Option{ID: "watch", Label: "接入前台实时进度观察", Detail: "原地查看进度，可随时按 b 转后台"},
-				tui.Option{ID: "cancel", Label: "中止并清理该运行中任务", Detail: "强杀关联进程树（需二次确认）"},
+				tui.Option{ID: "watch", Label: "查看实时进度", Detail: "回到进度页，按 b 可再切回后台"},
+				tui.Option{ID: "cancel", Label: "中止运行中任务", Detail: "停止后台进程，已写入内容不自动回滚"},
 			)
 		}
 		act, _ := tui.Select(tui.SelectConfig{
 			Title:    "任务详情 · " + task.ID,
-			Subtitle: fmt.Sprintf("状态 %s · 引擎 %s · 路径 %s", stLabel, task.Engine, task.OutputOrInput),
+			Subtitle: fmt.Sprintf("状态 %s · 引擎 %s · 路径 %s", stLabel, transferEngineDisplay(task.Engine), task.OutputOrInput),
 			Options:  actOpts,
 			Paged:    true,
 		})
@@ -1701,18 +1733,18 @@ func editLoadAdvancedOptions(req *protocol.TransferLoadReq) (bool, error) {
 	for {
 		opts := []tui.Option{
 			{ID: "__done__", Label: "✓ 完成高级配置，进入预检", IsAction: true},
-			{ID: "remap", Label: "表名映射 (--remap-table)", Detail: displayValOrDefault(formatRemapPairs(req.RemapTables), "(未设置，需 V4.3.7+)")},
-			{ID: "skip_header", Label: "跳过表头行数 (--skip-header)", Detail: displayValOrDefault(intStrOrEmpty(req.SkipHeader), "0（< V5.0.0 仅支持 1）")},
-			{ID: "encoding", Label: "文件编码 (--file-encoding)", Detail: displayValOrDefault(req.FileEncoding, "UTF-8") + " (按 Enter 切换 UTF-8 / GBK)"},
+			{ID: "remap", Label: "表名映射 (--remap-table)", Detail: displayValOrDefault(formatRemapPairs(req.RemapTables), "未设置（需 obloader >= 4.3.7）")},
+			{ID: "skip_header", Label: "跳过表头行数 (--skip-header)", Detail: displayValOrDefault(intStrOrEmpty(req.SkipHeader), "0（obloader < 5.0 仅支持填 1）")},
+			{ID: "encoding", Label: "文件编码 (--file-encoding)", Detail: displayValOrDefault(req.FileEncoding, "UTF-8")},
 			{ID: "max_errors", Label: "最大允许错误行 (--max-errors)", Detail: displayValOrDefault(intStrOrEmpty(req.MaxErrors), "工具默认")},
 			{ID: "max_tps", Label: "写入限流 (--max-tps)", Detail: displayValOrDefault(intStrOrEmpty(req.MaxTPS), "不限")},
-			{ID: "thread", Label: "并发线程数 (--thread)", Detail: displayValOrDefault(intStrOrEmpty(req.Thread), "角色安全默认")},
+			{ID: "thread", Label: "并发线程数 (--thread)", Detail: displayValOrDefault(intStrOrEmpty(req.Thread), "角色默认")},
 			{ID: "splitter", Label: "列分隔符 (--column-splitter)", Detail: displayValOrDefault(req.ColumnSplitter, "工具默认")},
-			{ID: "quote", Label: "列包围符 (--column-quote)", Detail: displayValOrDefault(req.ColumnQuote, "工具默认")},
+			{ID: "quote", Label: "字段定界符 (--column-quote)", Detail: displayValOrDefault(req.ColumnQuote, "工具默认")},
 		}
 		sel, err := tui.Select(tui.SelectConfig{
 			Title:    "导入高级参数配置",
-			Subtitle: "[3/4] 选择参数修改或切换",
+			Subtitle: "[3/4] Enter 修改或切换",
 			Options:  opts,
 			CursorID: lastID,
 			Paged:    true,
@@ -1728,11 +1760,11 @@ func editLoadAdvancedOptions(req *protocol.TransferLoadReq) (bool, error) {
 		case "__done__":
 			return true, nil
 		case "remap":
-			if rm, b := promptLineValidated("表名映射 --remap-table", "格式 old1:new1,old2:new2（需 V4.3.7+）；"+clearHint, "old_tbl:new_tbl", formatRemapPairs(req.RemapTables), nil); !b {
+			if rm, b := promptLineValidated("表名映射 (--remap-table)", "格式 old1:new1,old2:new2（需 obloader >= 4.3.7）；"+clearHint, "old_tbl:new_tbl", formatRemapPairs(req.RemapTables), nil); !b {
 				req.RemapTables = parseRemapPairs(rm)
 			}
 		case "skip_header":
-			if sh, b := promptLineValidated("跳过表头行数 --skip-header", "低于 V5.0.0 仅支持 1（自动转为布尔开关）；"+clearHint+"恢复 0", "输入 >= 0 整数", intStrOrEmpty(req.SkipHeader), validateOptionalInt(0, "跳过表头行数")); !b {
+			if sh, b := promptLineValidated("跳过表头行数 (--skip-header)", "obloader < 5.0 仅支持跳过首行（填 1）；"+clearHint+"恢复 0", "输入 >= 0 整数", intStrOrEmpty(req.SkipHeader), validateOptionalInt(0, "跳过表头行数")); !b {
 				if sh == "" {
 					req.SkipHeader = 0
 				} else if n, err := strconv.Atoi(sh); err == nil {
@@ -1746,7 +1778,7 @@ func editLoadAdvancedOptions(req *protocol.TransferLoadReq) (bool, error) {
 				req.FileEncoding = "GBK"
 			}
 		case "max_errors":
-			if me, b := promptLineValidated("最大允许错误行 --max-errors", clearHint+"恢复默认", "输入 >= 0 整数", intStrOrEmpty(req.MaxErrors), validateOptionalInt(0, "最大允许错误行")); !b {
+			if me, b := promptLineValidated("最大允许错误行 (--max-errors)", clearHint+"恢复默认", "输入 >= 0 整数", intStrOrEmpty(req.MaxErrors), validateOptionalInt(0, "最大允许错误行")); !b {
 				if me == "" {
 					req.MaxErrors = 0
 				} else if n, err := strconv.Atoi(me); err == nil {
@@ -1754,7 +1786,7 @@ func editLoadAdvancedOptions(req *protocol.TransferLoadReq) (bool, error) {
 				}
 			}
 		case "max_tps":
-			if tps, b := promptLineValidated("写入限流 --max-tps", clearHint+"不限制", "输入正整数", intStrOrEmpty(req.MaxTPS), validateOptionalInt(1, "写入限流")); !b {
+			if tps, b := promptLineValidated("写入限流 (--max-tps)", clearHint+"不限制", "输入正整数", intStrOrEmpty(req.MaxTPS), validateOptionalInt(1, "写入限流")); !b {
 				if tps == "" {
 					req.MaxTPS = 0
 				} else if n, err := strconv.Atoi(tps); err == nil {
@@ -1762,7 +1794,7 @@ func editLoadAdvancedOptions(req *protocol.TransferLoadReq) (bool, error) {
 				}
 			}
 		case "thread":
-			if tStr, b := promptLineValidated("并发线程数 --thread", clearHint+"恢复角色安全默认", "输入正整数，如 4", intStrOrEmpty(req.Thread), validateOptionalInt(1, "并发线程数")); !b {
+			if tStr, b := promptLineValidated("并发线程数 (--thread)", clearHint+"恢复角色默认", "输入正整数，如 4", intStrOrEmpty(req.Thread), validateOptionalInt(1, "并发线程数")); !b {
 				if tStr == "" {
 					req.Thread = 0
 				} else if n, err := strconv.Atoi(tStr); err == nil {
@@ -1770,11 +1802,11 @@ func editLoadAdvancedOptions(req *protocol.TransferLoadReq) (bool, error) {
 				}
 			}
 		case "splitter":
-			if sp, b := promptLineValidated("列分隔符 --column-splitter", clearHint+"恢复默认", "如: , 或 |", req.ColumnSplitter, nil); !b {
+			if sp, b := promptLineValidated("列分隔符 (--column-splitter)", clearHint+"恢复默认", "如: , 或 |", req.ColumnSplitter, nil); !b {
 				req.ColumnSplitter = sp
 			}
 		case "quote":
-			if qt, b := promptLineValidated("列包围符 --column-quote", clearHint+"恢复默认", `如: " 或 '`, req.ColumnQuote, nil); !b {
+			if qt, b := promptLineValidated("字段定界符 (--column-quote)", clearHint+"恢复默认", `如: " 或 '`, req.ColumnQuote, nil); !b {
 				req.ColumnQuote = qt
 			}
 		}

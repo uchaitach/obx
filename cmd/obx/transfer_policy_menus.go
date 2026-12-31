@@ -19,7 +19,7 @@ import (
 func buildTransferPolicyCmd() *cobra.Command {
 	cmd := &cobra.Command{
 		Use:   "transfer-policy",
-		Short: "管理导出目录隔离、磁盘水位红线、角色导数配额与日志保留（支持在线热更新）",
+		Short: "管理导出目录隔离、磁盘空间红线、角色配额与日志保留（修改即时生效）",
 		RunE: func(cmd *cobra.Command, args []string) error {
 			if flagNonInteractive {
 				return fmt.Errorf("非交互模式下请使用子命令: show / set / reset")
@@ -70,7 +70,7 @@ func buildTransferPolicyCmd() *cobra.Command {
 	)
 	setCmd := &cobra.Command{
 		Use:   "set",
-		Short: "在线热更新导数与磁盘保护策略（无需重启 obxd，仅更新传入参数）",
+		Short: "修改导数与磁盘保护策略（免重启即时生效，仅更新传入参数）",
 		RunE: func(cmd *cobra.Command, args []string) error {
 			req := protocol.TransferPolicyUpdateReq{}
 			changed := false
@@ -164,12 +164,12 @@ func buildTransferPolicyCmd() *cobra.Command {
 	setCmd.Flags().StringVar(&flagViewerMaxSize, "viewer-max-size", "2G", "viewer 单任务导出体积上限（如 512M / 2G / 0 不限）")
 	setCmd.Flags().StringVar(&flagOpMaxSize, "operator-max-size", "10G", "operator 单任务导出体积上限（如 10G / 0 不限）")
 	setCmd.Flags().StringVar(&flagAdminMaxSize, "admin-max-size", "50G", "admin 单任务导出体积上限（如 50G / 0 不限）")
-	setCmd.Flags().IntVar(&flagQuickMaxRows, "quick-max-rows", 100000, "轻量快导引擎单次最大允许行数")
+	setCmd.Flags().IntVar(&flagQuickMaxRows, "quick-max-rows", 100000, "轻量导出单次最大允许行数")
 	setCmd.Flags().IntVar(&flagTaskRetainDays, "task-retention-days", 30, "导数任务历史日志目录保留天数（1~3650，负数禁用自动清理）")
 
 	resetCmd := &cobra.Command{
 		Use:   "reset",
-		Short: "清除在线热配置覆写，全部参数恢复为内置默认配置",
+		Short: "清除自定义策略，恢复为内置默认配置",
 		RunE: func(cmd *cobra.Command, args []string) error {
 			pol, err := callWithVaultGuard(context.Background(), "恢复导数与磁盘保护默认策略", func(gctx context.Context) (*protocol.TransferPolicyInfo, error) {
 				return newClient().ResetTransferPolicy(gctx)
@@ -177,7 +177,7 @@ func buildTransferPolicyCmd() *cobra.Command {
 			if err != nil {
 				return err
 			}
-			fmt.Println("✓ 已清空在线策略覆写，恢复为内置默认配置：")
+			fmt.Println("✓ 已恢复为内置默认配置：")
 			printTransferPolicy(pol)
 			return nil
 		},
@@ -193,7 +193,7 @@ func printTransferPolicy(pol *protocol.TransferPolicyInfo) {
 	}
 	src := "内置默认配置"
 	if pol.HasOverrides {
-		src = "在线热配置 (SQLite 覆写)"
+		src = "自定义策略（覆盖内置默认）"
 		if pol.UpdatedAt != "" {
 			src += " · 更新于 " + formatLocalTimestampStr(pol.UpdatedAt, "2006-01-02 15:04:05")
 		}
@@ -211,7 +211,7 @@ func printTransferPolicy(pol *protocol.TransferPolicyInfo) {
 		pol.ViewerMaxThread, pol.ViewerMaxMem, policySizeText(pol.ViewerMaxFileSize),
 		pol.OperatorMaxThread, pol.OperatorMaxMem, policySizeText(pol.OperatorMaxFileSize),
 		pol.AdminMaxThread, pol.AdminMaxMem, policySizeText(pol.AdminMaxFileSize))
-	fmt.Printf("  轻量快导行数上限 : %d 行\n", pol.QuickExportMaxRows)
+	fmt.Printf("  轻量导出行数上限 : %d 行\n", pol.QuickExportMaxRows)
 	fmt.Printf("  任务日志保留天数 : %s\n", policyRetentionText(pol.TaskRetentionDays))
 }
 
@@ -265,9 +265,9 @@ func runTransferPolicyMenu(ctx context.Context, cli *client.Client) error {
 		if pol.DefaultExportDir != "" {
 			dirLabel = pol.DefaultExportDir
 		}
-		srcState := "内置环境默认"
+		srcState := "内置默认"
 		if pol.HasOverrides {
-			srcState = "在线覆写配置"
+			srcState = "自定义策略（覆盖内置默认）"
 			if pol.UpdatedAt != "" {
 				srcState += " · " + formatLocalTimestampStr(pol.UpdatedAt, "01-02 15:04")
 			}
@@ -277,22 +277,22 @@ func runTransferPolicyMenu(ctx context.Context, cli *client.Client) error {
 			{
 				ID:     "default_dir",
 				Label:  "默认导出根目录模板: " + dirLabel,
-				Detail: "支持 {user} 按操作系统账号隔离（如 /data/obx_exports/{user}），留空取消",
+				Detail: "支持 {user} 按系统用户隔离，留空恢复默认",
 			},
 			{
 				ID:     "enforce_dir",
 				Label:  "非管理员导出路径锁定: " + policyBoolText(pol.EnforceExportDirNonAdmin),
-				Detail: "启用后 viewer / operator 仅允许导出到专属目录内部，禁止路径或软链接逃逸",
+				Detail: "开启后 viewer/operator 仅限导出到专属目录内",
 			},
 			{
 				ID:     "min_free_mb",
 				Label:  "磁盘最小剩余空间红线: " + policyMinFreeText(pol.MinFreeDiskMB),
-				Detail: "输出分区或暂存工作区剩余低于该值时阻断启动并自动熔断清理（0 表示不限）",
+				Detail: "低于此值将阻断或中止任务，仅清理本次半成品（0 不限）",
 			},
 			{
 				ID:     "max_usage_pct",
 				Label:  "磁盘最大使用率红线: " + policyMaxUsageText(pol.MaxDiskUsagePercent),
-				Detail: "分区磁盘使用率达到或超过该百分比时阻断并触发防爆熔断（1~99，0 表示不限）",
+				Detail: "达到此比例将阻断或中止任务，仅清理本次半成品（0 不限）",
 			},
 			{
 				ID:     "role_quota",
@@ -306,13 +306,13 @@ func runTransferPolicyMenu(ctx context.Context, cli *client.Client) error {
 			},
 			{
 				ID:     "quick_rows",
-				Label:  fmt.Sprintf("轻量快导行数上限: %d 行", pol.QuickExportMaxRows),
-				Detail: "控制轻量快导与 exec -o 的最大导出行数（1~10000000）",
+				Label:  fmt.Sprintf("轻量导出行数上限: %d 行", pol.QuickExportMaxRows),
+				Detail: "限制轻量导出与 exec -o 单次最大行数（1~10000000）",
 			},
 			{
 				ID:     "retention_days",
 				Label:  "历史任务日志保留天数: " + policyRetentionText(pol.TaskRetentionDays),
-				Detail: "定期清理过期任务磁盘目录（保留 SQLite 摘要与审计；负数表示禁用自动清理）",
+				Detail: "定期清理过期任务日志目录（保留任务记录与审计，负数不清理）",
 			},
 			{
 				ID:     "reset",
@@ -323,7 +323,7 @@ func runTransferPolicyMenu(ctx context.Context, cli *client.Client) error {
 
 		sel, err := tui.Select(tui.SelectConfig{
 			Title:    "导数与磁盘保护策略",
-			Subtitle: "来源 " + srcState + " · 修改免重启即时生效",
+			Subtitle: "当前来源: " + srcState + " · 修改即时生效",
 			Options:  opts,
 			CursorID: lastID,
 			Paged:    true,
@@ -367,7 +367,7 @@ func runTransferPolicyMenu(ctx context.Context, cli *client.Client) error {
 		case "min_free_mb":
 			val, back, err := askInput(
 				"磁盘最小剩余空间红线 (MB)",
-				"低于该阈值时阻断启动并在运行期熔断清理；输入 0 表示不限制剩余 MB",
+				"低于此值将阻断或中止任务并仅清理本次半成品；输入 0 表示不限制",
 				"2048",
 				strconv.FormatUint(pol.MinFreeDiskMB, 10),
 				func(raw string) error {
@@ -389,7 +389,7 @@ func runTransferPolicyMenu(ctx context.Context, cli *client.Client) error {
 		case "max_usage_pct":
 			val, back, err := askInput(
 				"磁盘最大使用率红线 (%)",
-				"分区使用率达到或超过该百分比时阻断并触发防爆熔断；请输入 1~99 或 0 (不限)",
+				"达到此比例将阻断或中止任务并仅清理本次半成品；输入 1~99 或 0 (不限)",
 				"90",
 				strconv.Itoa(pol.MaxDiskUsagePercent),
 				func(raw string) error {
@@ -410,11 +410,11 @@ func runTransferPolicyMenu(ctx context.Context, cli *client.Client) error {
 
 		case "role_quota":
 			roleOpts := []tui.Option{
-				{ID: string(auth.RoleViewer), Label: fmt.Sprintf("修改 viewer 配额 (当前: %d 线程, %s 内存)", pol.ViewerMaxThread, pol.ViewerMaxMem)},
-				{ID: string(auth.RoleOperator), Label: fmt.Sprintf("修改 operator 配额 (当前: %d 线程, %s 内存)", pol.OperatorMaxThread, pol.OperatorMaxMem)},
-				{ID: string(auth.RoleAdmin), Label: fmt.Sprintf("修改 admin 配额 (当前: %d 线程, %s 内存)", pol.AdminMaxThread, pol.AdminMaxMem)},
+				{ID: string(auth.RoleViewer), Label: fmt.Sprintf("viewer（当前: %d 线程 / %s 内存）", pol.ViewerMaxThread, pol.ViewerMaxMem)},
+				{ID: string(auth.RoleOperator), Label: fmt.Sprintf("operator（当前: %d 线程 / %s 内存）", pol.OperatorMaxThread, pol.OperatorMaxMem)},
+				{ID: string(auth.RoleAdmin), Label: fmt.Sprintf("admin（当前: %d 线程 / %s 内存）", pol.AdminMaxThread, pol.AdminMaxMem)},
 			}
-			rSel, err := tui.SelectOne("选择要修改并发与内存配额的角色", "选择角色调整并发与内存上限", roleOpts, false)
+			rSel, err := tui.SelectOne("选择要调整并发与内存配额的角色", "", roleOpts, false)
 			if err != nil {
 				return err
 			}
@@ -469,11 +469,11 @@ func runTransferPolicyMenu(ctx context.Context, cli *client.Client) error {
 
 		case "role_size":
 			roleOpts := []tui.Option{
-				{ID: string(auth.RoleViewer), Label: fmt.Sprintf("修改 viewer 体积上限 (当前: %s)", policySizeText(pol.ViewerMaxFileSize))},
-				{ID: string(auth.RoleOperator), Label: fmt.Sprintf("修改 operator 体积上限 (当前: %s)", policySizeText(pol.OperatorMaxFileSize))},
-				{ID: string(auth.RoleAdmin), Label: fmt.Sprintf("修改 admin 体积上限 (当前: %s)", policySizeText(pol.AdminMaxFileSize))},
+				{ID: string(auth.RoleViewer), Label: fmt.Sprintf("viewer（当前上限: %s）", policySizeText(pol.ViewerMaxFileSize))},
+				{ID: string(auth.RoleOperator), Label: fmt.Sprintf("operator（当前上限: %s）", policySizeText(pol.OperatorMaxFileSize))},
+				{ID: string(auth.RoleAdmin), Label: fmt.Sprintf("admin（当前上限: %s）", policySizeText(pol.AdminMaxFileSize))},
 			}
-			rSel, err := tui.SelectOne("选择要修改单任务体积上限的角色", "选择角色调整导出体积上限", roleOpts, false)
+			rSel, err := tui.SelectOne("选择要调整单任务体积上限的角色", "", roleOpts, false)
 			if err != nil {
 				return err
 			}
@@ -512,8 +512,8 @@ func runTransferPolicyMenu(ctx context.Context, cli *client.Client) error {
 
 		case "quick_rows":
 			val, back, err := askInput(
-				"设置轻量快导单次安全行数上限",
-				"影响 obx dump (quick) 与 obx exec -o 的单次行数限制（1 ~ 10000000）",
+				"设置轻量导出单次行数上限",
+				"限制轻量导出与 obx exec -o 的单次最大行数（1 ~ 10000000）",
 				"100000",
 				strconv.Itoa(pol.QuickExportMaxRows),
 				func(raw string) error {
@@ -555,7 +555,7 @@ func runTransferPolicyMenu(ctx context.Context, cli *client.Client) error {
 			}
 
 		case "reset":
-			confirmed, back, err := askConfirm("确认恢复导数保护策略？", "将清除全部在线热配置覆写并立即回退到内置默认配置", false)
+			confirmed, back, err := askConfirm("确认恢复导数保护策略？", "将清除全部自定义策略并恢复为内置默认配置", false)
 			if err != nil {
 				return err
 			}

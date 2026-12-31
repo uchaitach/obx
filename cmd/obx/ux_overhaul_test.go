@@ -565,7 +565,7 @@ func TestWatchTransferTaskShellTTYRealPTYHandoff(t *testing.T) {
 		case <-time.After(4 * time.Second):
 			t.Fatalf("watchTransferTaskWithOps hung after pressing 'b' in Shell TTY")
 		}
-		waitOut(t, h, "已无损转入后台继续运行", pos)
+		waitOut(t, h, "已切到后台继续运行", pos)
 		if cancelCalls.Load() != 0 {
 			t.Fatalf("expected 0 cancel calls on detach, got %d", cancelCalls.Load())
 		}
@@ -610,7 +610,7 @@ func TestWatchTransferTaskShellTTYRealPTYHandoff(t *testing.T) {
 		case <-time.After(4 * time.Second):
 			t.Fatalf("watchTransferTaskWithOps hung after rejecting cancel and pressing 'b'")
 		}
-		waitOut(t, h, "已无损转入后台继续运行", pos)
+		waitOut(t, h, "已切到后台继续运行", pos)
 		if cancelCalls.Load() != 0 {
 			t.Fatalf("expected 0 cancel calls when rejected, got %d", cancelCalls.Load())
 		}
@@ -987,6 +987,23 @@ func TestFormatCloneResumeNoticeMatchesActualStartStep(t *testing.T) {
 	msg = formatCloneResumeNotice("c1", "oracle", "", "utf8mb4")
 	if !strings.Contains(msg, "规格:待重选") || !strings.Contains(msg, "重新选择 Unit 规格") || !strings.Contains(msg, "输入 0/q") || strings.Contains(msg, "输入 <") || strings.Contains(msg, "Esc") {
 		t.Fatalf("unexpected Shell clone notice with removed spec: %q", msg)
+	}
+}
+
+func TestTransferCopyHelpers(t *testing.T) {
+	quickDef := dumpAdvancedSummary(protocol.TransferDumpReq{Engine: "quick"}, auth.RoleOperator)
+	if strings.Contains(quickDef, "并发") || strings.Contains(quickDef, "内存") {
+		t.Fatalf("quick export default summary must not mention thread/mem quota, got %q", quickDef)
+	}
+	proDef := dumpAdvancedSummary(protocol.TransferDumpReq{Engine: "obdumper"}, auth.RoleOperator)
+	if !strings.Contains(proDef, "角色默认并发") {
+		t.Fatalf("pro export default summary expected default concurrency hint, got %q", proDef)
+	}
+	if got := transferEngineDisplay("quick"); got != "轻量导出" {
+		t.Fatalf("expected quick display as 轻量导出, got %q", got)
+	}
+	if got := transferEngineDisplay("obdumper"); got != "obdumper" {
+		t.Fatalf("expected obdumper display unchanged, got %q", got)
 	}
 }
 

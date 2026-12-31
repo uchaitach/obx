@@ -469,7 +469,7 @@ func buildExecCmd() *cobra.Command {
 	cmd.Flags().StringVarP(&dbFlag, "database", "D", "", "默认数据库")
 	cmd.Flags().StringVarP(&sqlFlag, "execute", "e", "", "要执行的 SQL")
 	cmd.Flags().StringVarP(&fileFlag, "file", "f", "", "SQL 脚本文件")
-	cmd.Flags().StringVarP(&outFlag, "out", "o", "", "将查询结果直出为所见即所得文件 (.xlsx/.csv/.sql/.md/.txt/.json)")
+	cmd.Flags().StringVarP(&outFlag, "out", "o", "", "将查询结果导出为单文件 (.xlsx/.csv/.sql/.md/.txt/.json)")
 	cmd.Flags().BoolVar(&strongReadFlag, "strong-read", false, "强制强一致性读（仅对 admin/operator 显式覆盖 readonly 账号默认弱读生效）")
 	return cmd
 }
@@ -482,7 +482,7 @@ func buildDumpCmd() *cobra.Command {
 
 	cmd := &cobra.Command{
 		Use:   "dump [tenant#cluster]",
-		Short: "安全数据导出（双引擎：轻量所见即所得 Excel/表格 + 专业多版本 obdumper）",
+		Short: "数据导出（轻量单文件导出 / 专业 obdumper 目录导出）",
 		Args:  cobra.MaximumNArgs(1),
 		RunE: func(cmd *cobra.Command, args []string) error {
 			ctx := context.Background()
@@ -593,19 +593,19 @@ func buildDumpCmd() *cobra.Command {
 			return watchTransferTask(ctx, cli, task.ID, verboseFlag)
 		},
 	}
-	cmd.Flags().StringVar(&engineFlag, "engine", "", "导出引擎: quick | obdumper (默认按输出后缀自动判断)")
+	cmd.Flags().StringVar(&engineFlag, "engine", "", "导出模式: quick（轻量单文件）| obdumper（专业目录）；默认按输出路径推断")
 	cmd.Flags().StringVarP(&userFlag, "user", "u", "", "连接账号或角色")
 	cmd.Flags().StringVarP(&dbFlag, "database", "D", "", "目标库名/Schema")
 	cmd.Flags().StringVar(&modeFlag, "mode", "", "导出内容: data | ddl | ddl_data | query")
-	cmd.Flags().StringVar(&formatFlag, "format", "", "导出格式: quick(xlsx/csv/sql/md/txt/json) | pro(csv/sql/cut/ddl)")
+	cmd.Flags().StringVar(&formatFlag, "format", "", "导出格式: quick(xlsx/csv/sql/md/txt/json) | obdumper(csv/sql/cut/ddl)")
 	cmd.Flags().StringVar(&tablesFlag, "tables", "", "指定导出的表名列表（逗号分隔）")
-	cmd.Flags().BoolVar(&allFlag, "all", false, "导出整库全部对象（仅专业模式）")
+	cmd.Flags().BoolVar(&allFlag, "all", false, "导出整库全部对象（仅专业导出）")
 	cmd.Flags().StringVar(&excludeFlag, "exclude-table", "", "排除的表名列表（逗号分隔）")
 	cmd.Flags().StringVar(&querySQLFlag, "query-sql", "", "自定义 SELECT 查询语句导出")
 	cmd.Flags().StringVar(&whereFlag, "where", "", "WHERE 过滤条件")
-	cmd.Flags().StringVarP(&outFlag, "out", "o", "", "输出文件路径（轻量）或目录路径（专业）")
+	cmd.Flags().StringVarP(&outFlag, "out", "o", "", "输出路径：轻量导出填文件路径，专业导出填目录路径")
 	cmd.Flags().StringVar(&splitterFlag, "column-splitter", "", "列分隔符")
-	cmd.Flags().StringVar(&quoteFlag, "column-quote", "", "字段定界符（低于 V4.3.5 自动编译为 --column-delimiter）")
+	cmd.Flags().StringVar(&quoteFlag, "column-quote", "", "字段定界符（obdumper < 4.3.5 自动适配）")
 	cmd.Flags().StringVar(&encFlag, "encoding", "", "文件编码 (UTF-8 | GBK)")
 	cmd.Flags().IntVar(&blockSizeFlag, "block-size", 0, "分片大小 (MB)")
 	cmd.Flags().BoolVar(&skipHeaderFlag, "skip-header", false, "不写表头行")
@@ -615,7 +615,7 @@ func buildDumpCmd() *cobra.Command {
 	cmd.Flags().StringVar(&memFlag, "mem", "", "JVM 内存上限（如 2G/4G）")
 	cmd.Flags().StringVar(&toolVerFlag, "tool-version", "", "显式指定 obdumper 版本标签（仅 admin）")
 	cmd.Flags().BoolVar(&includeDDLFlag, "include-ddl", false, "轻量 .sql 导出时附带建表 DDL")
-	cmd.Flags().BoolVar(&bgFlag, "bg", false, "后台静默执行并立即返回任务 ID")
+	cmd.Flags().BoolVar(&bgFlag, "bg", false, "后台执行并立即返回任务 ID")
 	cmd.Flags().BoolVar(&verboseFlag, "verbose", false, "完成后输出详细任务日志")
 	cmd.Flags().BoolVar(&skipPreflightFlag, "skip-preflight", false, "跳过 CLI 侧预检直接提交（仍受服务端强校验）")
 	return cmd
@@ -629,7 +629,7 @@ func buildLoadCmd() *cobra.Command {
 
 	cmd := &cobra.Command{
 		Use:   "load [tenant#cluster]",
-		Short: "安全受控数据导入（生产默认仅 admin，永久禁绝 7 类清表高危参数）",
+		Short: "安全追加数据导入（生产默认仅 admin，禁止清表/覆盖/直写）",
 		Args:  cobra.MaximumNArgs(1),
 		RunE: func(cmd *cobra.Command, args []string) error {
 			ctx := context.Background()
@@ -639,7 +639,7 @@ func buildLoadCmd() *cobra.Command {
 				return err
 			}
 			if !prof.CanLoad {
-				return fmt.Errorf("当前环境 (%s) 角色 %s 无数据导入权限（生产环境默认仅限 root 执行）", prof.Env, prof.Role)
+				return fmt.Errorf("当前环境 (%s) 角色 %s 无数据导入权限（生产环境默认仅 admin 角色可执行）", prof.Env, prof.Role)
 			}
 			preTarget := ""
 			if len(args) == 1 {
@@ -664,7 +664,7 @@ func buildLoadCmd() *cobra.Command {
 				return err
 			}
 			if !tenantref.Confirms(confirmTargetFlag, target.ClusterName, target.TenantName) {
-				return fmt.Errorf("防误导安全拦截：非交互导入必须显式传入 --confirm-target %s", tenantref.ShellArg(target.ClusterName, target.TenantName))
+				return fmt.Errorf("目标二次确认未通过：非交互导入必须显式传入 --confirm-target %s", tenantref.ShellArg(target.ClusterName, target.TenantName))
 			}
 			req := protocol.TransferLoadReq{
 				ClusterName:    target.ClusterName,
@@ -722,12 +722,12 @@ func buildLoadCmd() *cobra.Command {
 	cmd.Flags().StringVar(&modeFlag, "mode", "data", "导入内容: data | ddl | ddl_data")
 	cmd.Flags().StringVar(&formatFlag, "format", "csv", "文件格式: csv | sql | cut | ddl")
 	cmd.Flags().StringVar(&tablesFlag, "tables", "", "目标表名列表（逗号分隔）")
-	cmd.Flags().StringVar(&remapFlag, "remap-table", "", "表名映射 old1:new1,old2:new2（需 obloader V4.3.7+）")
+	cmd.Flags().StringVar(&remapFlag, "remap-table", "", "表名映射 old1:new1,old2:new2（需 obloader >= 4.3.7）")
 	cmd.Flags().StringVar(&splitterFlag, "column-splitter", "", "列分隔符")
 	cmd.Flags().StringVar(&quoteFlag, "column-quote", "", "字段定界符")
 	cmd.Flags().StringVar(&encFlag, "encoding", "", "文件编码 (UTF-8 | GBK)")
-	cmd.Flags().IntVar(&skipHeaderFlag, "skip-header", 0, "跳过表头行数（obloader < V5.0.0 仅支持 1，自动编译为布尔开关 --skip-header）")
-	cmd.Flags().IntVar(&skipFooterFlag, "skip-footer", 0, "跳过表尾行数（需 obloader V5.0.0+）")
+	cmd.Flags().IntVar(&skipHeaderFlag, "skip-header", 0, "跳过表头行数（obloader < 5.0 仅支持填 1，即跳过首行）")
+	cmd.Flags().IntVar(&skipFooterFlag, "skip-footer", 0, "跳过表尾行数（需 obloader >= 5.0）")
 	cmd.Flags().StringVar(&dateFmtFlag, "date-format", "", "日期时间格式")
 	cmd.Flags().IntVar(&maxErrFlag, "max-errors", 0, "最大允许错误行数")
 	cmd.Flags().IntVar(&maxDiscFlag, "max-discards", 0, "最大允许丢弃行数")
@@ -737,7 +737,7 @@ func buildLoadCmd() *cobra.Command {
 	cmd.Flags().StringVar(&memFlag, "mem", "", "JVM 内存上限")
 	cmd.Flags().StringVar(&toolVerFlag, "tool-version", "", "显式指定 obloader 版本标签（仅 admin）")
 	cmd.Flags().StringVar(&confirmTargetFlag, "confirm-target", "", "强制二次确认目标（精确输入 tenant#cluster，兼容 cluster/tenant）")
-	cmd.Flags().BoolVar(&bgFlag, "bg", false, "后台静默执行并立即返回任务 ID")
+	cmd.Flags().BoolVar(&bgFlag, "bg", false, "后台执行并立即返回任务 ID")
 	cmd.Flags().BoolVar(&verboseFlag, "verbose", false, "完成后输出详细任务日志")
 	cmd.Flags().BoolVar(&skipPreflightFlag, "skip-preflight", false, "跳过 CLI 侧预检直接提交")
 	return cmd
@@ -815,7 +815,7 @@ func buildTaskCmd() *cobra.Command {
 
 	cancelCmd := &cobra.Command{
 		Use:   "cancel <task_id>",
-		Short: "中止运行中的导数任务并清理整个进程树",
+		Short: "中止运行中的导数任务并停止后台进程（不回滚已写入数据）",
 		Args:  cobra.ExactArgs(1),
 		RunE: func(cmd *cobra.Command, args []string) error {
 			if err := newClient().CancelTransferTask(context.Background(), args[0]); err != nil {

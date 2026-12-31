@@ -649,17 +649,17 @@ func (m *Manager) runProProcess(ctx context.Context, taskID, taskDir, logPath st
 						rs.setProgress("", 0, sz)
 					}
 					if maxBytes > 0 && sz > maxBytes {
-						rs.triggerAbort(fmt.Sprintf("导出目录累计体积 (%s) 超过角色 %s 上限 (%s)，已触发防爆熔断并清理半成品",
+						rs.triggerAbort(fmt.Sprintf("导出体积 (%s) 超过 %s 角色上限 (%s)，已中止任务并清理本次半成品",
 							FormatBytesHuman(sz), sc.Role, maxExpr))
 						return
 					}
 					if _, gerr := checkDiskGuard(watchDir, policy); gerr != nil {
-						rs.triggerAbort(fmt.Sprintf("磁盘安全水位触发防爆熔断，已自动终止任务并清理半成品: %v", gerr))
+						rs.triggerAbort(fmt.Sprintf("磁盘空间触发保护红线，已中止任务并清理本次半成品: %v", gerr))
 						return
 					}
 					if needStageOut {
 						if _, gerr := checkDiskGuard(dumpReq.OutputPath, policy); gerr != nil {
-							rs.triggerAbort(fmt.Sprintf("目标输出分区安全水位触发防爆熔断，已自动终止任务并清理半成品: %v", gerr))
+							rs.triggerAbort(fmt.Sprintf("目标输出分区触发保护红线，已中止任务并清理本次半成品: %v", gerr))
 							return
 						}
 					}
@@ -683,7 +683,7 @@ func (m *Manager) runProProcess(ctx context.Context, taskID, taskDir, logPath st
 			if trimmed != "" {
 				rs.setProgress(trimmed, 0, 0)
 				if isDump && isNoSpaceLine(trimmed) {
-					rs.triggerAbort("底层导数进程报告设备剩余空间不足 (No space left on device)，已自动终止并清理半成品")
+					rs.triggerAbort("底层导数进程报告磁盘剩余空间不足 (No space left on device)，已中止任务并清理本次半成品")
 				}
 			}
 		}

@@ -443,7 +443,7 @@ func ValidatePolicyUpdate(req protocol.TransferPolicyUpdateReq) error {
 	if req.QuickExportMaxRows != nil {
 		rows := *req.QuickExportMaxRows
 		if rows < 1 || rows > 10000000 {
-			return fmt.Errorf("轻量快导行数上限必须在 1 ~ 10000000 之间")
+			return fmt.Errorf("轻量导出行数上限必须在 1 ~ 10000000 之间")
 		}
 	}
 	if req.TaskRetentionDays != nil {

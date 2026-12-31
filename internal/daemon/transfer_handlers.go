@@ -368,7 +368,7 @@ func (s *Server) handleTransferLoad(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	if !auth.CanLoadInEnv(pc.Role, s.cfg.Env, s.cfg.Security.AllowOperatorLoadInProd) {
-		msg := fmt.Sprintf("当前环境 (%s) 禁止角色 %s 执行数据导入（生产环境默认仅限 root 执行）", s.cfg.Env, pc.Role)
+		msg := fmt.Sprintf("当前环境 (%s) 禁止角色 %s 执行数据导入（生产环境默认仅 admin 角色可执行）", s.cfg.Env, pc.Role)
 		_ = s.st.InsertAuditLog(protocol.AuditLogEntry{
 			OSUID: pc.Identity.UID, OSUser: pc.Identity.Username, Role: string(pc.Role),
 			Action: "transfer.load", TargetCluster: req.ClusterName, TargetTenant: req.TenantName, TargetUser: req.AccountTarget,

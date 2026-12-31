@@ -53,7 +53,7 @@ func runAdminCenterMenu(ctx context.Context, cli *client.Client, prof *protocol.
 		opts := []tui.Option{
 			{ID: "secret", Label: "凭据与 Vault 安全", Detail: "管理预设密码、候选密码池与 Vault 门禁策略，在线轮换主密钥"},
 			{ID: "tool", Label: "多版本工具管理", Detail: "注册与健康检查 ob-loader-dumper / obclient"},
-			{ID: "transfer_policy", Label: "导数与磁盘保护策略", Detail: "在线热配默认导出根目录、非管理员隔离锁定、磁盘水位红线与单任务体积配额"},
+			{ID: "transfer_policy", Label: "导数与磁盘保护策略", Detail: "配置导出目录隔离、磁盘空间红线与角色配额"},
 			{ID: "guard", Label: "连接护栏与熔断管理", Detail: "查看实时连接/导数占用与认证熔断清单、在线热调并发与超时护栏、手动解锁"},
 			{ID: "filters", Label: "全局过滤与角色分类规则", Detail: "管理系统用户与数据库过滤、账号角色分类和存量台账重算"},
 			{ID: "audit", Label: "操作审计日志", Detail: "按动作类型筛选查看安全审计记录"},

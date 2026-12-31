@@ -90,7 +90,7 @@ func RunDumpPreflight(ctx context.Context, pc PreflightContext, req protocol.Tra
 			addCheck("路径与磁盘空间", "error", fmt.Sprintf("输出目标未通过磁盘水位安全检查: %v", err))
 		} else {
 			freeGB := float64(stat.FreeBytes) / (1024 * 1024 * 1024)
-			addCheck("路径与磁盘空间", "ok", fmt.Sprintf("路径合规，目标分区可用 %.1f GB（使用率 %d%%；下限 %d MB / 红线 %d%%）",
+			addCheck("路径与磁盘空间", "ok", fmt.Sprintf("可用 %.1f GB（使用率 %d%%，红线 ≥%d MB 且 <%d%%）",
 				freeGB, stat.UsedPercent, policy.MinFreeDiskMB, policy.MaxDiskUsagePercent))
 		}
 		if engine != "quick" {
@@ -112,9 +112,9 @@ func RunDumpPreflight(ctx context.Context, pc PreflightContext, req protocol.Tra
 			fmtName = quickexport.FormatFromPath(req.OutputPath)
 		}
 		if !quickexport.SupportedFormat(fmtName) {
-			addCheck("导出格式与引擎", "error", fmt.Sprintf("轻量快导不支持格式 %q（支持 xlsx/csv/sql/md/txt/json）", fmtName))
+			addCheck("导出格式与引擎", "error", fmt.Sprintf("轻量导出不支持格式 %q（支持 xlsx/csv/sql/md/txt/json）", fmtName))
 		} else {
-			addCheck("导出格式与引擎", "ok", fmt.Sprintf("内置纯 Go 所见即所得引擎（%s 格式，零 JVM 开销，安全上限 %d 行）", strings.ToUpper(fmtName), policy.QuickExportMaxRows))
+			addCheck("导出格式与引擎", "ok", fmt.Sprintf("轻量导出（单文件，%s，上限 %d 行）", strings.ToUpper(fmtName), policy.QuickExportMaxRows))
 		}
 		resp.ResolvedToolTag = "quick-builtin"
 	} else {
@@ -137,11 +137,11 @@ func RunDumpPreflight(ctx context.Context, pc PreflightContext, req protocol.Tra
 		}
 		if ob.ParseMajorVersion(pc.Cluster.OBVersion) < 4 {
 			if resolvedTool != nil && IsToolVersionAtLeast(resolvedTool.VersionTag, 3, 3, 2) {
-				addCheck("OB < 4.0 sys 凭据", "ok", fmt.Sprintf("工具 %s (>= V3.3.2) 已自动启用 --no-sys 限制模式（免 sys 租户凭据）", resolvedTool.VersionTag))
+				addCheck("OB < 4.0 sys 凭据", "ok", fmt.Sprintf("obdumper %s 已启用 --no-sys（免 sys 凭据）", resolvedTool.VersionTag))
 			} else if !pc.HasSysCred {
 				addCheck("OB < 4.0 sys 凭据", "error", fmt.Sprintf("集群 %s 版本为 %s (< 4.0)，请 DBA 执行 obx cluster set-sys，或升级 ob-loader-dumper 至 >= 3.3.2 以免除 sys 依赖", pc.Cluster.ClusterName, pc.Cluster.OBVersion))
 			} else {
-				addCheck("OB < 4.0 sys 凭据", "ok", fmt.Sprintf("将静默注入隔离 sys 只读账号 (%s@sys)", pc.SysUser))
+				addCheck("OB < 4.0 sys 凭据", "ok", fmt.Sprintf("将使用已纳管的 sys 只读账号 (%s@sys)", pc.SysUser))
 			}
 		}
 	}
@@ -174,22 +174,25 @@ func RunDumpPreflight(ctx context.Context, pc PreflightContext, req protocol.Tra
 		resp.EffectiveMem = compiled.Quota.Mem
 		resp.EffectiveWeakRead = compiled.Quota.WeakRead
 		resp.EquivalentCLI = compiled.EquivalentCLI
-		quotaMsg := fmt.Sprintf("并发 --thread %d，内存 %s", compiled.Quota.Thread, compiled.Quota.Mem)
+		quotaParts := []string{
+			fmt.Sprintf("并发 %d", compiled.Quota.Thread),
+			fmt.Sprintf("内存 %s", compiled.Quota.Mem),
+		}
 		if compiled.Quota.WeakRead {
 			if pc.Role == auth.RoleViewer {
-				quotaMsg += "，已强制开启弱一致性读 (--weak-read)"
+				quotaParts = append(quotaParts, "弱读已强制开启")
 			} else {
-				quotaMsg += "，已启用弱一致性读 (--weak-read)"
+				quotaParts = append(quotaParts, "弱读开启")
 			}
 		}
 		if sizeExpr, limitBytes, rerr := RoleMaxFileSize(policy, pc.Role); rerr != nil {
 			addCheck("单任务体积配额", "error", rerr.Error())
 		} else if limitBytes > 0 {
-			quotaMsg += fmt.Sprintf("，单任务体积上限 %s", sizeExpr)
+			quotaParts = append(quotaParts, "体积上限 "+sizeExpr)
 		} else {
-			quotaMsg += "，单任务体积不限"
+			quotaParts = append(quotaParts, "体积不限")
 		}
-		addCheck("并发配额与安全参数", "ok", quotaMsg)
+		addCheck("并发配额与安全参数", "ok", strings.Join(quotaParts, " · "))
 	}
 
 	// 4. DB Object / Query Preflight
@@ -225,15 +228,15 @@ func RunDumpPreflight(ctx context.Context, pc PreflightContext, req protocol.Tra
 				estTotal += v.EstRows
 			}
 			resp.EstimatedRows = estTotal
-			addCheck("对象存在与权限预检", "ok", fmt.Sprintf("全部 %d 个对象存在且有权限访问（预估总行数约 %d 行）", len(val.Valid), estTotal))
+			addCheck("对象存在与权限预检", "ok", fmt.Sprintf("%d 个对象可访问（预估约 %d 行）", len(val.Valid), estTotal))
 			if engine == "quick" && estTotal > int64(policy.QuickExportMaxRows) {
 				resp.SuggestSwitchToPro = true
-				addCheck("轻量快导规模评估", "warn", fmt.Sprintf("预估行数 (%d) 超过轻量快导上限 (%d 行)，建议切换专业大导数模式 (obdumper)", estTotal, policy.QuickExportMaxRows))
+				addCheck("轻量导出规模评估", "warn", fmt.Sprintf("预估行数 (%d) 超过轻量导出上限 (%d 行)，建议切换专业导出（obdumper 目录）", estTotal, policy.QuickExportMaxRows))
 			}
 			if engine == "quick" && ob.IsOracleCompat(pc.Tenant.CompatMode) {
 				if lobCols, lerr := InspectOracleLOBColumns(ctx, connP, req.Database, req.ObjectNames); lerr == nil && len(lobCols) > 0 {
 					resp.SuggestSwitchToPro = true
-					addCheck("Oracle 大字段兼容性评估", "warn", fmt.Sprintf("检测到 LOB/RAW 列 [%s]，轻量快导 (obclient) 可能截断或产生编码失真，建议切换专业大导数模式 (obdumper)", strings.Join(lobCols, ", ")))
+					addCheck("Oracle 大字段兼容性评估", "warn", fmt.Sprintf("检测到 LOB/RAW 列 [%s]，轻量导出可能截断或失真，建议切换专业导出（obdumper 目录）", strings.Join(lobCols, ", ")))
 				}
 			}
 		}
@@ -248,11 +251,11 @@ func RunDumpPreflight(ctx context.Context, pc PreflightContext, req protocol.Tra
 				estTotal += o.EstRows
 			}
 			resp.EstimatedRows = estTotal
-			addCheck("目标库连通性预检", "ok", fmt.Sprintf("目标库 %s 可访问，包含 %d 张可见表（预估约 %d 行）", req.Database, len(objs), estTotal))
+			addCheck("目标库连通性预检", "ok", fmt.Sprintf("目标库 %s 可访问，含 %d 张可见表（预估约 %d 行）", req.Database, len(objs), estTotal))
 			if engine == "quick" && ob.IsOracleCompat(pc.Tenant.CompatMode) {
 				if lobCols, lerr := InspectOracleLOBColumns(ctx, connP, req.Database, nil); lerr == nil && len(lobCols) > 0 {
 					resp.SuggestSwitchToPro = true
-					addCheck("Oracle 大字段兼容性评估", "warn", fmt.Sprintf("检测到 LOB/RAW 列 [%s]，轻量快导 (obclient) 可能截断或产生编码失真，建议切换专业大导数模式 (obdumper)", strings.Join(lobCols, ", ")))
+					addCheck("Oracle 大字段兼容性评估", "warn", fmt.Sprintf("检测到 LOB/RAW 列 [%s]，轻量导出可能截断或失真，建议切换专业导出（obdumper 目录）", strings.Join(lobCols, ", ")))
 				}
 			}
 		}
@@ -276,7 +279,7 @@ func RunLoadPreflight(ctx context.Context, pc PreflightContext, req protocol.Tra
 	if !auth.CanLoadInEnv(pc.Role, pc.Cfg.Env, pc.Cfg.Security.AllowOperatorLoadInProd) {
 		addCheck("环境导入权限", "error", fmt.Sprintf("当前环境 (%s) 禁止角色 %s 执行数据导入", pc.Cfg.Env, pc.Role))
 	} else {
-		addCheck("环境导入权限", "ok", fmt.Sprintf("允许在 %s 环境以 %s 角色执行受控导入", pc.Cfg.Env, pc.Role))
+		addCheck("环境导入权限", "ok", fmt.Sprintf("%s 环境允许 %s 执行安全追加导入", pc.Cfg.Env, pc.Role))
 	}
 
 	// 2. Input path & Source meta check
@@ -334,7 +337,7 @@ func RunLoadPreflight(ctx context.Context, pc PreflightContext, req protocol.Tra
 
 	if ob.ParseMajorVersion(pc.Cluster.OBVersion) < 4 {
 		if tv != nil && IsToolVersionAtLeast(tv.VersionTag, 3, 3, 2) {
-			addCheck("OB < 4.0 sys 凭据", "ok", fmt.Sprintf("工具 %s (>= V3.3.2) 已自动启用 --no-sys 限制模式（免 sys 租户凭据）", tv.VersionTag))
+			addCheck("OB < 4.0 sys 凭据", "ok", fmt.Sprintf("obloader %s 已启用 --no-sys（免 sys 凭据）", tv.VersionTag))
 		} else if !pc.HasSysCred {
 			addCheck("OB < 4.0 sys 凭据", "error", fmt.Sprintf("集群 %s 版本为 %s (< 4.0)，请 DBA 执行 obx cluster set-sys，或升级 ob-loader-dumper 至 >= 3.3.2 以免除 sys 依赖", pc.Cluster.ClusterName, pc.Cluster.OBVersion))
 		}
@@ -367,12 +370,12 @@ func RunLoadPreflight(ctx context.Context, pc PreflightContext, req protocol.Tra
 		resp.EffectiveThread = compiled.Quota.Thread
 		resp.EffectiveMem = compiled.Quota.Mem
 		resp.EquivalentCLI = compiled.EquivalentCLI
-		msg := fmt.Sprintf("并发 --thread %d，内存 %s；已永久禁绝 7 类高危清表参数", compiled.Quota.Thread, compiled.Quota.Mem)
+		msg := fmt.Sprintf("并发 %d · 内存 %s · 安全追加（禁止清表/覆盖/直写）", compiled.Quota.Thread, compiled.Quota.Mem)
 		if req.ContentMode == "ddl" || req.ContentMode == "ddl_data" {
 			if tv != nil && IsToolVersionAtLeast(tv.VersionTag, 4, 3, 7) {
-				msg += "；DDL 导入强制附加 --skip-existing-object"
+				msg += "；已存在 DDL 对象自动跳过"
 			} else if tv != nil {
-				msg += fmt.Sprintf("；obloader %s (< V4.3.7) 不支持 --skip-existing-object，已自动省略（已存在对象将报错且绝不覆盖）", tv.VersionTag)
+				msg += fmt.Sprintf("；obloader %s (< 4.3.7) 遇已存在对象将报错中止，绝不覆盖", tv.VersionTag)
 			}
 		}
 		addCheck("参数版本与安全校验", "ok", msg)

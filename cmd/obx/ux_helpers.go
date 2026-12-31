@@ -153,7 +153,7 @@ func confirmAndRunRoleRulesReset(ctx context.Context, resetFn func(context.Conte
 func confirmAndRunTransferCancel(ctx context.Context, taskID string, cancelFn func(context.Context, string) error) (bool, error) {
 	ok, err := confirmRiskAction(
 		"中止运行中任务",
-		fmt.Sprintf("即将强制终止导数任务 %s 并清理关联进程树，已写入的不完整产物不会自动回滚，确定中止吗？", taskID),
+		fmt.Sprintf("确定中止任务 %s 吗？后台进程将立即停止，已写入的不完整数据不会自动回滚。", taskID),
 	)
 	if err != nil || !ok {
 		return false, err
