@@ -144,7 +144,7 @@ flowchart LR
 | **标识符与日期处理** | 反引号 `` ` `` 转义；`DATE` / `DATETIME` / `TIMESTAMP` | 双引号 `"` 转义（默认大写）；导数按需自动透传 `--nls-date-format` / `--nls-timestamp-format`；轻量快导预检发现 `BLOB`/`CLOB`/`RAW` 等大字段列时输出告警并建议切换 `obdumper` |
 
 **OB-Oracle `obclient` 透明路由安全机制（`internal/ob/session.go`、`obclient.go`）**：
-- **统一会话接口 (`ob.Session`)**：`onboard` 探测与扫描、`obx exec`、`provision` 租户初始化、基线漂移巡检、`transfer` 对象/SQL 预检（含 Oracle `EXPLAIN PLAN FOR`）与轻量快导流式读取（`QueryStream` + `--batch` TSV 解码保留 SQL `NULL` 语义）统一通过 `ob.OpenSession` 按租户 `compat_mode` 分流。
+- **统一会话接口 (`ob.Session`)**：`onboard` 探测与扫描、`obx exec`、`provision` 租户初始化、基线漂移巡检、`transfer` 对象/SQL 预检与轻量快导流式读取（`QueryStream` + `--batch` TSV 解码保留 SQL `NULL` 语义）统一通过 `ob.OpenSession` 按租户 `compat_mode` 分流。
 - **零明文泄漏执行**：密码以双引号 INI 转义格式写入 `/tmp/obx-obcli-*` (`0700`) 下一次性 `0600` `my.cnf` 并通过 `--defaults-extra-file` 传递（防止 `#`/`;` 截断）；SQL 文本（含 `CREATE USER ... IDENTIFIED BY ...` 等建号语句）全部经由 `stdin` 管道传入，严禁通过 `-e`/`--execute` 命令行参数传递；当守护进程以 `root` 运行时，子进程统一降权为 `_obxrunner`（`SysProcAttr.Credential`）。
 - **工具路径发现优先级**：优先解析工具中心（`obx tool`）已启用的默认 `obclient` 版本目录，其次依次回退至 `PATH` 与 `/u01/obclient/bin/obclient`、`/usr/bin/obclient`、`/usr/local/bin/obclient`。
 
@@ -511,7 +511,7 @@ obtool/
 - **随时 `Esc` 回退上一步**并保留已选/已填值；顶部持续展示步骤进度与上下文面包屑；确认页支持**原地局部修改**（改完直回确认页无需重走）；单可用账号/整库/自定义 SQL 等场景自动智能跳步；`WHERE`、并发、内存、编码、压缩、表名映射、列分隔符/包围符等高级参数统一收纳于可点选配置面板（布尔/编码一键切换，文本项通过带 `Esc` 返回与 `Ctrl+U` 清空的 Inline 输入框按需编辑）。
 - **防线 1（选对象当下实时校验）**：列表多选模式直接查库拉取当前账号真实可见的库与对象（MySQL `SHOW DATABASES` / `information_schema`、Oracle `ALL_USERS` / `ALL_OBJECTS`），并经全局 `system_db` 过滤引擎（Oracle 自动叠加 `system_user`）软过滤系统库与杂项，交互列表支持一键展开全部已过滤项或手工指定；手工粘贴/文件清单输入后当场连库逐一核对存在性，不存在或无权可见的对象立刻红字标出供原地修正。
 - **防线 2（确认页提交前 5 项一站式预检条）**：
-  1. **对象与权限**：验证对象存在与 `SELECT`/`INSERT`/`CREATE` 权限（专业导数同步检 `oceanbase.*`/`"SYS".*` 及 OB `< 4.0` `sys` 凭证连通性；`--query-sql` 用 `EXPLAIN` 预检语法与只读合规）；
+  1. **对象与权限**：验证对象存在与 `SELECT`/`INSERT`/`CREATE` 权限（专业导数同步检 `oceanbase.*`/`"SYS".*` 及 OB `< 4.0` `sys` 凭证连通性）。`--query-sql` 先在本地检查单条只读语句，MySQL 和 Oracle 模式均使用 `EXPLAIN <查询语句>` 预检语法与权限；
   2. **路径、文件、隔离与磁盘水位**：校验路径合法性、非管理员专属导出根目录隔离边界、目标输出分区与 `task_work_dir` 暂存分区的 `min_free_disk_mb`/`max_disk_usage_percent` 水位以及角色 `max_file_size` 配额；导入校验本地文件/目录非空可读且扩展名与格式匹配；
   3. **工具版本与能力**：校验路由到的 `ob-loader-dumper` 与 `JAVA_HOME` 健康度及高版本参数兼容性；
   4. **轻量快导行数预估**：估算导出行数，超出安全上限时当场提示一键切换为 `obdumper` 专业模式；

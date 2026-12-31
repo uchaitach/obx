@@ -14,6 +14,35 @@ import (
 	"obtool/internal/store"
 )
 
+func TestOracleQueryPreflight(t *testing.T) {
+	dir := t.TempDir()
+	bin := filepath.Join(dir, "obclient")
+	const stub = `#!/bin/sh
+[ "$1" = "--help" ] && exit 0
+cat > "$0.sql"
+printf 'result\n1\n'
+`
+	if err := os.WriteFile(bin, []byte(stub), 0700); err != nil {
+		t.Fatal(err)
+	}
+	t.Setenv("PATH", dir+":"+os.Getenv("PATH"))
+	for _, query := range []string{
+		"select t.create_name from example t;",
+		"WITH x AS (SELECT 1 AS n FROM DUAL) SELECT n FROM x",
+	} {
+		if err := ValidateQuerySQL(t.Context(), DBConnParams{CompatMode: "oracle"}, query, false); err != nil {
+			t.Fatal(err)
+		}
+		got, err := os.ReadFile(bin + ".sql")
+		if err != nil {
+			t.Fatal(err)
+		}
+		if want := "EXPLAIN " + strings.TrimSuffix(query, ";") + ";\n"; string(got) != want {
+			t.Errorf("obclient stdin = %q, want %q", got, want)
+		}
+	}
+}
+
 func TestLoadRequiresExactTargetConfirmation(t *testing.T) {
 	cfg, _ := config.DefaultConfig(config.EnvProd)
 	m := NewManager(cfg, nil)

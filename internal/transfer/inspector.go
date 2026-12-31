@@ -272,12 +272,6 @@ func ValidateQuerySQL(ctx context.Context, p DBConnParams, querySQL string, isVi
 	defer sess.Close()
 
 	cleanQ := strings.TrimRight(q, "; ")
-	if ob.IsOracleCompat(p.CompatMode) {
-		if _, err = sess.Exec(ctx, "EXPLAIN PLAN FOR "+cleanQ); err != nil {
-			return fmt.Errorf("SQL 语法或权限预检失败 (EXPLAIN): %w", err)
-		}
-		return nil
-	}
 	if _, err = sess.Query(ctx, "EXPLAIN "+cleanQ); err != nil {
 		return fmt.Errorf("SQL 语法或权限预检失败 (EXPLAIN): %w", err)
 	}

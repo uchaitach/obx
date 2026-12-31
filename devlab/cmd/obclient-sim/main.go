@@ -298,9 +298,6 @@ func splitSQLStatements(input string) []string {
 
 func isQueryStatement(stmt string) bool {
 	upper := strings.ToUpper(strings.TrimSpace(stmt))
-	if strings.HasPrefix(upper, "EXPLAIN PLAN FOR") {
-		return false
-	}
 	for _, p := range []string{"SELECT", "SHOW", "DESC", "DESCRIBE", "EXPLAIN", "WITH"} {
 		if strings.HasPrefix(upper, p) {
 			return true

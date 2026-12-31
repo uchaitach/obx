@@ -127,4 +127,16 @@ func TestSimOCPandMySQLProtocolEndToEnd(t *testing.T) {
 	if err := dbOra.PingContext(ctx); err != nil {
 		t.Fatalf("expected libobclient connection attribute to succeed on Oracle tenant, got: %v", err)
 	}
+
+	for _, query := range []string{"EXPLAIN PLAN FOR select 1 from dual", "explain plan\nfor select * from all_users"} {
+		if _, err := dbOra.ExecContext(ctx, query); err == nil || !strings.Contains(err.Error(), "ORA-00900") {
+			t.Errorf("expected Oracle syntax error for %q, got %v", query, err)
+		}
+	}
+	for _, db := range []*sql.DB{dbOra, dbPay} {
+		var plan string
+		if err := db.QueryRowContext(ctx, "EXPLAIN SELECT * FROM t_orders").Scan(&plan); err != nil || !strings.Contains(plan, "TABLE FULL SCAN") {
+			t.Errorf("expected EXPLAIN to return a query plan, got %q, err=%v", plan, err)
+		}
+	}
 }

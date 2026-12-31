@@ -8,6 +8,7 @@ import (
 	"fmt"
 	"io"
 	"net"
+	"regexp"
 	"sort"
 	"strconv"
 	"strings"
@@ -171,6 +172,8 @@ func parseOBUser(full string) (clusterName, tenantName, username string) {
 	return rest[hash+1:], rest[:hash], username
 }
 
+var explainPlanFor = regexp.MustCompile(`^EXPLAIN\s+PLAN\s+FOR\b`)
+
 func (s *SimState) handleQuery(conn net.Conn, seq byte, cluster *SimCluster, tenant *SimTenant, username, sqlText string, readOnly *bool) {
 	// Strip trailing /* obx:... */ observability tags before simulator SQL matching
 	if idx := strings.LastIndex(sqlText, "/* obx:"); idx >= 0 {
@@ -207,6 +210,20 @@ func (s *SimState) handleQuery(conn net.Conn, seq byte, cluster *SimCluster, ten
 	}
 
 	switch {
+	case explainPlanFor.MatchString(upper), strings.HasPrefix(upper, "EXPLAIN ") && strings.Contains(upper, "BAD_SYNTAX"):
+		if tenant.CompatMode == "oracle" {
+			_ = writeMySQLPacket(conn, seq, buildERRPacket(900, "42000", "ORA-00900: invalid SQL statement"))
+		} else {
+			_ = writeMySQLPacket(conn, seq, buildERRPacket(1064, "42000", "SQL syntax error"))
+		}
+	case strings.HasPrefix(upper, "EXPLAIN ") && strings.Contains(upper, "NO_SUCH_TABLE"):
+		if tenant.CompatMode == "oracle" {
+			_ = writeMySQLPacket(conn, seq, buildERRPacket(942, "42S02", "ORA-00942: table or view does not exist"))
+		} else {
+			_ = writeMySQLPacket(conn, seq, buildERRPacket(1146, "42S02", "Table does not exist"))
+		}
+	case strings.HasPrefix(upper, "EXPLAIN "):
+		_ = writeResultSet(conn, seq, []string{"Query Plan"}, [][]string{{"| 0 | TABLE FULL SCAN | t_orders | 3 |"}})
 	case strings.HasPrefix(upper, "CREATE USER "):
 		if errMsg := s.handleCreateUserSQL(tenant, sqlText); errMsg != "" {
 			_ = writeMySQLPacket(conn, seq, buildERRPacket(1210, "HY000", errMsg))
@@ -461,18 +478,6 @@ func (s *SimState) handleQuery(conn net.Conn, seq byte, cluster *SimCluster, ten
 		}
 		ddl := fmt.Sprintf("CREATE TABLE `%s` (`id` bigint PRIMARY KEY, `customer` varchar(64), `amount` decimal(10,2))", tbl)
 		_ = writeResultSet(conn, seq, []string{"Table", "Create Table"}, [][]string{{tbl, ddl}})
-	case strings.HasPrefix(upper, "EXPLAIN PLAN FOR "):
-		if strings.Contains(upper, "BAD_SYNTAX") || strings.Contains(upper, "NO_SUCH_TABLE") {
-			_ = writeMySQLPacket(conn, seq, buildERRPacket(942, "42S02", "ORA-00942: table or view does not exist"))
-		} else {
-			_ = writeMySQLPacket(conn, seq, buildOKPacket(0, 0))
-		}
-	case strings.HasPrefix(upper, "EXPLAIN "):
-		if strings.Contains(upper, "BAD_SYNTAX") || strings.Contains(upper, "NO_SUCH_TABLE") {
-			_ = writeMySQLPacket(conn, seq, buildERRPacket(1146, "42S02", "Table does not exist or SQL syntax error"))
-		} else {
-			_ = writeResultSet(conn, seq, []string{"Query Plan"}, [][]string{{"| 0 | TABLE FULL SCAN | t_orders | 3 |"}})
-		}
 	case strings.HasPrefix(upper, "SELECT ") && strings.Contains(strings.ToLower(sqlText), "t_overlimit"):
 		rows := make([][]string, 0, 100005)
 		for i := 1; i <= 100005; i++ {

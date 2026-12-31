@@ -1588,6 +1588,17 @@ docker exec -u obuser obx-lab-prod obx --non-interactive dump aptv4/t_ora_01 \
 docker exec obx-lab-prod sh -c 'unzip -p /tmp/q_ora_orders.xlsx xl/worksheets/sheet1.xml | grep -q "张三"' \
   || fail "OB-Oracle 轻量快导 .xlsx 校验失败"
 
+docker exec -u obuser obx-lab-prod obx --non-interactive dump aptv4/t_ora_01 \
+  -u RO_ORA -D RO_ORA --engine quick --query-sql 'select t.* from T_ORDERS t;' -o /tmp/q_ora_query.csv >/dev/null
+docker exec obx-lab-prod grep -q '张三' /tmp/q_ora_query.csv || fail "Oracle 自定义查询应导出订单数据"
+if ora_query_err="$(docker exec -u obuser obx-lab-prod obx --non-interactive dump aptv4/t_ora_01 \
+  -u RO_ORA -D RO_ORA --engine quick --query-sql 'SELECT * FROM NO_SUCH_TABLE' -o /tmp/q_ora_missing.csv 2>&1)"; then
+  fail "Oracle 自定义查询引用缺失表时必须在预检阶段失败"
+fi
+assert_contains "$ora_query_err" "自定义 SQL 预检" "Oracle 缺表错误应定位到自定义 SQL 预检"
+assert_contains "$ora_query_err" "ORA-00942" "Oracle 自定义 SQL 预检应保留数据库报错"
+pass "Oracle 轻量快导自定义 SQL 预检、导出内容与缺表拦截验证通过"
+
 pf_ora_lob="$(docker exec -u obuser obx-lab-prod obuds POST /v1/transfer/preflight '{"task_type":"dump","dump":{"engine":"quick","cluster_name":"aptv4","tenant_name":"t_ora_01","account_target":"RO_ORA","database":"RO_ORA","content_mode":"data","format":"xlsx","object_names":["T_ATTACHMENTS"],"output_path":"/tmp/ora_lob.xlsx"}}')"
 assert_contains "$pf_ora_lob" '"suggest_switch_to_pro":true' "Oracle LOB 列预检应置 suggest_switch_to_pro=true"
 assert_contains "$pf_ora_lob" "Oracle 大字段兼容性评估" "Oracle LOB 列预检应输出告警引导切换 obdumper"
